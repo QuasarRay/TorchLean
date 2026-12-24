@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Builder.Layer
 public import TorchLean.NN.Sample
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Model Automatic Differentiation
@@ -400,3 +401,6 @@ end Model
 end autograd
 
 end TorchLean
+
+plain_options TorchLean.autograd.Model.Loss
+plain_options TorchLean.autograd.Model.Target

@@ -204,31 +204,6 @@ theorem rank_lt_rank_append (leading suffix : Shape) (k : Nat) :
     Shape.rank (s ++ [n]) = Shape.rank s + 1 := by
   simp [Shape.rank_eq_length]
 
-/-- A shape decomposed into a leading prefix and a suffix of a prescribed rank. -/
-structure SuffixSplit (shape : Shape) (suffixRank : Nat) where
-  /-- Axes preceding the suffix. -/
-  leading : Shape
-  /-- Extents of the suffix axes. -/
-  suffix : List Nat
-  /-- The suffix has the requested number of axes. -/
-  suffix_length : suffix.length = suffixRank
-  /-- The decomposition reconstructs the original shape. -/
-  append_eq : leading ++ suffix = shape
-
-/-- Split the final `suffixRank` axes from a shape. -/
-def splitSuffix (shape : Shape) (suffixRank : Nat) (h : suffixRank ≤ shape.rank) :
-    SuffixSplit shape suffixRank := by
-  have hdims : suffixRank ≤ shape.length := by simpa [Shape.rank_eq_length] using h
-  let split := shape.length - suffixRank
-  let suffixDims := shape.drop split
-  have hsuffix : suffixDims.length = suffixRank := by
-    simp [suffixDims, split, List.length_drop, Nat.sub_sub_self hdims]
-  exact
-    { leading := shape.take split
-      suffix := suffixDims
-      suffix_length := hsuffix
-      append_eq := List.take_append_drop split shape }
-
 /-- Swap the first two axes after an arbitrary fixed leading shape. -/
 @[simp]
 theorem swapAdjacentAtDepth_append_rank (leading suffix : Shape) (m n : Nat) :

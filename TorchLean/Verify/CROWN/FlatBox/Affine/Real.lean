@@ -22,11 +22,12 @@ where `Linear.forward` evaluates each affine form. The remaining declarations ar
 behind α-CROWN soundness: the sign-split rule of a linear layer (`encloses_linear_signSplit`), its
 row-by-row form over leading axes (`enclosesAtInput_linearRows`), the α lower and triangle upper
 relaxations of ReLU and their phase versions (`phaseRelaxLowerScalar_sound`,
-`phaseRelaxUpperScalar_sound`, `phaseRelax_sound_of_le`), the consistency of the phases a node
-gets (`ReLU.phases?_consistent`), and the propagation of the phase relaxations through affine
-bounds (`enclosesAtInput_relu_phase`). A node without phases has every neuron `unstable`, so one
-transfer covers both. The statements involve tensors, boxes and affine forms, and no operator graph
-appears in them.
+`phaseRelaxUpperScalar_sound`, `phaseRelax_sound_of_le`), the chords of any nonnegative slope above
+an unstable neuron (`phaseChordUpperScalar_sound`, `upperVector_sound_of_le`), the consistency of
+the phases a node gets (`ReLU.phases?_consistent`), and the propagation of the phase relaxations
+through affine bounds (`enclosesAtInput_relu_phase`). A node without phases has every neuron
+`unstable`, so one transfer covers both. The statements involve tensors, boxes and affine forms, and
+no operator graph appears in them.
 -/
 
 @[expose] public section
@@ -501,6 +502,45 @@ theorem CROWN.ReLU.phaseRelaxLowerScalar_slope_nonneg (l u a : ℝ) (ph : ReLU.P
     0 ≤ (phaseRelaxLowerScalar (α := ℝ) l u a ph).slope := by
   cases ph <;> simp [phaseRelaxLowerScalar, alphaRelaxLowerScalar_slope_nonneg, ha0]
 
+/-- The slopes `chord` puts on CROWN's chord stay nonnegative: at `some ρ`, `ρ` maps every
+nonnegative slope to a nonnegative one. CROWN's own lines (`none`) satisfy it trivially. -/
+def CROWN.ReLU.ChordNonneg (chord : Option (ℝ → ℝ)) : Prop :=
+  ∀ ρ ∈ chord, ∀ s : ℝ, 0 ≤ s → 0 ≤ ρ s
+
+/-- CROWN's own upper lines need no slope bound. -/
+theorem CROWN.ReLU.chordNonneg_none : ChordNonneg none := by
+  intro ρ h
+  cases h
+
+/-- For `x ∈ [l, u]` and a phase that `phaseConsistentScalar?` accepts on `[l, u]`, the upper
+relaxation `phaseChordUpperScalar ρ l u ph` lies above `relu x`, at every slope function `ρ`: the
+stable phases are those of `phaseRelaxUpperScalar_sound`, and the unstable line is above ReLU at
+both ends of `[l, u]` (`ReLU.chordUpper_sound`). -/
+theorem CROWN.ReLU.phaseChordUpperScalar_sound (ρ : ℝ → ℝ)
+    (l u x : ℝ) (hlx : l ≤ x) (hxu : x ≤ u) (ph : ReLU.Phase)
+    (hcons : phaseConsistentScalar? (α := ℝ) l u ph = some ()) :
+    let rp := phaseChordUpperScalar (α := ℝ) ρ l u ph
+    Activation.relu (α := ℝ) x ≤ rp.slope * x + rp.bias := by
+  cases ph with
+  | unstable =>
+      show Activation.relu (α := ℝ) x ≤
+        (ReLU.chordUpper l u (ρ (ReLU.relaxUpperScalar l u).slope)).slope * x +
+          (ReLU.chordUpper l u (ρ (ReLU.relaxUpperScalar l u).slope)).bias
+      rw [Activation.relu_eq_max]
+      exact ReLU.chordUpper_sound (α := ℝ) l u _ hlx hxu
+  | inactive => exact phaseRelaxUpperScalar_sound l u x hlx hxu .inactive hcons
+  | active => exact phaseRelaxUpperScalar_sound l u x hlx hxu .active hcons
+
+/-- The upper relaxation `phaseChordUpperScalar ρ l u ph` has a nonnegative slope when `ρ` keeps
+nonnegative slopes nonnegative. -/
+theorem CROWN.ReLU.phaseChordUpperScalar_slope_nonneg {ρ : ℝ → ℝ}
+    (hρ : ∀ s : ℝ, 0 ≤ s → 0 ≤ ρ s) (l u : ℝ) (ph : ReLU.Phase) :
+    0 ≤ (phaseChordUpperScalar (α := ℝ) ρ l u ph).slope := by
+  cases ph
+  · simp [phaseChordUpperScalar]
+  · exact hρ _ (relaxUpperScalar_slope_nonneg l u)
+  · simp [phaseChordUpperScalar]
+
 /-- The default α vector is a `0`/`1` vector, hence lies in `[0, 1]` coordinatewise. -/
 theorem CROWN.ReLU.defaultAlphaVector_range {n : Nat}
     (lo hi : Tensor ℝ [n]) :
@@ -550,6 +590,35 @@ theorem CROWN.ReLU.getScalar_phaseRelaxUpperVector {n : Nat} (lo hi : Tensor ℝ
     getScalar (phaseRelaxUpperVector (α := ℝ) lo hi ph) i =
       phaseRelaxUpperScalar (α := ℝ) (getScalar lo i) (getScalar hi i) (getScalar ph i) := by
   simp [phaseRelaxUpperVector]
+
+/-- At a neuron with `z ∈ [lo i, hi i]` whose phase `phaseConsistentScalar?` accepts, coordinate `i`
+of the upper relaxation `upperVector chord lo hi ph` at an upper estimate `z ≤ uAff` lies above
+`relu z`, when `chord` keeps nonnegative slopes nonnegative: the line lies above ReLU on the
+interval, and its slope is nonnegative. -/
+theorem CROWN.ReLU.upperVector_sound_of_le {chord : Option (ℝ → ℝ)} (hchord : ChordNonneg chord)
+    {n : Nat} (lo hi : Tensor ℝ [n]) (ph : Tensor ReLU.Phase [n]) (i : Fin n) {uAff z : ℝ}
+    (hl : getScalar lo i ≤ z) (hu : z ≤ getScalar hi i)
+    (hcons : phaseConsistentScalar? (α := ℝ) (getScalar lo i) (getScalar hi i) (getScalar ph i) =
+      some ())
+    (hzu : z ≤ uAff) :
+    Activation.relu (α := ℝ) z ≤ (getScalar (upperVector chord lo hi ph) i).slope * uAff +
+      (getScalar (upperVector chord lo hi ph) i).bias := by
+  cases chord with
+  | none =>
+      rw [show upperVector (α := ℝ) none lo hi ph = phaseRelaxUpperVector lo hi ph from rfl,
+        getScalar_phaseRelaxUpperVector]
+      exact le_trans (phaseRelaxUpperScalar_sound _ _ z hl hu _ hcons)
+        (add_le_add (mul_le_mul_of_nonneg_left hzu (phaseRelaxUpperScalar_slope_nonneg _ _ _))
+          le_rfl)
+  | some ρ =>
+      have hρ := hchord ρ rfl
+      have hget : getScalar (upperVector (α := ℝ) (some ρ) lo hi ph) i =
+          phaseChordUpperScalar ρ (getScalar lo i) (getScalar hi i) (getScalar ph i) := by
+        simp [upperVector]
+      rw [hget]
+      exact le_trans (phaseChordUpperScalar_sound ρ _ _ z hl hu _ hcons)
+        (add_le_add (mul_le_mul_of_nonneg_left hzu (phaseChordUpperScalar_slope_nonneg hρ _ _ _))
+          le_rfl)
 
 /-- The phases `phases?` gives are consistent with every interval of `preB` that is not empty:
 supplied ones because `phases?` checks every entry, and the default `unstable` ones because that
@@ -941,10 +1010,11 @@ Here `xLo` and `xHi` are the parent's affine lower and upper bounds, already cas
 dimension `n` and evaluated at the input `x'`, and `lo` and `hi` form the IBP box. The slopes `αt`
 lie in `[0, 1]`, and each phase of `ph` is consistent with its interval when that is not empty, as
 `ReLU.phases?_consistent` gives. At each index the lower relaxation applied to the affine lower
-bound sits below `relu (z i)` and the upper one applied to the affine upper bound above it.
+bound sits below `relu (z i)` and the upper one (`upperVector chord`, whose slopes `chord` keeps
+nonnegative) applied to the affine upper bound above it.
 -/
-theorem encloses_relu_propagateAffine {inDim n : Nat}
-    (xLo xHi : Linear ℝ inDim n) (x' : Tensor ℝ [inDim])
+theorem encloses_relu_propagateAffine {chord : Option (ℝ → ℝ)} (hchord : ChordNonneg chord)
+    {inDim n : Nat} (xLo xHi : Linear ℝ inDim n) (x' : Tensor ℝ [inDim])
     (lo hi z αt : Tensor ℝ [n]) (ph : Tensor ReLU.Phase [n])
     (hαrange : ∀ i : Fin n, (0 : ℝ) ≤ getScalar αt i ∧ getScalar αt i ≤ (1 : ℝ))
     (hcons : ∀ i : Fin n, getScalar lo i ≤ getScalar hi i →
@@ -962,24 +1032,26 @@ theorem encloses_relu_propagateAffine {inDim n : Nat}
             (phaseRelaxLowerVector lo hi αt ph) xLo) x',
         Linear.forward (α := ℝ) (inDim := inDim) (outDim := n)
           (CROWN.ReLU.propagateAffine (α := ℝ) (inDim := inDim) (hidDim := n)
-            (phaseRelaxUpperVector lo hi ph) xHi) x'⟩
+            (upperVector chord lo hi ph) xHi) x'⟩
       n fun j => getAtOrZero (Tensor.relu (α := ℝ) z) [j] := by
   refine (encloses_iff_getScalar (n := n)).2 fun i => ?_
   obtain ⟨hzLo, hzHi⟩ := encloses_iff_getScalar.1 hzAff i
   obtain ⟨hzIlo, hzIhi⟩ := encloses_iff_getScalar.1 hzIbp i
+  have hc := hcons i (le_trans hzIlo hzIhi)
   rw [Linear.forward_propagateAffine, Linear.forward_propagateAffine, Tensor.relu,
-    Tensor.getScalar_map, getScalar_phaseRelaxLowerVector, getScalar_phaseRelaxUpperVector]
-  exact phaseRelax_sound_of_le _ _ _ _ _ _ (getScalar ph i) hzIlo hzIhi (hαrange i).1 (hαrange i).2
-    (hcons i (le_trans hzIlo hzIhi)) hzLo hzHi
+    Tensor.getScalar_map, getScalar_phaseRelaxLowerVector]
+  exact ⟨(phaseRelax_sound_of_le _ _ _ _ _ _ (getScalar ph i) hzIlo hzIhi (hαrange i).1
+    (hαrange i).2 hc hzLo hzHi).1, upperVector_sound_of_le hchord lo hi ph i hzIlo hzIhi hc hzHi⟩
 
 /--
 Soundness of the ReLU rule at one node.
 
 The parent value `vp` is enclosed by its certificate entry `xin` (evaluated at `x`) and by its
 IBP box `preB`. The node's bounds are the relaxations of the phases `ph` for `preB` with the slopes
-`αt` propagated through `xin` cast to `preB.dim`, and they enclose `relu vp`.
+`αt` and the upper lines of `chord` propagated through `xin` cast to `preB.dim`, and they enclose
+`relu vp`.
 -/
-theorem enclosesAtInput_relu_phase
+theorem enclosesAtInput_relu_phase {chord : Option (ℝ → ℝ)} (hchord : ChordNonneg chord)
     (ctx : AffineContext) (x : Tensor ℝ [ctx.inputDim])
     (xin : FlatAffineBounds ℝ) (vp : FlatTensor ℝ) (preB : FlatBox ℝ)
     (hout : xin.outDim = preB.dim)
@@ -999,15 +1071,15 @@ theorem enclosesAtInput_relu_phase
           (TorchLean.Linear.castOutput (α := ℝ) hout xin.affine.lo)
         affine.hi := CROWN.ReLU.propagateAffine (α := ℝ)
           (inDim := xin.inDim) (hidDim := preB.dim)
-          (phaseRelaxUpperVector preB.box.lo preB.box.hi ph)
+          (upperVector chord preB.box.lo preB.box.hi ph)
           (TorchLean.Linear.castOutput (α := ℝ) hout xin.affine.hi) }
       ⟨vp.shape, Tensor.relu (α := ℝ) vp.tensor⟩ := by
   obtain ⟨n, v⟩ := vp
   obtain rfl : preB.dim = n := hibp.1
   obtain ⟨hinDim, hzAff⟩ := enclosesAtInput_castOut ctx x xin ⟨preB.dim, v⟩ hout rfl hpar
   rw [Tensor.castDim_self] at hzAff
-  exact ⟨hinDim, encloses_relu_propagateAffine _ _ _ preB.box.lo preB.box.hi v αt ph hαrange hcons
-    hzAff hibp⟩
+  exact ⟨hinDim, encloses_relu_propagateAffine hchord _ _ _ preB.box.lo preB.box.hi v αt ph hαrange
+    hcons hzAff hibp⟩
 
 end
 end TorchLean.CROWN.Graph

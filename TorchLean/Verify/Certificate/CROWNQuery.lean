@@ -6,7 +6,8 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.Certificate.Rational
+public import TorchLean.Verify.Certificate.Rational.Check
+public import TorchLean.Verify.Monotonicity.Graph
 public import TorchLean.Verify.Tensor
 public import TorchLean.NN.Sequential
 public import TorchLean.NN.Layer.Activation
@@ -14,40 +15,41 @@ public import TorchLean.NN.Layer.Recurrent
 public import TorchLean.NN.Sequential.Composition
 public import TorchLean.Tensor.Tactic.Verify
 public import TorchLean.Verify.CROWN.FlatBox.Affine.Real
-public import TorchLean.Verify.Monotonicity
 public import TorchLean.Verify.CROWN.FlatBox.Real
 
 /-!
 # Exact CROWN output-query checks
 
-`CROWNQuery.check` recomputes the affine bounds of a dense/ReLU network over an input box in
-rational arithmetic and checks strict or non-strict output inequalities against them. Its soundness
-theorem `CROWNQuery.check_sound` states the inequalities for the network's `nn.Sequential` model
-evaluated over the reals by the pure interpreter (`nn.Sequential.forwardState` at `Id`), at every
-point of the box. Every transfer and the final query check are proved here, with no external
-soundness premise.
+`CROWNQuery.check` bounds a dense/ReLU network over an input box in exact rational arithmetic and
+checks strict or non-strict output inequalities against the bounds of its output. The bounds come
+from the forward pass on graphs of registered operators with intermediate bounds from its own forms
+(`Op.runForward`), run on the network's graph (`Monotonicity.Certificate.graph`): one propagation
+for this query and for every other graph. Its soundness theorem `CROWNQuery.check_sound` states the
+inequalities for the network's `nn.Sequential` model evaluated over the reals by the pure
+interpreter (`nn.Sequential.forwardState` at `Id`), at every point of the box: the pass's bounds,
+read as reals, enclose the graph's real run (`Rational.runForward_encloses_rat`), and the graph
+evaluates to the model (`Monotonicity.Certificate.run_graph`). No transfer or coverage premise is
+left to the caller.
 
-We wrote the propagation by hand from the forward mode of auto_LiRPA (Algorithm 1). It starts from
-the identity forms (`AffineBounds.identity`), and a linear layer gets the affine row of their Table
-6 (`AffineBounds.linear`, proved by `linear_encloses`). These are the operations of the graph
-passes, at `ℚ` and with both lengths in the type of `AffineBounds ℚ n m`. Before a ReLU both forms
-are bounded over the input box (`AffineBounds.evalOnBox`), and an unstable neuron gets the lower
-line `y = α z` of α-CROWN's Eq. (5) with the triangle's chord above (`reluBounds`). The certificate
-supplies α and Lean never tunes it. `propagate` gives `none` when `checkAlpha` finds a slope outside
-`[0, 1]`, and `reluBounds_encloses` rests on `ReLU.phaseRelax_sound_of_le` at the unstable phase
-for the lower line and on `ReLU.chordUpper_sound` for the chord.
-The query's rows (`Inequalities`) act as one more linear layer on the output forms before
-`checkUpper` bounds them over the box (`Inequalities.check`, proved by `Inequalities.check_sound`);
-the finite artifact route of `Certificate.FiniteArtifact` ends with the same stage on its supplied
-bounds. Every step is exact in `ℚ` except the slope of each chord, which `check` rounds down to a
-multiple of `2⁻ᵇ` for the query's `slopeBits = some b` (`floorDyadic`, `b = 64` by default), and
-the chord's bias is then the larger of its two end gaps (`ReLU.chordUpper`), so the line stays above
-ReLU. The exact slope `u / (u - l)` puts the denominator of every pre-activation bound into the
-next layer's forms, so the bit length of the coefficients grows geometrically with depth; with
-dyadic slopes it grows by about `b` plus the bits of the layer's weights per layer. A dyadic
-slope with at most `b` fractional bits is kept as it is, and then the chord is the exact one.
-`slopeBits = none` keeps every slope exact, as the finite artifact route does for the transfer it
-compares supplied bounds with.
+The pass is the forward mode of auto_LiRPA (Algorithm 1). It starts from the identity forms at the
+input, and a linear layer gets the affine row of their Table 6 (`AffineBounds.linear`). Before a
+ReLU both forms of its input are bounded over the input box (`AffineBounds.evalOnBox`), and an
+unstable neuron gets the lower line `y = α z` of α-CROWN's Eq. (5) with the slopes the network
+supplies and a chord above (`ReLU.phaseChordUpperScalar`). Lean never tunes α, and a slope outside
+`[0, 1]` gives no bounds. The query's rows (`Inequalities`) act as one more linear layer on the
+output forms before `Rational.checkUpper` bounds them over the box (`Inequalities.check`, proved by
+`Inequalities.check_sound`); the finite artifact route of `Certificate.FiniteArtifact` ends with the
+same stage on its supplied bounds.
+
+Every step is exact in `ℚ` except the slope of each chord, which `check` rounds down to a multiple
+of `2⁻ᵇ` for the query's `slopeBits = some b` (`floorDyadic`, `b = 64` by default), and the chord's
+bias is then the larger of its two end gaps (`ReLU.chordUpper`), so the line stays above ReLU. The
+exact slope `u / (u - l)` puts the denominator of every pre-activation bound into the next layer's
+forms, so the bit length of the coefficients grows geometrically with depth; with dyadic slopes it
+grows by about `b` plus the bits of the layer's weights per layer. A dyadic slope with at most `b`
+fractional bits is kept as it is, and then the chord is the exact one. `slopeBits = none` keeps
+every slope exact, as the finite artifact route does for the transfer it compares supplied bounds
+with.
 
 References:
 - auto_LiRPA: Xu et al., "Automatic Perturbation Analysis for Scalable Certified Robustness and
@@ -67,65 +69,6 @@ open CROWN Graph
 open Rational
 open ReLU
 open scoped RationalAlgebraic
-
-/-- Whether the upper endpoint of every row of `upper` over the box `input` is negative when
-`strict` is set and nonpositive otherwise. -/
-def checkUpper {n m : Nat} (strict : Bool) (upper : Linear ℚ n m)
-    (input : Box ℚ [n]) : Bool :=
-  let bounds := IBP.linear upper.weight input ⟨upper.bias, upper.bias⟩
-  (List.finRange m).all fun i =>
-    if strict then decide (bounds.hi.getScalar i < 0)
-    else decide (bounds.hi.getScalar i ≤ 0)
-
-/-- Interval bounds of an exact affine form over the input box enclose its real evaluation. -/
-theorem affine_interval_encloses {n m : Nat} (a : Linear ℚ n m)
-    (input : Box ℚ [n]) (x : Tensor ℝ [n])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i]) :
-    ∀ i, (realTensor (IBP.linear a.weight input ⟨a.bias, a.bias⟩).lo).getScalar i ≤
-      (Linear.forward (realAffine a) x).getScalar i ∧
-      (Linear.forward (realAffine a) x).getScalar i ≤
-        (realTensor (IBP.linear a.weight input ⟨a.bias, a.bias⟩).hi).getScalar i := by
-  have h := IBP.linear_sound_real
-    (realTensor a.weight) (realBox input) (Box.point (realTensor a.bias))
-    x (realTensor a.bias) ((encloses_iff_getScalar (x := x)).mp hx) (Box.contains_point_self _)
-  have hm := realBox_linear a.weight input ⟨a.bias, a.bias⟩
-  have hlo := congrArg Box.lo hm
-  have hhi := congrArg Box.hi hm
-  simp only [realBox] at hlo hhi
-  intro i
-  have hi := h i
-  change (IBP.linear (realTensor a.weight) (realBox input)
-      (Box.point (realTensor a.bias))).lo.getScalar i ≤ _ ∧
-    _ ≤ (IBP.linear (realTensor a.weight) (realBox input)
-      (Box.point (realTensor a.bias))).hi.getScalar i at hi
-  simp only [realBox, Box.point] at hi
-  rw [← hlo, ← hhi] at hi
-  exact hi
-
-/-- Every accepted upper form is nonpositive throughout the real input box, and negative when
-`strict` is set. -/
-theorem checkUpper_sound {n m : Nat} (strict : Bool) (upper : Linear ℚ n m)
-    (input : Box ℚ [n]) (h : checkUpper strict upper input = true)
-    (x : Tensor ℝ [n])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i]) (i : Fin m) :
-    if strict then (Linear.forward (realAffine upper) x).getScalar i < 0
-    else (Linear.forward (realAffine upper) x).getScalar i ≤ 0 := by
-  have hi := (affine_interval_encloses upper input x hx i).2
-  simp only [realTensor_getScalar] at hi
-  have hcheck := (List.all_eq_true.mp h) i (List.mem_finRange i)
-  cases strict with
-  | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte] at hcheck ⊢
-      have hr : (((IBP.linear upper.weight input ⟨upper.bias, upper.bias⟩).hi.getScalar i : ℚ)
-        : ℝ) ≤ 0 := by exact_mod_cast of_decide_eq_true hcheck
-      exact hi.trans hr
-  | true =>
-      simp only [↓reduceIte] at hcheck ⊢
-      have hr : (((IBP.linear upper.weight input ⟨upper.bias, upper.bias⟩).hi.getScalar i : ℚ)
-        : ℝ) < 0 := by exact_mod_cast of_decide_eq_true hcheck
-      exact hi.trans_lt hr
 
 /-- The bounds `b` enclose `y` at the real input `x`: in every coordinate, the lower form at `x` is
 at most `y` and the upper form at least `y`. -/
@@ -152,38 +95,6 @@ theorem roundSlope_nonneg (bits : Option Nat) {q : ℚ} (h : 0 ≤ q) : 0 ≤ ro
       have hf : (0 : ℤ) ≤ ⌊q * 2 ^ b⌋ := Int.floor_nonneg.2 (mul_nonneg h (by positivity))
       exact div_nonneg (by exact_mod_cast hf) (by positivity)
 
-/-- Push affine bounds through ReLU with every neuron `unstable`: the α lower relaxation of
-`ReLU.phaseRelaxLowerVector`, and above it the line `ReLU.chordUpper` at the slope of
-`ReLU.relaxUpperScalar` at the precision `bits` (`roundSlope`). -/
-def reluBounds {n m : Nat} (bits : Option Nat) (b : AffineBounds ℚ n m) (input : Box ℚ [n])
-    (alpha : Tensor ℚ [m]) : AffineBounds ℚ n m :=
-  let pre := b.evalOnBox input
-  let ph : Tensor ReLU.Phase [m] := Tensor.ofFn fun _ => .unstable
-  ⟨ReLU.propagateAffine (ReLU.phaseRelaxLowerVector pre.lo pre.hi alpha ph) b.lo,
-   ReLU.propagateAffine (Tensor.ofFn fun i =>
-      let l := pre.lo.getScalar i
-      let u := pre.hi.getScalar i
-      ReLU.chordUpper l u (roundSlope bits (ReLU.relaxUpperScalar l u).slope)) b.hi⟩
-
-/-- The identity bounds enclose `x` at `x`. -/
-theorem identity_encloses {n : Nat} (x : Tensor ℝ [n]) :
-    Encloses (AffineBounds.identity n) x x := by
-  have h := CROWN.FlatAffineBounds.evalAt_identity x
-  have hr := realAffineBounds_identity n
-  simp only [realAffineBounds, CROWN.FlatAffineBounds.identity, AffineBounds.identity] at hr
-  injection hr with _ _ hr
-  injection hr with hloAff hhiAff
-  simp only [FlatAffineBounds.evalAt, CROWN.FlatAffineBounds.identity,
-    AffineBounds.identity] at h
-  injection h with _ h
-  injection h with hlo hhi
-  intro i
-  constructor
-  · simpa [AffineBounds.identity, ← hloAff] using
-      le_of_eq (congrArg (fun t => t.getScalar i) hlo)
-  · simpa [AffineBounds.identity, ← hhiAff] using
-      le_of_eq (congrArg (fun t => t.getScalar i) hhi).symm
-
 /-- If `b` encloses `y` at `x`, then `b.linear w bias` encloses the product of `w` with `y`
 plus `bias` at `x`, with `w` and `bias` read as reals. -/
 theorem linear_encloses {n m k : Nat} (b : AffineBounds ℚ n m)
@@ -203,101 +114,11 @@ theorem linear_encloses {n m k : Nat} (b : AffineBounds ℚ n m)
     realTensor_contract_matvec, realTensor_matPos, realTensor_matNeg]
   exact hs'
 
-/-- For `x` in the box `input` and `b` enclosing `y` at `x`, every coordinate of `y` lies in
-the box `b.evalOnBox input`, read as reals. -/
-theorem evalOnBox_encloses {n m : Nat} (b : AffineBounds ℚ n m) (input : Box ℚ [n])
-    (x : Tensor ℝ [n]) (y : Tensor ℝ [m])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : Encloses b x y) :
-    ∀ i, (realTensor (b.evalOnBox input).lo).getScalar i ≤ y.getScalar i ∧
-      y.getScalar i ≤ (realTensor (b.evalOnBox input).hi).getScalar i := by
-  intro i
-  exact ⟨((affine_interval_encloses b.lo input x hx i).1).trans (hy i).1,
-    (hy i).2 |>.trans (affine_interval_encloses b.hi input x hx i).2⟩
-
-/-- Every proposed ReLU lower slope lies in `[0, 1]`, as the relaxation soundness requires. -/
-def checkAlpha {m : Nat} (alpha : Tensor ℚ [m]) : Bool :=
-  (List.finRange m).all fun i => decide (0 ≤ alpha.getScalar i ∧ alpha.getScalar i ≤ 1)
-
-/-- When `checkAlpha alpha` holds, every entry of `alpha` lies in `[0, 1]`. -/
-theorem checkAlpha_sound {m : Nat} (alpha : Tensor ℚ [m]) (h : checkAlpha alpha = true)
-    (i : Fin m) : 0 ≤ (realTensor alpha).getScalar i ∧ (realTensor alpha).getScalar i ≤ 1 := by
-  have hq := of_decide_eq_true (List.all_eq_true.mp h i (List.mem_finRange i))
-  simp only [realTensor_getScalar]
-  exact_mod_cast hq
-
-/-- For `x` in the box `input`, `b` enclosing `y` at `x` and slopes `alpha` that pass
-`checkAlpha`, the bounds `reluBounds bits b input alpha` enclose `Tensor.relu y` at `x`, at every
-precision `bits`. -/
-theorem reluBounds_encloses {n m : Nat} (bits : Option Nat) (b : AffineBounds ℚ n m)
-    (input : Box ℚ [n]) (alpha : Tensor ℚ [m]) (ha : checkAlpha alpha = true)
-    (x : Tensor ℝ [n]) (y : Tensor ℝ [m])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : Encloses b x y) :
-    Encloses (reluBounds bits b input alpha) x (Tensor.relu y) := by
-  have hpre := evalOnBox_encloses b input x y hx hy
-  intro i
-  have hai := checkAlpha_sound alpha ha i
-  have hcons := (phaseConsistentScalar?_eq_some_iff _ _ ReLU.Phase.unstable).2
-    ⟨(hpre i).1.trans (hpre i).2, trivial⟩
-  have hlow := (phaseRelax_sound_of_le _ _ _ _ _ _ _ (hpre i).1 (hpre i).2 hai.1 hai.2 hcons
-    (hy i).1 (hy i).2).1
-  dsimp only [reluBounds]
-  simp only [realAffine_propagate, map_realRelax_phaseRelaxLowerVector,
-    Linear.forward_propagateAffine, getScalar_phaseRelaxLowerVector, Tensor.getScalar_ofFn,
-    Tensor.relu, Tensor.getScalar_map, realRelax]
-  refine ⟨hlow, ?_⟩
-  simp only [realTensor_getScalar] at hpre
-  simp only [Activation.relu_eq_max]
-  set L := (b.evalOnBox input).lo.getScalar i
-  set U := (b.evalOnBox input).hi.getScalar i
-  set c := ReLU.chordUpper L U (roundSlope bits (ReLU.relaxUpperScalar L U).slope)
-  have hline : max (y.getScalar i) 0 ≤ (c.slope : ℝ) * y.getScalar i + (c.bias : ℝ) :=
-    ReLU.chordUpper_sound L U _ (hpre i).1 (hpre i).2
-  have hs : (0 : ℝ) ≤ (c.slope : ℝ) := by
-    have h0 := ReLU.relaxUpperScalar_slope_nonneg (L : ℝ) (U : ℝ)
-    rw [← realRelax_relaxUpperScalar] at h0
-    simp only [realRelax] at h0
-    have h : 0 ≤ c.slope := roundSlope_nonneg bits (by exact_mod_cast h0)
-    exact_mod_cast h
-  nlinarith [mul_le_mul_of_nonneg_left (hy i).2 hs]
-
 /-- Affine bounds on a tensor of shape `s` over inputs of length `n`. CROWN propagates dense and
 ReLU layers on vectors, so only a vector shape has bounds. -/
 def VecBounds (n : Nat) : Shape → Type
   | [m] => AffineBounds ℚ n m
   | _ => PEmpty
-
-/-- The bounds `b` enclose `y` at the real input `x` (`Encloses` at the vector shape). -/
-def VecBounds.Encloses {n : Nat} : {s : Shape} → VecBounds n s → Tensor ℝ [n] → Tensor ℝ s → Prop
-  | [_], b, x, y => CROWNQuery.Encloses b x y
-  | [], b, _, _ | _ :: _ :: _, b, _, _ => PEmpty.elim b
-
-/-- `reluBounds` at a vector shape, and `none` when a slope lies outside `[0, 1]`. -/
-def VecBounds.relu {n : Nat} (bits : Option Nat) : {s : Shape} → VecBounds n s → Box ℚ [n] →
-    Tensor ℚ s → Option (VecBounds n s)
-  | [_], b, input, alpha => if checkAlpha alpha then some (reluBounds bits b input alpha) else none
-  | [], b, _, _ | _ :: _ :: _, b, _, _ => PEmpty.elim b
-
-/-- `reluBounds_encloses` at a vector shape. -/
-theorem VecBounds.relu_encloses {n : Nat} (bits : Option Nat) {s : Shape} (b : VecBounds n s)
-    (input : Box ℚ [n]) (alpha : Tensor ℚ s) (out : VecBounds n s)
-    (h : b.relu bits input alpha = some out)
-    (x : Tensor ℝ [n]) (y : Tensor ℝ s)
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : b.Encloses x y) : out.Encloses x (Tensor.relu y) := by
-  match s, b, alpha, out, h, y, hy with
-  | [_], b, alpha, out, h, y, hy =>
-      simp only [VecBounds.relu] at h
-      split at h
-      · rename_i ha
-        cases h
-        exact reluBounds_encloses bits b input alpha ha x y hx hy
-      · contradiction
-  | [], b, _, _, _, _, _ | _ :: _ :: _, b, _, _, _, _, _ => exact PEmpty.elim b
 
 /-- The slopes of a network: a proposed lower-relaxation slope for each coordinate of each ReLU,
 and nothing at the other layers. -/
@@ -311,46 +132,33 @@ structure Network (n m : Nat) where
   /-- The slopes of the ReLUs. -/
   slopes : Slopes layers
 
-/-- Propagate the bounds `b` through the layers with the CROWN transfers in rational arithmetic,
-the chord slopes at the precision `bits` (`roundSlope`), and `none` at a ReLU on a non-vector shape
-or with a slope outside `[0, 1]`. -/
-def propagate {n : Nat} (bits : Option Nat) :
-    {s t : Shape} → {layers : Monotonicity.Certificate s t} →
-    Slopes layers → VecBounds n s → Box ℚ [n] → Option (VecBounds n t)
-  | _, _, _, .id _, b, _ => some b
-  | _, _, _, .linear (layer := layer) _, b, _ =>
-      some (AffineBounds.linear layer.weight layer.bias b)
-  | _, _, _, .relu alpha, b, input => VecBounds.relu bits b input alpha
-  | _, _, _, .comp first rest, b, input => do
-      let mid ← propagate bits first b input
-      propagate bits rest mid input
+/-- The slopes of the ReLUs over the nodes the layers add to a graph
+(`Monotonicity.Certificate.nodes`): at a ReLU its slopes, flattened, and none at the weight, the
+bias and the operator of a dense layer. -/
+def Slopes.nodeSlopes : {s t : Shape} → {layers : Monotonicity.Certificate s t} → Slopes layers →
+    List (Option (FlatTensor ℚ))
+  | _, _, _, .id _ => []
+  | _, _, _, .linear _ => [none, none, none]
+  | _, _, _, .relu (s := s) a => [some ⟨s.size, Tensor.reshape a [_] (Shape.size_vector _).symm⟩]
+  | _, _, _, .comp first rest => Slopes.nodeSlopes first ++ Slopes.nodeSlopes rest
 
-/-- If `b` encloses `y` at an input `x` of the box and propagation succeeds, the result encloses
-the layers' output on `y` at `x`, at every precision `bits`. -/
-theorem propagate_sound {n : Nat} (bits : Option Nat) {s t : Shape}
-    {layers : Monotonicity.Certificate s t}
-    (slopes : Slopes layers) (b : VecBounds n s) (input : Box ℚ [n]) (out : VecBounds n t)
-    (h : propagate bits slopes b input = some out) (x : Tensor ℝ [n]) (y : Tensor ℝ s)
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : b.Encloses x y) :
-    out.Encloses x (layers.model.forwardState (m := Id) .eval layers.params y) := by
-  induction slopes with
-  | id _ =>
-      simp only [propagate, Option.some.injEq] at h
-      subst h
-      exact hy
-  | @linear _ _ layer _ =>
-      simp only [propagate] at h
-      cases h
-      exact linear_encloses b layer.weight layer.bias x y hy
-  | relu alpha => exact VecBounds.relu_encloses bits b input alpha out h x y hx hy
-  | @comp _ _ _ first rest sf sr hf hr =>
-      simp only [propagate, Option.bind_eq_bind] at h
-      obtain ⟨mid, hm, ht⟩ := Option.bind_eq_some_iff.mp h
-      rw [Monotonicity.Certificate.forwardState_comp]
-      exact hr mid out ht (first.model.forwardState (m := Id) .eval first.params y)
-        (hf b mid hm y hy)
+/-- The slopes of the network's ReLUs over the nodes of its graph
+(`Monotonicity.Certificate.graph`), none at the input. -/
+def Network.slopeTable {n m : Nat} (net : Network n m) : Array (Option (FlatTensor ℚ)) :=
+  (none :: Slopes.nodeSlopes net.slopes).toArray
+
+/-- Typed bounds whose real image encloses, at the input `x` of node `0`, the flat value of a vector
+`y` enclose `y` at `x`. -/
+theorem encloses_of_enclosesAtInput {n m : Nat} (b : AffineBounds ℚ n m) (x : Tensor ℝ [n])
+    (y : Tensor ℝ [m])
+    (h : EnclosesAtInput ⟨0, n⟩ x (realAffineBounds ⟨n, m, b⟩) (flatOfSome ⟨[m], y⟩)) :
+    Encloses b x y := by
+  obtain ⟨_, _, hrow⟩ := h
+  intro i
+  obtain ⟨hlo, hhi⟩ := hrow ⟨i.val, by simp [flatOfSome]⟩
+  simp only [FlatAffineBounds.evalAt, realAffineBounds, Tensor.castDim_self,
+    Op.getAtOrZero_flatOfSome_vector, getAtOrZero_eq_getScalar _ i] at hlo hhi
+  exact ⟨hlo, hhi⟩
 
 /-- Affine output inequalities on vectors of length `m`: each row of `rows.weight * y + rows.bias`
 negative when `strict` is set and nonpositive otherwise. Both exact safety routes end with them:
@@ -428,6 +236,62 @@ structure CROWNQuery (n m : Nat) where
 
 end TorchLean.Certificate
 
+namespace TorchLean.Monotonicity
+open Tensor Linear
+open TorchLean.Certificate.Rational
+open scoped TorchLean.RationalAlgebraic
+
+/-- The real values of the layers' rational constants are their constants over `ℝ`. -/
+theorem Certificate.constOf?_real {s t : Shape} (cert : Certificate s t) (k j : Nat) :
+    (cert.constOf? (cert.params (α := ℚ)) k j).map CROWN.Op.Directed.realValue =
+      cert.constOf? (cert.params (α := ℝ)) k j := by
+  induction cert generalizing k with
+  | id _ => rfl
+  | linear layer =>
+      change Option.map CROWN.Op.Directed.realValue
+          (if j = k then some ⟨.value [_, _], Tensor.map (fun q : ℚ => (q : ℚ)) layer.weight⟩
+            else if j = k + 1 then some ⟨.value [_], Tensor.map (fun q : ℚ => (q : ℚ)) layer.bias⟩
+            else none) =
+        if j = k then some ⟨.value [_, _], Tensor.map (fun q : ℚ => (q : ℝ)) layer.weight⟩
+          else if j = k + 1 then some ⟨.value [_], Tensor.map (fun q : ℚ => (q : ℝ)) layer.bias⟩
+          else none
+      split_ifs <;>
+        simp [CROWN.Op.Directed.realValue, CROWN.Op.Directed.realCarrier, Tensor.map_map,
+          Function.comp_def] <;> rfl
+  | relu _ => rfl
+  | comp first rest hf hr =>
+      simp only [Certificate.constOf?, Certificate.splitParams_params]
+      split_ifs
+      · exact hf k
+      · exact hr _
+
+/-- The real image of the rational payload of the layers' graph is their payload over `ℝ`. -/
+theorem Certificate.realPayload_payload {n m : Nat} (cert : Certificate [n] [m]) :
+    realPayload (cert.payload (α := ℚ)) = cert.payload (α := ℝ) := by
+  simp only [realPayload, Certificate.payload, Certificate.payloadOf, IR.Payload.mk.injEq]
+  exact ⟨funext fun j => cert.constOf?_real 1 j, trivial⟩
+
+/-- At every real input `x` the run of the layers' graph on the real image of its rational payload
+succeeds, its designated input, node `0`, has flat value `x`, and its output has the flat value of
+the layers' model at `x` under the pure interpreter over `ℝ`. -/
+theorem Certificate.run_graph_real {n m : Nat} (cert : Certificate [n] [m]) (x : Tensor ℝ [n]) :
+    ∃ values, cert.graph.run (realPayload (cert.payload (α := ℚ))) [⟨.value [n], x⟩] =
+        .ok values ∧
+      (∀ k p (v : CROWN.FlatTensor ℝ), cert.graph.nodes[0]? = some (.input k p) →
+        CROWN.Op.runValue? values 0 = some v →
+          ∃ h : v.shape = n, Tensor.castDim (α := ℝ) h v.tensor = x) ∧
+      CROWN.Op.runValue? values cert.graphOutput.node =
+        some (CROWN.Graph.flatOfSome
+          ⟨[m], cert.model.forwardState (m := Id) .eval (cert.params (α := ℝ)) x⟩) := by
+  obtain ⟨values, hrun, hin, hval⟩ := cert.run_graph (α := ℝ) cert.params x
+  refine ⟨values, by rw [Certificate.realPayload_payload]; exact hrun, fun k p v _ hv => ?_,
+    CROWN.Op.Alpha.runValue?_of_read (cert.output_out 1 ⟨0, 0⟩ rfl) hval⟩
+  rw [CROWN.Op.Alpha.runValue?_of_read rfl hin] at hv
+  cases hv
+  exact ⟨Shape.size_vector n, CROWN.Op.castDim_flatOfSome_vector x _⟩
+
+end TorchLean.Monotonicity
+
 namespace TorchLean.Certificate.CROWNQuery
 open Tensor Linear
 open CROWN Graph
@@ -435,13 +299,43 @@ open Rational
 open ReLU
 open scoped RationalAlgebraic
 
+/-- The network's bounds over the box at the slope precision `bits`: the forward pass with
+intermediate bounds over `ℚ` (`Op.runForward`) on the network's graph, with its ReLU slopes, the
+chords of slope `roundSlope bits` and no interval table, read at the graph's output with the
+network's widths. -/
+def outputBounds? {n m : Nat} (net : Network n m) (bits : Option Nat) (input : Box ℚ [n]) :
+    Option (AffineBounds ℚ n m) := do
+  let b ← ((Op.runForward (context := inferInstance) net.layers.graph net.layers.payload #[]
+    net.slopeTable #[] (some (roundSlope bits)) ⟨0, n⟩ ⟨n, input⟩)[
+      net.layers.graphOutput.node]?).join
+  boundsOf? b n m
+
+/-- The bounds `outputBounds?` gives enclose, at every real input of the box, the network's output
+under the pure interpreter over `ℝ`. -/
+theorem outputBounds?_encloses {n m : Nat} (net : Network n m) (bits : Option Nat)
+    (input : Box ℚ [n]) {out : AffineBounds ℚ n m} (h : outputBounds? net bits input = some out)
+    (x : Tensor ℝ [n])
+    (hx : Directed.RowEncloses ⟨n, realTensor input.lo, realTensor input.hi⟩ n
+      fun i => getAtOrZero x [i]) :
+    Encloses out x (net.layers.model.forwardState (m := Id) .eval net.layers.params x) := by
+  obtain ⟨b, hb, hout⟩ := Option.bind_eq_some_iff.mp h
+  obtain rfl := boundsOf?_eq hout
+  obtain ⟨values, hrun, hin, hval⟩ := net.layers.run_graph_real x
+  refine encloses_of_enclosesAtInput out x _ (runForward_encloses_rat net.layers.graph
+    net.layers.payload #[] net.slopeTable #[] (chord := some (roundSlope bits))
+    (fun ρ hρ s hs => ?_) ⟨0, n⟩ x ⟨n, input⟩ [⟨.value [n], x⟩] values
+    (fun _ _ _ hB => by simp at hB) ((rowEncloses_realFlatBox ⟨n, input⟩ n _).mp hx) hin hrun _
+    ⟨n, m, out⟩ _ hb hval)
+  cases hρ
+  exact roundSlope_nonneg bits hs
+
 /-- The executable safety check of a query: the inequalities are well formed over the box
-(`Inequalities.isWellFormed`), and the bounds recomputed from the identity at the input through the
-network, at the query's slope precision, pass `Inequalities.check` over the box. No externally
-supplied affine bounds are trusted. -/
+(`Inequalities.isWellFormed`), and the bounds the forward pass computes for the network over the
+box, at the query's slope precision (`outputBounds?`), pass `Inequalities.check` over the box. No
+externally supplied affine bounds are trusted. -/
 def check {n m : Nat} (q : CROWNQuery n m) : Bool :=
   q.output.isWellFormed q.input &&
-    match propagate (n := n) q.slopeBits q.network.slopes (AffineBounds.identity n) q.input with
+    match outputBounds? q.network q.slopeBits q.input with
     | none => false
     | some out => q.output.check out q.input
 
@@ -456,13 +350,12 @@ def Safe {n m : Nat} (q : CROWNQuery n m) : Prop :=
 @[verify] theorem check_sound {n m : Nat} (q : CROWNQuery n m) (h : q.check = true) : q.Safe := by
   simp only [check, Bool.and_eq_true] at h
   obtain ⟨_, hc⟩ := h
-  cases hp : propagate (n := n) q.slopeBits q.network.slopes (AffineBounds.identity n) q.input with
+  cases hp : outputBounds? q.network q.slopeBits q.input with
   | none => simp [hp] at hc
   | some out =>
       intro x hx
       exact q.output.check_sound out q.input (by simpa [hp] using hc) x hx _
-        (propagate_sound q.slopeBits q.network.slopes (AffineBounds.identity n) q.input out hp x
-          x hx (identity_encloses x))
+        (outputBounds?_encloses q.network q.slopeBits q.input hp x hx)
 
 end TorchLean.Certificate.CROWNQuery
 

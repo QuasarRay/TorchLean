@@ -124,7 +124,9 @@ structure TrainOptions where
   /--
   Measure and print the evaluation-mode mean loss over the whole dataset before and after
   training. Each measurement is a forward pass over every sample, so a large streamed dataset may
-  turn it off, and the report then records `NaN` for both losses.
+  turn it off, and the report then records `NaN` for both losses. The runs that measure a curve
+  instead (`Trainer.trainStream`, `Trainer.trainAlternating`) then measure nothing either, and
+  every loss of the curve is `NaN`.
   -/
   reportLoss : Bool := true
 

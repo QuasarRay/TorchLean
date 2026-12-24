@@ -108,7 +108,7 @@ counting from zero (a `Trainer.StepLog.update` times and logs it). CUDA allocato
 at the configured cadence. The result is the number of updates taken, `0` without samples.
 -/
 def Session.Samples.runSteps {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
-    {trainer : TorchLean.Trainer σ τ target indices} {β : Type}
+    {trainer : TorchLean.Trainer σ τ target indices} {β : Type} [Storage β]
     [ToString β] (samples : Session.Samples trainer β) (options : TrainOptions)
     (observe : Nat → β → IO Unit := fun step loss => IO.println s!"step {step}: loss={loss}")
     (around? : Option (Nat → IO β → IO β) := none) :
@@ -201,15 +201,19 @@ def configEntries {σ τ : Shape} {target : autograd.Model.Target} {indices : Op
     extra run.reproducibleConv "reproducibleConv" "true"
 
 /--
-Write the training log when `options` enables one: an experiment record of the trainers' settings
-and the training options, the checkpoint files, the caller's notes, and the loss history.
+Write the training log when `options` enables one: an experiment record of the trainers' settings,
+the training options and the `taken` updates, the checkpoint files, the caller's notes, and the loss
+history.
 -/
 def writeExperimentLog (config : Array Trainer.ConfigEntry) (options : TrainOptions)
-    (history : Trainer.MetricHistory) : IO Unit := do
+    (taken : Nat) (history : Trainer.MetricHistory) : IO Unit := do
   if options.logDestination.isEnabled then
     let entry (key value : String) : Trainer.ConfigEntry := { key, value }
     let schedule := match options.scheduler with
       | some scheduler => #[entry "scheduler" (reprStr scheduler)]
+      | none => #[]
+    let order := match options.batchOrder? with
+      | some path => #[entry "batchOrder" path.toString]
       | none => #[]
     let checkpoint (name : String) : Option System.FilePath → Array Trainer.Artifact
       | some path => #[{ name, path, kind := "model" }]
@@ -217,8 +221,8 @@ def writeExperimentLog (config : Array Trainer.ConfigEntry) (options : TrainOpti
     let experiment : Trainer.ExperimentLog :=
       { run :=
           { name := options.logTitle
-            config := config ++ #[entry "steps" (toString options.steps),
-              entry "samplesPerStep" (toString options.samplesPerStep)] ++ schedule }
+            config := config ++ #[entry "steps" (toString taken),
+              entry "samplesPerStep" (toString options.samplesPerStep)] ++ schedule ++ order }
         history
         artifacts := checkpoint "initial_checkpoint" options.loadCheckpoint? ++
           checkpoint "checkpoint" options.saveCheckpoint?
@@ -264,8 +268,8 @@ that scalar (`Session.bind`): a `Float` dataset is rounded as its samples are us
 one (`Data.generate`) is built in it. Results are read back to `Float`.
 
 The result stores the trained parameters together with prediction, reporting and state access
-methods. `trained.verify center (radius := r)` (`TorchLean.Verify.Trainer`)
-bounds the verifier graph lowered from the trained parameters. Add `(property := .topLabel label)`
+methods. `trained.verify center (radius := r)` (`TorchLean.Verify.Trainer`) bounds the verifier
+graph lowered from the trained parameters. Add `(property := topLabel label)`
 when the verification goal is a class label. `trained.save path` writes the parameters, which
 `trainer.load path data` restores.
 
@@ -292,7 +296,7 @@ def train {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat
   let session ← trainer.open (scheduler := trainOptions.scheduler)
   let runtime := trainer.runtime.toConfig
   let phase {β : Type} (name : String) (action : IO β) : IO β :=
-    Profiler.stage .phase name runtime.isCUDA action
+    runtime.stage .phase name action
   let samples ← phase "bind" (session.bind data)
   if trainOptions.steps > 0 && samples.size == 0 then
     throw <| IO.userError
@@ -318,7 +322,7 @@ def train {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat
   phase "eval" (Session.printProbes session probes "predictions after training")
   phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let result ← session.finish { before, after }
-  phase "log" <| writeExperimentLog (configEntries trainer) trainOptions
+  phase "log" <| writeExperimentLog (configEntries trainer) trainOptions taken
     ((Trainer.MetricHistory.single "loss").push 0 #[before] |>.push taken #[after])
   pure result
 
@@ -398,12 +402,14 @@ def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
   let session ← configured.open (scheduler := trainOptions.scheduler)
   let runtime := configured.runtime.toConfig
   let phase {β : Type} (name : String) (action : IO β) : IO β :=
-    Profiler.stage .phase name runtime.isCUDA action
+    runtime.stage .phase name action
   phase "checkpoint" (Session.loadCheckpoint session trainOptions.loadCheckpoint?)
   phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveInitial?)
   let order? ← trainOptions.batchOrder?.mapM (Data.readBatchOrder · trainOptions.samplesPerStep)
   let stepLog? ← trainOptions.stepLog?.mapM (StepLog.open ·)
-  let lossBefore ← phase "eval" (session.loss evalSample)
+  let evaluate : IO Float :=
+    if trainOptions.reportLoss then phase "eval" (session.loss evalSample) else pure (0.0 / 0.0)
+  let lossBefore ← evaluate
   let mut curve := (Trainer.MetricHistory.single "loss").push 0 #[lossBefore]
   phase "eval" (onEval 0 "before training" session.predict)
   let mut currentLoss := lossBefore
@@ -432,12 +438,12 @@ def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
           session.step (batch := true) batch
     memorySample? ← Memory.sample runtime watchEvery steps completedSteps memorySample?
     if completedSteps < steps && Trainer.isReportStep every completedSteps then
-      currentLoss ← phase "eval" (session.loss evalSample)
+      currentLoss ← evaluate
       curve := curve.push completedSteps #[currentLoss]
       phase "eval" (onEval completedSteps s!"step {completedSteps}" session.predict)
     Profiler.step
   if steps > 0 then
-    currentLoss ← phase "eval" (session.loss evalSample)
+    currentLoss ← evaluate
     curve := curve.push steps #[currentLoss]
   phase "eval" (onEval steps "after training" session.predict)
   if let some log := stepLog? then
@@ -445,7 +451,7 @@ def trainStream {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
       [("loss_before", lossBefore), ("loss_after", currentLoss)]
   phase "checkpoint" (Session.saveCheckpoint session trainOptions.saveCheckpoint?)
   let trained ← session.finish { before := lossBefore, after := currentLoss }
-  phase "log" (writeExperimentLog (configEntries configured) trainOptions curve)
+  phase "log" (writeExperimentLog (configEntries configured) trainOptions steps curve)
   pure { trained := trained, curve := curve }
 
 /--
@@ -503,8 +509,11 @@ def trainAlternating {σ₁ τ₁ σ₂ τ₂ : Shape}
   let secondSession ← secondConfigured.open (scheduler := trainOptions.scheduler)
   let runtime := firstConfigured.runtime.toConfig
   let phase {β : Type} (name : String) (action : IO β) : IO β :=
-    Profiler.stage .phase name runtime.isCUDA action
-  let evaluate := phase "eval" (evalTotal firstSession.predict secondSession.predict)
+    runtime.stage .phase name action
+  let evaluate : IO Float :=
+    if trainOptions.reportLoss then
+      phase "eval" (evalTotal firstSession.predict secondSession.predict)
+    else pure (0.0 / 0.0)
   let lossBefore ← evaluate
   let mut curve := (Trainer.MetricHistory.single "loss").push 0 #[lossBefore]
   let mut currentLoss := lossBefore
@@ -537,7 +546,7 @@ def trainAlternating {σ₁ τ₁ σ₂ τ₂ : Shape}
   let firstResult ← firstSession.finish progress
   let secondResult ← secondSession.finish progress
   phase "log" <| writeExperimentLog (configEntries firstConfigured "first." ++
-    configEntries secondConfigured "second.") trainOptions curve
+    configEntries secondConfigured "second.") trainOptions steps curve
   pure { first := firstResult, second := secondResult, curve := curve }
 
 end Trainer

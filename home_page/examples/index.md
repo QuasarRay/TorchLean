@@ -73,7 +73,8 @@ in the [guide]({{ '/blueprint/' | relative_url }}).
 
 - [IBP and CROWN Verification]({{ '/examples/verification/' | relative_url }})
   Bound a model's outputs over an input region with IBP or CROWN, and check certificates exported
-  by other verification tools.
+  by other verification tools. That includes the proof of a complete verifier on an ONNX network,
+  checked exactly over the reals and in binary32.
 
 - [Bug Zoo]({{ '/examples/bug-zoo/' | relative_url }})
   Common ML bugs stated as small Lean specifications: causal masks, KV caches, token ids,

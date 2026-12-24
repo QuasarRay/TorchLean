@@ -33,32 +33,23 @@ def erase : {ss : List Shape} →
   | _ :: ss, .cons tensor tensors =>
       #[SomeTensor.ofTensor tensor] ++ erase (ss := ss) tensors
 
-/-- Push the shape-erased tensors of a pack onto `acc`, from the head of the pack onward. -/
-def eraseOnto : {ss : List Shape} →
-    TensorPack α ss → Array (SomeTensor α) → Array (SomeTensor α)
-  | [], .nil, acc => acc
-  | _ :: ss, .cons tensor tensors, acc =>
-      eraseOnto (ss := ss) tensors (acc.push (SomeTensor.ofTensor tensor))
-
-/-- Pushing onto `acc` appends the ordinary shape erasure to it. -/
-theorem eraseOnto_eq : {ss : List Shape} →
-    (tensors : TensorPack α ss) → (acc : Array (SomeTensor α)) →
-      eraseOnto tensors acc = acc ++ erase tensors
-  | [], .nil, acc => by simp [eraseOnto, erase]
-  | _ :: _, .cons tensor tensors, acc => by
-      rw [eraseOnto, eraseOnto_eq tensors, erase]
-      simp
+/-- The shape erasure of a pack is the array of its shape-erased tensors. -/
+theorem erase_eq_toArray {ss : List Shape} (tensors : TensorPack α ss) :
+    erase tensors = (tensors.map (G := fun _ => SomeTensor α) SomeTensor.ofTensor).toArray := by
+  induction tensors with
+  | nil => rfl
+  | cons x xs ih => simp only [erase, Pack.map, Pack.toArray, ih]
 
 /-- `erase` in one pass of pushes, which replaces it in compiled code. -/
 def eraseFast {ss : List Shape} (tensors : TensorPack α ss) :
     Array (SomeTensor α) :=
-  eraseOnto tensors #[]
+  tensors.pushOnto SomeTensor.ofTensor #[]
 
 /-- Compiled code runs `eraseFast` in place of `erase`. -/
 @[csimp] theorem erase_eq_eraseFast :
     @erase = @eraseFast := by
   funext α storage ss tensors
-  simp [eraseFast, eraseOnto_eq]
+  rw [eraseFast, Pack.pushOnto_eq, Array.empty_append, erase_eq_toArray]
 
 /-- Tag each shape-erased tensor with its runtime index, beginning at `start`. -/
 def eraseIndexed {ss : List Shape} (tensors : TensorPack α ss) (start : Nat) :

@@ -7,6 +7,7 @@ module
 
 public import TorchLean.CUDA.Tree.Run
 import all TorchLean.CUDA.Tree.Device
+import TorchLean.Tensor.Trust
 
 /-!
 # Expansions of calls
@@ -285,7 +286,7 @@ runtime rejects a capacity of `2 ^ 31` or more, blocks or kernels that do not ma
 a count of input blocks other than `arity` or a block that ends in a partial word before it uploads
 any.
 -/
-@[never_extract, extern "torchlean_tree_expand"]
+@[never_extract, extern "torchlean_tree_expand", trusted generated Tree.Expansion.expand]
 private opaque Arena.Handle.expand (format : UInt32) (descriptor : @& String)
     (width indexSlots scalarSlots count : UInt64) (words scalars : @& ByteArray)
     (calls : @& String) (arguments nodes : @& Array String)
@@ -321,15 +322,14 @@ private def launch [scalar : Kernel.Scalar α] (E : Expansion α m s) (capacity 
   let precision := scalar.precision
   unless precision.isSupportedOnGPU do
     throw <| IO.userError "tree expand: the device has no arithmetic for the scalar format"
-  let width := precision.bytes
   let calls ← IO.ofExcept (Step.rowSource scalar E.inputs E.calls)
   let index ← IO.ofExcept ((List.finRange m).mapM fun i =>
     Step.rowSource scalar E.inputs (E.argIndex i))
   let value ← IO.ofExcept ((List.finRange s).mapM fun j =>
     Step.rowSource scalar E.inputs (E.argValue j))
   let c : Arena.Columns α := ⟨#[count], roots.tag, roots.index, roots.scalar⟩
-  Arena.Handle.expand precision.tag precision.descriptor width.toUInt64 m.toUInt64 s.toUInt64
-    count.toUInt64 c.words (c.scalars width) calls (index ++ value).toArray nodes
+  Arena.Handle.expand precision.tag precision.descriptor precision.bytes.toUInt64 m.toUInt64
+    s.toUInt64 count.toUInt64 c.words c.scalars calls (index ++ value).toArray nodes
     nodeIndexSlots.toUInt64 nodeScalarSlots.toUInt64 E.inputs.toUInt64 blocks.blocks
     (min capacity deviceCapacity).toUInt64
 

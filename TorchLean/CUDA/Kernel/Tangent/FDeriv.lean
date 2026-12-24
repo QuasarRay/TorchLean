@@ -150,7 +150,8 @@ theorem IsConstant.eval_eq {Γ : List Ty} {t : Ty} {e : Expr ℝ Γ t} (h : e.Is
 has a nonzero divisor and every scalar comparison has unequal operands or two constant operands. A
 zero divisor or a tie of operands that are not both constant is rejected even when the result does
 not depend on the inputs nearby, as for `0 / x` at `x = 0` or `acc < 0` at the first step of a fold
-from `0`. -/
+from `0`. An expression that calls a function or a test of one scalar is not regular: the
+derivative rules of `Expr.unaryTangent` are not proved. -/
 def Regular (read : Reader ℝ) : {Γ : List Ty} → {t : Ty} → Expr ℝ Γ t → Env ℝ Γ → Prop
   | _, _, .scalar _, _ => True
   | _, _, .index _, _ => True
@@ -161,6 +162,8 @@ def Regular (read : Reader ℝ) : {Γ : List Ty} → {t : Ty} → Expr ℝ Γ t 
       ∀ a, x.eval Arithmetic.ofOps read env = .ok a → y.Regular read env ∧
         (op = .div → ∀ b, y.eval Arithmetic.ofOps read env = .ok b → b ≠ 0)
   | _, _, .neg x, env => x.Regular read env
+  | _, _, .unary _ _, _ => False
+  | _, _, .test _ _, _ => False
   | _, _, .fma x y z, env => x.Regular read env ∧
       ∀ a, x.eval Arithmetic.ofOps read env = .ok a → y.Regular read env ∧
         ∀ b, y.eval Arithmetic.ofOps read env = .ok b → z.Regular read env
@@ -219,7 +222,7 @@ theorem eval_congr_of_isVariableRead_eq_false (arithmetic : Arithmetic α) (read
   | binary op x y hx hy =>
       simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1 h, hy v hv.2 h]
-  | neg x hx => simp only [eval, hx v hv h]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [eval, hx v hv h]
   | fma x y z hx hy hz =>
       simp only [isVariableRead, Bool.or_eq_false_iff] at hv
       simp only [eval, hx v hv.1.1 h, hy v hv.1.2 h, hz v hv.2 h]
@@ -448,6 +451,7 @@ private theorem good {read : Reader ℝ} {k : Nat} (hk : ∀ j i y, read j i = .
           congr 1
           field_simp
           ring
+  | unary _ _ _ | test _ _ _ => exact hreg.elim
   | neg e₁ ih₁ =>
       obtain ⟨y, hy⟩ := hok
       simp only [eval] at hy

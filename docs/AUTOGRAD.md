@@ -54,7 +54,7 @@ about them are a separate layer, over a commutative semiring for the adjoint law
 derivatives, and the theorems below connect that layer to the same executable data.
 
 - **Programs.** `Program α ss τ` (`TorchLean/NN/Program.lean`) is a tensor program written against
-  the `Ops` interface (`TorchLean/NN/Ops.lean`), on which the operations of `nn.functional` are
+  the `Ops` interface (`TorchLean/NN/Program/Ops.lean`), on which the operations of `nn.functional` are
   built, and polymorphic in the monad and in the interpreter. A value computed outside these
   operations is a constant and receives no derivative.
   `autograd.TensorFunction σ τ` is a one-argument program written once for every scalar type.
@@ -83,10 +83,11 @@ derivatives, and the theorems below connect that layer to the same executable da
   (only value ports receive contributions), so the tape records the dependencies the IR recorder
   records and every sweep gives the gradients of the tape without them (`Tape.apply_sameSweep`,
   `Tape.SameSweep.backwardDense`). On CUDA a Boolean output stays on the device as a buffer of `1`
-  and `0` (`SomeBuffer.bool`), which `select`, `maskedSoftmax`, `cast .bool`, the attention
+  and `0` (`SomeBuffer.contents`), which `select`, `maskedSoftmax`, `cast .bool`, the attention
   operators (at their Boolean mask input) and every data movement at Boolean elements (through the
-  entry of its scalar form) read there. The typed-graph lowering builds tapes of `SomeTensor α`
-  (its contexts hold scalar tensors only).
+  entry of its scalar form) read there. The indices of `sort` and `topk` stay on the device too, as
+  whole numbers in binary64, and an operator that takes them at an index port reads them back. The
+  typed-graph lowering builds tapes of `SomeTensor α` (its contexts hold scalar tensors only).
 - **Forward over reverse.** `TypedGraph.hvp` runs the reverse pass of a graph lowered at the dual
   numbers `Dual α` (`TorchLean/NN/Dual.lean`), whose tangents are the direction. The tangents of
   the resulting gradient are the Hessian-vector product.
@@ -103,13 +104,23 @@ node's JVP is the Fréchet derivative of its forward map. The theorems that rela
 
 - The reverse pass of a `Tape.Graph` is the adjoint of its JVP:
   `Tape.Graph.jvpCtx_backpropCtx_adjoint` (`TorchLean/NN/Tape/Graph.lean`).
-- Checked forward mode computes `fderiv`, and checked reverse mode its adjoint:
-  `TypedGraph.jvpChecked_eq_fderiv` and `TypedGraph.vjpChecked_eq_fderiv`
-  (`TorchLean/NN/TypedGraph/WithData/Checked.lean`).
+- Forward mode computes `fderiv`, checked or not, and checked reverse mode its adjoint:
+  `TypedGraph.jvp_eq_fderiv`, `TypedGraph.jvpChecked_eq_fderiv` and
+  `TypedGraph.vjpChecked_eq_fderiv` (`TorchLean/NN/TypedGraph/WithData/Checked.lean`).
+- Node pullbacks compose to the pullback of the graph: `Tape.GraphData.HasPullbackAt.evalVec`
+  (`TorchLean/NN/Tape/RealGraph/FDeriv.lean`). A node whose JVP is its derivative and whose VJP
+  satisfies the adjoint law at the point has its pullback there
+  (`Tape.NodeData.FDerivCorrectAt.hasPullbackAt`), so `Tape.GraphData.backpropVec_eq_fderiv` and
+  `Tape.Graph.backpropVec_eq_fderiv` follow from it.
 - The recorded node of an operator whose rule carries a derivative certificate at the values it
-  reads has its pullback there, and node pullbacks compose to the pullback of the graph:
-  `TypedGraph.GraphM.opNode_hasPullbackAt` and
+  reads has its pullback there: `TypedGraph.GraphM.opNode_hasPullbackAt` and
   `TypedGraph.vjp_eq_fderiv_of_hasPullbackAt` (`TorchLean/NN/TypedGraph/GraphM/FDeriv.lean`).
+- An IR graph of smooth operators has the same theorem through its typed view, the graph replayed
+  into the typed graph builder: `IR.Graph.typedWith_vjp_eq_fderiv`, with
+  `IR.Graph.typedWith_forward` for its forward (`TorchLean/NN/IR/Typed.lean`). Its tangent graph
+  computes the typed view's JVP where the tangent rule of every operator agrees with its
+  forward-mode rule, so over `ℝ` the derivative of its output: `IR.Graph.tangent_jvp` and
+  `IR.Graph.tangent_eq_fderiv` (`TorchLean/NN/IR/Typed/Tangent.lean`).
 - Nested dual numbers compute `iteratedFDeriv`: `Dual.Nested.tangent_jet` and the `jet_*` rules
   (`TorchLean/NN/Dual/Jet.lean`).
 - The checked nested reverse pass computes the higher derivatives of the adjoint derivative:
@@ -135,8 +146,8 @@ the context. The theorems over typed graphs say what they said, with `ss` read a
 
 Compiled code reads contexts through arrays. The builder state keeps the shapes of its context in an
 array (`GraphM.ContextShapes`), which `GraphM.Var.toIdx` reads in constant time and `GraphM.push`
-extends in place. A pack is read along its own cells (`TensorPack.getIdxFast`, which compiled code
-runs for `getIdx`). A contribution keeps its lookup and support, and its dense pack
+extends in place. A pack is read along its own cells (`TensorPack.getIdx`, through `Pack.get`). A
+contribution keeps its lookup and support, and its dense pack
 (`Contributions.dense`) is built only when it is read. A prepared node with a compact program stores
 no dense program (`PreparedBackward.compact`), and the nodes that `GraphM.apply` and `GraphM.const`
 record build their dense VJPs along the context they receive (`TensorLookup.toPackAlong`). The
@@ -337,7 +348,7 @@ rule (linear, conv, matmul, the elementwise arithmetic, `exp`, `log`, `sin`, `co
 `sigmoid`, `silu`, `relu`, the tanh GELU, the smooth softplus, `abs`, reductions, shape moves,
 `cat`, `scale`, `detach`); any other operator, such as `softmax` or a leaky ReLU, is an error named
 by the interpreter, never a zero tangent. No theorem relates `Dual.M` to a derivative: the forward
-rules are tested against the host transforms (`TorchLeanTest/Models/InputDerivatives.lean`), and
+rules are tested against the host transforms (in the private test suite), and
 over a floating-point scalar they round differently from the nested dual arithmetic.
 
 `scripts/lake.sh exe torchlean pinn` runs a complete Lean-only example. It trains a tanh MLP on
@@ -554,8 +565,33 @@ table entry, and `@[aesop safe apply (rule_sets := [OpDeriv])]` registers a scal
 
 The tactic fails on a wrong backward pass, and on the square root, `relu` or `a ^ (1 / 2)`
 without the hypothesis that no entry is zero. It also works on programs outside the operator table,
-such as the backward pass of a dense layer. Most derivative certificates in `TorchLean/NN/Op` come
-from the same rules, through `op_deriv` or `fun_prop`.
+such as the backward pass of a dense layer. The derivative certificates of the operators that act
+entry by entry are declared by `pointwise_certs` (`TorchLean/NN/Op/Generate.lean`), one entry per
+operator with its slope and the scalar law of its derivative, and proved by
+`Op.pointwise_backward_eq_adjoint`. Most of the others in `TorchLean/NN/Op` come from the same
+rules, through `op_deriv` or `fun_prop`.
+
+The operators that select entries by comparing them (pools, reductions and scatters by a maximum
+or a minimum, `cummax`, `cummin`, `sort`, `topk`, `maximum` and `minimum`) share one argument,
+proved once in `TorchLean/NN/Op/Extremum.lean`. Strict comparisons persist near the input, so a
+selection that is strict there is locally constant. For `sort`, `topk`, `cummax` and `cummin` the
+read along it then has the read at the input as derivative and the sum over its fibers as pullback
+(`Tensor.hasPullbackAt_of_select`); pools, reductions and scatters agree near such an input with
+their own linear maps. At a tie the selected value has a kink along a line through the input
+(`not_differentiableAt_of_line_abs`), which makes the conditions of the pool, reduction and scatter
+certificates exact. A minimum is the maximum of keys in `ℝᵒᵈ` (`hasPullbackAt_running` for
+`cummax` and `cummin`), or the negated maximum of the negated input
+(`differentiableAt_neg_comp_neg_iff`).
+
+The linear operators that read their input through an index relation share one argument as well,
+proved once in `TorchLean/NN/Op/Adjoint.lean`. If each entry of the forward is a sum over the input
+coordinates and cells that a relation relates to its coordinate, and each entry of the stored
+backward is a sum of the cotangent over a relation that relates the same triples, the backward is
+the transpose of the forward (`Tensor.inner_eq_of_reads`), so it is the adjoint of the derivative.
+Convolutions and transposed convolutions (`Tensor.convRel` and the relations of their gradients),
+contractions, the real Fourier transforms, sums, cumulative sums, resizes, flips, slices, gathers
+and embeddings take their transpose identities from it. Each of their modules proves the entry
+formulas of its forward and its backward and that their two relations relate the same indices.
 
 ### Higher derivatives
 

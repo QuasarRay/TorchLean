@@ -304,7 +304,7 @@ theorem Row.denotes_emit (format : Kernel.CUDA.Format) (arithmetic : Kernel.Arit
       ((Names.columns Γ 0).get v).Before Γ.length := by
     intro t v
     simpa using Names.columns_before (first := 0) v
-  have hBody := @Kernel.CUDA.Statement.denotes_lower_checked format arithmetic read
+  have hBody := @Kernel.CUDA.Statement.denotes_lower_checked false format arithmetic read
       inputs size load hRead
     Γ t (Kernel.Target.lower expr) (Names.columns Γ 0) Γ.length hNames
   have hEval := fun (locals : Kernel.CUDA.Locals format.Value) (index : UInt64) =>

@@ -833,7 +833,7 @@ theorem slotOf_lt {o : Operand} {ℓ w : Nat} (hℓ : ℓ < lanes) (hw : w < per
   omega
 
 /-- Distinct values of a staging order go to distinct slots. -/
-theorem slotOf_inj (o : Operand) {ℓ w ℓ' w' : Nat} (hℓ : ℓ < lanes) (hw : w < perLane)
+theorem eq_and_eq_of_slotOf_eq (o : Operand) {ℓ w ℓ' w' : Nat} (hℓ : ℓ < lanes) (hw : w < perLane)
     (hℓ' : ℓ' < lanes) (hw' : w' < perLane)
     (h : slotOf (placeAt o ℓ w) = slotOf (placeAt o ℓ' w')) : ℓ = ℓ' ∧ w = w' := by
   obtain ⟨hr, ht⟩ := placeAt_lt o hℓ hw
@@ -892,7 +892,7 @@ theorem disjointWrites_blockWrites (load : Nat → UInt64 → α) (b ρ : Nat) :
     have hℓy : y / 16 < lanes := by rw [h256]; omega
     split at hxy <;> split at hxy <;> simp only [Prod.mk.injEq] at hxy
     · rename_i h₁ h₂
-      have := slotOf_inj s.left hℓx h₁ hℓy h₂ (Nat.toUInt64_inj
+      have := eq_and_eq_of_slotOf_eq s.left hℓx h₁ hℓy h₂ (Nat.eq_of_toUInt64_eq
         (Nat.lt_trans (slotOf_lt hℓx h₁) (by decide)) (Nat.lt_trans (slotOf_lt hℓy h₂) (by decide))
         hxy.2)
       omega
@@ -900,8 +900,9 @@ theorem disjointWrites_blockWrites (load : Nat → UInt64 → α) (b ρ : Nat) :
     · omega
     · rename_i h₁ h₂
       rw [h8] at h₁ h₂
-      have := slotOf_inj s.right hℓx (show x % 16 - perLane < perLane by rw [h8]; omega) hℓy
-        (show y % 16 - perLane < perLane by rw [h8]; omega) (Nat.toUInt64_inj
+      have := eq_and_eq_of_slotOf_eq s.right hℓx
+        (show x % 16 - perLane < perLane by rw [h8]; omega) hℓy
+        (show y % 16 - perLane < perLane by rw [h8]; omega) (Nat.eq_of_toUInt64_eq
         (Nat.lt_trans (slotOf_lt hℓx (by rw [h8]; omega)) (by decide))
         (Nat.lt_trans (slotOf_lt hℓy (by rw [h8]; omega)) (by decide)) hxy.2)
       rw [h8] at this
@@ -1043,7 +1044,7 @@ theorem eval_update (start : Bool) (env : Env α stepScope) (ρ : Nat) (hρ : ρ
         Except.pure, Compare.isTrueForIndices]
       by_cases h0 : ρ = 0
       · subst h0; simp
-      · have : ¬ UInt64.ofNat ρ = 0 := fun e => h0 (Nat.toUInt64_inj hρ (by decide) (by
+      · have : ¬ UInt64.ofNat ρ = 0 := fun e => h0 (Nat.eq_of_toUInt64_eq hρ (by decide) (by
           rw [Nat.toUInt64_eq, e]; rfl))
         simp [h0, this]
 

@@ -1,4 +1,4 @@
-"""The Python side of TorchLean's safetensors checks (`TorchLeanTest/Interop/Safetensors.lean`).
+"""The Python side of TorchLean's safetensors checks (`TorchLeanTest.Interop.Safetensors`).
 
 Each command prints one JSON object on stdout.
 

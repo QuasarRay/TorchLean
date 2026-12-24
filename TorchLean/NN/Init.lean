@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Init.Scheme
 public import TorchLean.NN.ScalarTrainer.ParamList
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Initialization plans
@@ -136,14 +137,14 @@ creating the session would raise. Such a scalar has a native transfer, for which
 A state tensor that is not trainable, a frozen parameter or a buffer such as a normalization's
 running statistics, is converted on the host, so that buffer updates read its current host copy.
 -/
-def Source.toParam {α : Type} [Storage α] [FromFloat α] [TensorTransfer α] {s : Shape}
+def Source.toParam {α : Type} [Storage α] [Context α] [FromFloat α] [TensorTransfer α] {s : Shape}
     (init : Source s) (requiresGrad : Bool) (runtime : Session.Config)
     (cast? : Option (Float → α) := none) : IO (Param α s) := do
-  if requiresGrad && cast?.isNone && runtime.isCUDA &&
+  if requiresGrad && cast?.isNone && runtime.usesLibTorch &&
       TensorTransfer.deferredInitial (α := α) then
     if init matches .scheme .zeros _ | .scheme .ones _ then
       runtime.validateForSession (TensorTransfer.dtype? (α := α))
-    match ← init.cudaFill? (← TensorTransfer.dtype (α := α)) with
+    match ← runtime.withRuntime do init.cudaFill? (← TensorTransfer.dtype (α := α)) with
     | some buffer =>
         let parameter ← Param.createDeferred (α := α) none
         Param.setCUDAValue parameter { shape := s, buffer }
@@ -163,7 +164,8 @@ when its role is. The complete plan is validated before any parameter is allocat
 runtime before each fill on the device, so that a plan that fills nothing there, such as an empty
 or a frozen plan or one with a supplied `cast?`, needs no CUDA runtime.
 -/
-def ParamList.ofPlan {α : Type} [Storage α] [FromFloat α] [TensorTransfer α] {ss : List Shape}
+def ParamList.ofPlan {α : Type} [Storage α] [Context α] [FromFloat α] [TensorTransfer α]
+    {ss : List Shape}
     (plan : Init.Plan ss) (roles : StateRoles ss := .all .trainable)
     (runtime : Session.Config := {}) (cast? : Option (Float → α) := none) :
     IO (ParamList α ss) := do
@@ -171,3 +173,5 @@ def ParamList.ofPlan {α : Type} [Storage α] [FromFloat α] [TensorTransfer α]
   ParamList.ofPack plan roles (make := fun init flag => init.toParam flag runtime cast?)
 
 end TorchLean
+
+plain_options TorchLean.Init.Plan

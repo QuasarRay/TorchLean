@@ -32,9 +32,10 @@ zero by convention (`Op.detach_jvp_zero`).
 The derivatives of `pad` and `contract` are stated on the real tensors themselves, with their
 Euclidean inner product, at every shape and attribute. `pad` is affine in its input, with the
 adjoint of reading back at `padPosition` as derivative, and affine in its padding value, with the
-padding mask as derivative. `contract` is linear in each operand. Its pullbacks are the adjoints,
-through the bijections that pair an output coordinate and a contracted coordinate with a
-coordinate of one operand and a free coordinate of the other.
+padding mask as derivative. `contract` is linear in each operand. Its pullbacks are the adjoints:
+the contraction and each pullback read through the bijection that pairs an output coordinate and a
+contracted coordinate with a coordinate of one operand and a free coordinate of the other
+(`Tensor.inner_eq_of_cells`).
 -/
 
 @[expose] public section
@@ -498,36 +499,30 @@ theorem contractBackwardRight_apply_eq_sum (h : Shape.ContractValid s t dims bat
       g (h.contractOutputRight d i)
 
 /-- The inner product of a real contraction `contract x y` with `g` is the inner product of `x`
-with `contractBackwardLeft g y`. -/
+with `contractBackwardLeft g y`: both read through `contractLeftEquiv`, weighted by the entry of
+`y` (`inner_eq_of_cells`). -/
 theorem inner_contract_eq_inner_contractBackwardLeft (h : Shape.ContractValid s t dims batchDims)
     (x : Tensor ℝ s) (y : Tensor ℝ t) (g : Tensor ℝ (s.contract t dims batchDims)) :
     inner ℝ (contract x y dims batchDims _ h rfl) g =
-      inner ℝ x (contractBackwardLeft dims batchDims h g y) := by
-  rw [inner_eq_sum, inner_eq_sum]
-  simp only [contract_apply_eq_sum h, contractBackwardLeft_apply_eq_sum h, Finset.sum_mul,
-    Finset.mul_sum]
-  rw [← Fintype.sum_prod_type', ← Fintype.sum_prod_type']
-  refine Fintype.sum_equiv h.contractLeftEquiv _ _ ?_
-  rintro ⟨o, r⟩
-  simp only [Shape.ContractValid.contractLeftEquiv, Equiv.coe_fn_mk]
-  rw [Shape.contractOutputLeft_contractLeft h o r, Shape.restrict_contractLeft h o r]
-  ring
+      inner ℝ x (contractBackwardLeft dims batchDims h g y) :=
+  inner_eq_of_cells h.contractLeftEquiv (fun p => y (h.contractRight p.1 p.2))
+    (fun x o => contract_apply_eq_sum h x y o)
+    (fun g c => contractBackwardLeft_apply_eq_sum h g y c) x g
 
 /-- The inner product of a real contraction `contract x y` with `g` is the inner product of `y`
-with `contractBackwardRight x g`. -/
+with `contractBackwardRight x g`: both read through `contractRightEquiv`, weighted by the entry of
+`x` (`inner_eq_of_cells`). -/
 theorem inner_contract_eq_inner_contractBackwardRight (h : Shape.ContractValid s t dims batchDims)
     (x : Tensor ℝ s) (y : Tensor ℝ t) (g : Tensor ℝ (s.contract t dims batchDims)) :
     inner ℝ (contract x y dims batchDims _ h rfl) g =
-      inner ℝ y (contractBackwardRight dims batchDims h x g) := by
-  rw [inner_eq_sum, inner_eq_sum]
-  simp only [contract_apply_eq_sum h, contractBackwardRight_apply_eq_sum h, Finset.sum_mul,
-    Finset.mul_sum]
-  rw [← Fintype.sum_prod_type', ← Fintype.sum_prod_type']
-  refine Fintype.sum_equiv h.contractRightEquiv _ _ ?_
-  rintro ⟨o, r⟩
-  simp only [Shape.ContractValid.contractRightEquiv, Equiv.coe_fn_mk]
-  rw [h.contractOutputRight_contractRight o r, h.reindexEq_restrict_contractRight o r]
-  ring
+      inner ℝ y (contractBackwardRight dims batchDims h x g) :=
+  inner_eq_of_cells (F := fun y => contract x y dims batchDims _ h rfl)
+    (B := contractBackwardRight dims batchDims h x) h.contractRightEquiv
+    (fun p => x (s.contractLeft t dims batchDims p.1 p.2))
+    (fun y o => (contract_apply_eq_sum h x y o).trans
+      (Finset.sum_congr rfl fun _ _ => mul_comm _ _))
+    (fun g d => (contractBackwardRight_apply_eq_sum h x g d).trans
+      (Finset.sum_congr rfl fun _ _ => mul_comm _ _)) y g
 
 end TorchLean.Tensor
 
@@ -542,41 +537,17 @@ variable {s t : Shape} (dims batchDims : List (Fin s.rank × Fin t.rank))
 operand. -/
 noncomputable def contractLeftCLM (y : Tensor ℝ t) :
     Tensor ℝ s →L[ℝ] Tensor ℝ (s.contract t dims batchDims) :=
-  let linear : Tensor ℝ s →ₗ[ℝ] Tensor ℝ (s.contract t dims batchDims) :=
-    { toFun := fun x => Tensor.contract x y dims batchDims _ h rfl
-      map_add' := by
-        intro x x'
-        apply Tensor.ext
-        intro o
-        simp only [Tensor.add_apply, Tensor.contract_apply_eq_sum h, add_mul,
-          Finset.sum_add_distrib]
-      map_smul' := by
-        intro a x
-        apply Tensor.ext
-        intro o
-        simp only [Tensor.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
-          RingHom.id_apply, Finset.mul_sum, mul_assoc] }
-  ⟨linear, linear.continuous_of_finiteDimensional⟩
+  clmOfTranspose (fun x => Tensor.contract x y dims batchDims _ h rfl)
+    (fun g => Tensor.contractBackwardLeft dims batchDims h g y)
+    (fun x g => Tensor.inner_contract_eq_inner_contractBackwardLeft h x y g)
 
 /-- Real contraction with the left operand `x` fixed, as a continuous linear map of the right
 operand. -/
 noncomputable def contractRightCLM (x : Tensor ℝ s) :
     Tensor ℝ t →L[ℝ] Tensor ℝ (s.contract t dims batchDims) :=
-  let linear : Tensor ℝ t →ₗ[ℝ] Tensor ℝ (s.contract t dims batchDims) :=
-    { toFun := fun y => Tensor.contract x y dims batchDims _ h rfl
-      map_add' := by
-        intro y y'
-        apply Tensor.ext
-        intro o
-        simp only [Tensor.add_apply, Tensor.contract_apply_eq_sum h, mul_add,
-          Finset.sum_add_distrib]
-      map_smul' := by
-        intro a y
-        apply Tensor.ext
-        intro o
-        simp only [Tensor.smul_apply, Tensor.contract_apply_eq_sum h, smul_eq_mul,
-          RingHom.id_apply, Finset.mul_sum, mul_left_comm] }
-  ⟨linear, linear.continuous_of_finiteDimensional⟩
+  clmOfTranspose (fun y => Tensor.contract x y dims batchDims _ h rfl)
+    (Tensor.contractBackwardRight dims batchDims h x)
+    (Tensor.inner_contract_eq_inner_contractBackwardRight h x)
 
 /-- The forward of `contract` is differentiable in its left operand, the right operand fixed, and
 its pullback to the left operand, `contractBackwardLeft`, is the adjoint of the derivative. -/
@@ -587,15 +558,10 @@ theorem contract_left_backward_eq_adjoint (x : Tensor ℝ s) (y : Tensor ℝ t)
         (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward (x', y, ())).1) x ∧
     (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).1 =
       (fderiv ℝ (fun x' => (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward
-        (x', y, ())).1) x).adjoint δ := by
-  have hf : (fun x' => (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward
-      (x', y, ())).1) = ⇑(contractLeftCLM dims batchDims h y) := rfl
-  rw [hf, (contractLeftCLM dims batchDims h y).fderiv]
-  refine ⟨(contractLeftCLM dims batchDims h y).differentiableAt, ?_⟩
-  apply ext_inner_left ℝ
-  intro u
-  rw [ContinuousLinearMap.adjoint_inner_right]
-  exact (Tensor.inner_contract_eq_inner_contractBackwardLeft h u y δ).symm
+        (x', y, ())).1) x).adjoint δ :=
+  (HasPullbackAt.clm (contractLeftCLM dims batchDims h y) _
+    (fun u g => Tensor.inner_contract_eq_inner_contractBackwardLeft h u y g)
+    (hasPullbackAt_id x)).derivCert rfl
 
 /-- The forward of `contract` is differentiable in its right operand, the left operand fixed, and
 its pullback to the right operand, `contractBackwardRight`, is the adjoint of the derivative. -/
@@ -606,15 +572,9 @@ theorem contract_right_backward_eq_adjoint (x : Tensor ℝ s) (y : Tensor ℝ t)
         (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward (x, y', ())).1) y ∧
     (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).backward (x, y, ()) (δ, ())).2.1 =
       (fderiv ℝ (fun y' => (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward
-        (x, y', ())).1) y).adjoint δ := by
-  have hf : (fun y' => (((Op.contract dims batchDims h).rule? (α := ℝ) |>.get rfl).forward
-      (x, y', ())).1) = ⇑(contractRightCLM dims batchDims h x) := rfl
-  rw [hf, (contractRightCLM dims batchDims h x).fderiv]
-  refine ⟨(contractRightCLM dims batchDims h x).differentiableAt, ?_⟩
-  apply ext_inner_left ℝ
-  intro u
-  rw [ContinuousLinearMap.adjoint_inner_right]
-  exact (Tensor.inner_contract_eq_inner_contractBackwardRight h x u δ).symm
+        (x, y', ())).1) y).adjoint δ :=
+  (HasPullbackAt.clm (contractRightCLM dims batchDims h x) _
+    (Tensor.inner_contract_eq_inner_contractBackwardRight h x) (hasPullbackAt_id y)).derivCert rfl
 
 end Contract
 

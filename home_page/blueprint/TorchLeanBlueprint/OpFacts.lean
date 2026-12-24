@@ -27,7 +27,7 @@ import TorchLean.NN.Op.Scan
 import TorchLean.NN.Op.Scatter
 import TorchLean.NN.Op.Select
 import TorchLean.NN.Op.Special
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax.FDeriv
+import TorchLean.Verify.Roundoff.OnlineSoftmax.FDeriv
 import TorchLean.Verify.NumericalCertificate.Enclosure
 import TorchLean.Tensor.Op.Need
 import TorchLean.NN.LibTorch.Kernel
@@ -35,55 +35,55 @@ import TorchLean.NN.LibTorch.Generated
 import TorchLean.Verify.CROWN.Op.Cert
 import TorchLean.Verify.CROWN.Op.ExecCROWN
 -- Every module with a `#roundoff_coverage` command, so that the roundoff cells see all of them.
-import TorchLean.Verify.Coverage.Elementwise.Activation
-import TorchLean.Verify.Coverage.Elementwise.Arithmetic
-import TorchLean.Verify.Coverage.Elementwise.MulDivJet
-import TorchLean.Verify.Coverage.Elementwise.Rounding
-import TorchLean.Verify.Coverage.Elementwise.Selection
-import TorchLean.Verify.Coverage.Elementwise.Sigmoid
-import TorchLean.Verify.Coverage.Elementwise.Transcendental
-import TorchLean.Verify.Coverage.Indexing.Masking
-import TorchLean.Verify.Coverage.Indexing.Movement
-import TorchLean.Verify.Coverage.Indexing.Reduction
-import TorchLean.Verify.Coverage.Indexing.Signal
-import TorchLean.Verify.Coverage.Layers.Attention
-import TorchLean.Verify.Coverage.Layers.BatchNorm
-import TorchLean.Verify.Coverage.Layers.Comparison
-import TorchLean.Verify.Coverage.Layers.Convolution
-import TorchLean.Verify.Coverage.Layers.LayerNorm
-import TorchLean.Verify.Coverage.Layers.Linear
-import TorchLean.Verify.Coverage.Layers.MultiheadAttention
-import TorchLean.Verify.Coverage.Layers.Ordering
-import TorchLean.Verify.Coverage.Layers.Pooling
-import TorchLean.Verify.Coverage.Layers.Random
-import TorchLean.Verify.Coverage.Layers.ScaledDotProductAttention
-import TorchLean.Verify.Coverage.Layers.ScaledMatmul
-import TorchLean.Verify.Coverage.Layers.Softmax
-import TorchLean.Verify.Coverage.Layers.Structure
-import TorchLean.Verify.Coverage.Losses.CrossEntropy
-import TorchLean.Verify.Coverage.Losses.Distillation
-import TorchLean.Verify.Coverage.Losses.Likelihood
-import TorchLean.Verify.Coverage.Losses.Margin
-import TorchLean.Verify.Coverage.Losses.Regression
-import TorchLean.Verify.Coverage.Ordering
-import TorchLean.Verify.Coverage.Pointwise.Arithmetic
-import TorchLean.Verify.Coverage.Pointwise.Comparison
-import TorchLean.Verify.Coverage.Pointwise.Rounding
-import TorchLean.Verify.Coverage.Pointwise.Selection
-import TorchLean.Verify.Coverage.Pointwise.Transcendental
-import TorchLean.Verify.Coverage.Structure
-import TorchLean.Verify.Coverage.TapeOperations
-import TorchLean.Verify.Coverage.TensorComposites.Attention
-import TorchLean.Verify.Coverage.TensorComposites.Embedding
-import TorchLean.Verify.Coverage.TensorComposites.Loss
-import TorchLean.Verify.Coverage.TensorComposites.Normalization
-import TorchLean.Verify.Coverage.TensorComposites.Positional
-import TorchLean.Verify.Coverage.TensorComposites.Routing
-import TorchLean.Verify.Coverage.TensorComposites.Softmax
-import TorchLean.Verify.Coverage.TensorOperations.Movement
-import TorchLean.Verify.Coverage.TensorOperations.Reduction
-import TorchLean.Verify.Coverage.TensorOperations.Window
-import TorchLean.Verify.Coverage.Training
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Activation
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Arithmetic
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.MulDivJet
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Rounding
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Selection
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Sigmoid
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Transcendental
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Masking
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Movement
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Reduction
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Signal
+import TorchLean.Verify.Roundoff.Coverage.Layers.Attention
+import TorchLean.Verify.Roundoff.Coverage.Layers.BatchNorm
+import TorchLean.Verify.Roundoff.Coverage.Layers.Comparison
+import TorchLean.Verify.Roundoff.Coverage.Layers.Convolution
+import TorchLean.Verify.Roundoff.Coverage.Layers.LayerNorm
+import TorchLean.Verify.Roundoff.Coverage.Layers.Linear
+import TorchLean.Verify.Roundoff.Coverage.Layers.MultiheadAttention
+import TorchLean.Verify.Roundoff.Coverage.Layers.Ordering
+import TorchLean.Verify.Roundoff.Coverage.Layers.Pooling
+import TorchLean.Verify.Roundoff.Coverage.Layers.Random
+import TorchLean.Verify.Roundoff.Coverage.Layers.ScaledDotProductAttention
+import TorchLean.Verify.Roundoff.Coverage.Layers.ScaledMatmul
+import TorchLean.Verify.Roundoff.Coverage.Layers.Softmax
+import TorchLean.Verify.Roundoff.Coverage.Layers.Structure
+import TorchLean.Verify.Roundoff.Coverage.Losses.CrossEntropy
+import TorchLean.Verify.Roundoff.Coverage.Losses.Distillation
+import TorchLean.Verify.Roundoff.Coverage.Losses.Likelihood
+import TorchLean.Verify.Roundoff.Coverage.Losses.Margin
+import TorchLean.Verify.Roundoff.Coverage.Losses.Regression
+import TorchLean.Verify.Roundoff.Coverage.Ordering
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Arithmetic
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Comparison
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Rounding
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Selection
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Transcendental
+import TorchLean.Verify.Roundoff.Coverage.Structure
+import TorchLean.Verify.Roundoff.Coverage.TapeOperations
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Attention
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Embedding
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Loss
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Normalization
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Positional
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Routing
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Softmax
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Movement
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Reduction
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Window
+import TorchLean.Verify.Roundoff.Coverage.Training
 
 /-!
 # Facts of the registered operators read off the definitions
@@ -690,7 +690,7 @@ def withOp (c : Name) (scalar : Bool) (k : Expr → MetaM α)
         note x ".scalar"
       else if t.isConstOf ``TorchLean.Tensor.ReduceOrder then
         op := op.replaceFVar x (mkConst ``TorchLean.Tensor.ReduceOrder.leftFold)
-        note x ".leftFold"
+        note x "leftFold"
     let (ins, _) ← portsOf op
     if (← portList ins).isSome then return ← instances c xs op k (fixed := fixed)
     for x in xs do

@@ -15,7 +15,7 @@ The test that runs a Python bridge (`python3 -m torchlean.onnx`) writes Lean's o
 of its work directory with `writeOpTable`. It runs Python with `runPython`, which sets
 `TORCHLEAN_OP_TABLE` to that file and puts the repository's `python` directory first on
 `PYTHONPATH`. The element type names of the table come from the Python package
-(`DTYPES` of `python/torchlean/_table.py`), and the table is computed when the test runs.
+(`DTYPES` of `languages/python/torchlean/_table.py`), and the table is computed when the test runs.
 -/
 
 @[expose] public section
@@ -33,7 +33,7 @@ def runPython (ctx : String) (args : Array String) (table : System.FilePath) : I
     | some p => if p.isEmpty then [] else System.SearchPath.parse p
     | none => []
   let env := #[("TORCHLEAN_OP_TABLE", some (cwd / table).toString),
-    ("PYTHONPATH", some (System.SearchPath.toString ((cwd / "python") :: rest)))]
+    ("PYTHONPATH", some (System.SearchPath.toString ((cwd / "languages" / "python") :: rest)))]
   let out ← IO.Process.output { cmd := "python3", args := args, cwd := some ".", env := env }
   if out.exitCode != 0 then
     throw <| IO.userError
@@ -42,8 +42,8 @@ def runPython (ctx : String) (args : Array String) (table : System.FilePath) : I
   pure out.stdout
 
 /-- Write to `path` the JSON of `IR.opTableOfNames` at the element type names that `DTYPES` of
-`python/torchlean/_table.py` lists, read by running Python. `IR.opTableOfNames_ok` shows that
-this is `IR.opTable` at the element types read from those names. -/
+`languages/python/torchlean/_table.py` lists, read by running Python. `IR.opTableOfNames_ok` shows
+that this is `IR.opTable` at the element types read from those names. -/
 def writeOpTable (path : System.FilePath) : IO Unit := do
   let out ← runPython "Op table names"
     #["-c", "from torchlean._table import DTYPES; print('\\n'.join(DTYPES))"] path

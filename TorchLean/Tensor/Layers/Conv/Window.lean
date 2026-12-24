@@ -32,7 +32,7 @@ of any extent with a layer's window, `Shape.conv_channelsFirst_dilated` its case
 the geometry vectors of `Conv.forward`, and `Shape.convTranspose_channelsFirst` the one of the
 transposed convolution with a layer's window.
 
-`TorchLean.Tensor.pool (.avg true)` over a spatial tensor with the window of a pooling layer (a
+`TorchLean.Tensor.pool (avg true)` over a spatial tensor with the window of a pooling layer (a
 `Shape.Window` over the spatial axes, cast to the rank of the spatial shape by `Shape.Window.cast`)
 in floor mode divides by the number of kernel cells, since every window cell lies in the padded
 input (`poolCount_true_spatial`). `pool_spatial` gives the output shape of such a pool, in either
@@ -894,27 +894,6 @@ theorem convWith_channelsFirst_unstack {N C O I : Nat} {sp ks : List Nat}
             ⟨m + 1, by simp only [Shape.rank_eq_length, List.length_cons]; omega⟩).symm
   · have hx : ¬ ∀ p, _ := fun hx => hy fun p => (hcond p).1 (hx p)
     rw [dite_eq_right hx, dite_eq_right hy]
-
-/-- `convWith_channelsFirst_unstack` for `TorchLean.Tensor.conv` at a valid geometry. -/
-theorem conv_channelsFirst_unstack {N C O I : Nat} {sp ks : List Nat}
-    (h : ks.length = sp.length) (x : Tensor α (N :: C :: sp)) (w : Tensor α (O :: I :: ks))
-    (stride padLow padHigh dilation : Fin sp.length → Nat) (groups : Nat)
-    (valid : (Shape.ConvDims.channelsFirst (n := N) (c := C) (o := O) (i := I) h).Valid stride
-      (fun _ => 1) dilation groups 1) (b : Fin N)
-    (o : (Shape.conv (N :: C :: sp) (O :: I :: ks) (Shape.ConvDims.channelsFirst h) stride padLow
-      padHigh (fun _ => 1) dilation 1).Coord)
-    (o' : (Shape.conv (1 :: C :: sp) (O :: I :: ks) (Shape.ConvDims.channelsFirst h) stride padLow
-      padHigh (fun _ => 1) dilation 1).Coord)
-    (hb : Shape.Coord.index o 0 = b.val) (hb' : Shape.Coord.index o' 0 = 0)
-    (ho : ∀ j, Shape.Coord.index o (j + 1) = Shape.Coord.index o' (j + 1)) :
-    (Tensor.conv x w (Shape.ConvDims.channelsFirst h) stride padLow padHigh (fun _ => 1)
-        dilation groups 1 valid) o =
-      (Tensor.conv
-        (Tensor.broadcast (Tensor.unstack x b) (1 :: C :: sp) Fin.succ
-          (Shape.BroadcastDims.succ 1 _)) w
-        (Shape.ConvDims.channelsFirst h) stride padLow padHigh (fun _ => 1) dilation groups 1
-        valid.channelsFirst) o' :=
-  convWith_channelsFirst_unstack h x w stride padLow padHigh dilation groups _ b o o' hb hb' ho
 
 end Tensor
 /-- The convolution in PyTorch's layout over a batch axis of `N` at any geometry, valid or not,

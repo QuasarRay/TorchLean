@@ -13,9 +13,10 @@ public import TorchLeanTest.Harness.Process
 
 `verify -- all` runs every checker of the `verify` executable that takes no arguments on the
 artifact bundled with it: the IBP certificate of a ReLU MLP, the camera-box projection
-certificate, the PINN residual certificate, the piecewise-polynomial certificate and a converted
-α,β-CROWN leaf artifact. These are the only runs of four of those checkers on an artifact they must
-accept, so the suite runs the built executable, as a user would, and requires every accept line.
+certificate, the PINN residual certificate, the piecewise-polynomial certificate, a converted
+α,β-CROWN leaf artifact and a branch-and-bound proof of a VNN-LIB property. These are the only runs
+of four of those checkers on an artifact they must accept, so the suite runs the built executable,
+as a user would, and requires every accept line.
 -/
 
 @[expose] public section
@@ -30,7 +31,8 @@ def accepted : List (String × String) :=
   , ("camera-box3d-cert", "3D camera-box certificate accepted")
   , ("pinn-cert", "PINN artifact replay matched Lean's recomputed residual bounds")
   , ("spline-cert", "Piecewise polynomial certificate accepted by the exact rational check")
-  , ("abcrown-leaf", "[artifact] consistent: the leaves cover the root") ]
+  , ("abcrown-leaf", "[artifact] consistent: the leaves cover the root")
+  , ("certificate", "{\"accepted\":true,\"arithmetic\":\"float32\"") ]
 
 /-- Run `verify -- all` and require that it exits with 0, runs every bundled check and prints the
 accept line of each. -/

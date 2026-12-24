@@ -11,7 +11,7 @@ Most of our training loops look like this.
 ```lean
 def run (model : nn.Sequential [2] [1]) (data : Data.Dataset [2] [1]) : IO Unit := do
   let trainer := Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 7 }
   let trained ← trainer.train data { steps := 200, logEvery := 25 }

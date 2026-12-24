@@ -65,12 +65,14 @@ every device.
 | Native Windows | Unsupported | Not validated | Not validated | Unsupported (use WSL2) |
 
 LibTorch is the GPU backend: build with `-Kcuda=true` (or `-Krocm=true` on an AMD GPU) and run
-with `--device cuda`. `--device gpu` (or `device := .cuda` in Lean) also selects the GPU through
+with `--device cuda`. `--device gpu` (or `device := cuda` in Lean) also selects the GPU through
 LibTorch, and fails instead of falling back to the CPU if that GPU runtime is unavailable. A plain
 build uses the portable CPU runtime and doesn't link LibTorch. On the GPU, TorchLean calls ATen
 (LibTorch's tensor library) for tensor values and local gradients, with LibTorch's autograd
 recording disabled, and keeps its own tape, backward traversal and optimizer state. TorchLean's
 generated kernels compile at run time with NVRTC on NVIDIA GPUs and hipRTC on AMD GPUs.
+`--device libtorch` runs the same LibTorch route on the CPU, in a GPU build or in one made with
+`-Klibtorch=true`, which needs only the SDK.
 
 ## Linux
 
@@ -255,8 +257,8 @@ PyTorch through torch_xla all write), install the Python package from the checko
 or later, and build the checker once:
 
 ```bash
-python -m pip install -e python
-scripts/lake.sh build verify
+python -m pip install -e languages/python
+scripts/lake.sh build torchlean_check
 ```
 
 Install the frontend for the computations you want to capture. We run the Python checks with
@@ -287,7 +289,13 @@ Lean's interpreter.
 To link the GPU backend in your project, set the Lake option `cuda` (NVIDIA) or `rocm` (AMD) to
 `"true"` in the `with` clause of that `require`, as `-Kcuda=true` and `-Krocm=true` do in a
 TorchLean checkout, and point `TORCHLEAN_LIBTORCH_HOME` to the SDK (for ROCm, the torch package
-directory, with `PYTORCH_ROCM_ARCH` set as above).
+directory, with `PYTORCH_ROCM_ARCH` set as above). Lake reads a `require`'s options when it first
+configures the package, and after a change on the next `lake update` or `lake -R build`.
+
+That's all you need to run programs under settings, register kernels and check recorded runs. To say
+the settings as a spec, in words, require SpecLib's
+[`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean) as well. Its README
+says how.
 
 Then update and build from the downstream project's root using its own Lake configuration:
 

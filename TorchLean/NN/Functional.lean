@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Program
-public import TorchLean.NN.Ops.Tensor
+public import TorchLean.NN.Program.Ops.Tensor
 public import TorchLean.Tensor.Layers.Conv.Window
 public import TorchLean.Tensor.Shape.Broadcast
 public import TorchLean.Tensor.Movement.Positions
@@ -161,7 +161,7 @@ def convTranspose {α : Type} [Storage α] [Context α]
 geometry of `window` along the spatial axes, in ceil mode when `ceilMode` holds: one `Op.pool` node
 whose window is the unit window along the prefix and the channel axis (`Shape.Window.leading`),
 which pools each sample (`Tensor.pool_concat`). The maximum `.max` skips the padding cells, and the
-average `.avg countIncludePad` counts the padding cells of its window when `countIncludePad` holds
+average `avg countIncludePad` counts the padding cells of its window when `countIncludePad` holds
 and only the input cells otherwise.
 
 PyTorch analogue: `torch.nn.functional.max_pool{d}d(input, kernel_size, stride, padding, dilation,
@@ -359,17 +359,26 @@ def shift {α : Type} [Storage α] [Context α]
         (Shape.scalar_canBroadcastTo s).broadcastDims) (cs, ())
   Ops.apply (m := m) (α := α) (.add (s := s)) (x, cb, ())
 
-/-- Scalar affine map $x\mapsto xc+k$: `Op.scale` by `c`, then `shift` by `k`. -/
+/--
+`x c` for a scalar `c`: one `Op.scale`, whose factor is frozen data, so it receives no gradient.
+
+PyTorch analogue: `torch.mul(x, c)` with a Python number `c`.
+-/
+def scale {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Ops (m := m) (α := α)] [Functor m]
+    {s : Shape} (x : Ref (m := m) (α := α) s) (c : α) : m (Ref (m := m) (α := α) s) :=
+  Ops.apply (m := m) (α := α) (.scale (s := s))
+    (x, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar c)), ())
+
+/-- Scalar affine map $x\mapsto xc+k$: `scale` by `c`, then `shift` by `k`. -/
 def affine {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (x : Ref (m := m) (α := α) s) (c k : α) : m (Ref (m := m) (α := α) s) := do
-  let sx ← Ops.apply (m := m) (α := α) (.scale (s := s))
-      (x, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar c)), ())
-  shift (m := m) (α := α) (s := s) sx k
+  shift (m := m) (α := α) (s := s) (← scale (m := m) (α := α) x c) k
 
 /-! ## Detach
 
-Models stop gradients with the registered operator, `Ops.apply .detach (x, ())`, as
+Models stop gradients with the registered operator, `Ops.apply Op.detach (x, ())`, as
 `VQVAE.Autograd.codebookLoss` does; the straight-through boundary of a VQ-VAE is the operator
 `Op.straightThrough`. -/
 
@@ -440,6 +449,36 @@ def mul {α : Type} [Storage α] [Context α]
     (x : Ref (m := m) (α := α) s₁) (y : Ref (m := m) (α := α) s₂) :
     m (Ref (m := m) (α := α) t) :=
   broadcastBinary (m := m) (α := α) (.mul (s := t)) x y
+
+/--
+Broadcasting subtraction: `x - y` at the common broadcast shape of the operands
+(`broadcastBinary`).
+
+PyTorch analogue: `torch.sub` (broadcasting semantics).
+-/
+def sub {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s₁ s₂ t : Shape} [Shape.CommonBroadcast s₁ s₂ t]
+    (x : Ref (m := m) (α := α) s₁) (y : Ref (m := m) (α := α) s₂) :
+    m (Ref (m := m) (α := α) t) :=
+  broadcastBinary (m := m) (α := α) (.sub (s := t)) x y
+
+/--
+The matrix product over the last two axes, the batch prefixes of the operands broadcast to their
+common shape: one `Op.matmul`, each entry's products added in the order `order`.
+
+PyTorch analogue: `torch.matmul(a, b)` for operands of rank at least two, `torch.bmm` at one
+batch axis.
+-/
+def matmul {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Ops (m := m) (α := α)] [Functor m]
+    {batchA batchB batch : Shape} {p q r : Nat} [common : Shape.CommonBroadcast batchA batchB batch]
+    (a : Ref (m := m) (α := α) (batchA ++ [p, q])) (b : Ref (m := m) (α := α) (batchB ++ [q, r]))
+    (order : Tensor.ReduceOrder := .leftFold) : m (Ref (m := m) (α := α) (batch ++ [p, r])) :=
+  Ops.apply (m := m) (α := α)
+    (.matmul (batchA := batchA) (batchB := batchB) (batch := batch) (m := p) (n := q) (p := r)
+      false false (fun h => nomatch h) (fun h => nomatch h) common.left common.right order)
+    (a, b, ())
 
 /-! ## Indexing helpers -/
 
@@ -561,14 +600,17 @@ def catAfter {α : Type} [Storage α] [Context α]
   | dims, keepdim => s.reduce (dims.getD (List.finRange s.rank)) keepdim
 
 /-- Sum over the axes `dims`, every axis when `dims` is `none`, keeping the reduced axes at extent
-one when `keepdim`: one `Op.reduce .sum`, each fiber added from zero in the order `order`.
+one when `keepdim`: one `Op.reduce .sum`, each fiber added from zero in the order `order`, by
+default the tree of the CUDA sum (`Tensor.ReduceOrder.cudaTree`), so the host and the CUDA route
+give the same bits and the error grows with the depth of the tree, nine a pass of 256 lanes, not
+with the count of entries. The running sum is `order := leftFold`.
 
 PyTorch analogue: `torch.sum(x, dim, keepdim)`, with `dim=None` as `none`.
 -/
 def sum {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (x : Ref (m := m) (α := α) s) (dims : Option (List (Fin s.rank)) := none)
-    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .leftFold) :
+    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .cudaTree) :
     m (Ref (m := m) (α := α) (reductionShape s dims keepdim)) :=
   match dims, keepdim with
   | none, false =>
@@ -583,8 +625,8 @@ def sum {α : Type} [Storage α] [Context α]
       (x, ())
 
 /-- Mean over the axes `dims`, every axis when `dims` is `none`, keeping the reduced axes at extent
-one when `keepdim`: one `Op.mean`, each sum, added in the order `order`, divided once by the count
-of its entries.
+one when `keepdim`: one `Op.mean`, each sum, added in the order `order` (by default the tree of
+the CUDA sum `cudaTree`, as `sum`), divided once by the count of its entries.
 
 An empty reduction divides by one and returns its zero sum. `torch.mean` returns NaN there.
 
@@ -593,7 +635,7 @@ PyTorch analogue: `torch.mean(x, dim, keepdim)`, with `dim=None` as `none`.
 def mean {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (x : Ref (m := m) (α := α) s) (dims : Option (List (Fin s.rank)) := none)
-    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .leftFold) :
+    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .cudaTree) :
     m (Ref (m := m) (α := α) (reductionShape s dims keepdim)) :=
   match dims, keepdim with
   | none, false =>
@@ -601,6 +643,32 @@ def mean {α : Type} [Storage α] [Context α]
         Ops.apply (m := m) (α := α) (.mean (s := s) (List.finRange _) false order) (x, ())
   | none, true => Ops.apply (m := m) (α := α) (.mean (s := s) (List.finRange _) true order) (x, ())
   | some dims, keepdim => Ops.apply (m := m) (α := α) (.mean (s := s) dims keepdim order) (x, ())
+
+/--
+The cumulative sum along `dim`: one `Op.cumsum`, each prefix added from zero in the order `order`.
+
+PyTorch analogue: `torch.cumsum(x, dim)`.
+-/
+def cumsum {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Ops (m := m) (α := α)] [Functor m]
+    {s : Shape} (x : Ref (m := m) (α := α) s) (dim : Fin s.rank)
+    (order : Tensor.ReduceOrder := .leftFold) : m (Ref (m := m) (α := α) s) :=
+  Ops.apply (m := m) (α := α) (.cumsum (s := s) dim order) (x, ())
+
+/--
+The stable sort along `dim`: one `Op.sort`, the sorted values and the index along `dim` each came
+from, NaN counted as the largest value.
+
+PyTorch analogue: `torch.sort(x, dim, descending, stable=True)`.
+-/
+def sort {α : Type} [Storage α] [Context α]
+    {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
+    {s : Shape} (x : Ref (m := m) (α := α) s) (dim : Fin s.rank) (descending : Bool := false) :
+    m (Ref (m := m) (α := α) s ×
+      Ops.DataRef (m := m) (α := α) (Port.IndexTuple [s.extent dim]) s) := do
+  let (values, indices, ()) ←
+    Ops.applyAll (m := m) (α := α) (.sort (s := s) dim descending) (x, ())
+  pure (values, indices)
 
 /-- `c · S` for a scalar coefficient `c`, where `total k` is `k · S` with `k` applied to each
 summand of `S` before the reduction, as in `Σ_i k |w_i|` or `Σ_i (k w_i) w_i`.
@@ -667,9 +735,14 @@ dropout layer and of the attention layers' probability dropout. For `p` in `[0, 
 - at `p = 0` the result is `x`, every entry kept and divided by `1`;
 - at `p = 1` it is `Op.dropout` on a zero sample, which makes every entry `+0`, a NaN or an
   infinite one too, with a zero derivative;
-- in between, the sample `u` comes from `Op.rand` with the interpreter's next key under `seed`, an
-  entry is kept iff `u ≥ p`, and a kept entry becomes `x / (1 - p)`. `p` enters as its exact value
-  rounded once to the scalar.
+- in between, the sample is the keep mask of `Op.bernoulli` at the keep probability `1 - p`, with
+  the interpreter's next key under `seed`, and a kept entry becomes `x / (1 - p)`. `p` enters as
+  its exact value rounded once to the scalar, and `1 - p` is rounded once there, the divisor of
+  the kept entries. The mask compares each 32-bit draw `u` with `1 - p` as exact numbers
+  (`Random.keepBit`), so it keeps an entry with the probability `⌈2^32 (1 - p)⌉ / 2^32`, exactly
+  `1 - p` where `2^32 (1 - p)` is an integer, as at `p = 1/2` in every format, and the mask is
+  zeros and ones, which `Op.dropout`'s test `u ≥ p` reads exactly. This is PyTorch's
+  `native_dropout`, whose mask is `bernoulli(1 - p)`.
 
 Neither end draws a key, so the random operations after it read the same keys as they would
 without it. A `p` that `isInUnitInterval` rejects is tested before any key is drawn or `p` is
@@ -698,9 +771,10 @@ def dropout {α : Type} [Storage α] [Context α]
     let probability : α :=
       ((FloatLib.Floats.ExecFloat.Binary.toRat?
           (FloatLib.Floats.ExecFloat.Binary.ofFloat p : FloatLib.Floats.Binary64)).getD 0 : ℚ)
-    let sample ← Ops.applyRandom (m := m) (α := α) (.rand (s := s)) seed ()
+    let keep ← Ops.applyRandom (m := m) (α := α) (.bernoulli (s := s)) seed
+      (.data (Ops.dataConst (m := m) (α := α) (Tensor.scalar (1 - probability))), ())
     Ops.apply (m := m) (α := α) (.dropout (s := s))
-      (x, sample, .data (Ops.dataConst (m := m) (α := α)
+      (x, keep, .data (Ops.dataConst (m := m) (α := α)
         (Tensor.scalar probability)), ())
 
 /-! ## Attention -/
@@ -711,8 +785,8 @@ the keys, hard-masked by `mask` when given (a row that allows no key has zero we
 `value`, as one `Op.attentionFromScores`. Without dropout, and at `p = 0` too, it is the unweighted
 form, whose multiplier is one, with no tensor of ones. With `dropout? = some p` in training and
 `p ≠ 0` the multiplier scales each probability before the product, a keep sample of zeros and
-ones: `dropout` of the ones (drawn by
-`Op.rand`, so the pullback and the tangent read the same sample), whose kept entries
+ones: `dropout` of the ones (the keep mask of `Op.bernoulli`, so the pullback and the tangent read
+the same mask), whose kept entries
 `1 / (1 - p) ≥ 1` the minimum with one makes exactly one, and the result is scaled once by
 `1 / (1 - p)`, `p`'s exact value rounded once to the scalar (by one at `p = 1`, where every entry is
 dropped). So a probability `w` enters the product as `w` or `+0`, exactly, and a backend checks no

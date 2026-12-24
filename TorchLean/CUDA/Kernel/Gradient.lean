@@ -83,7 +83,7 @@ theorem eval_eq_ok_of_reader (arithmetic : Arithmetic α) {read read' : Reader �
       obtain ⟨b, hb, h⟩ := except_bind_eq_ok.mp h
       rw [hx ha, hy hb]
       exact h
-  | neg x hx =>
+  | neg x hx | unary _ x hx | test _ x hx =>
       simp only [eval] at h ⊢
       obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
       rw [hx ha]
@@ -157,6 +157,8 @@ def seed (k j : Nat) : {Γ : List Ty} → {t : Ty} → Var Γ .index → Expr α
   | _, _, a, .letIn value body => .letIn (seed k j a value) (seed k j a.succ body)
   | _, _, a, .fold count initial body =>
       .fold (seed k j a count) (seed k j a initial) (seed k j a.succ.succ body)
+  | _, _, a, .unary op x => .unary op (seed k j a x)
+  | _, _, a, .test kind x => .test kind (seed k j a x)
 
 /-- The reverse-mode derivative, for input `j`, of an expression with `n` outputs that reads `k`
 inputs. Entry `a` sums over the outputs `i < n` the cotangent of output `i`, read as operand `k`,
@@ -192,7 +194,7 @@ theorem eval_seed (arithmetic : Arithmetic α) (read : Reader α) (k j : Nat) {�
         | error e => rfl
         | ok b => simp [Reader.seed, h₁, h₂]
   | binary op x y hx hy => simp only [seed, eval, hx, hy]
-  | neg x hx => simp only [seed, eval, hx]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [seed, eval, hx]
   | fma x y z hx hy hz => simp only [seed, eval, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [seed, eval, hx, hy]
   | compare op x y hx hy => simp only [seed, eval, hx, hy]

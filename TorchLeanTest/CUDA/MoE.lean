@@ -11,6 +11,7 @@ public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLean.NN.ScalarTrainer.EagerOps
 public import TorchLeanTest.Harness.CUDA
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Mixture-of-experts runtime checks
@@ -29,9 +30,10 @@ the same probability on the host, and routing on the GPU's probabilities keeps t
 
 namespace TorchLeanTest.CUDA.MoE
 open TorchLean
+open TorchLean.Options.Words
 open Harness.Gradient (assertTensorApprox)
 
-open Backend.Device TorchLean.Tensor
+open TorchLean.Tensor
 
 /-- Router logits for three tokens and four experts. The second token's first, second and fourth
 logits tie, and the third token's first, second and fourth are `0`, `-0` and `-0`. -/
@@ -87,7 +89,7 @@ def tiedRows : Tensor Float [64, 6] :=
 /-- The CUDA mask has the spec's bits for every `k`, on rows of ties, signed zeros and NaNs. -/
 def checkCUDAMask : IO Unit := do
   for k in List.range 8 do
-    let session ← Session.create (α := Float) { backend := .maintained cuda }
+    let session ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
     let x ← session.input tiedRows
     let mask ← session.getValue (← session.apply "top_k_mask"
       (.topkMask (s := [64, 6]) ⟨1, by decide⟩ k) (x, ())).1
@@ -97,7 +99,7 @@ def checkCUDAMask : IO Unit := do
 /-- On CUDA, the result and both gradients match the CPU tape. -/
 def checkCUDAMix : IO Unit := do
   for k in [1, 2, 4] do
-    let (value, dLogits, dOutputs) ← mix .cuda k
+    let (value, dLogits, dOutputs) ← mix (← Harness.Runtime.device) k
     let (value', dLogits', dOutputs') ← mix .cpu k
     assertTensorApprox s!"MoE k={k}: CUDA mixing" value value' (tol := 1e-12)
     assertTensorApprox s!"MoE k={k}: CUDA logit gradient" dLogits dLogits'
@@ -112,8 +114,9 @@ def checkRoundedTie (device : Backend.Device) : IO Unit := do
   let probabilities := Tensor.softmax close ⟨0, Nat.one_pos⟩
   unless probabilities.getScalar 0 == probabilities.getScalar 1 do
     throw <| IO.userError "MoE: binary32 probabilities of 0 and 2^-30 differ"
-  if device == .cuda then
-    let session ← Session.create (α := Float32) { backend := .maintained cuda }
+  if device != .cpu then
+    let session ← Session.create (α := Float32)
+      { backend := .maintained (← Harness.Runtime.device) }
     let x ← session.input close
     let (p, ()) ← session.apply "softmax" (.softmax (s := [2]) ⟨0, Nat.one_pos⟩) (x, ())
     let mask ← session.getValue (← session.apply "top_k_mask"
@@ -162,7 +165,7 @@ def checkStacked (device : Backend.Device) (activation : Activation.Kind) : IO U
   let trainer := Trainer.create model { backend := .maintained device }
   let session ← trainer.open
   let predicted ← session.predict x
-  if device == .cuda then
+  if device != .cpu then
     assertTensorApprox s!"nn.moeMlp {reprStr activation} on CUDA" predicted
       expected (tol := 1e-5)
 
@@ -170,7 +173,7 @@ def checkStacked (device : Backend.Device) (activation : Activation.Kind) : IO U
 activations, `checkCUDAMask` and `checkCUDAMix` when `device` is CUDA: `checkStacked` compares a
 device run with the host specification, so on the host it has nothing to compare. -/
 def run (device : Backend.Device) : IO Unit := do
-  if device == .cuda then
+  if device != .cpu then
     for activation in [.relu, .geluTanh, .silu, .tanh, .sigmoid] do
       checkStacked device activation
     checkCUDAMask

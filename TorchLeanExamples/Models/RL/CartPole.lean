@@ -22,7 +22,7 @@ terminates once the cart leaves `[-2.4, 2.4]` or the pole leans more than `12°`
 after `500` steps, as Gymnasium's `TimeLimit` does; a step can be both.
 
 `euler` is the integration step for any scalar, given the sine and cosine of the angle, so
-`TorchLeanTest.RL.CartPole` checks it exactly over `ℚ` at a Pythagorean angle; `step` runs it on
+the private test suite checks it exactly over `ℚ` at a Pythagorean angle; `step` runs it on
 `Float` with `Float.sin` and `Float.cos`. The observation is the four state variables in binary64,
 where Gymnasium returns them rounded to binary32. Gymnasium draws the start from its own NumPy
 generator, `initialState` from `Random.uniform`, both uniform on `[-0.05, 0.05)` in each variable,

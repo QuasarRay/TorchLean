@@ -13,7 +13,10 @@ public import Mathlib.Init
 An `Expr` computes one output element of a custom tensor operation, while the surrounding tensor
 graph records how operations depend on each other. Variables are typed, inputs are read-only,
 branches are lazy and folds accumulate in increasing index order. The scalar `Arithmetic` is a
-parameter of `Expr.eval`, and no field laws or floating-point reassociation are assumed.
+parameter of `Expr.eval`, and no field laws or floating-point reassociation are assumed. Besides
+the four operations, negation and the fused multiply-add, an expression may call a function of one
+scalar (`UnaryOp`: the absolute value, the square root and the vendor transcendentals) and test a
+scalar (`Test`: NaN and the sign bit), each with the meaning its arithmetic gives it.
 
 Indices are `UInt64` values with wraparound arithmetic, so an unbounded natural number is never
 compiled silently to a machine integer, and the frontend rejects constants outside that range. A
@@ -52,7 +55,7 @@ theorem toUInt64_lt_iff {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) :
   UInt64.ofNat_lt_iff_lt ha hb
 
 /-- Two numbers below `2 ^ 64` with the same `UInt64` are equal. -/
-theorem toUInt64_inj {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
+theorem eq_of_toUInt64_eq {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
     (h : a.toUInt64 = b.toUInt64) : a = b := by
   rw [← Nat.toNat_toUInt64_of_lt ha, ← Nat.toNat_toUInt64_of_lt hb, h]
 
@@ -150,7 +153,60 @@ inductive Compare where
   | le
   deriving Repr, DecidableEq
 
-/-- An arithmetic implementation fixes scalar operations and comparisons for the whole kernel. -/
+/-- The functions of one scalar a kernel may call: the absolute value and the square root, which
+IEEE 754 defines exactly, and the exponential, the natural logarithm, `log (1 + x)`, the hyperbolic
+tangent, the sine, the cosine, the hyperbolic sine and cosine and `exp x - 1`, which IEEE 754
+recommends without fixing their rounding. A device computes the second group with its math
+library. -/
+inductive UnaryOp where
+  /-- The absolute value, which clears the sign bit. -/
+  | abs
+  /-- The square root, rounded once. -/
+  | sqrt
+  /-- The exponential. -/
+  | exp
+  /-- The natural logarithm. -/
+  | log
+  /-- `log (1 + x)`, without first rounding `1 + x`. -/
+  | log1p
+  /-- The hyperbolic tangent. -/
+  | tanh
+  /-- The sine. -/
+  | sin
+  /-- The cosine. -/
+  | cos
+  /-- The hyperbolic sine. -/
+  | sinh
+  /-- The hyperbolic cosine. -/
+  | cosh
+  /-- `exp x - 1`, without first rounding `exp x`. -/
+  | expm1
+  deriving Repr, DecidableEq
+
+/-- Whether IEEE 754 fixes the function's result in every format, so that a device and the CPU
+agree on it: the absolute value and the square root. -/
+def UnaryOp.isExact : UnaryOp → Bool
+  | .abs | .sqrt => true
+  | _ => false
+
+/-- The classifications of one scalar a kernel may test, each producing a `Bool` predicate. -/
+inductive Test where
+  /-- Whether the scalar is a NaN. -/
+  | nan
+  /-- Whether the scalar is a number whose sign bit is set: `-0` or a negative number. It is
+  `false` at a NaN, whose sign IEEE 754 leaves to the implementation where an operation produced
+  it, so the test has one value on every device. -/
+  | signBit
+  deriving Repr, DecidableEq
+
+/-- An arithmetic implementation fixes scalar operations, comparisons, functions of one scalar and
+tests for the whole kernel. An arithmetic of the four operations alone, such as
+`Arithmetic.ofOps` or that of a configured binary format, leaves the functions and tests at their
+defaults, the identity and `false`, which are not those functions: an expression that calls one
+has that arithmetic's value, and no emitter renders it for such a format. The arithmetic of a
+scalar type with functions (`Arithmetic.ofFunctions`, for `Float32` and `Float`) gives them their
+values. `Program.of` and `Fold.of` read a function or a test only at a type with
+`ScalarFunctions`, where the arithmetic is `Arithmetic.ofFunctions`. -/
 structure Arithmetic (α : Type) where
   /-- Each binary scalar operation. -/
   binary : ScalarOp → α → α → α
@@ -160,19 +216,26 @@ structure Arithmetic (α : Type) where
   compare : Compare → α → α → Bool
   /-- `fma x y z` is `x * y + z` with one rounding. -/
   fma : α → α → α → α
+  /-- Each function of one scalar, by default the identity. -/
+  unary : UnaryOp → α → α := fun _ x => x
+  /-- Each classification of one scalar, by default `false`. -/
+  test : Test → α → Bool := fun _ _ => false
 
 /-- The arithmetic `A` of `β` carried to `α` along `decode` and `encode`: an operation, the fused
-multiply-add included, decodes its operands, computes with `A` and encodes the result, and a
-comparison compares the decoded operands. -/
+multiply-add and a function included, decodes its operands, computes with `A` and encodes the
+result, and a comparison or a test reads the decoded operands. -/
 def Arithmetic.transfer {α β : Type} (A : Arithmetic β) (decode : α → β) (encode : β → α) :
     Arithmetic α where
   binary op x y := encode (A.binary op (decode x) (decode y))
   neg x := encode (A.neg (decode x))
   compare op x y := A.compare op (decode x) (decode y)
   fma x y z := encode (A.fma (decode x) (decode y) (decode z))
+  unary op x := encode (A.unary op (decode x))
+  test t x := A.test t (decode x)
 
 /-- `f` carries the arithmetic `A` to `B`: it commutes with every operation, the fused
-multiply-add included, and every comparison of `A` is the comparison of `B` of the images. -/
+multiply-add and every function included, and every comparison and test of `A` is the comparison
+or test of `B` of the images. -/
 structure Arithmetic.IsHom {α β : Type} (A : Arithmetic α) (B : Arithmetic β) (f : α → β) :
     Prop where
   /-- `f` commutes with every binary operation. -/
@@ -183,6 +246,10 @@ structure Arithmetic.IsHom {α β : Type} (A : Arithmetic α) (B : Arithmetic β
   compare_eq : ∀ op x y, A.compare op x y = B.compare op (f x) (f y)
   /-- `f` commutes with the fused multiply-add. -/
   map_fma : ∀ x y z, f (A.fma x y z) = B.fma (f x) (f y) (f z)
+  /-- `f` commutes with every function of one scalar. -/
+  map_unary : ∀ op x, f (A.unary op x) = B.unary op (f x)
+  /-- Every test is the test of the image. -/
+  test_eq : ∀ t x, A.test t x = B.test t (f x)
 
 /-- When `decode` undoes `encode`, `decode` carries `Arithmetic.transfer A decode encode` to `A`. -/
 theorem Arithmetic.isHom_transfer {α β : Type} {A : Arithmetic β} {decode : α → β}
@@ -192,6 +259,8 @@ theorem Arithmetic.isHom_transfer {α β : Type} {A : Arithmetic β} {decode : �
   map_neg _ := h _
   compare_eq _ _ _ := rfl
   map_fma _ _ _ := h _
+  map_unary _ _ := h _
+  test_eq _ _ := rfl
 
 /-- Homomorphisms of arithmetic compose. -/
 theorem Arithmetic.IsHom.comp {α β γ : Type} {A : Arithmetic α} {B : Arithmetic β}
@@ -201,6 +270,8 @@ theorem Arithmetic.IsHom.comp {α β γ : Type} {A : Arithmetic α} {B : Arithme
   map_neg x := by simp only [Function.comp, hf.map_neg, hg.map_neg]
   compare_eq op x y := by simp only [Function.comp, hf.compare_eq, hg.compare_eq]
   map_fma x y z := by simp only [Function.comp, hf.map_fma, hg.map_fma]
+  map_unary op x := by simp only [Function.comp, hf.map_unary, hg.map_unary]
+  test_eq t x := by simp only [Function.comp, hf.test_eq, hg.test_eq]
 
 /-- A function that fixes every value carries every arithmetic to itself. -/
 theorem Arithmetic.isHom_of_eq_id {α : Type} {A : Arithmetic α} {f : α → α}
@@ -209,6 +280,8 @@ theorem Arithmetic.isHom_of_eq_id {α : Type} {A : Arithmetic α} {f : α → α
   map_neg _ := by simp only [h]
   compare_eq _ _ _ := by simp only [h]
   map_fma _ _ _ := by simp only [h]
+  map_unary _ _ := by simp only [h]
+  test_eq _ _ := by simp only [h]
 
 /-- Evaluation failures retain the offending input, address, or unsupported output size. -/
 inductive Error where
@@ -274,7 +347,8 @@ theorem Reader.Checked.of {α : Type} {read : Reader α} {need : Array UInt64}
   fun operand n h => ⟨hNeed operand n h, hRead operand (Array.getElem?_eq_some_iff.mp h).1⟩
 
 /-- A typed kernel expression: scalar and index arithmetic in a fixed order, single-rounding
-fused multiply-adds, lazy conditionals, `let` bindings and bounded sequential folds.
+fused multiply-adds, functions and tests of one scalar, lazy conditionals, `let` bindings and
+bounded sequential folds.
 
 In a fold body the accumulator is the newest variable and the iteration index the one before it.
 A count of zero leaves the initial value unchanged.
@@ -294,6 +368,10 @@ inductive Expr (α : Type) : List Ty → Ty → Type where
   | binary {Γ : List Ty} (op : ScalarOp) (x y : Expr α Γ .scalar) : Expr α Γ .scalar
   /-- Scalar negation. -/
   | neg {Γ : List Ty} (x : Expr α Γ .scalar) : Expr α Γ .scalar
+  /-- The function `op` of one scalar. -/
+  | unary {Γ : List Ty} (op : UnaryOp) (x : Expr α Γ .scalar) : Expr α Γ .scalar
+  /-- The classification `kind` of one scalar. -/
+  | test {Γ : List Ty} (kind : Test) (x : Expr α Γ .scalar) : Expr α Γ .predicate
   /-- `x * y + z` with one rounding. -/
   | fma {Γ : List Ty} (x y z : Expr α Γ .scalar) : Expr α Γ .scalar
   /-- A binary index operation. -/
@@ -430,6 +508,8 @@ def Expr.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
       iterate (fun i acc => body.eval arithmetic read
         (Env.push (t := .scalar) acc (Env.push (t := .index) i env)))
         count.toNat 0 initial
+  | .unary op x => do return arithmetic.unary op (← x.eval arithmetic read env)
+  | .test kind x => do return arithmetic.test kind (← x.eval arithmetic read env)
 
 /-- Whether `e` has a fused multiply-add, which a format without one on the device
 (`ScalarFormat.supportsFma`) cannot run. -/
@@ -443,6 +523,21 @@ def Expr.usesFma {α : Type} {Γ : List Ty} {t : Ty} : Expr α Γ t → Bool
   | .cond p yes no => p.usesFma || yes.usesFma || no.usesFma
   | .letIn value body => value.usesFma || body.usesFma
   | .fold count initial body => count.usesFma || initial.usesFma || body.usesFma
+  | .unary _ x | .test _ x => x.usesFma
+
+/-- Whether `e` calls a function of one scalar whose result IEEE 754 does not fix
+(`UnaryOp.isExact` false), which a device computes with its own math library. -/
+def Expr.callsVendor {α : Type} {Γ : List Ty} {t : Ty} : Expr α Γ t → Bool
+  | .scalar _ | .index _ | .predicate _ | .var _ => false
+  | .load _ i => i.callsVendor
+  | .binary _ x y | .compare _ x y => x.callsVendor || y.callsVendor
+  | .indexBinary _ x y | .indexCompare _ x y => x.callsVendor || y.callsVendor
+  | .neg x | .test _ x => x.callsVendor
+  | .unary op x => !op.isExact || x.callsVendor
+  | .fma x y z => x.callsVendor || y.callsVendor || z.callsVendor
+  | .cond p yes no => p.callsVendor || yes.callsVendor || no.callsVendor
+  | .letIn value body => value.callsVendor || body.callsVendor
+  | .fold count initial body => count.callsVendor || initial.callsVendor || body.callsVendor
 
 /-- Whether every load of `e` reads an input below `n`. -/
 def Expr.isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} (n : Nat) : Expr α Γ t → Bool
@@ -458,6 +553,7 @@ def Expr.isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} (n : Nat) : Expr
   | .letIn value body => value.isWithinInputBound n && body.isWithinInputBound n
   | .fold count initial body =>
       count.isWithinInputBound n && initial.isWithinInputBound n && body.isWithinInputBound n
+  | .unary _ x | .test _ x => x.isWithinInputBound n
 
 /-- An expression whose loads read inputs below `n` has the same value under readers that agree
 below `n`. -/
@@ -476,7 +572,7 @@ theorem Expr.eval_eq_of_isWithinInputBound {α : Type} {Γ : List Ty} {t : Ty} {
     intro h env
     simp only [isWithinInputBound, Bool.and_eq_true] at h
     simp only [Expr.eval, hx h.1 env, hy h.2 env]
-  | neg x hx =>
+  | neg x hx | unary _ x hx | test _ x hx =>
     intro h env
     simp only [isWithinInputBound] at h
     simp only [Expr.eval, hx h env]
@@ -535,6 +631,7 @@ def Expr.readsAt {α : Type} {Γ : List Ty} {t : Ty} (k : Nat) : Expr α Γ t �
   | .cond p yes no => p.readsAt k && yes.readsAt k && no.readsAt k
   | .letIn value body => value.readsAt k && body.readsAt (k + 1)
   | .fold count initial body => count.readsAt k && initial.readsAt k && body.readsAt (k + 2)
+  | .unary _ x | .test _ x => x.readsAt k
 
 /-- An index expression that is the variable at position `k` evaluates to that variable's value. -/
 theorem Expr.eval_of_isVarAt {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
@@ -568,7 +665,7 @@ theorem Expr.eval_eq_of_readsAt {α : Type} (arithmetic : Arithmetic α) {read R
     intro k h env hEnv
     simp only [readsAt, Bool.and_eq_true] at h
     simp only [Expr.eval, hx h.1 env hEnv, hy h.2 env hEnv]
-  | neg x hx =>
+  | neg x hx | unary _ x hx | test _ x hx =>
     intro k h env hEnv
     simp only [readsAt] at h
     simp only [Expr.eval, hx h env hEnv]
@@ -651,6 +748,8 @@ def Expr.rename {α : Type} {Γ Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ) :
   | .fold count initial body =>
       .fold (count.rename ρ) (initial.rename ρ)
         (body.rename (Renaming.lift (s := .scalar) (Renaming.lift (s := .index) ρ)))
+  | .unary op x => .unary op (x.rename ρ)
+  | .test kind x => .test kind (x.rename ρ)
 
 /-- Pull an environment back along a renaming: variable `v` gets the value of `ρ v`. -/
 def Env.pull {α : Type} {Γ Δ : List Ty} (ρ : Renaming Γ Δ) (env : Env α Δ) : Env α Γ :=
@@ -679,7 +778,7 @@ theorem Expr.eval_rename {α : Type} {Γ : List Ty} {t : Ty} (expr : Expr α Γ 
   | scalar | index | predicate | var => rfl
   | load operand i ih => simp only [rename, eval, ih]
   | binary op x y hx hy => simp only [rename, eval, hx, hy]
-  | neg x hx => simp only [rename, eval, hx]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [rename, eval, hx]
   | fma x y z hx hy hz => simp only [rename, eval, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [rename, eval, hx, hy]
   | compare op x y hx hy => simp only [rename, eval, hx, hy]

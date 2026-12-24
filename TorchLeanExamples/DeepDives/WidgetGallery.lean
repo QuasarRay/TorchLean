@@ -10,12 +10,12 @@ import TorchLeanExamples.Models.RL.GridWorld.Env
 import TorchLean.Verify.CROWN.Op.ExecCROWN
 meta import TorchLean.Verify.CROWN.Op.ExecCROWN -- shake: keep
 import TorchLean.NN.Tape.Apply
-import TorchLean.NN.Training
+import TorchLean.NN.Trainer.Training
 import TorchLean.NN.Widget.IR.ExecutionTrace
 import TorchLean.NN.Widget.IR.Rewrite
 import TorchLean.NN.Widget.IR.ShapeInference
 import TorchLean.NN.Widget.PyTorchTranslator
-import TorchLean.NN.Widget.Float32
+import TorchLean.NN.Widget.Binary
 import TorchLeanExamples.Models.RL.GridWorld.Widgets
 import TorchLean.NN.Widget.Autograd
 import TorchLean.NN.Widget.Training
@@ -27,7 +27,7 @@ import TorchLean.Tensor.Literal
 
 A gallery of the widget commands on small examples, with no command-line entry point. Build it with
 `scripts/lake.sh build TorchLeanExamples.DeepDives.WidgetGallery`, then open it in an editor and put
-the cursor on a command such as `#tensor_view`, `#ir_view` or `#float32_view`: Lean renders a small
+the cursor on a command such as `#tensor_view`, `#ir_view` or `#binary32_view`: Lean renders a small
 interactive HTML panel in the infoview.
 
 The widgets are inspection tools for teaching, debugging and reviewing artifacts without leaving
@@ -218,11 +218,11 @@ def seeds (id : Nat) : Option (CROWN.FlatBox Float) :=
 
 /-- The IBP boxes of the addition graph: the input box, the constant's point box, and their sum. -/
 def boxes : Array (Option (CROWN.FlatBox Float)) :=
-  CROWN.Op.runIBP (graph (op := .add)) payload seeds
+  CROWN.Op.runIBP (graph (op := Op.add)) payload seeds
 
 /-- The CROWN affine bounds of every node of the addition graph over input node 0. -/
 def affine : Array (Option (CROWN.FlatAffineBounds Float)) :=
-  CROWN.Op.runCROWN (graph (op := .add)) payload { inputId := 0, inputDim := 2 } seeds
+  CROWN.Op.runCROWN (graph (op := Op.add)) payload { inputId := 0, inputDim := 2 } seeds
     boxes inputBox
 
 private def record : Result (Tape (Tape.Value Float)) := do
@@ -251,25 +251,25 @@ def tape : Tape (Tape.Value Float) :=
 #tensor_view matrix
 #tensor_stats_view native
 #tensor_stats_view ([0.60, -0.20] : Tensor Float [2])
-#ir_view (graph (op := .add))
-#shape_infer_view (graph (op := .add))
-#graph_rewrite_view (graph (op := .add)), (graph (op := .sub))
-#float32_view one
-#float32_view (1 : Binary32)
-#float32_view qnan
-#float32_compare_view one, qnan
+#ir_view (graph (op := Op.add))
+#shape_infer_view (graph (op := Op.add))
+#graph_rewrite_view (graph (op := Op.add)), (graph (op := Op.sub))
+#binary32_view one
+#binary32_view (1 : Binary32)
+#binary32_view qnan
+#binary32_compare_view one, qnan
 #anytensor_view packedMatrix
-#ir_exec_trace_view (graph (op := .add)), payload, input
+#ir_exec_trace_view (graph (op := Op.add)), payload, input
 #train_log_view log
 #confusion_view labels, confusion
 
--- Compare Float64 input to its Float32 rounding.
-#float32_round_view decimalTenth
-#float32_round_view third
+-- A Lean `Float` (binary64) beside its rounding to FloatLib's binary32, not Lean's `Float32`.
+#binary32_round_view decimalTenth
+#binary32_round_view third
 
 -- Verification: show the IBP boxes and CROWN bounds of `graph`.
-#crown_view (graph (op := .add)), boxes, affine
-#bounds_tightness_view (graph (op := .add)), boxes
+#crown_view (graph (op := Op.add)), boxes, affine
+#bounds_tightness_view (graph (op := Op.add)), boxes
 
 -- Autograd: show a compact tape and its scalar backprop (like `loss.backward()`).
 #tape_view tape

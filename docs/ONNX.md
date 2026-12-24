@@ -1,7 +1,7 @@
 # ONNX import
 
 If your framework exports a static ONNX model, you can use `torchlean.onnx`
-(`python/torchlean/onnx.py`) to import the operations we support. For example, PyTorch uses
+(`languages/python/torchlean/onnx.py`) to import the operations we support. For example, PyTorch uses
 `torch.onnx`, Hugging Face models can use `torch.onnx` or Optimum, PaddlePaddle has paddle2onnx
 and TensorFlow and Keras have tf2onnx. The imported program is checked in Lean like every other
 capture, runs under the reference runtime, and also loads as a model (`TorchLean.IR.Imported`)
@@ -10,16 +10,19 @@ without `erf` trains with `Trainer.create` on the CPU and on CUDA
 ([below](#imported-programs-as-models) says why).
 
 ```bash
+python3 -m pip install -e 'languages/python[onnx]'                  # with JAX and ONNX
 python3 -m torchlean.onnx model.onnx model.json                     # static shapes
-python3 -m torchlean.onnx gpt2.onnx gpt2.json --dim batch=1 --dim sequence=8 \
-    --state-file gpt2.state                                          # weights beside the JSON
+python3 -m torchlean.onnx gpt2.onnx gpt2.json --dim batch=1 --dim sequence=8
 scripts/lake.sh exe torchlean imported --document model.json --images x.npy \
     --out y.bin --device cuda
 ```
 
+The importer writes two files, `model.json` and the tensors in `model.safetensors` beside it
+([docs/IR.md](IR.md#capture-documents)), and replaces neither.
+
 ## How a model is imported
 
-The importer has the shape of the StableHLO importer ([python/README.md](../python/README.md#stablehlo)):
+The importer has the shape of the StableHLO importer ([languages/python/README.md](../languages/python/README.md#stablehlo)):
 ONNX operators become `jax.lax` calls, JAX traces them, and the Jaxpr importer lowers the trace.
 
 1. **Reading.** `onnx.load` and `onnx.checker.check_model`. Every graph input gets a static shape:
@@ -49,29 +52,30 @@ ONNX operators become `jax.lax` calls, JAX traces them, and the Jaxpr importer l
    TorchScript exporter writes `F.interpolate(recompute_scale_factor=True)`, are known where a
    rule needs them as numbers.
 4. **Tracing and lowering.** `jax.make_jaxpr` traces the function with 64-bit types on, the
-   equations whose results no output reads are dropped (the traced copies of known values that
-   the rules read only as numbers, JAX's own dead-code rule), and `torchlean.jaxpr.lower` lowers
-   the trace. One table, the Jaxpr importer's, maps primitives to
-   registered IR operators, so every ONNX operator means a composition of existing IR operators,
-   and its meaning is the one [docs/IR.md](IR.md#jax-arithmetic) gives those operators. The
-   importer adds no IR operator. Where the IR has an operator of an ONNX operator's meaning, the
-   rule binds it with `torchlean.jaxpr.ir_operator`, whose JAX meaning is the schema's formula, so
-   the program holds that operator with its own rule, pullback and backend entries: `Relu` is
-   `Op.relu` (slope 0 at 0, PyTorch's), `LeakyRelu` `Op.leakyReLU`, `Elu`, `Selu` and `Celu`
-   `Op.elu` at their scales (the negative slope at 0, as PyTorch's `elu_backward`), `Softplus`
-   (and the softplus inside `Mish`) `Op.softplus`, which neither overflows above 88.7 in binary32
-   nor loses the small values below 0, `Gelu` `Op.gelu` of its approximation (which takes its
-   formula at the infinities too: `+∞` at `+∞` and a NaN at `-∞`, as onnxruntime, PyTorch and the
-   schema's body give), `Clip` with bounds
+   equations whose results no output reads are dropped (the traced copies of known values that the
+   rules read only as numbers, JAX's own dead-code rule), and `torchlean.jaxpr.lower` lowers the
+   trace. One table, the Jaxpr importer's, maps primitives to registered IR operators, so every ONNX
+   operator means a composition of existing IR operators, and its meaning is the one
+   [docs/IR.md](IR.md#jax-arithmetic) gives those operators. The importer adds no IR operator. Where
+   the IR has an operator of an ONNX operator's meaning, the rule binds it with
+   `torchlean.jaxpr.ir_operator`, whose JAX meaning is the schema's formula, so the program holds
+   that operator with its own rule, pullback and backend entries: `Relu` is `Op.relu` (slope 0 at 0,
+   PyTorch's), `LeakyRelu` `Op.leakyReLU`, `Elu`, `Selu` and `Celu` `Op.elu` at their scales (the
+   negative slope at 0, as PyTorch's `elu_backward`), `Softplus` (and the softplus inside `Mish`)
+   `Op.softplus`, which neither overflows above 88.7 in binary32 nor loses the small values below 0,
+   `Gelu` `Op.gelu` of its approximation (which takes its formula at the infinities too: `+∞` at
+   `+∞` and a NaN at `-∞`, as onnxruntime, PyTorch and the schema's body give), `Clip` with bounds
    known at import and `HardSigmoid` `Op.clamp` with frozen bounds (the slope 1 strictly between
    them), `Softmax` and `LogSoftmax` `Op.softmax` and `Op.logSoftmax` along their axis (below opset
-13 the two axes of the coerced input), pooling `Op.pool` (where the padding is at most half the
-kernel, as its window requires),
-   floating matrix products `Op.matmul`, `ConvTranspose` `Op.convTranspose`, and every Gather and
-   Scatter operator `Op.gather` or `Op.scatter` at int64 index tuples. The codes of the records
-   (pool kinds, clamp bounds and tie rules, GELU approximations, scatter rules) are read from the
-   op table (`{"code": [group, name]}` fields). A reduction over several axes moves them last and
-   merges them, so it is one reduction over one axis, the same left fold.
+   13 the two axes of the coerced input), pooling `Op.pool` (where the padding is at most half the
+   kernel, as its window requires, and every window of a maximum holds an input entry), every mean
+   of a floating operand over axes (`ReduceMean` and the moments of the normalizations) `Op.mean`,
+   which divides by the count as a natural number at any scalar, floating matrix products
+   `Op.matmul`, `ConvTranspose` `Op.convTranspose`, and every Gather and Scatter operator
+   `Op.gather` or `Op.scatter` at int64 index tuples. The codes of the records (pool kinds, clamp
+   bounds and tie rules, GELU approximations, scatter rules) are read from the op table (`{"code":
+   [group, name]}` fields). A reduction over several axes moves them last and merges them, so it is
+   one reduction over one axis, the same left fold.
 
 Nothing is approximated silently. An operator without a rule is refused by name with its domain
 and opset (`operator Hardmax (opset 17) at node 'h' has no rule`), as is an operator of another
@@ -104,14 +108,18 @@ outputs=...)` also records arguments and reference outputs.
 - **`"state"`.** One entry per parameter: its name, its input position, its role and its value
   (element type, shape and words, as the Jaxpr importer writes tensors). The role is `"buffer"`
   for an initializer that only `BatchNormalization` reads, as its running mean or variance, and
-  `"trainable"` otherwise. With `state_file` (`--state-file`) the words go to a file of 64-bit
-  little-endian words and each entry gives its `"offset"` and `"count"`, for models whose weights
-  would not fit in JSON numbers (GPT-2's 124 million).
+  `"trainable"` otherwise. `IR.stateInputs` reads the list, and refuses an input the program lacks
+  or one listed twice.
 - **`"sources"`.** The ONNX source of each step: `["input", null, name]`,
   `["initializer", null, name]`, `["default", null, name]` for a bound default,
   `[op_type, node_name, output_name]` for a step of a node's rule, `["constant", null, null]` for
   a constant that no rule wrote.
 - **`"onnx"`.** The graph's input and output names, its opsets and its producer.
+- **Names.** The artifact's `"names"` ([docs/IR.md](IR.md#names)) gives the same sources as names:
+  a step of a node's rule has the node's name as its path, split at `/` and `.` (PyTorch's
+  `/layers.0/mlp/MatMul` is `layers`, `0`, `mlp`, `MatMul`, the path its module has in PyTorch),
+  and a parameter has its initializer's name, split the same way, with the role `params`, or
+  `buffers` for running statistics.
 
 ## Operators
 
@@ -131,12 +139,12 @@ channel at 21; `Range` of binary16 or bfloat16 computes in binary32 from opset 2
 | --- | --- | --- |
 | Elementwise | `Abs`, `Neg`, `Exp`, `Log`, `Sqrt`, `Reciprocal`, `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, `Atanh`, `Tanh`, `Sigmoid`, `Erf`, `Floor`, `Ceil`, `Round`, `Sign`, `Not`, `IsNaN`, `IsInf`, `BitwiseNot` | the `lax` primitive of the same name; `Reciprocal` is `1 / x`, `Round` ties to even |
 | Activations | `Relu`, `LeakyRelu`, `PRelu`, `Elu`, `Selu`, `Celu`, `Softplus`, `Softsign`, `ThresholdedRelu`, `HardSigmoid`, `HardSwish`, `Mish`, `Gelu` (both approximations), `Shrink`, `Clip` | the IR operator of the same meaning where there is one (above), else the schema's formula; attributes rounded to the operand's type; `Celu`'s input scale `1 / alpha` is rounded once, as PyTorch's `celu` computes it |
-| Binary | `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Mod`, `And`, `Or`, `Xor`, `BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `Equal`, `Less`, `LessOrEqual`, `Greater`, `GreaterOrEqual`, `Where`, `Max`, `Min`, `Sum`, `Mean` | IEEE arithmetic for floats; integer `Div` truncates toward zero and `Mod` takes the divisor's sign (`fmod=1`: the dividend's); integer arithmetic wraps at its width |
+| Binary | `Add`, `Sub`, `Mul`, `Div`, `Pow`, `Mod`, `And`, `Or`, `Xor`, `BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `Equal`, `Less`, `LessOrEqual`, `Greater`, `GreaterOrEqual`, `Where`, `Max`, `Min`, `Sum`, `Mean` | IEEE arithmetic for floats; integer `Div` truncates toward zero and `Mod` takes the divisor's sign (`fmod=1`: the dividend's); integer arithmetic wraps at its width; a `Pow` exponent of another type is read only where the base's type holds it exactly |
 | Conversions | `Cast`, `CastLike`, `Identity`, `Dropout` (inference) | `lax.convert_element_type`; to Booleans the schema's nonzero test (`x != 0`, so NaN is true); `Dropout` in training mode is refused |
 | Contractions | `MatMul`, `Gemm`, `Conv`, `ConvTranspose`, `Einsum` | NumPy's matmul; `Gemm` with `alpha`, `beta`, `transA`, `transB`; `Conv` of any rank with groups, strides, dilations, explicit and automatic padding; `ConvTranspose` of any rank with groups, strides, dilations, output padding and the pads of `pads`, `auto_pad` or `output_shape` (the schema's total padding, the smaller half first at SAME_UPPER and last otherwise, as onnxruntime splits it); strides and dilations are clamped where they are not read before the JAX function or the IR's record sees them (below) |
 | Pooling | `MaxPool`, `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool` | windowed maxima and sums with padding, strides, dilations, `ceil_mode`; the average divides by the entries a window covers (the padding's with `count_include_pad`, never `ceil_mode`'s); strides and dilations clamped as for `Conv` |
 | Normalization | `BatchNormalization` (inference), `LayerNormalization`, `RMSNormalization`, `InstanceNormalization`, `GroupNormalization`, `Softmax`, `LogSoftmax` | the schema's bodies, at the stash type where the schema has one; `Softmax` and `LogSoftmax` are the IR's operators of that meaning (above) |
-| Reductions | `ReduceSum`, `ReduceMean`, `ReduceMax`, `ReduceMin`, `ReduceProd`, `ReduceL1`, `ReduceL2`, `ReduceSumSquare`, `ReduceLogSum`, `ReduceLogSumExp`, `ArgMax`, `ArgMin` | one row-major fold over all reduced axes; the mean divides by the count once; `ReduceLogSumExp` is `m + log(sum(exp(x - m)))` with `m` the largest finite entry (0 where there is none), so it overflows only where the result does; a mean, maximum or minimum over no entries is refused |
+| Reductions | `ReduceSum`, `ReduceMean`, `ReduceMax`, `ReduceMin`, `ReduceProd`, `ReduceL1`, `ReduceL2`, `ReduceSumSquare`, `ReduceLogSum`, `ReduceLogSumExp`, `ArgMax`, `ArgMin` | one row-major fold over all reduced axes; the mean divides by the exact count once; `ReduceLogSumExp` is `m + log(sum(exp(x - m)))` with `m` the largest finite entry (0 where there is none), so it overflows only where the result does; a mean, maximum or minimum over no entries is refused |
 | Shapes | `Shape`, `Size`, `Reshape`, `Flatten`, `Transpose`, `Squeeze`, `Unsqueeze`, `Concat`, `Split`, `Slice`, `Expand`, `Tile`, `Pad` (constant, reflect, edge, wrap), `ConstantOfShape`, `Constant`, `Range`, `Trilu`, `DepthToSpace`, `SpaceToDepth` | data movement; shapes, axes and pads must be known at import; `Slice` clamps as Slice-13 does (a negative step's start to `[0, n - 1]` and end to `[-1, n - 1]`), and a step of magnitude `n` or more, which reads the start alone, is taken as `±n` on every axis (so `INT64_MIN`, whose negation int64 lacks, slices like any other step) |
 | Resizing | `Resize` (opsets 10 to 19), `Upsample` (7 to 9) | output extents, coordinates and taps as in [Resize](#resize) below |
 | Indexing | `Gather`, `GatherElements`, `GatherND` (any `batch_dims`), `ScatterND`, `ScatterElements`, `OneHot`, `TopK` (`largest = 1`), `CumSum` | negative indices count from the end; an index outside `[-n, n)` is an error (above); `OneHot` gives a row of off values there, as its schema says |
@@ -210,8 +218,7 @@ another path:
 - **On CUDA.** `ScatterND` and `ScatterElements` with `reduction="mul"` (`Op.scatter
   (.reduce .prod)`): "no CUDA table implements it". The replacing scatters (no reduction) and
   `add`, `max` and `min` have CUDA entries, and so has `CumSum` (`Op.cumsum`, a left fold from
-  `+0`). A reduction or mean over several axes that the Jaxpr importer writes directly has none
-  either; the ONNX rules merge the axes into one.
+  `+0`, in two generated kernels).
 - **Under `torchlean imported` and `IR.Imported`.** A conversion to an integer port: a `Cast` to
   an integer type (an int32 graph input cast to int64 for a `Gather`, int64 to int32) and `TopK`,
   whose index output is a conversion to int64, are refused at load ("a conversion to a
@@ -271,34 +278,38 @@ whose program's steps are operator-graph nodes and conversions, from any fronten
 to a value becomes `Op.cast` from that source (optimum's int64 attention mask cast to binary32,
 say), and a conversion between two value ports is the identity at the session's scalar, since every
 step runs at that one scalar (below); a call, platform, pullback or assertion step is refused.
-`Imported.ofDocument` renumbers the graph's inputs so that the data inputs come first, then the
-listed state, then one buffer per constant of a value, frozen or detached port, so the graph holds
-only Boolean, integer and index constants and runs at every scalar. `Imported.run` replays the graph
+`Imported.bundle` reads the document as a graph with model state at binary64
+(`IR.LoweredGraph Float`, the form that CROWN and the exporter read, as they read a model lowered
+from Lean): the data inputs come first, and each listed input is a constant of the state with its
+role and name. `Imported.ofDocument` lifts it (`IR.LoweredGraph.lift`): the listed state, then one
+buffer per other constant of a value, frozen or detached port, become graph inputs after the data
+inputs, so the graph holds only Boolean, integer and index constants and runs at every scalar.
+State that no step reads is left out. `Imported.run` replays the graph
 through any interpreter of the `Ops` interface (`IR.Replay`): the checked pure interpreter, the
 eager CPU tape and the eager CUDA tape record every node, and the session's reverse sweep
 differentiates it. `Imported.layer σ τ` is the `nn.Layer` of a program with one data input, a value
 of shape `σ`, and one output of shape `τ`; its state, roles and initial values are the imported
-ones. So
+ones. So with `(document, tensors)` from `IR.readDocument "model.json"`,
 
 ```lean
-let imported ← IO.ofExcept (IR.Imported.ofDocument document stateWords)
+let imported ← IO.ofExcept (IR.Imported.ofDocument document tensors)
 match imported.layer [32, 3, 32, 32] [32, 10] with
 | .error e => throw (IO.userError e)
 | .ok layer =>
   let trainer := Trainer.create (nn.Sequential.fromLayer layer)
-    { target := .labels [32] [] 10, objective := .crossEntropy 1,
-      optimizer := optim.sgd { lr := 0.01 }, backend := .maintained .cuda }
+    { target := autograd.Model.Target.labels [32] [] 10, objective := autograd.Model.Loss.crossEntropy 1,
+      optimizer := optim.sgd { lr := 0.01 }, backend := cuda }
   let session ← trainer.open
   for sample in samples do
     discard <| session.step sample
 ```
 
 trains an imported classifier on the minibatches `samples`, and `torchlean imported` does this
-from the command line (`TorchLeanExamples/Interop/Imported.lean`). With `--inputs` it runs a model
-of any data inputs (token ids, masks) under the checked pure interpreter on the CPU or through a
-CUDA session (`--device cuda`, binary32 or binary64). Each input is an NPY file of the input's
-shape. The runner stages its entries as binary64, so it refuses an integer of magnitude `2^53` or
-more. The layer runs every step at the session's scalar, not at each step's own element type: a
+from the command line (`TorchLeanExamples/Interop/Imported.lean`), and `--save` writes the trained
+state. With `--inputs` it runs a model of any data inputs (token ids, masks) under the checked pure
+interpreter on the CPU or through a session on LibTorch's kernels (`--device cuda` or `libtorch`, at
+any `--precision`). Each input is an NPY file of the input's shape. The runner stages its entries as
+binary64, so it refuses an integer of magnitude `2^53` or more. The layer runs every step at the session's scalar, not at each step's own element type: a
 binary32 program trained at binary64 computes in binary64.
 
 An operator that needs a capability of the scalar (`Op.need`: `erf` and the exact GELU need `Erf`)
@@ -306,8 +317,13 @@ runs where the caller passes the scalar's capability record. `Imported.eval` and
 sessions do. `Imported.layer` cannot, since a layer's forward pass is generic in the scalar
 (`nn.Layer.forward`). So a program with `erf` (BERT, ViT) is refused when `Imported.layer` builds
 the layer, with the node that needs the capability, and runs through `--inputs` instead. A custom
-operator is an error of the replay, and nothing relates `Imported.run` to `Program.eval` by a
-theorem. The optimizer leaves buffers unchanged, so `BatchNormalization`'s statistics stay those of
+operator is an error of the replay. `IR.Imported.eval_eq_ok_iff` proves that `Imported.eval` at a
+scalar without differentiation metadata, such as binary64, gives the outputs of `Graph.eval` of the
+graph, and `IR.Imported.eval_ofDocument` that the lifted form on its initial state gives those of
+the bundle's graph. For a program whose steps are all operator-graph nodes at one element type, that
+graph is the program's (`IR.Program.lowerSteps_of_graph?`), whose run at that type is the program's
+(`IR.Program.run_graph?_ok`); a conversion rounds at its target type in `Program.eval` and is the
+identity or `Op.cast` at one scalar, so no theorem relates the two for a program with one. The optimizer leaves buffers unchanged, so `BatchNormalization`'s statistics stay those of
 the export, as in PyTorch's evaluation mode.
 
 ## What is checked
@@ -328,9 +344,8 @@ with steps from `INT64_MIN` to `INT64_MAX` on four axes, and a transposed convol
 `2^32` run by the importer's JAX function and by Lean. The CUDA entries the imports reach
 (strided slices, also with steps of `2^32` and more, padding, concatenation of any number of
 inputs, cumulative sums, contractions, powers, `erf`, the exact GELU, casts of index and integer
-data) are compared with the CPU rules by
-`TorchLeanTest/CUDA/Layout.lean`, the replacing scatters by `TorchLeanTest/CUDA/Indexing.lean`, and
-convolutions, transposed convolutions and pools whose strides and dilations of `2^32` are not read
+data) and the replacing scatters are compared with the CPU rules by
+`TorchLeanTest/CUDA/Parity.lean`, and convolutions, transposed convolutions and pools whose strides and dilations of `2^32` are not read
 (one window, one input entry, one kernel cell), which the CUDA entries clamp before their native
 calls, by `TorchLeanTest/CUDA/Graph.lean`. The Resize extents, Split's parts, ConvTranspose's
 refusal and the binary32 defaults are also compared with onnxruntime 1.32 on 464 cases outside the

@@ -47,6 +47,16 @@ namespace Shape
 def size (s : Shape) : Nat :=
   s.prod
 
+/-- `size` as a left fold, which compiled code runs (`size_eq_sizeFast`). `List.prod` folds from
+the right, which goes through an array copy of the list. -/
+def sizeFast (s : Shape) : Nat :=
+  s.foldl (· * ·) 1
+
+/-- Compiled code runs `sizeFast` in place of `size`. -/
+@[csimp] theorem size_eq_sizeFast : @size = @sizeFast := by
+  funext s
+  exact List.prod_eq_foldl
+
 /-- The number of axes in a shape. -/
 def rank (s : Shape) : Nat :=
   s.length
@@ -182,6 +192,14 @@ theorem linearize_cons_val {n : Nat} {s : Shape}
     (linearize (s := n :: s) (i, j)).val =
       (linearize j).val + Shape.size s * i.val := by
   simp only [linearize_cons, finProdFinEquiv_apply_val]
+
+/-- A coordinate of the one-axis shape `[n]` linearizes to its index. -/
+theorem val_linearize_vector {n : Nat} (index : Fin n) :
+    (linearize (s := [n]) (index, PUnit.unit)).val = index.val := by
+  have hRowMajor := linearize_cons_val (s := []) index PUnit.unit
+  have hEmptyBound := (linearize (s := []) PUnit.unit).isLt
+  simp only [Shape.size_nil, Nat.one_mul] at hRowMajor hEmptyBound
+  omega
 
 /-- Horner-form row-major index: each axis scales `acc` by its length and adds its coordinate. -/
 def hornerIndex : (s : Shape) → Nat → Coord s → Nat

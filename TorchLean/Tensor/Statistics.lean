@@ -12,17 +12,16 @@ public import TorchLean.Tensor.Rescale
 /-!
 # Variance over any axes
 
-`var x dims keepdim correction order rescale` is the variance of each fiber of `x` over `dims`.
-With `rescale := false` it is the two-pass variance of the fiber (`var.fiber`): the mean is the sum
-of the fiber's entries divided once by their number, and the sum of squared deviations is divided
-once by that number less `correction` (`TorchLean.Algebraic.divNat`). An empty fiber divides by
-one. With `correction = 0` this is the population variance. Both sums add in `order`
-(`ReduceOrder.fold`), by default the left fold, which replays a loop that adds the entries in
-row-major order. The left fold stalls in a narrow format once its partial sum outgrows the entries,
-as binary16 does at `2048` over ones, and `.pairwise`, whose depth `⌈log₂ (n + 1)⌉` bounds the
-rounding error of a fiber of `n` entries, does not. Under an associative and commutative addition
-every order that covers the fiber gives the left fold, with or without rescaling
-(`var_eq_leftFold`).
+`var x dims keepdim correction order rescale` is the variance of each fiber of `x` over `dims`. With
+`rescale := false` it is the two-pass variance of the fiber (`var.fiber`): the mean is the sum of
+the fiber's entries divided once by their number, and the sum of squared deviations is divided once
+by that number less `correction` (`TorchLean.Algebraic.divNat`). An empty fiber divides by one. With
+`correction = 0` this is the population variance. Both sums add in `order` (`ReduceOrder.fold`), by
+default the left fold, which replays a loop that adds the entries in row-major order. The left fold
+stalls in a narrow format once its partial sum outgrows the entries, as binary16 does at `2048` over
+ones, and `.pairwise`, whose depth `⌈log₂ n⌉` over the entries bounds the rounding error of a fiber
+of `n` entries from a zero start, does not. Under an associative and commutative addition every
+order that covers the fiber gives the left fold, with or without rescaling (`var_eq_leftFold`).
 
 With the default `rescale := true`, `var` is the two-pass value wherever that is finite
 (`var_eq_unscaled`), so it is finite wherever the two-pass value is (`isFinite_var`). Where the
@@ -120,17 +119,19 @@ theorem var_apply [Context α] (x : Tensor α s)
         fun y c => var.fiber y correction order / c / c := by
   simp only [var, Tensor.get_ofCoordFn, Bool.cond_true, Bool.cond_false]
 
-/-- Under an associative and commutative addition, `var` in an order that covers the fiber is the
-left fold, with or without rescaling. -/
+/-- Under an associative and commutative addition, `var` in an order that regroups the left fold of
+the fiber's sums from zero (`ReduceOrder.Folds`: it covers the fiber, or zero is a left identity) is
+the left fold, with or without rescaling. -/
 theorem var_eq_leftFold [Context α] {order : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool) (correction : Nat)
-    (rescale : Bool) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+    (rescale : Bool) (hfold : order.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α)) :
     var x dims keepdim correction order rescale =
       var x dims keepdim correction .leftFold rescale := by
   apply Tensor.ext
   intro o
-  simp only [var, var.fiber, Tensor.get_ofCoordFn, ReduceOrder.fold_eq_leftFold hcov hassoc hcomm]
+  simp only [var, var.fiber, Tensor.get_ofCoordFn,
+    ReduceOrder.fold_eq_leftFold hfold hassoc hcomm]
 
 /-- An entry of `var` is the two-pass entry when that is finite. -/
 theorem var_eq_unscaled [Context α] (x : Tensor α s)

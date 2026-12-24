@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.OfFn
+public import TorchLean.Tensor.Rep.Segment
 
 /-!
 # Shape-prefix and sequence operations
@@ -16,6 +17,17 @@ public import TorchLean.Tensor.OfFn
 traversal records its length in the result type.
 `Tensor.mapEach` applies a function at every index of an arbitrary leading shape to the blocks of a
 family of tensors; `Tensor.mapLeading` and `Tensor.zipEach` are its cases for one and two tensors.
+
+The slice of a tensor of shape `batch ++ s` at a coordinate of `batch` is a tensor of shape `s`
+(`Tensor.batchSlice`). A map defined by recursion on a batch prefix that acts on the outer slices
+separately, as the batched attention products do, equals at each coordinate the map without batch
+applied to the slices at that coordinate's batch index (`Tensor.batchwise_apply`).
+`Tensor.mapEach_apply` is an instance, with the cases `Tensor.mapLeading_apply` and
+`Tensor.zipEach_apply` for one and two tensors. `Tensor.mapEach_eq_reshape` flattens the leading
+shape into one batch axis, and `Tensor.mapLeading_eq_reshape` is its case for one tensor. Compiled
+code runs `mapEach` over that one axis (`Tensor.mapEachFast`, by the `@[csimp]` theorem
+`Tensor.mapEach_eq_mapEachFast`). The theorem comes right after `mapEach`, before `mapLeading` and
+`zipEach`, so their compiled code and that of every other caller runs `mapEachFast`.
 -/
 
 @[expose] public section
@@ -80,6 +92,141 @@ def mapEach {ι : Type} {α : Type u} [TorchLean.Storage α] {β : Type v} [Torc
   match leading with
   | .scalar => f xs
   | .dim _ rest => Tensor.stackLeading fun j => mapEach rest f fun i => Tensor.unstack (xs i) j
+
+section Slices
+
+variable {α : Type u} [TorchLean.Storage α]
+
+open TorchLean.Shape
+
+/-- The slice of `tensor` at the batch coordinate `b`. -/
+def batchSlice {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord) :
+    Tensor α s :=
+  Tensor.ofCoordFn fun q => tensor ((Coord.appendEquiv batch s).symm (b, q))
+
+/-- Reading a batch slice reads the tensor at the batch coordinate followed by the coordinate. -/
+theorem batchSlice_apply {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord)
+    (q : s.Coord) :
+    tensor.batchSlice b q = tensor ((Coord.appendEquiv batch s).symm (b, q)) :=
+  Tensor.get_ofCoordFn _ q
+
+/-- Without batch axes the slice is the tensor. -/
+theorem batchSlice_unit {s : Shape} (tensor : Tensor α s) (b : Shape.Coord []) :
+    tensor.batchSlice b = tensor :=
+  Tensor.ext fun q => Tensor.get_ofCoordFn _ q
+
+/-- The slice at `(i, b)` is the slice at `b` of the outer slice `i`. -/
+theorem batchSlice_mk {n : Nat} {batch s : Shape}
+    (tensor : Tensor α ((Shape.dim n batch) ++ s)) (i : Fin n) (b : batch.Coord) :
+    tensor.batchSlice (i, b) = (tensor.unstack i).batchSlice b :=
+  Tensor.ext fun q => by
+    rw [batchSlice_apply, batchSlice_apply, Tensor.unstack_apply]
+    rfl
+
+/-- A map of tensors with a shared batch prefix that acts separately on the slices of the
+outermost batch axis equals, at each coordinate, the map without batch applied to the slices at
+that coordinate's batch index. -/
+theorem batchwise_apply {ι : Type} {β : Type v} [Storage β] {shapes : ι → Shape} {t : Shape}
+    (map : ∀ {batch : Shape}, ((i : ι) → Tensor α (batch ++ (shapes i))) →
+      Tensor β (batch ++ t))
+    (outer : ∀ {n : Nat} {batch : Shape}
+      (inputs : (i : ι) → Tensor α ((Shape.dim n batch) ++ (shapes i))),
+      map inputs = Tensor.stackLeading fun j => map fun i => (inputs i).unstack j)
+    {batch : Shape} (inputs : (i : ι) → Tensor α (batch ++ (shapes i)))
+    (c : (batch ++ t).Coord) :
+    map inputs c =
+      let split := Coord.appendEquiv batch t
+        c
+      map (batch := .scalar) (fun i => (inputs i).batchSlice split.1) split.2 := by
+  induction batch with
+  | scalar =>
+      have h : (fun i => (inputs i).batchSlice PUnit.unit) = inputs :=
+        funext fun i => Tensor.ext fun q => Tensor.get_ofCoordFn _ q
+      exact congrArg (fun inputs => map (batch := .scalar) inputs c) h.symm
+  | dim n batch ih =>
+      rw [outer, Tensor.stackLeading_apply, ih]
+      exact congrArg (fun inputs => map (batch := .scalar) inputs _)
+        (funext fun i => (batchSlice_mk (inputs i) c.1 _).symm)
+
+/-- Reading `mapEach` reads the map on the slices of the family at the leading part of the
+coordinate. -/
+theorem mapEach_apply {ι : Type} {β : Type v} [Storage β] (leading : Shape) {shapes : ι → Shape}
+    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
+    (xs : (i : ι) → Tensor α (leading ++ shapes i)) (c : (leading ++ outShape).Coord) :
+    mapEach leading f xs c =
+      let split := Coord.appendEquiv leading outShape
+        c
+      f (fun i => (xs i).batchSlice split.1) split.2 :=
+  batchwise_apply (fun {batch} inputs => mapEach batch f inputs) (fun _ => rfl) xs c
+
+/-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
+the row-major views of the inputs and of the result, for any map `f` and any family. -/
+theorem mapEach_eq_reshape {ι : Type} {β : Type v} [Storage β] (L : Shape) {shapes : ι → Shape}
+    {t : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β t)
+    (xs : (i : ι) → Tensor α (L ++ shapes i))
+    (h₁ : ∀ i, (L ++ shapes i).size = Shape.size (L.size :: shapes i))
+    (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
+    mapEach L f xs = reshape (mapEach [L.size] f fun i => reshape (xs i) _ (h₁ i)) _ h₂ := by
+  apply Tensor.ext
+  intro c
+  obtain ⟨⟨b, d⟩, hc⟩ := (Coord.appendEquiv L t).symm.surjective
+    c
+  have hc' : c = ((Coord.appendEquiv L t).symm (b, d)) := by rw [hc]
+  subst hc'
+  let b₀ : Shape.Coord [L.size] := Coord.unlinearize ⟨(Coord.linearize b).val,
+    by
+      rw [Shape.size_vector]
+      exact (Coord.linearize b).isLt⟩
+  have hb₀ : (Coord.linearize b₀).val = (Coord.linearize b).val := by
+    show (Coord.linearize (Coord.unlinearize _)).val = _
+    rw [Coord.linearize_unlinearize]
+  have hout : Coord.unlinearize (Fin.cast h₂.symm (Coord.linearize
+      ((Coord.appendEquiv L t).symm (b, d)))) =
+      ((Coord.appendEquiv [L.size] t).symm (b₀, d)) := by
+    apply Coord.linearize_injective
+    apply Fin.ext
+    simp only [Coord.linearize_unlinearize, Fin.val_cast]
+    rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
+  rw [reshape_apply, hout, mapEach_apply, mapEach_apply]
+  simp only [Equiv.apply_symm_apply]
+  have hslice : (fun i => (xs i).batchSlice b) =
+      fun i => (reshape (xs i) ([L.size] ++ shapes i) (h₁ i)).batchSlice b₀ := by
+    funext i
+    apply Tensor.ext
+    intro q
+    rw [batchSlice_apply, batchSlice_apply, reshape_apply]
+    congr 1
+    apply Coord.linearize_injective
+    apply Fin.ext
+    simp only [Coord.linearize_unlinearize, Fin.val_cast]
+    rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
+  rw [hslice]
+
+/-- `mapEach` computed over one batch axis of `L.size` slices of the row-major views
+(`mapEach_eq_reshape`): every block is one contiguous copy out of its input, where the recursion
+of `mapEach` over a leading shape of rank two or more copies the whole outer slice again for every
+inner index. -/
+def mapEachFast {ι : Type} {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
+    {shapes : ι → Shape}
+    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
+    (xs : (i : ι) → Tensor α (leading ++ shapes i)) : Tensor β (leading ++ outShape) :=
+  match leading with
+  | .scalar => f xs
+  | .dim n rest => reshape (Tensor.stackLeading fun j : Fin (Shape.size (.dim n rest)) =>
+      f fun i => Tensor.unstack (reshape (xs i) (Shape.size (.dim n rest) :: shapes i)
+        (Shape.size_append _ _)) j) _
+      (Shape.size_append _ _).symm
+
+/-- Compiled code runs `mapEachFast` in place of `mapEach`. -/
+@[csimp] theorem mapEach_eq_mapEachFast : @mapEach = @mapEachFast := by
+  funext ι α _ β _ leading shapes outShape f xs
+  cases leading with
+  | scalar => rfl
+  | dim n rest =>
+      exact mapEach_eq_reshape (.dim n rest) f xs (fun _ => Shape.size_append _ _)
+        (Shape.size_append _ _).symm
+
+end Slices
 
 /--
 Apply a function independently at every index of a leading shape.
@@ -146,5 +293,47 @@ theorem zipEach_dim {α : Type u} [TorchLean.Storage α] {β : Type v} [TorchLea
   congr 1
   funext b
   cases b <;> rfl
+
+section Slices
+
+variable {α : Type u} [TorchLean.Storage α]
+
+open TorchLean.Shape
+
+/-- Reading `mapLeading` reads the map on the slice at the leading part of the coordinate. -/
+theorem mapLeading_apply {β : Type v} [Storage β] (leading : Shape) {inShape outShape : Shape}
+    (f : Tensor α inShape → Tensor β outShape) (x : Tensor α (leading ++ inShape))
+    (c : (leading ++ outShape).Coord) :
+    mapLeading leading f x c =
+      let split := Coord.appendEquiv leading outShape
+        c
+      f (x.batchSlice split.1) split.2 :=
+  mapEach_apply (ι := Unit) (shapes := fun _ => inShape) leading (fun xs => f (xs ()))
+    (fun _ => x) c
+
+/-- Reading `zipEach` reads the map on the slices of both operands at the leading part of the
+coordinate. -/
+theorem zipEach_apply {β : Type v} [Storage β] (leading : Shape) {leftShape rightShape : Shape}
+    (outShape : Shape) (f : Tensor α leftShape → Tensor α rightShape → Tensor β outShape)
+    (left : Tensor α (leading ++ leftShape)) (right : Tensor α (leading ++ rightShape))
+    (c : (leading ++ outShape).Coord) :
+    zipEach leading outShape f left right c =
+      let split := Coord.appendEquiv leading outShape
+        c
+      f (left.batchSlice split.1) (right.batchSlice split.1) split.2 :=
+  mapEach_apply (ι := Bool) (shapes := fun b => cond b leftShape rightShape) leading
+    (fun xs => f (xs true) (xs false)) (fun b => match b with | true => left | false => right) c
+
+/-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
+the row-major views of the input and of the result, for any map `f`. -/
+theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shape}
+    (f : Tensor α s → Tensor β t)
+    (x : Tensor α (L ++ s)) (h₁ : (L ++ s).size = Shape.size (L.size :: s))
+    (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
+    mapLeading L f x = reshape (mapLeading [L.size] f (reshape x _ h₁)) _ h₂ :=
+  mapEach_eq_reshape (ι := Unit) (shapes := fun _ => s) L (fun xs => f (xs ())) (fun _ => x)
+    (fun _ => h₁) h₂
+
+end Slices
 
 end TorchLean.Tensor

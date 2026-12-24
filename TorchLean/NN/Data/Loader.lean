@@ -173,13 +173,8 @@ def readBatchOrder (path : System.FilePath) (batch : Nat) (rows? : Option Nat :=
   let bytes ← IO.FS.readBinFile path
   unless bytes.size % (4 * batch) == 0 do
     throw <| IO.userError s!"{path}: {bytes.size} bytes is not a whole number of batches of {batch}"
-  -- Every word lies inside `bytes` (its size is a multiple of `4 * batch`), so `getD` never
-  -- falls back.
-  let byte (i : Nat) : Nat := (bytes[i]?.getD 0).toNat
-  let word (i : Nat) : Nat :=
-    byte (4 * i) + 256 * (byte (4 * i + 1) + 256 * (byte (4 * i + 2) + 256 * byte (4 * i + 3)))
   let order := (Array.range (bytes.size / (4 * batch))).map fun s =>
-    (Array.range batch).map fun j => word (s * batch + j)
+    (Array.range batch).map fun j => Bytes.wordFromLE bytes (4 * (s * batch + j)) 4
   if let some rows := rows? then
     for (indices, s) in order.zipIdx do
       if let some i := indices.find? (· ≥ rows) then

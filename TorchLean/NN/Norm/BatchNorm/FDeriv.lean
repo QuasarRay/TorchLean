@@ -14,11 +14,11 @@ public import TorchLean.NN.Tape.RealNode.Shape
 /-!
 # Fréchet derivative of BatchNorm
 
-On a channel-first tensor, `Tensor.batchNorm x 0 gamma beta .batch ε` flattens the spatial axes
-`sSpatial` to a `[channels, sSpatial.size]` matrix, normalizes every row of that matrix with the row
-statistics and applies the per-channel affine parameters (`batchNorm_eq_rowForm`). Each centered
-row is divided by its scale `channelScale` before it is squared, and over the reals the scale
-cancels (`get2_flat_batchNorm`) because it bounds every centered entry and `sqrt |ε|`
+On a channel-first tensor, `Tensor.batchNorm x 0 gamma beta BatchNorm.Stats.batch ε` flattens the
+spatial axes `sSpatial` to a `[channels, sSpatial.size]` matrix, normalizes every row of that matrix
+with the row statistics and applies the per-channel affine parameters (`batchNorm_eq_rowForm`). Each
+centered row is divided by its scale `channelScale` before it is squared, and over the reals the
+scale cancels (`get2_flat_batchNorm`) because it bounds every centered entry and `sqrt |ε|`
 (`le_getScalar_channelScale`). At every `ε` the vectorized map is its closed form
 (`forwardVec_eq_closedForm`) and every entry of the JVP is the closed-form row differential
 (`get2_flat_jvp`). Where the spatial shape has a single position or every channel of `x` has a

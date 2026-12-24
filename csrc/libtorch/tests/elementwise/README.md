@@ -62,9 +62,10 @@ batches. The reference file must contain all five primitives.
   cover weighting before an overflowing square, taking the corrected RMS without an overflowing
   second moment, and dividing without an overflowing reciprocal. Retained momentum with a tiny
   denominator, cancellation of an overflowing weighted update and a zero learning rate exercise the
-  range-repair path: power-of-two rescaling for a nonzero rate, and the product before the division
-  for a zero rate. Ordinary entries keep their staged FMA schedule, and exceptional entries are
-  checked against independent host scaling. A negative second moment confirms that Adam keeps the
+  repair of a lost quotient: the update through whichever of the product with the rate and the rate
+  over the denominator is normal, at a quarter of its size where it alone overflows. Ordinary
+  entries keep their staged FMA schedule, and exceptional entries are checked against the same
+  schedule in host arithmetic. A negative second moment confirms that Adam keeps the
   raw IEEE sqrt, NaN included. Each of the nine host scalar arguments is perturbed in turn: the
   correction denominators are inverted on the host before rounding, and the other coefficients are
   rounded as given. The cancellation residual `2^-46` detects changes that a `1e-6` tolerance would

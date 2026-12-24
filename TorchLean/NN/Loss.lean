@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Functional
 public import TorchLean.Tensor.Layers.Loss
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Loss
@@ -17,7 +18,7 @@ PyTorch:
 
 ```
 loss = Loss.mse yhat y
-loss = Loss.mse yhat y (reduction := .sum)
+loss = Loss.mse yhat y (reduction := Loss.Reduction.sum)
 ```
 
 They use the shared operation interface, so the eager tape and the typed SSA/DAG recorder both run
@@ -48,15 +49,15 @@ namespace Loss
 
 /--
 Reduce an elementwise loss tensor to a scalar according to `reduction`, the common final step of
-losses like MSE and cross-entropy.
+losses like MSE and cross-entropy, in the left fold.
 -/
 def reduce {α : Type} [TorchLean.Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]
     {s : Shape} (x : Ref (m := m) (α := α) s) (reduction : Reduction) :
     m (Ref (m := m) (α := α) Shape.scalar) := by
   cases reduction with
-  | mean => exact functional.mean (m := m) (α := α) (s := s) x
-  | sum => exact functional.sum (m := m) (α := α) (s := s) x
+  | mean => exact functional.mean (m := m) (α := α) (s := s) x (order := .leftFold)
+  | sum => exact functional.sum (m := m) (α := α) (s := s) x (order := .leftFold)
 
 /--
 Mean squared error between predictions and targets, as `torch.nn.functional.mse_loss`: the squared
@@ -413,3 +414,5 @@ def binaryCrossEntropyWithLogits {α : Type} [TorchLean.Storage α] [Context α]
 end Loss
 
 end TorchLean
+
+plain_options TorchLean.Loss.ClassTarget

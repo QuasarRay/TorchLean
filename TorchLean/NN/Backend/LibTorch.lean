@@ -54,8 +54,9 @@ def Coverage.forwardOnly (suite : String) : Coverage := { forward := some suite 
 /-- No retained CUDA comparison. -/
 def Coverage.empty : Coverage := {}
 
-/-- The retained elementwise comparisons. -/
-def Coverage.elementwise : Coverage := full "TorchLeanTest.CUDA.Elementwise"
+/-- The retained elementwise comparisons: the operator sweep, which compares every CUDA capsule of
+every registered operator with the CPU session. -/
+def Coverage.elementwise : Coverage := full "TorchLeanTest.CUDA.Parity"
 
 /-- The `testSuite` evidence of a retained comparison, or without one a `trustedBoundary` naming
 the untested native agreement that is assumed. -/
@@ -170,10 +171,10 @@ Lean-composed multi-head attention over LibTorch numerical primitives.
 TorchLean composes the forward pass and the local VJP and owns the saved Q/K/V and probability
 buffers. Over leading batch axes the entry is one node over the folded (batch, head) axis, with the
 projection gradients summed over every row by the native products, and a leading axis of extent
-zero is rejected. `TorchLeanTest.CUDA.Attention` checks it on two sequences against one CPU
-tape per sequence (to an absolute 2e-2) and against the entry of each sequence on the device: the
-values and the input's gradient bit for bit, the projection gradients (summed per sequence there)
-to 2e-2.
+zero is rejected. `TorchLeanTest.CUDA.Parity` checks it against the CPU session without a batch
+axis and over two sequences, and the private test suite against the entry of each sequence
+on the device: the values and the input's gradient bit for bit, the projection gradients (summed
+per sequence there) to 2e-2.
 
 No native attention context or fused-provider selection is involved, and full score matrices take
 memory quadratic in the sequence length. The numerical primitives run without a LibTorch autograd
@@ -181,7 +182,7 @@ graph or a fixed reduction schedule.
 -/
 def multiheadAttentionContract : KernelContract :=
   { name := "libtorch.multihead_attention"
-    trustLevel := trustLevel (full "TorchLeanTest.CUDA.Attention") .torchLeanTape
+    trustLevel := trustLevel (full "TorchLeanTest.CUDA.Parity") .torchLeanTape
     supportsForward := true
     vjpMode := .torchLeanTape
     layout := .libTorchCUDAView
@@ -202,12 +203,12 @@ def multiheadAttentionContract : KernelContract :=
           "Lean-composed attention with hard-mask zero numerators and zero weights in fully " ++
             "blocked rows. Over leading batch axes it is one node, whose values match the " ++
             "entry of each sequence bit for bit on the parity test."
-        evidence := .testSuite "TorchLeanTest.CUDA.Attention" }
+        evidence := .testSuite "TorchLeanTest.CUDA.Parity" }
     vjpNote :=
       { summary :=
           "Lean composes matrix products and the softmax VJP over saved probabilities for " ++
             "dQ/dK/dV; over leading axes the projection gradients sum over all rows at once."
-        evidence := .testSuite "TorchLeanTest.CUDA.Attention" }
+        evidence := .testSuite "TorchLeanTest.CUDA.Parity" }
     numericalPolicy := { reduction := .implementationDefined } }
 
 end LibTorch

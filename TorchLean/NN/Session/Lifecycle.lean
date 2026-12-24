@@ -28,35 +28,35 @@ public section
 namespace TorchLean.Session.Config
 
 /--
-The device whose tape records a session of `α` with these options. A CUDA request keeps the GPU
-tape for a scalar with a native dtype and, when `encoded` is set, for a scalar stored as packed
-words of a configured binary format that the device supports (`TensorTransfer.devicePlan?`).
-Every other scalar records on the CPU tape. Only a recording sets `encoded`
-(`autograd.Recording.run`): its program computes with the scalar's own arithmetic, while native
-kernels and optimizers do not read packed words.
+The device whose tape records a session of `α` with these options. A request for a device of
+LibTorch keeps its tape for a scalar with a native dtype and, when `encoded` is set, for a scalar
+stored as packed words of a configured binary format that the device supports
+(`TensorTransfer.devicePlan?`). Every other scalar records on the CPU tape. Only a recording sets
+`encoded` (`autograd.Recording.run`): its program computes with the scalar's own arithmetic, while
+native kernels and optimizers do not read packed words.
 -/
-def tapeDevice {α : Type} [TorchLean.Storage α] [TensorTransfer α] (options : Config)
+def tapeDevice {α : Type} [TorchLean.Storage α] [Context α] [TensorTransfer α] (options : Config)
     (encoded : Bool := false) : Backend.Device :=
   match options.device, TensorTransfer.devicePlan? α with
-  | .cuda, some (.native _) => .cuda
-  | .cuda, some (.encoded ..) => if encoded then .cuda else .cpu
-  | _, _ => .cpu
+  | .cpu, _ | _, none => .cpu
+  | device, some (.native _) => device
+  | device, some (.encoded ..) => if encoded then device else .cpu
 
 /-- Move a request for the maintained CUDA profile to the maintained CPU profile, with a
 diagnostic, when `tapeDevice` records the scalar on the CPU tape. `create` calls this before it
 chooses the session's tape. A native carrier keeps the requested device, so its runtime failures
 are reported and never turned into a CPU fallback. A supplied CUDA profile is rejected for such a
 scalar, since it fixes the tables that run the operators and none of them is the CPU tape's. -/
-def forScalar {α : Type} [TorchLean.Storage α] [TensorTransfer α]
+def forScalar {α : Type} [TorchLean.Storage α] [Context α] [TensorTransfer α]
     (options : Config) (encoded : Bool := false) : IO Config := do
-  if options.device == .cuda && options.tapeDevice (α := α) encoded == .cpu then
+  if options.device != .cpu && options.tapeDevice (α := α) encoded == .cpu then
     match options.backend with
     | .maintained _ =>
         IO.eprintln "autograd: this scalar type uses the CPU tape; keeping its type and precision"
         return { options with backend := .maintained .cpu }
     | .supplied profile =>
         throw <| IO.userError (s!"backend profile `{profile.name}` runs on CUDA, "
-          ++ "but this scalar type has no CUDA tape")
+          ++ "but this scalar type has no CUDA tape: set backend := cpu, or a profile of the CPU")
   return options
 
 end TorchLean.Session.Config
@@ -65,13 +65,21 @@ namespace TorchLean
 
 namespace Session
 
-/-- On CUDA, make the process-wide matrix-product kernel and convolution the ones the options
-select (`Config.reproducibleMatmul`, `Config.reproducibleConv`). Every recording starts with them
+/-- Run `action`, a step, phase or replay region of a run with these options, in a profiler span
+(`Profiler.stage`) with a device of the run selected (`Config.withRuntime`), so that the span
+measures the device the run works on. -/
+def Config.stage {β : Type} (options : Config) (kind : Profiler.Kind) (name : String)
+    (action : IO β) (step : Option Nat := none) : IO β :=
+  options.withRuntime <| Profiler.stage kind name options.usesLibTorch action step
+
+/-- On CUDA and under `libTorch`, make the process-wide matrix-product kernel and convolution the
+ones the options select (`Config.reproducibleMatmul`, `Config.reproducibleConv`). Every recording
+starts with them
 (`create`, `resetTape`), so a session's products and convolutions use its own choice whichever
 session recorded before. The switches are one per process: sessions with different choices must
 not record at once. -/
 def Config.selectKernel (options : Config) : IO Unit := do
-  if options.isCUDA then
+  if options.usesLibTorch then
     unless (← LibTorch.getReproducibleMatmul) == options.reproducibleMatmul do
       LibTorch.setReproducibleMatmul options.reproducibleMatmul
     unless (← LibTorch.getReproducibleConv) == options.reproducibleConv do
@@ -79,20 +87,22 @@ def Config.selectKernel (options : Config) : IO Unit := do
 
 /-- Allocate an eager session once `Config.validateForSession` at the scalar's tape dtype accepts
 the options that `forScalar` returns. The resulting device chooses a CPU or CUDA tape, and the
-session gets a fresh owner id. On CUDA the session also rejects the capsules its backend's
-admission record rejects (`Backend.Admission.current`), and its matrix-product kernel is selected
+session gets a fresh owner id. On CUDA and under `libTorch` the session also rejects the capsules
+the admission record of its device rejects (`Backend.Admission.current`), and its matrix-product
+kernel is selected
 (`Config.selectKernel`). `operators?` installs the overrides for operators that the owner records
 itself (`Session.Overrides`). `encodedTape` keeps a scalar stored as packed words on the CUDA
 tape (`Config.tapeDevice`), for a recording. -/
-def create {α : Type} [Storage α] [TensorTransfer α]
+def create {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (options : Config := {}) (gradEnabled : Bool := true)
     (operators? : Option (Overrides α) := none) (encodedTape : Bool := false) :
     IO (Session α) := do
   let options ← options.forScalar (α := α) encodedTape
   options.validateForSession (TensorTransfer.dtype? (α := α))
   let options ←
-    if options.isCUDA then
-      pure { options with refused := options.refused ++ (← Backend.Admission.current) }
+    if options.usesLibTorch then
+      let refused ← Backend.Admission.current (host := options.device == .libTorch)
+      pure { options with refused := options.refused ++ refused }
     else pure options
   let tape ← IO.mkRef (DeviceTape.empty (α := α) (Config.device options))
   let paramsByLeaf ← IO.mkRef (Std.HashMap.emptyWithCapacity)
@@ -182,7 +192,7 @@ span of the next recording links to a span of this one.
 -/
 def resetTape {α : Type} [Storage α] (s : Session α) : IO Unit := do
   Profiler.forget
-  if s.options.isCUDA then
+  if s.options.usesLibTorch then
     releaseCUDATapeValues s
   s.options.selectKernel
   s.tape.set (DeviceTape.empty (Config.device s.options))

@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,7 +37,9 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
+open autograd.Model.Loss (crossEntropy custom)
 
 /-! Guide page: layers, sequential composition, parameter layout and model constructors. -/
 
@@ -170,7 +172,7 @@ Runtime code instantiates the definition as a module:
 
 ```
 let checked := (← nn.buildIO model).model
-let module ← nn.Module.instantiate checked { backend := .maintained .cpu }
+let module ← nn.Module.instantiate checked { backend := cpu }
 let trainingOutput ← module.forward input
 module.eval
 let evaluationOutput ← module.forward input
@@ -178,7 +180,7 @@ let evaluationOutput ← module.forward input
 
 An instantiated module owns the parameters, the persistent buffers and the train/eval mode, and it
 starts in training mode. `forward` runs without a backward tape and uses the current mode. Passing
-`(mode := some nn.Mode.eval)` selects evaluation for one call without changing the stored mode.
+`(mode := some eval)` selects evaluation for one call without changing the stored mode.
 Instantiation uses native `Float32` by default; code that needs another executable or proof-facing
 scalar type selects it with `(α := ...)`. `nn.Sequential.lowerToTypedGraph` and the proof-facing
 interpretations take the immutable `checked` value.
@@ -246,8 +248,8 @@ let table := nn.build 2026 <| nn.embedding vocab embedDim
 let tokenShape := [batch, seqLen]
 let tokenIds ← Tensor.checkIndices vocab rawTokenIds
 let module ←
-  nn.Module.create (table.toIndexedModel tokenShape) { backend := .maintained .cpu }
-let vectors ← module.run Pack.nil (Pack.singleton tokenIds) (mode := some .eval)
+  nn.Module.create (table.toIndexedModel tokenShape) { backend := cpu }
+let vectors ← module.run Pack.nil (Pack.singleton tokenIds) (mode := some eval)
 ```
 
 Repeated identifiers select the same row, so their contributions accumulate into the same row of
@@ -283,7 +285,7 @@ def bmMlp (width : Nat) :
     nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 width,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear width 1
   ]
 
@@ -370,7 +372,7 @@ def bmMiddle :
   nn.Sequential![
     nn.linear 2 8,
     nn.linear 9 4,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 4 1
   ]
 ```
@@ -391,7 +393,7 @@ def bmWider :
   nn.Sequential![
     nn.linear 2 8,
     nn.linear 8 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -455,7 +457,7 @@ same architecture can be initialized at another seed without changing the layer 
 ```
 def trainer (seed : Nat) :=
   Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := seed }
 ```
@@ -472,7 +474,7 @@ def bmBatched (batch : Nat) :
       (nn.Sequential [batch, 2] [batch, 1]) :=
   nn.Sequential![
     nn.linear 2 8 [batch],
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1 [batch]
   ]
 
@@ -656,8 +658,8 @@ the layers preserve, not a separate image or batch container.
 The source files are:
 
 - {src "TorchLeanExamples/Models/Vision/CNN.lean"}[`TorchLeanExamples/Models/Vision/CNN.lean`]
-- {src "TorchLean/NN/Models/CNN.lean"}[`TorchLean/NN/Models/CNN.lean`]
-- {src "TorchLean/NN/Models/ResNet.lean"}[`TorchLean/NN/Models/ResNet.lean`].
+- {src "TorchLeanExamples/Zoo/CNN.lean"}[`TorchLeanExamples/Zoo/CNN.lean`]
+- {src "TorchLeanExamples/Zoo/ResNet.lean"}[`TorchLeanExamples/Zoo/ResNet.lean`].
 
 Residual blocks require the main path and the skip path to return the same shape before the
 addition {Informal.citep resnet2016}[]. A projection shortcut is therefore an explicit layer, not
@@ -927,11 +929,11 @@ outputs above are instances of them.
 # Low-Rank Adapters
 
 A low-rank adapter changes a parameterized projection without replacing its base weight
-{Informal.citep lora2022}[]. The LoRA tensor functions are in `TorchLean.NN.LoRA`, under `LoRA`.
-The base weight has the `[outputWidth, inputWidth]` layout of `nn.linear`, so the weight of the
-adapted layer is passed unchanged, and each row of an input whose last axis has size `inputWidth`
-is multiplied by it. All leading axes are preserved, so the same definition covers a vector, a
-batch or several leading axes. As in PEFT, an adapter stores two factors
+{Informal.citep lora2022}[]. The LoRA tensor functions are in `TorchLean.NN.Models.LoRA`, under
+`LoRA`. The base weight has the `[outputWidth, inputWidth]` layout of `nn.linear`, so the weight of
+the adapted layer is passed unchanged, and each row of an input whose last axis has size
+`inputWidth` is multiplied by it. All leading axes are preserved, so the same definition covers a
+vector, a batch or several leading axes. As in PEFT, an adapter stores two factors
 
 $$`
 A:\operatorname{Tensor}\;\alpha\;[\mathrm{rank},\mathrm{inputWidth}],
@@ -1018,9 +1020,9 @@ used as logits for cross entropy, as scores for a margin loss or as input to a c
 The objective is therefore part of the trainer configuration:
 
 ```
-Trainer.create model { objective := .mse }
-Trainer.create model { objective := .crossEntropy 0 }
-Trainer.create model { objective := .custom "my loss" lossProgram }
+Trainer.create model { objective := mse }
+Trainer.create model { objective := crossEntropy 0 }
+Trainer.create model { objective := custom "my loss" lossProgram }
 ```
 
 Mean-squared error is the default objective. Cross entropy takes class weights of the output's

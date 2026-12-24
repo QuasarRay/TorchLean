@@ -117,7 +117,8 @@ since the scripts write `_external/pinn/checkpoints/` and `pinn_cert.json` by re
 
 ## What acceptance means
 
-A certificate's `model` must be a state dict with one input and one output, and every point of
+A certificate has `"format": "torchlean.pinn"` and `"version": 1` and no unknown field. Its `model`
+must be a state dict with one input and one output, and every point of
 `pinn.points` must lie in `pinn.domain`. Lean rebuilds the network and, for each point `x`, runs
 IBP on boxes of radius `eps` around `x - h`, `x` and `x + h`. It compares the exported intervals
 for `u`, the finite-difference residual and the `pinn.pde` residual with its own, within `certTol`

@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.GAT
+public import TorchLeanExamples.Zoo.GAT
 public import TorchLean.NN.CLI.Trainer
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
@@ -32,6 +32,7 @@ Anthropological Research 33(4), 452-473 (1977).
 
 namespace TorchLeanExamples.Models.Graph.GAT
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- The members. -/
 abbrev nodes : Nat := 34
@@ -78,7 +79,7 @@ def config : nn.GAT.Config := { outChannels := 2 }
 /-- The trainer: `nn.gat` with the summed cross-entropy over the class axis. -/
 def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [nodes, nodes] [nodes, 2] :=
   Trainer.create (nn.gat graph config)
-    { runtime with objective := .crossEntropy 1 (reduction := .sum) }
+    { runtime with objective := crossEntropy 1 (reduction := Loss.Reduction.sum) }
 
 /-- Default run settings: Adam at rate `0.01`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.01 } }

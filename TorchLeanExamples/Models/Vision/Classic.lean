@@ -10,7 +10,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CNN
+public import TorchLeanExamples.Zoo.CNN
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -27,6 +27,7 @@ half, under a fixed per-sample pattern. Each model trains with Adam on the cross
 
 namespace TorchLeanExamples.Models.Vision.Classic
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- `count` `channels × size × size` images, alternating classes 0 and 1, with one-hot targets. -/
 def samples (channels size : Nat) (count : Nat := 8) :
@@ -55,7 +56,7 @@ abbrev vgg11 : nn.CNN.Config 2 :=
 /-- The trainer of `config` with the cross-entropy on the logits. -/
 def trainer (config : nn.CNN.Config 2) (runtime : Trainer.RunConfig) :
     TorchLean.Trainer (config.inputShape) (config.outputShape) :=
-  Trainer.create (nn.cnn config) { runtime with objective := .crossEntropy 0 }
+  Trainer.create (nn.cnn config) { runtime with objective := crossEntropy 0 }
 
 /-- Default run settings: Adam at rate `0.001`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.001 } }

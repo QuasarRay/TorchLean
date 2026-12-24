@@ -88,6 +88,10 @@ inductive Primitive (α : Type) : List Ty → Ty → Type where
   | binary {Γ : List Ty} (op : ScalarOp) (x y : Atom α (Var Γ) .scalar) : Primitive α Γ .scalar
   /-- Scalar negation. -/
   | neg {Γ : List Ty} (x : Atom α (Var Γ) .scalar) : Primitive α Γ .scalar
+  /-- The function `op` of one scalar atom. -/
+  | unary {Γ : List Ty} (op : UnaryOp) (x : Atom α (Var Γ) .scalar) : Primitive α Γ .scalar
+  /-- The classification `kind` of one scalar atom. -/
+  | test {Γ : List Ty} (kind : Test) (x : Atom α (Var Γ) .scalar) : Primitive α Γ .predicate
   /-- A fused multiply-add `x * y + z` with one rounding. -/
   | fma {Γ : List Ty} (x y z : Atom α (Var Γ) .scalar) : Primitive α Γ .scalar
   /-- A binary index operation with the semantics of `UInt64`. -/
@@ -125,6 +129,8 @@ def Primitive.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
   | .indexBinary op x y => .ok (op.eval (x.eval env.get) (y.eval env.get))
   | .compare op x y => .ok (arithmetic.compare op (x.eval env.get) (y.eval env.get))
   | .indexCompare op x y => .ok (op.isTrueForIndices (x.eval env.get) (y.eval env.get))
+  | .unary op x => .ok (arithmetic.unary op (x.eval env.get))
+  | .test kind x => .ok (arithmetic.test kind (x.eval env.get))
 
 /-- Sequential block semantics, with lazy branches and increasing-index loop accumulation: a loop
 runs `iterate` for `count.toNat` steps from index `0`, stopping at the first error. -/
@@ -154,6 +160,8 @@ def Primitive.rename {α : Type} {Γ Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ
   | .indexBinary op x y => .indexBinary op (x.map ρ) (y.map ρ)
   | .compare op x y => .compare op (x.map ρ) (y.map ρ)
   | .indexCompare op x y => .indexCompare op (x.map ρ) (y.map ρ)
+  | .unary op x => .unary op (x.map ρ)
+  | .test kind x => .test kind (x.map ρ)
 
 /-- Rename a block without changing its sequencing or control-flow regions. -/
 def Block.rename {α : Type} {Γ Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ) :
@@ -220,6 +228,8 @@ def lower {α : Type} {Γ : List Ty} {t : Ty} : Expr α Γ t → Block α Γ t
           ((lower body).rename
             (Renaming.lift (s := .scalar) (Renaming.lift (s := .index)
               (fun v => .succ (.succ v)))))))
+  | .unary op x => .bind (lower x) (.compute (.unary op (.var .zero)))
+  | .test kind x => .bind (lower x) (.compute (.test kind (.var .zero)))
 
 private theorem pull_skip {α : Type} {Γ : List Ty} {s : Ty}
     (env : Env α Γ) (value : s.Value α) :
@@ -238,6 +248,9 @@ theorem eval_lower {α : Type} {Γ : List Ty} {t : Ty} (expr : Expr α Γ t)
         Expr.eval, hx, hy, Env.pull, Env.push]
       rfl
   | neg x hx =>
+      simp only [lower, Block.eval, Primitive.eval, Atom.eval, Expr.eval, hx, Env.push]
+      rfl
+  | unary op x hx | test kind x hx =>
       simp only [lower, Block.eval, Primitive.eval, Atom.eval, Expr.eval, hx, Env.push]
       rfl
   | fma x y z hx hy hz =>

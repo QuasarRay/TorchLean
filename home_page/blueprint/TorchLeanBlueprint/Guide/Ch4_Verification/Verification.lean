@@ -119,7 +119,7 @@ let trained ← trainer.train dataset { steps := 120 }
 -- the input box.
 let report ← trained.verify center
   (radius := 0.10)
-  (property := .topLabel 0)
+  (property := topLabel 0)
 report.printSummary
 ```
 
@@ -782,6 +782,10 @@ run: its boxes enclose the run's flat values. `Op.Directed.encloses_of_run` and
 `Op.runIBP_encloses` prove that assumption for the boxes of `Op.runIBP`, and
 `Op.IntervalTable.Built.encloses` for every `Op.IntervalTable`.
 
+The α-CROWN theorem also takes a map `chord` of the chord slope of the ReLU upper lines, with the
+premise `ReLU.ChordNonneg chord`: it keeps a nonnegative slope nonnegative. `none` keeps CROWN's own
+chord, and `runAlphaCROWN` passes it.
+
 ```lean (name := crownThms)
 -- Every replayed α-CROWN bound encloses the run at the
 -- input point.
@@ -795,23 +799,24 @@ run: its boxes enclose the run's flat values. `Op.Directed.encloses_of_run` and
 Alpha.encloses_of_run : ∀ (G : TorchLean.IR.Graph) (P : TorchLean.IR.Payload ℝ)
   (ibp : Array (Option (TorchLean.CROWN.FlatBox ℝ))) (alpha : Array (Option
       (TorchLean.CROWN.FlatTensor ℝ)))
-  (phases : Array (Option (Array TorchLean.CROWN.ReLU.Phase)))
-  (cert : Array (Option (TorchLean.CROWN.FlatAffineBounds ℝ))) (ctx : TorchLean.CROWN.AffineContext)
-  (x : TorchLean.Tensor ℝ [ctx.inputDim]) (inputs : List (TorchLean.ErasedValue ℝ))
-  (values : Array (List (TorchLean.ErasedValue ℝ))),
-  (∀ (id : ℕ) (b : TorchLean.CROWN.FlatAffineBounds ℝ),
-      id < (G.nodes TorchLean.IR.Node).size →
-        cert[id]! = some b → alphaStep? G P ibp alpha phases cert ctx id = some b) →
-    (∀ (id : ℕ) (B : TorchLean.CROWN.FlatBox ℝ) (v : TorchLean.CROWN.FlatTensor ℝ),
-        ibp[id]?.join = some B → runValue? values id = some v → Directed.Encloses B v) →
-      (∀ (k : ℕ) (p : TorchLean.Port) (v : TorchLean.CROWN.FlatTensor ℝ),
-          (G.nodes TorchLean.IR.Node)[ctx.inputId]? = some (TorchLean.IR.Node.input k p) →
-            runValue? values ctx.inputId = some v →
-              ∃ (h : v.shape = ctx.inputDim), TorchLean.Tensor.castDim h v.tensor = x) →
-        G.run P inputs = Except.ok values →
-          ∀ id < (G.nodes TorchLean.IR.Node).size,
-            ∀ (b : TorchLean.CROWN.FlatAffineBounds ℝ) (v : TorchLean.CROWN.FlatTensor ℝ),
-              cert[id]! = some b → runValue? values id = some v → EnclosesAtInput ctx x b v
+  (phases : Array (Option (Array TorchLean.CROWN.ReLU.Phase))) {chord : Option (ℝ → ℝ)},
+  TorchLean.CROWN.ReLU.ChordNonneg chord →
+    ∀ (cert : Array (Option (TorchLean.CROWN.FlatAffineBounds ℝ)))
+      (ctx : TorchLean.CROWN.AffineContext) (x : TorchLean.Tensor ℝ [ctx.inputDim])
+      (inputs : List (TorchLean.ErasedValue ℝ)) (values : Array (List (TorchLean.ErasedValue ℝ))),
+      (∀ (id : ℕ) (b : TorchLean.CROWN.FlatAffineBounds ℝ),
+          id < (G.nodes TorchLean.IR.Node).size →
+            cert[id]! = some b → alphaStep? G P ibp alpha phases chord cert ctx id = some b) →
+        (∀ (id : ℕ) (B : TorchLean.CROWN.FlatBox ℝ) (v : TorchLean.CROWN.FlatTensor ℝ),
+            ibp[id]?.join = some B → runValue? values id = some v → Directed.Encloses B v) →
+          (∀ (k : ℕ) (p : TorchLean.Port) (v : TorchLean.CROWN.FlatTensor ℝ),
+              (G.nodes TorchLean.IR.Node)[ctx.inputId]? = some (TorchLean.IR.Node.input k p) →
+                runValue? values ctx.inputId = some v →
+                  ∃ (h : v.shape = ctx.inputDim), TorchLean.Tensor.castDim h v.tensor = x) →
+            G.run P inputs = Except.ok values →
+              ∀ id < (G.nodes TorchLean.IR.Node).size,
+                ∀ (b : TorchLean.CROWN.FlatAffineBounds ℝ) (v : TorchLean.CROWN.FlatTensor ℝ),
+                  cert[id]! = some b → runValue? values id = some v → EnclosesAtInput ctx x b v
 ```
 ```leanOutput crownThms (whitespace := lax)
 runAlphaCROWN_encloses : ∀ (G : TorchLean.IR.Graph) (P : TorchLean.IR.Payload ℝ) (ctx :
@@ -1164,11 +1169,11 @@ Import `TorchLean.Verify.Trainer` to use the `trained.verify` call of *Example: 
 Classifier*. The default method is `crown`, which runs directed CROWN, rounding coefficients and
 constants outward, and `ibp` runs interval bound propagation for comparison. The α-CROWN forward
 pass reassociates the scalar's own arithmetic, which needs an exact context the trainer doesn't ask
-for, so a request for `alphaCROWN` raises an error that points to `crown`. To inspect graph nodes
-and intermediate bounds, import `TorchLean.Verify.CROWN.Arithmetic`.
+for, so it's called directly, as `CROWN.Op.outputBoxAlphaCROWN?`. To inspect graph nodes and
+intermediate bounds, import `TorchLean.Verify.CROWN.Arithmetic`.
 
 This verifier belongs to the ordinary binary32 training path. A session opened with
-`trainer.open (.cpu α)` keeps its chosen scalar in training and prediction but supplies no verifier,
+`trainer.open α` keeps its chosen scalar in training and prediction but supplies no verifier,
 so calling `verify` on its result reports that verification is unavailable. Choosing a wider
 training format doesn't by itself supply bound arithmetic or soundness proofs for it.
 

@@ -24,21 +24,6 @@ exact. They cover the variance square, the stored scale and the bias shift.
 
 @[expose] public section
 
-namespace TorchLean.CROWN.Graph
-
-open LawfulBoundOps (toReal_minimum toReal_maximum)
-open CROWN (square_le_max)
-
-noncomputable section
-
-variable {α : Type} [Storage α] [Context α] [BoundOps α]
-  [LawfulBoundOps α]
-
-local notation "value" => LawfulBoundOps.toReal (α := α)
-
-end
-end TorchLean.CROWN.Graph
-
 namespace TorchLean.CROWN.Interval
 noncomputable section
 open TorchLean.CROWN.LawfulBoundOps (toReal_minimum toReal_maximum)

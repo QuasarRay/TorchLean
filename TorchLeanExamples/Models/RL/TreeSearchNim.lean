@@ -57,6 +57,8 @@ References:
 
 namespace TorchLeanExamples.Models.RL.TreeSearchNim
 open TorchLean TorchLean.RL
+open TorchLean.Options.Words
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 
 /-- The two searches of `RL.Search`. -/
 inductive Algorithm where
@@ -104,7 +106,7 @@ def uctMove (pile simulations seed : Nat) : Option (Fin 3) :=
 /-- The AlphaZero settings of this example: 25 simulations, 10 games and 20 updates of 32
 positions per iteration, Adam at `3e-3`. -/
 def alphaZeroConfig : Search.AlphaZero.Config :=
-  { search := { simulations := 25, rule := .puct 1.5, rootNoise := some (0.3, 0.25) },
+  { search := { simulations := 25, rule := puct 1.5, rootNoise := some (0.3, 0.25) },
     optimizer := optim.adam { lr := 3e-3 } }
 
 /-- The greedy move of `network` at `pile`: the legal move of the largest prior. -/
@@ -155,7 +157,7 @@ def main (algorithm : Algorithm) (args : List String) : IO UInt32 := do
       banner? := some <| Training.banner exeName s!"tree search on Nim (pile={startingPile})"
       usage? := some <| CLI.Options.usage exeName #[]
       printSuccess := true
-      precision := .binary64 })
+      precision := binary64 })
     exeName args
     (fun runtime rest => do
       let defaultUpdates := match algorithm with

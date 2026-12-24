@@ -48,7 +48,7 @@ namespace optim.Muon
 variable {α : Type} [Storage α] [Context α]
 
 /--
-QR orthogonalizer: the `Q` factor `(Tensor.qr buffer .sameShape).q` of classical Gram-Schmidt on
+QR orthogonalizer: the `Q` factor `(Tensor.qr buffer sameShape).q` of classical Gram-Schmidt on
 the buffer's columns. It is defined over `ℝ`, so it is noncomputable and is a backend for proofs
 only.
 -/
@@ -57,7 +57,7 @@ noncomputable def QR.orthogonalizer {m n : Nat} :
   { apply := fun buffer => (Tensor.qr buffer .sameShape).q }
 
 /--
-Positive pivots: every diagonal entry of `(Tensor.qr buffer .sameShape).r`, the `R` factor of the
+Positive pivots: every diagonal entry of `(Tensor.qr buffer sameShape).r`, the `R` factor of the
 real-valued Gram-Schmidt specification, is positive. A native QR kernel is outside the statement.
 -/
 def QR.HasPositivePivots {m n : Nat} (buffer : MatrixTensor ℝ m n) : Prop :=

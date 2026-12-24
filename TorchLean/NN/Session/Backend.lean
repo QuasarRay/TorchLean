@@ -103,9 +103,9 @@ def selectedCapsule {α : Type} [Storage α]
       | .error msg => throw <| IO.userError msg
     s.selections.modify (Selection.keep · selection.1)
     let planned := selection.1.kernel
-    let selected ← s.selectedBackends.get
-    unless selected.any (fun accepted => accepted.capsule.name == planned.capsule.name) do
-      s.selectedBackends.set (selected.push planned)
+    unless (← s.selectedBackends.get).any
+        (fun accepted => accepted.capsule.name == planned.capsule.name) do
+      s.selectedBackends.modify (·.push planned)
       if s.options.showBackend then
         for line in planned.toPlannedKernel.detailedReportLines do
           IO.println line

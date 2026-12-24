@@ -75,11 +75,11 @@ the probes see neither where the start value enters nor the order of two childre
 `TorchLean.Reveal.Binary` gives the probe values of a binary format of FloatLib and proves the laws
 that the proof needs.
 
-For a kernel that runs, `TorchLean.Reveal.Run` wraps it as a `Kernel`: a function in Lean, a call
-through the FFI, or a program in any language that answers probes over its standard input and
-output. `TorchLean.Reveal.Record` keeps what was revealed with what was run, and turns the tree
-into a `ReduceOrder` whose coverage the error bounds take. `#reveal_order k at 1-64, 100`
-(`TorchLean.Reveal.Command`) prints the records of a kernel in a file, and
+For a kernel that runs, `TorchLean.Verify.Reveal.Run` wraps it as a `Kernel`: a function in Lean, a
+call through the FFI, or a program in any language that answers probes over its standard input and
+output. `TorchLean.Reveal.Record` keeps what was revealed with what was run, and turns the tree into
+a `ReduceOrder` whose coverage the error bounds take. `#reveal_order k at 1-64, 100`
+(`TorchLean.Verify.Reveal.Command`) prints the records of a kernel in a file, and
 `#reveal_order k at 1-64 matches o` fails unless each tree is that of the order `o`.
 
 ## Trust
@@ -192,7 +192,7 @@ theorem meetLeaves_sublist [DecidableEq ι] (i j : ι) (t : ReductionTree ι) :
       · exact List.Sublist.refl _
 
 /-- Where `i` or `j` is not a leaf, their meet is the whole tree. -/
-theorem meetLeaves_of_not_mem [DecidableEq ι] {i j : ι} {t : ReductionTree ι}
+theorem meetLeaves_of_notMem [DecidableEq ι] {i j : ι} {t : ReductionTree ι}
     (h : ¬(i ∈ t.leaves ∧ j ∈ t.leaves)) : meetLeaves i j t = t.leaves := by
   cases t with
   | leaf x => rfl
@@ -269,7 +269,7 @@ theorem meetLeaves_prune [DecidableEq ι] (i j : ι) {t : ReductionTree (Option 
         rw [ite_eq_right fun h' => hna i h'.1]
         by_cases hb' : some i ∈ b.leaves ∧ some j ∈ b.leaves
         · rw [ite_eq_left hb', hb hpb]
-        · rw [ite_eq_right hb', meetLeaves_of_not_mem fun h' =>
+        · rw [ite_eq_right hb', meetLeaves_of_notMem fun h' =>
             hb' ⟨(mem hpb i).1 h'.1, (mem hpb j).1 h'.2⟩, List.filterMap_append, ha0,
             List.nil_append]
           have := ReduceOrder.leaves_prune id b
@@ -287,7 +287,7 @@ theorem meetLeaves_prune [DecidableEq ι] (i j : ι) {t : ReductionTree (Option 
           exact List.not_mem_nil this
         by_cases ha' : some i ∈ a.leaves ∧ some j ∈ a.leaves
         · rw [ite_eq_left ha', ha hpa]
-        · rw [ite_eq_right ha', ite_eq_right fun h' => hnb i h'.1, meetLeaves_of_not_mem fun h' =>
+        · rw [ite_eq_right ha', ite_eq_right fun h' => hnb i h'.1, meetLeaves_of_notMem fun h' =>
             ha' ⟨(mem hpa i).1 h'.1, (mem hpa j).1 h'.2⟩, List.filterMap_append, hb0,
             List.append_nil]
           have := ReduceOrder.leaves_prune id a

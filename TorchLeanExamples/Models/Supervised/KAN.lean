@@ -12,7 +12,7 @@ Device-agnostic real-data example:
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.KAN
+public import TorchLeanExamples.Zoo.KAN
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -26,7 +26,7 @@ $\mathtt{inputScale}=\mathtt{gridSize}-1$ to spread its knots across the data in
 
 ```lean
 let trainer := Trainer.create model
-  { objective := .mse, optimizer := optim.adam { lr := 1e-3 } }
+  { objective := mse, optimizer := optim.adam { lr := 1e-3 } }
 ```
 
 The edge basis is an ordinary config field. The example uses triangular piecewise-linear hats,
@@ -39,6 +39,7 @@ slot as a basis size plus a TorchLean model from `[inputWidth]` to `[inputWidth 
 
 namespace TorchLeanExamples.Models.Supervised.KAN
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
@@ -84,7 +85,7 @@ def train (runtime : Session.Config) (flags : Options.Training Options.CSV) :
     Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .mse }
+          objective := mse }
   let trained ← trainer.train
     (RealData.autoMPG flags.data.path batch runtime.seed)
     (flags.training.toTrainOptions

@@ -18,7 +18,9 @@ At `ℝ`, every affine bound the forward pass gives a node encloses, at the inpu
 value of that node in a successful real run, when the interval table encloses the run's flat values
 and an input node at `ctx.inputId` has flat value `x`. `alphaRule?_encloses` is the rule of one
 operator node: detach, a linear layer with constant weight and bias at each leading row, ReLU under
-its slopes and phases (`reluBounds?_encloses`), a left-fold sum over any axes, with or without
+its slopes and phases (`reluBounds?_encloses`), with upper lines through a `chord` map of the chord
+slope that keeps slopes nonnegative (`ReLU.ChordNonneg`; `none` keeps the exact chord, and that is
+what `runAlphaCROWN` passes), a left-fold sum over any axes, with or without
 `keepdim`, as the linear map of its fiber matrix `sumMatrix`, reshape, and the constant forms of the
 node's own box for every other operator but `.matmul` and `.custom`, which have no bounds.
 `transfer_of_run` is the step at one node, `encloses_of_run` covers every table whose entries the
@@ -67,13 +69,15 @@ noncomputable section
 
 /-- The ReLU rule of the forward pass: when the reference's bounds enclose its flat value at `x`
 and its box encloses that value, the bounds `reluBounds?` returns enclose the value's ReLU at `x`,
-under the node's phases or, when it has none, with every neuron unstable. -/
-theorem reluBounds?_encloses {alpha : Array (Option (FlatTensor ℝ))}
+under the node's phases or, when it has none, with every neuron unstable, and with the upper lines
+of any `chord` that keeps slopes nonnegative. -/
+theorem reluBounds?_encloses {chord : Option (ℝ → ℝ)} (hchord : ReLU.ChordNonneg chord)
+    {alpha : Array (Option (FlatTensor ℝ))}
     {phases : Array (Option (Array ReLU.Phase))} {id : Nat} {ctx : AffineContext}
     {x : Tensor ℝ [ctx.inputDim]} {xin : FlatAffineBounds ℝ} {preB : FlatBox ℝ}
     {b : FlatAffineBounds ℝ} {vp : FlatTensor ℝ}
     (hpar : EnclosesAtInput ctx x xin vp) (hpb : Directed.Encloses preB vp)
-    (h : reluBounds? alpha phases id xin preB = some b) :
+    (h : reluBounds? chord alpha phases id xin preB = some b) :
     EnclosesAtInput ctx x b ⟨vp.shape, Tensor.relu (α := ℝ) vp.tensor⟩ := by
   unfold reluBounds? at h
   split at h
@@ -82,7 +86,7 @@ theorem reluBounds?_encloses {alpha : Array (Option (FlatTensor ℝ))}
     obtain ⟨αt, hαt, h⟩ := Option.bind_eq_some_iff.mp h
     obtain ⟨ph, hph, h⟩ := Option.bind_eq_some_iff.mp h
     obtain rfl := Option.some.inj h
-    exact enclosesAtInput_relu_phase ctx x xin _ preB hout αt ph (slopes?_range hαt)
+    exact enclosesAtInput_relu_phase hchord ctx x xin _ preB hout αt ph (slopes?_range hαt)
       (phases?_consistent hph) hpar hpb
   · cases h
 
@@ -90,13 +94,14 @@ theorem reluBounds?_encloses {alpha : Array (Option (FlatTensor ℝ))}
 when it is a ReLU node give the same step there. -/
 theorem alphaStep?_phases {G : IR.Graph} {P : IR.Payload ℝ}
     {ibp : Array (Option (FlatBox ℝ))} {alpha : Array (Option (FlatTensor ℝ))}
-    {phases phases' : Array (Option (Array ReLU.Phase))}
+    {phases phases' : Array (Option (Array ReLU.Phase))} {chord : Option (ℝ → ℝ)}
     {cert : Array (Option (FlatAffineBounds ℝ))}
     {ctx : AffineContext} {id : Nat}
     (h : ∀ (s : Shape) (refs : Array IR.Ref),
       G.nodes[id]? = some (.op ⟨_, _, Op.relu (s := s)⟩ refs) →
         (phases[id]?).join = (phases'[id]?).join) :
-    alphaStep? G P ibp alpha phases cert ctx id = alphaStep? G P ibp alpha phases' cert ctx id := by
+    alphaStep? G P ibp alpha phases chord cert ctx id =
+      alphaStep? G P ibp alpha phases' chord cert ctx id := by
   unfold alphaStep?
   split
   · rfl
@@ -106,7 +111,7 @@ theorem alphaStep?_phases {G : IR.Graph} {P : IR.Payload ℝ}
     · obtain ⟨ins, outs, op⟩ := o
       cases op <;> (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›)
       case relu s =>
-        have hr : reluBounds? alpha phases id = reluBounds? alpha phases' id := by
+        have hr : reluBounds? chord alpha phases id = reluBounds? chord alpha phases' id := by
           funext xin preB
           unfold reluBounds? ReLU.phases?
           rw [h s refs hn]
@@ -115,6 +120,8 @@ theorem alphaStep?_phases {G : IR.Graph} {P : IR.Payload ℝ}
       case reduce s rop dims keepdim hop order =>
         cases rop <;> cases keepdim <;> cases order <;>
           rcases refs.toList with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;> rfl
+      case linear L n m order =>
+        cases order <;> rcases refs.toList with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;> rfl
       all_goals
         rcases refs.toList with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;> rfl
     · rfl
@@ -125,13 +132,14 @@ output `0`, `cert` holds bounds `xin` at the node of `r`, `ibp` gives `r` the bo
 `reluBounds?` returns the step's bounds from `xin` and `preB`. -/
 theorem alphaStep?_relu_inv {G : IR.Graph} {P : IR.Payload ℝ}
     {ibp : Array (Option (FlatBox ℝ))} {alpha : Array (Option (FlatTensor ℝ))}
-    {phases : Array (Option (Array ReLU.Phase))} {cert : Array (Option (FlatAffineBounds ℝ))}
+    {phases : Array (Option (Array ReLU.Phase))} {chord : Option (ℝ → ℝ)}
+    {cert : Array (Option (FlatAffineBounds ℝ))}
     {ctx : AffineContext} {id : Nat} {s : Shape} {refs : Array IR.Ref} {r : IR.Ref}
     {b : FlatAffineBounds ℝ}
     (hn : G.nodes[id]? = some (.op ⟨_, _, Op.relu (s := s)⟩ refs))
-    (hr : refs.toList = [r]) (h : alphaStep? G P ibp alpha phases cert ctx id = some b) :
+    (hr : refs.toList = [r]) (h : alphaStep? G P ibp alpha phases chord cert ctx id = some b) :
     r.out = 0 ∧ ∃ xin preB, (cert[r.node]?).join = some xin ∧ box? ibp r = some preB ∧
-      reluBounds? alpha phases id xin preB = some b := by
+      reluBounds? chord alpha phases id xin preB = some b := by
   unfold alphaStep? at h
   rw [hn] at h
   simp only at h
@@ -141,10 +149,7 @@ theorem alphaStep?_relu_inv {G : IR.Graph} {P : IR.Payload ℝ}
     simp only [alphaRule?, Option.bind_eq_bind] at h
     obtain ⟨xin, hxin, h⟩ := Option.bind_eq_some_iff.mp h
     obtain ⟨preB, hpre, h⟩ := Option.bind_eq_some_iff.mp h
-    have hr0 : r.out = 0 := by
-      have hm : r ∈ refs := by simp [← Array.mem_toList_iff, hr]
-      obtain ⟨i, hi, rfl⟩ := Array.getElem_of_mem hm
-      simpa using Array.all_eq_true.mp hall i hi
+    have hr0 : r.out = 0 := by simpa [hr] using hall
     exact ⟨hr0, xin, preB, hxin, hpre, h⟩
   · cases h
 
@@ -194,7 +199,8 @@ its box encloses that value, and the node's own box encloses the node's flat val
 bound the rule returns encloses the flat value of the node's first output at `x`. -/
 theorem alphaRule?_encloses {G : IR.Graph} {P : IR.Payload ℝ}
     {ibp : Array (Option (FlatBox ℝ))} {alpha : Array (Option (FlatTensor ℝ))}
-    {phases : Array (Option (Array ReLU.Phase))} {cert : Array (Option (FlatAffineBounds ℝ))}
+    {phases : Array (Option (Array ReLU.Phase))} {chord : Option (ℝ → ℝ)}
+    (hchord : ReLU.ChordNonneg chord) {cert : Array (Option (FlatAffineBounds ℝ))}
     {ctx : AffineContext} {x : Tensor ℝ [ctx.inputDim]}
     {inputs : List (ErasedValue ℝ)} {earlier : Array (List (ErasedValue ℝ))}
     {id : Nat} {o : IR.Operator} {refs : Array IR.Ref} {b : FlatAffineBounds ℝ}
@@ -210,7 +216,7 @@ theorem alphaRule?_encloses {G : IR.Graph} {P : IR.Payload ℝ}
       box? ibp r = some B → r.read earlier = .ok w → flatOf w = some v → Directed.Encloses B v)
     (hself : ∀ (B : FlatBox ℝ) (v : FlatTensor ℝ), (ibp[id]?).join = some B →
       (outs[0]? >>= flatOf) = some v → Directed.Encloses B v)
-    (hc : alphaRule? G P ibp alpha phases cert ctx id o refs.toList = some b)
+    (hc : alphaRule? G P ibp alpha phases chord cert ctx id o refs.toList = some b)
     (h : (IR.Node.op o refs).eval P inputs earlier id = .ok outs) :
     ∀ v, (outs[0]? >>= flatOf) = some v → EnclosesAtInput ctx x b v := by
   intro v hv
@@ -265,9 +271,14 @@ theorem alphaRule?_encloses {G : IR.Graph} {P : IR.Payload ℝ}
     simp only [alphaRule?, Option.bind_eq_bind] at hc
     obtain ⟨xin, hxin, hc⟩ := Option.bind_eq_some_iff.mp hc
     obtain ⟨preB, hpre, hc⟩ := Option.bind_eq_some_iff.mp hc
-    exact reluBounds?_encloses (hcert r hrm xin w _ hxin hread hflat)
+    exact reluBounds?_encloses hchord (hcert r hrm xin w _ hxin hread hflat)
       (hbox r hrm preB w _ hpre hread hflat) hc
-  case linear L n m =>
+  case linear L n m order =>
+    cases order
+    case pairwise | blocked | ofTree | split | stride | halving | reverse | grid =>
+      generalize refs.toList = l at hc
+      rcases l with _ | ⟨_, _ | ⟨_, _ | ⟨_, _ | ⟨_, _⟩⟩⟩⟩ <;>
+        simp only [alphaRule?] at hc <;> exact hfallback hc
     obtain ⟨⟨_, _, _, ⟨⟩⟩, ⟨rW, _, _, hr, -, -, rb, _, _, rfl, -, -, rx, _, _, rfl, -, -, rfl⟩, -⟩
       :=
       invoke_ok (Option.some_get Op.rule?_linear_isSome).symm h
@@ -295,7 +306,7 @@ theorem alphaRule?_encloses {G : IR.Graph} {P : IR.Payload ℝ}
     · cases hc
   case reduce s rop dims keepdim hop order =>
     cases order
-    case pairwise | blocked | ofTree | split | stride | halving | reverse =>
+    case pairwise | blocked | ofTree | split | stride | halving | reverse | grid =>
       generalize refs.toList = l at hc
       cases rop <;> rcases l with _ | ⟨_, _ | ⟨_, _⟩⟩ <;>
         simp only [alphaRule?] at hc <;> exact hfallback hc
@@ -361,7 +372,8 @@ encloses the run's flat values, an input node at `ctx.inputId` has flat value `x
 `alphaStep?` returns encloses the node's flat value at `x`. -/
 theorem Alpha.transfer_of_run (G : IR.Graph) (P : IR.Payload ℝ)
     (ibp : Array (Option (FlatBox ℝ))) (alpha : Array (Option (FlatTensor ℝ)))
-    (phases : Array (Option (Array ReLU.Phase))) (cert : Array (Option (FlatAffineBounds ℝ)))
+    (phases : Array (Option (Array ReLU.Phase))) {chord : Option (ℝ → ℝ)}
+    (hchord : ReLU.ChordNonneg chord) (cert : Array (Option (FlatAffineBounds ℝ)))
     (ctx : AffineContext) (x : Tensor ℝ [ctx.inputDim])
     (inputs : List (ErasedValue ℝ)) (values : Array (List (ErasedValue ℝ)))
     (hibp : ∀ id (B : FlatBox ℝ) (v : FlatTensor ℝ), (ibp[id]?).join = some B →
@@ -375,7 +387,7 @@ theorem Alpha.transfer_of_run (G : IR.Graph) (P : IR.Payload ℝ)
         ∀ (br : FlatAffineBounds ℝ) (v : FlatTensor ℝ), (cert[r.node]?).join = some br →
           runValue? values r.node = some v → EnclosesAtInput ctx x br v) →
       ∀ (b : FlatAffineBounds ℝ) (v : FlatTensor ℝ),
-        alphaStep? G P ibp alpha phases cert ctx id = some b →
+        alphaStep? G P ibp alpha phases chord cert ctx id = some b →
         runValue? values id = some v → EnclosesAtInput ctx x b v := by
   intro id hid hparents b v hb hv
   obtain ⟨n, hn⟩ : ∃ n, G.nodes[id]? = some n := ⟨_, Array.getElem?_eq_getElem hid⟩
@@ -405,15 +417,12 @@ theorem Alpha.transfer_of_run (G : IR.Graph) (P : IR.Payload ℝ)
       simp only at hb
       split at hb
       · rename_i hall
-        have h0 : ∀ r ∈ refs.toList, r.out = 0 := by
-          intro r hr
-          have hr' : r ∈ refs := by simpa using hr
-          obtain ⟨i, hi, rfl⟩ := Array.getElem_of_mem hr'
-          simpa using Array.all_eq_true.mp hall i hi
+        have h0 : ∀ r ∈ refs.toList, r.out = 0 := fun r hr => by
+          simpa using List.all_eq_true.mp hall r hr
         have hread : ∀ r ∈ refs.toList, ∀ w,
             r.read pre = .ok w → runValue? values r.node = flatOf w :=
           fun r hr w hw => runValue?_of_read (h0 r hr) (IR.Ref.read_of_agree hagree hsize hw)
-        refine alphaRule?_encloses
+        refine alphaRule?_encloses hchord
           (fun _ _ _ rW rb _ _ _ =>
             Directed.readsRealConsts_of_run (Directed.realPayload_self P) hrun
                 hagree hsize [rW, rb])
@@ -431,11 +440,12 @@ value of its node in a successful real run, when the interval table encloses the
 values and an input node at `ctx.inputId` has flat value `x`. -/
 theorem Alpha.encloses_of_run (G : IR.Graph) (P : IR.Payload ℝ)
     (ibp : Array (Option (FlatBox ℝ))) (alpha : Array (Option (FlatTensor ℝ)))
-    (phases : Array (Option (Array ReLU.Phase))) (cert : Array (Option (FlatAffineBounds ℝ)))
+    (phases : Array (Option (Array ReLU.Phase))) {chord : Option (ℝ → ℝ)}
+    (hchord : ReLU.ChordNonneg chord) (cert : Array (Option (FlatAffineBounds ℝ)))
     (ctx : AffineContext) (x : Tensor ℝ [ctx.inputDim])
     (inputs : List (ErasedValue ℝ)) (values : Array (List (ErasedValue ℝ)))
     (hcert : ∀ id (b : FlatAffineBounds ℝ), id < G.nodes.size → cert[id]! = some b →
-      alphaStep? G P ibp alpha phases cert ctx id = some b)
+      alphaStep? G P ibp alpha phases chord cert ctx id = some b)
     (hibp : ∀ id (B : FlatBox ℝ) (v : FlatTensor ℝ), (ibp[id]?).join = some B →
       runValue? values id = some v → Directed.Encloses B v)
     (hx : ∀ k p v, G.nodes[ctx.inputId]? = some (.input k p) →
@@ -448,7 +458,7 @@ theorem Alpha.encloses_of_run (G : IR.Graph) (P : IR.Payload ℝ)
   induction id using Nat.strong_induction_on with
   | _ k ih =>
     intro hk b v hb hv
-    refine transfer_of_run G P ibp alpha phases cert ctx x inputs values hibp hx hrun k hk
+    refine transfer_of_run G P ibp alpha phases hchord cert ctx x inputs values hibp hx hrun k hk
       (fun o refs hn r hr hlt br vr hbr hvr => ?_) b v (hcert k b hk hb) hv
     exact ih r.node hlt (lt_trans hlt hk) br vr (getElem!_of_join_eq_some hbr) hvr
 
@@ -468,7 +478,7 @@ theorem runAlphaCROWN_encloses (G : IR.Graph) (P : IR.Payload ℝ) (ctx : Affine
       (runAlphaCROWN (context := inferInstance) G P ctx ibp)[id]! = some b →
       runValue? values id = some v → EnclosesAtInput ctx x b v := by
   let step := fun cert id => alphaStep? G P ibp (Array.replicate G.nodes.size none)
-    (inferredPhases G ibp) cert ctx id
+    (inferredPhases G ibp) none cert ctx id
   change ∀ id (b : FlatAffineBounds ℝ) (v : FlatTensor ℝ),
     (tabulate step G.nodes.size)[id]! = some b →
     runValue? values id = some v → EnclosesAtInput ctx x b v
@@ -479,8 +489,8 @@ theorem runAlphaCROWN_encloses (G : IR.Graph) (P : IR.Payload ℝ) (ctx : Affine
     by_cases hk : k < G.nodes.size
     · have hself := tabulate_getElem?_self (step := step) hk
       rw [getElem!_def, hself] at hb
-      refine Alpha.transfer_of_run G P ibp _ _ (tabulate step k) ctx x inputs values hibp
-        hx hrun
+      refine Alpha.transfer_of_run G P ibp _ _ ReLU.chordNonneg_none (tabulate step k) ctx x
+        inputs values hibp hx hrun
         k hk (fun o refs hn r hr hlt br vr hbr hvr => ?_) b v hb hv
       have hlt' := tabulate_getElem?_of_lt (step := step) (j := r.node) hlt (le_of_lt hk)
       have hentry : (tabulate step G.nodes.size)[r.node]! = some br := by

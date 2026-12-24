@@ -66,13 +66,16 @@ search).
 
 Example:
 ```lean
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
+
 -- A trainer pairs a model with the loss, the optimizer, and the runtime it trains under.
 def model : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
+  nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 1]
 
 def trainer : TorchLean.Trainer [2] [1] :=
   Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 7 }
 
@@ -81,15 +84,15 @@ def fromBuiltModel : TorchLean.Trainer [2] [1] :=
   Trainer.create (nn.build 7 model)
 
 -- A classifier of four samples a step, trained against class indices, which are data.
-def classifier : TorchLean.Trainer [4, 2] [4, 3] (.labels [4] [] 3) :=
+def classifier : TorchLean.Trainer [4, 2] [4, 3] (Target.labels [4] [] 3) :=
   Trainer.create (nn.linear 2 3 (batchShape := [4]))
-    { target := .labels [4] [] 3, objective := .crossEntropy 1 }
+    { target := Target.labels [4] [] 3, objective := crossEntropy 1 }
 
 -- A language model of two windows of eight tokens over a vocabulary of 16: its input and its
 -- next-token labels are token ids, an embedding reads the input as indices.
-def languageModel : TorchLean.Trainer [2, 8] [2, 8, 16] (.labels [2, 8] [] 16) (some 16) :=
+def languageModel : TorchLean.Trainer [2, 8] [2, 8, 16] (Target.labels [2, 8] [] 16) (some 16) :=
   Trainer.create (nn.embedded 16 4 [2, 8] (nn.linear 4 16 (batchShape := [2, 8])))
-    { target := .labels [2, 8] [] 16, objective := .crossEntropy 2 }
+    { target := Target.labels [2, 8] [] 16, objective := crossEntropy 2 }
 ```
 -/
 def create {Model : Type u} {σ τ : Shape} {indices : Option Nat}

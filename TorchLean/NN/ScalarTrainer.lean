@@ -7,10 +7,12 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.ScalarTrainer.ParamList
-public import TorchLean.NN.Ops
+public import TorchLean.NN.Session.Recording
+public import TorchLean.NN.Program.Ops
 public import TorchLean.NN.Optimizer.Update
 public import TorchLean.Tensor.Random
 public import TorchLean.NN.Checkpoint.Blocks
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Scalar Trainer Interface
@@ -73,26 +75,40 @@ inductive ScalarTrainer.Update (α : Type) [Storage α] (paramShapes : List Shap
   | device (apply : Array LibTorch.Buffer → IO Unit)
 
 /-- The value inputs of one sample of a trainer's step (`ScalarTrainer.step?`): tensors in the
-trainer's scalar, or binary64 tensors that the step records with the values of their conversion
-(`TensorTransfer.ofFloatTensor`, `Session.inputBinary64`). On CUDA, binary64 inputs of a scalar
-with `TensorTransfer.deferredInitial` go to the device without a host tensor in the scalar, unless
-the session computes in another dtype (mixed precision), where they are converted first. -/
+trainer's scalar, binary64 tensors that the step records with the values of their conversion
+(`TensorTransfer.ofFloatTensor`, `Session.inputBinary64`), or values kept on the session's device
+(`Session.Stored.keep`), which the step records with no upload (`Session.record`). On CUDA, binary64
+inputs of a scalar with `TensorTransfer.deferredInitial` go to the device without a host tensor in
+the scalar, unless the session computes in another dtype (mixed precision), where they are
+converted first. -/
 inductive ScalarTrainer.Inputs (α : Type) [Storage α] (inputShapes : List Shape) where
   /-- Tensors in the trainer's scalar. -/
   | values (inputs : TensorPack α inputShapes)
   /-- Binary64 tensors, converted to the trainer's scalar as they are recorded. -/
   | binary64 (inputs : TensorPack Float inputShapes)
+  /-- Values kept on the session's device. -/
+  | stored (inputs : Pack (Session.Stored α) inputShapes)
 
 instance {α : Type} [Storage α] {inputShapes : List Shape} :
     Coe (TensorPack α inputShapes) (ScalarTrainer.Inputs α inputShapes) :=
   ⟨.values⟩
 
 /-- The inputs as tensors in the trainer's scalar, binary64 ones converted
-(`TensorTransfer.ofFloatTensor`), for a step that reads them on the host. -/
-def ScalarTrainer.Inputs.toPack {α : Type} [Storage α] [TensorTransfer α]
+(`TensorTransfer.ofFloatTensor`) and kept ones read (`Session.Stored.read`), for a step that reads
+them on the host. -/
+def ScalarTrainer.Inputs.toPack {α : Type} [Storage α] [Context α] [TensorTransfer α]
     {inputShapes : List Shape} : ScalarTrainer.Inputs α inputShapes → IO (TensorPack α inputShapes)
   | .values inputs => pure inputs
   | .binary64 inputs => Pack.mapM TensorTransfer.ofFloatTensor inputs
+  | .stored inputs => Pack.mapM Session.Stored.read inputs
+
+/-- Which form the inputs come in: `0` for tensors in the trainer's scalar, `1` for binary64 tensors
+and `2` for kept values. The native calls that record them depend on it. -/
+def ScalarTrainer.Inputs.form {α : Type} [Storage α] {inputShapes : List Shape} :
+    ScalarTrainer.Inputs α inputShapes → ℕ
+  | .values _ => 0
+  | .binary64 _ => 1
+  | .stored _ => 2
 
 /-- Where optimizer history is maintained for a trainer's updates. -/
 inductive ScalarTrainer.UpdatePath where
@@ -212,3 +228,5 @@ def ScalarTrainer.withSampleStream {α δ : Type} [Storage α] [Storage δ]
   tryFinally body (trainer.useStream none)
 
 end TorchLean
+
+plain_options TorchLean.optim.Native

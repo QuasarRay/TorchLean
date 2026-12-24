@@ -1,19 +1,21 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.Tensor.Einops.Elab.Einsum
+import TorchLean.Tensor.Einops.Elab.Transform
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +23,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -39,6 +41,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 open FloatLib.Floats (ExecFloat)
@@ -166,7 +169,7 @@ width and bias constraints. The {ref "tensors-shapes"}[tensor page] carries a bi
 through a typed model's parameters, output and derivatives, and that CPU path also supports
 `nn.sgdStep` in the selected type. A trainer's own settings choose native or FloatLib reference
 arithmetic in binary16, bfloat16, binary32 or binary64. Any other scalar goes through
-`trainer.open (.cpu α)`, which keeps `α` on the CPU through supervised samples, reports and
+`trainer.open α`, which keeps `α` on the CPU through supervised samples, reports and
 model-state checkpoints (supply typed initial state to keep the extra digits from the start).
 
 `Tensor ℝ` is used in specifications and proofs. Mathlib constructs the real numbers from Cauchy
@@ -606,7 +609,7 @@ finite-difference check.
 An initializer reads the expected type, so the caller doesn't repeat dimensions:
 
 ```lean (name := atInitZeros)
-#eval (Init.tensor .zeros : Tensor Float [2, 3])
+#eval (Init.tensor Init.Scheme.zeros : Tensor Float [2, 3])
 ```
 
 ```leanOutput atInitZeros (whitespace := lax)
@@ -619,7 +622,7 @@ the same result:
 ```lean (name := atInitSeeded)
 -- Fan-in three and fan-out four for a 4 × 3 weight;
 -- the seed fixes the draw.
-#eval (Init.tensor (.xavierUniform 3 4) (seed := 2026) :
+#eval (Init.tensor (xavierUniform 3 4) (seed := 2026) :
   Tensor Float [4, 3])
 ```
 
@@ -648,7 +651,7 @@ A model is described by a builder, and a seed turns the builder into a model:
 def atSmall : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -696,7 +699,7 @@ as the summary reports:
 def atWider : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 12,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 12 1
   ]
 
@@ -807,7 +810,7 @@ dataset.
 -- observes it before any optimizer step.
 def atTrainer : Trainer [2] [1] :=
   Trainer.create atSmall
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 2026 }
 

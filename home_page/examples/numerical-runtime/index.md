@@ -131,13 +131,13 @@ availability and assurance policy, to every architecture that uses those operato
 ## Roundoff bounds
 
 `roundoff` builds numerical-error proofs from the existing Lean computation. The analysis is
-FloatLib's, and `TorchLean.Verify.RuntimeApprox.Roundoff` registers TorchLean's tensors with it: it
+FloatLib's, and `TorchLean.Verify.Roundoff.Analysis` registers TorchLean's tensors with it: it
 follows tensor operations and reductions into their scalar arithmetic and composes the errors with
 FloatLib's proved numerical rules. Here it is applied to the backward function of an autograd
 operation:
 
 ```lean
-import TorchLean.Verify.RuntimeApprox.Roundoff
+import TorchLean.Verify.Roundoff.Analysis
 import TorchLean.NN.VJPOp
 import TorchLean.Tensor.ConfiguredBinary
 
@@ -163,11 +163,11 @@ once, with the conditions it needs as premises. FloatLib's `#roundoff_check` the
 theorem at chosen inputs to measure how tight it is. For the squared distance between
 `[0.1, 0.2, 0.3]` and `[0.3, 0.1, 0.25]` in binary32, the error is `3.874e-9` and the bound
 `1.788e-8`, a factor of 4.62 (a report at those inputs, not a proof). The
-[runtime-approximation README](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/RuntimeApprox/README.md#using-roundoff-on-your-own-function)
+[runtime-approximation README](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/Roundoff/README.md#using-roundoff-on-your-own-function)
 has the whole example. An operator declared with
 [`custom_op`]({{ '/examples/custom-computations/#define-your-own-operator' | relative_url }})
 gets its bound this way too, as `f.mixedError`, in a file that imports
-`TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp`.
+`TorchLean.Verify.Roundoff.Analysis.CustomOp`.
 
 ### Absolute and mixed error
 
@@ -185,7 +185,7 @@ sign keep a relative error weighted by their magnitudes, and exact operations (s
 `x - x` or a dot product with a one-hot vector) add no error at all. Cancellation, however, leaves
 an absolute error.
 
-In `TorchLean/Verify/RuntimeApprox/Roundoff/Operators.lean`, the log-softmax theorems show the
+In `TorchLeanExamples/Verification/Instances/Operators.lean`, the log-softmax theorems show the
 difference at a single input. For logits $[0,-20]$ and upstream gradient $[1,0]$, the stable
 backward code keeps a gradient of about $2.06\times10^{-9}$ where the conventional subtraction
 returns zero. We compare the public backward operation with the real gradient at the original
@@ -201,14 +201,14 @@ the conditions keep that result below the overflow threshold. Sine, cosine and t
 functions use FloatLib's rational enclosures instead, so their budget contains the distance from
 the computed value to the enclosure and is known only once the value is computed. The configured
 `asin`, `acos`, `atan` and `atan2` are correctly rounded too. In a file that imports
-`TorchLean.Verify.RuntimeApprox.Roundoff.Rules.InverseTrigonometric`, the analysis bounds each of
+`TorchLean.Verify.Roundoff.Analysis.Rules.InverseTrigonometric`, the analysis bounds each of
 them on exact operands (inputs, say) as the real function rounded once: `asin` and `acos` on
 `[-1, 1]`, and `atan2` where `y` is nonzero or `x` is positive (otherwise the answer can depend on
 the sign of a zero, which the real operands don't carry).
 
 ### Softmax, cross-entropy and variance
 
-In `TorchLean/Verify/RuntimeApprox/Roundoff/Softmax.lean`, `roundoff` infers mixed bounds for the
+In `TorchLean/Verify/Roundoff/Analysis/Softmax.lean`, `roundoff` infers mixed bounds for the
 stable softmax, the stable log-softmax and its VJP, for every IEEE format and every vector length,
 and the theorems there discharge the conditions of the last two in binary32 and bfloat16. At the
 logits $[9,-9,-9]$ the VJP keeps the small target gradient with a relative error of a few units of
@@ -249,9 +249,9 @@ as it uses a generated theorem, and the result holds for every function that mee
 
 Softmax, log-softmax and the log-softmax VJP along any axis are read as their vector kernels on the
 fiber through a coordinate, so their theorems hold at every shape and axis
-(`TorchLean/Verify/RuntimeApprox/Roundoff/SoftmaxAxes.lean`). The online schedule of softmax and
+(`TorchLean/Verify/Roundoff/Coverage/Layers/Softmax.lean`). The online schedule of softmax and
 attention, FlashAttention's pass over blocks of keys, is read through the hand-proved bounds that
-`TorchLean/Verify/RuntimeApprox/Roundoff/Rules/OnlineSoftmax.lean` registers as rules. The guide
+`TorchLean/Verify/Roundoff/Analysis/Rules/OnlineSoftmax.lean` registers as rules. The guide
 chapter [Rounding Error In
 Attention]({{ '/blueprint/Floating-Point-Arithmetic-and-Numerical-Analysis/Rounding-Error-In-Attention/' | relative_url }})
 explains the schedule and its bounds.
@@ -262,16 +262,16 @@ axes, and add no error. Reductions and contractions use the order recorded by th
 scatter updates follow their specified fold. Log-sum-exp, the variance and the cosine loss over any
 axes, cross-entropy of probabilities and of logits, and layer, RMS and batch normalization over
 their axes are analyzed the same way, by the coverage theorems of
-`TorchLean/Verify/Coverage/TensorComposites/` (`Softmax.lean`, `Loss.lean` and
+`TorchLean/Verify/Roundoff/Coverage/TensorComposites/` (`Softmax.lean`, `Loss.lean` and
 `Normalization.lean`).
 
 Convolution and pooling are analyzed for any spatial rank, kernel, stride, padding and dilation,
-and max pooling is exact (`TorchLean/Verify/RuntimeApprox/Roundoff/Convolution.lean`). The
+and max pooling is exact (`TorchLean/Verify/Roundoff/Coverage/TensorOperations/Window.lean`). The
 cross-entropy gradient with mean reduction has a mixed bound against the exact gradient, the
-softmax minus the one-hot target (`TorchLean/Verify/RuntimeApprox/Roundoff/CrossEntropy.lean`).
+softmax minus the one-hot target (`TorchLean/Verify/Roundoff/Analysis/CrossEntropy.lean`).
 The distillation gradient is exactly zero at equal student and teacher logits, for every IEEE
 format, shape and axis, when the logits, the softmax weights and the mean scale are finite
-(`TorchLean/Verify/RuntimeApprox/Roundoff/Distillation.lean`). `roundoff` also derives conditional
+(`TorchLean/Verify/Roundoff/Analysis/Distillation.lean`). `roundoff` also derives conditional
 bounds for scaled vector normalization and the public RMSNorm and LayerNorm forward functions,
 keeping their reduction order and precision conversions.
 
@@ -288,20 +288,21 @@ import TorchLean.Tensor.ConfiguredBinary
 import TorchLean.Tensor.Reduce.Order
 
 open TorchLean FloatLib.Floats
+open TorchLean.Options.Words
 
 def samples : Tensor Binary32 [4] :=
   Tensor.ofArray #[16777216, 1, 1, 1] (by decide)
 
 #eval ExecFloat.Binary.toRat? (Tensor.sum samples)                        -- some 16777216
-#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := .blocked 2)) -- some 16777218
-#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := .pairwise))  -- some 16777220
+#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := blocked 2)) -- some 16777218
+#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := Tensor.ReduceOrder.pairwise))  -- some 16777218
 ```
 
-The exact sum is $16{,}777{,}219$. The left fold loses each one to rounding. The blocked sum adds
-the last two ones together. The pairwise tree adds the three ones before combining them with
-$2^{24}$, so the final tie rounds to $16{,}777{,}220$. The ordered-sum bounds use the tree's depth,
-along with premises on the IEEE format and finite results; see [the ordered-sum
-theorems](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/RuntimeApprox/Roundoff/Rules/ReduceOrder.lean).
+The exact sum is $16{,}777{,}219$. The left fold loses each one to rounding. The blocked sum and the
+pairwise tree both add the first one to $2^{24}$, which loses it, and the last two ones together:
+from a zero start, over four entries, they add in the same tree. The ordered-sum bounds use the
+tree's depth, along with premises on the IEEE format and finite results; see [the ordered-sum
+theorems](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/Roundoff/Analysis/Rules/ReduceOrder.lean).
 
 Kernels rarely use one of these orders as it is. A GPU sum usually splits the entries into blocks,
 adds inside each block and then combines the blocks, and a vectorized CPU loop keeps a few running
@@ -311,8 +312,8 @@ into blocks of `w`, adds each block in the order `inner` and the block results i
 entries half the count apart, and `reverse` runs an order backwards. On the same four values:
 
 ```lean
-#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := .reverse .leftFold))           -- some 16777220
-#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := .stride 2 .leftFold .leftFold)) -- some 16777218
+#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := reverse leftFold)) -- some 16777220
+#eval ExecFloat.Binary.toRat? (Tensor.sum samples (order := stride 2 leftFold leftFold)) -- some 16777218
 ```
 
 Every composition reads each entry exactly once, and its depth follows from the depths of its
@@ -462,7 +463,7 @@ of a program recorded at `ℝ` and at the rounded scalar, when they are the exec
 reverse graph, node by node. A parameter gradient can then be passed to any `optim.Contract`:
 
 ```lean
-import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
+import TorchLean.Verify.Roundoff.NF.EndToEnd
 
 #check TorchLean.RuntimeApprox.GraphRuns.eval_approx
 #check TorchLean.NF.backprop_approx_graphData

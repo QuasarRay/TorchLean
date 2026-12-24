@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.CROWN.FlatBox.Directed
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 public import TorchLean.Tensor.Layers.Linear
 import TorchLean.Tensor.Algebra
 

@@ -58,7 +58,7 @@ def graphOf (document : Json) : Except String (IR.Graph × IR.Payload Float) := 
   let (program, payload) ← IR.load document
   let some (graph, scalar) := program.graph?
     | throw "MoE import: the artifact has a step outside an operator graph"
-  unless scalar == some .float32 do throw "MoE import: the artifact is not binary32"
+  unless scalar == some (.binary .binary32) do throw "MoE import: the artifact is not binary32"
   let consts ← graph.nodes.mapIdxM fun i n => do
     match n, payload.const? i with
     | .const ⟨.value, s⟩, some v =>

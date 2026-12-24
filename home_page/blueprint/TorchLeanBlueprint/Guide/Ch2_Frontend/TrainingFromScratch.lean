@@ -1,5 +1,5 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
@@ -7,14 +7,14 @@ import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.Tensor.Operations
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -22,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,7 +37,8 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Trainer Arithmetic
+open TorchLean Trainer
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: the training API, the optimizer update rule, and checkpoints. -/
@@ -114,7 +115,7 @@ The model has a two-coordinate input, a hidden layer of eight ReLU units and one
 def tfModel : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 ```
@@ -141,7 +142,7 @@ the initial weights of the command above.
 -- The quickstart's loss, optimizer and seed.
 def tfTrainer (seed : Nat) : Trainer [2] [1] :=
   Trainer.create tfModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := seed }
 ```
@@ -605,7 +606,7 @@ def tfBatchedModel :
     nn.Builder (nn.Sequential [5, 2] [5, 1]) :=
   nn.Sequential![
     nn.linear 2 8 (batchShape := [5]),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1 (batchShape := [5])
   ]
 
@@ -618,7 +619,7 @@ Training uses the same call:
 ```lean (name := tfBatchedRun)
 #eval show IO Unit from do
   let trainer := Trainer.create tfBatchedModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 2026 }
   trainer.printSummary "batched model"
@@ -716,8 +717,8 @@ validation rejects zero before the schedule reaches the optimizer.
 `Trainer.Schedule.multiStep 0.1 [5, 12, 30] 0.1` is PyTorch's `MultiStepLR(optimizer,
 milestones=[5, 12, 30], gamma=0.1)`: the rate is multiplied by `0.1` once for every milestone at or
 below the update index. Its rates over forty updates, and those of `warmupCosine` over two
-thousand, are checked against PyTorch's schedulers by the test suite
-(`TorchLeanTest/Interop/Recipe.lean`).
+thousand, are checked against PyTorch's schedulers by the private
+test suite.
 
 Because the index counts optimizer updates, `samplesPerStep` doesn't change its meaning. The rate
 at index three is used after three updates whether each update consumed one sample, four
@@ -829,9 +830,9 @@ maintained backend profile of a device, and the run's device is that profile's d
 #eval show IO Unit from do
   let run : Trainer.RunConfig :=
     { optimizer := optim.adam { lr := 0.03 } }
-  for device in [Backend.Device.cpu, .cuda] do
+  for device in [Backend.Device.cpu, cuda] do
     let onDevice : Trainer.RunConfig :=
-      { run with backend := .maintained device }
+      { run with backend := device }
     let profile := onDevice.effectiveBackendProfile
     IO.println s!"{onDevice.device.cliName}: {profile.name}"
 ```
@@ -947,13 +948,15 @@ mean loss of the restored parameters on the supplied data, as above.
 
 This is a *model-state* checkpoint, not a complete training snapshot. A session writes the complete
 one with `saveRun` and continues from it with `loadRun`: the parameters, the state of every
-optimizer (on the host or on the GPU), the random counter and the step count. `loadRun` refuses a
-run saved with other settings, in another scalar, or with a model of another identity
-(`nn.Sequential.identity`: the operations its forward issues in training and in evaluation mode,
-and its constants as the run's scalar holds them), such as a model with the same parameters and a
-different activation. The eager CUDA runtime can also save the optimizer state held on a GPU with
-`Checkpoint.Optimizer.save` and restore it with `Checkpoint.Optimizer.load`. Both write blocks of
-numbers and byte strings whose decoding inverts their encoding by theorem
+optimizer (on the host or on the GPU), the random counter and the step count. `saveRun` refuses a
+directory whose checkpoint has more steps, so a run started over there cannot replace one that got
+further. Once it has taken as many steps its saves replace the old run's, so give each run a
+directory of its own. `loadRun` refuses a run saved with other settings, in another scalar, or with
+a model of another identity (`nn.Sequential.identity`: the operations its forward issues in training
+and in evaluation mode, and its constants as the run's scalar holds them), such as a model with the
+same parameters and a different activation. The eager CUDA runtime can also save the optimizer state
+held on a GPU with `Checkpoint.Optimizer.save` and restore it with `Checkpoint.Optimizer.load`. Both
+write blocks of numbers and byte strings whose decoding inverts their encoding by theorem
 (`Checkpoint.Blocks.decode_encode`). Loading rejects a different parameter schema or Adam
 configuration instead of attaching moments to the wrong model, and a save is written to a fresh
 sibling file before it replaces the destination.
@@ -1039,7 +1042,7 @@ fresh optimizer run from saved weights, open a fresh session.
 
 The managed trainer runs in binary32 by default, and its `precision` field selects binary64,
 binary16 or bfloat16 instead ({ref "run-configuration"}[Run Configuration]). For any other FloatLib
-binary format, a typed CPU session `trainer.open (.cpu α)` keeps the parameters, predictions,
+binary format, a typed CPU session `trainer.open α` keeps the parameters, predictions,
 losses, gradients and optimizer state in `α`.
 
 As an example, take $`a = 1 + 2^{-100}` and the model $`x \mapsto ax+a`. Binary64 rounds $`a` to
@@ -1056,13 +1059,13 @@ abbrev TrainingScalar :=
 def tfWideStep : IO (Option Rat) := do
   let model := nn.build 0 (nn.linear 1 1)
   let trainer := Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.sgd { lr := 0.0625 } }
   let a : TrainingScalar :=
     Rat.cast (1 + 1 / (2 ^ 100 : Nat) : Rat)
   let state : TensorPack TrainingScalar
       (nn.Sequential.stateShapes model) := .fill a
-  let session ← trainer.open (.cpu TrainingScalar)
+  let session ← trainer.open TrainingScalar
     (initialState? := some state)
   let input : Tensor TrainingScalar [1] := [2]
   let sample : Sample.Supervised TrainingScalar [1] [1] :=
@@ -1248,7 +1251,7 @@ With the model, seed, dataset and step count fixed, only the optimizer changes:
 -- same number of updates.
 def tfSgdTrainer : Trainer [2] [1] :=
   Trainer.create tfModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.sgd { lr := 0.03 }
       seed := 2026 }
 

@@ -9,6 +9,7 @@ module
 public import TorchLean.Tensor.Factorization
 public import TorchLean.Tensor.LinearAlgebra.Identity
 public import TorchLean.Tensor.Reduce.Fold
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Public Tensor Linear Algebra
@@ -160,3 +161,5 @@ theorem get2_qr_r_of_length_le (matrix : Tensor α [m, n]) (mode : QRMode)
 end
 
 end TorchLean.Tensor
+
+plain_options TorchLean.Tensor.QRMode

@@ -13,10 +13,8 @@ public import TorchLean.Tensor.Op.Table.Rule
 # The IR evaluator at a scalar, compiled once
 
 `evalAt` is the IR evaluator at a scalar type. It is neither inlined nor specialized, so a test that
-runs it at a concrete scalar calls the generic code instead of compiling a copy of the operator
-table's rules for that scalar, a copy whose compilation at binary32 exceeds the compiler's
-heartbeat limit. The rule of one operator at a scalar is `TorchLean.Op.ruleAt?`, compiled once in
-the same way.
+runs it at a concrete scalar calls the generic evaluator, compiled once, instead of compiling a copy
+of it for that scalar. The rules it runs come from `TorchLean.Op.rule?`, which is never specialized.
 -/
 
 @[expose] public section

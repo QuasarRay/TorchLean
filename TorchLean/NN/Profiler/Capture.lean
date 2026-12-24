@@ -7,9 +7,13 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Profiler.Analysis
+public import TorchLean.NN.Profiler.Activity
 public import Std.Data.TreeMap
 public import Std.Data.TreeSet
+public meta import TorchLean.Tensor.Patterns
 import Std.Async.Process
+public import TorchLean.Tensor.Options.Words
+import TorchLean.Tensor.Trust
 
 /-!
 # Profiler Capture
@@ -17,7 +21,9 @@ import Std.Async.Process
 The runtime of TorchLean's profiler: which threads record, where their spans go, and the calls
 that create spans. It runs in any Lean program. Its only native code is a thread's cached id and
 its thread-local cell (`csrc/cpu/profiler_thread.c`, built as the lakefile's
-`torchlean_profiler_thread`, which every executable importing a module of `TorchLean.NN` links).
+`torchlean_profiler_thread`, which every executable importing a module of `TorchLean.NN` links),
+and the loader of a device tracer library (`csrc/cupti/loader.c`, `TorchLean.Profiler.Tracer`),
+which opens a library only when a capture asks for kernels.
 Device timing goes through a `Device`, a structure of hooks installed by the library that runs
 the device work (`Device.install`). TorchLean's LibTorch layer, `TorchLean.Profiler.libTorch`,
 installs its hooks when it is imported; without any hooks, spans on a device session measure host
@@ -115,24 +121,35 @@ the capture. Under `sync`, the device is synchronized before the stop reading of
 region spans, whose host time is then the completion latency. A mark taken after its capture
 stopped is resolved immediately, so every mark is resolved exactly once. A mark the device dropped
 is counted immediately on the thread that took it, attached threads included. Device readings are
-measurements; `TorchLean.Profiler.Analysis` proves how they are aggregated, not that they are
+measurements; `TorchLean.NN.Profiler.Analysis` proves how they are aggregated, not that they are
 accurate.
+
+## Kernels
+
+Under `Settings.kernels` a capture starts its device's tracer (`Device.tracer`) when it starts and,
+when it stops, synchronizes the calling thread's device, takes the tracer's records and stops it.
+The records are the device's own work, each with the host thread and time of the call that queued
+it (`Activity`); `Report.of` gives each to the span that queued it. `Settings.nodeMeter` is the
+meter of every operator and backward span on a device session: under `Profiler.run` the device's
+memory meter when `Config.nodeMemory` asks for it and its native meter when `Config.nodeCounters`
+does, else none.
 
 ## Cost
 
 When no capture is in progress in the process, `scope`, `backward`, `stage`, `within`, `count`,
-`annotate`, `forget` and `attach` read one reference and run their action. During a capture, each
-call looks up the calling thread in the registry by its id, which is cached in thread-local
-storage (`threadId`). The registry is an immutable map that only `Capture.start`, `Capture.stop`
-and `attach` replace, and the call updates the thread's own recorder in constant time. The thread
-that started a capture keeps its recorder in its own cell (`Local`), which no other thread can
-reach, so Lean updates it in place; an attached thread's recorder lives in a reference that the
-stopping thread reads, and is copied at each update. A span whose meter is idle (`Meter.none`)
-runs no meter code at all. Readings come from `IO.monoNanosNow` and `IO.getNumHeartbeats`. That
-they are a monotonic clock and the heartbeats of one thread is a property of the runtime, and the
-recorder relies on neither: it clamps and counts readings that run backward. A span's heartbeats
-include the profiler's own allocations made while the span is open: recording its start, its
-device marks and the finishes of its children.
+`annotate`, `forget` and `attach` read one reference and run their action. A capture without
+`Settings.kernels` never starts a tracer, and without `Settings.nodeMeter` its operator and backward
+spans run no meter. During a capture, each call looks up the calling thread in the registry by its
+id, which is cached in thread-local storage (`threadId`). The registry is an immutable map that only
+`Capture.start`, `Capture.stop` and `attach` replace, and the call updates the thread's own recorder
+in constant time. The thread that started a capture keeps its recorder in its own cell (`Local`),
+which no other thread can reach, so Lean updates it in place; an attached thread's recorder lives in
+a reference that the stopping thread reads, and is copied at each update. A span whose meter is idle
+(`Meter.none`) runs no meter code at all. Readings come from `IO.monoNanosNow` and
+`IO.getNumHeartbeats`. That they are a monotonic clock and the heartbeats of one thread is a
+property of the runtime, and the recorder relies on neither: it clamps and counts readings that run
+backward. A span's heartbeats include the profiler's own allocations made while the span is open:
+recording its start, its device marks and the finishes of its children.
 -/
 
 @[expose] public section
@@ -342,6 +359,9 @@ structure Device where
   /-- A description of the devices with the indices `used`, written into summaries so that
   `profile compare` rejects a comparison of runs on different devices; `""` for none. -/
   describe : List Nat → IO String := fun _ => pure ""
+  /-- The device's tracer, which records the kernels, copies, memsets, synchronizations and graph
+  launches it ran, for captures with `Settings.kernels`. -/
+  tracer : Tracer := {}
 
 instance : Inhabited Device := ⟨{}⟩
 
@@ -510,6 +530,13 @@ structure Settings where
   of each kind beyond those of one span; the default is a quarter of LibTorch's `2 ^ 16` marks
   per device and `2 ^ 16` native-call records. -/
   flushAt : Nat := 16384
+  /-- Record the device's own work with its tracer (`Device.tracer`) from the capture's start to
+  its stop, and give each record to the span that queued it (`Activity`). -/
+  kernels : Bool := false
+  /-- The meter around each operator and backward span: under `Profiler.run`, the device's memory
+  meter when `Config.nodeMemory` asks for it, around its native meter when `Config.nodeCounters`
+  does. -/
+  nodeMeter : Meter := .none
 
 /-- A capture in progress: its id, the thread that started it, the event limit of each of its
 threads, what its automatic spans record, the device it times, the recorders of the threads that
@@ -530,6 +557,9 @@ structure Capture where
   threads : IO.Ref (Std.HashMap UInt64 (IO.Ref Recorder))
   /-- User and system CPU milliseconds and peak resident kilobytes at the start, from `usage`. -/
   before : Option (Nat × Nat × Nat)
+  /-- Under `Settings.kernels`, what starting the device's tracer gave: its name, or why it does
+  not record. -/
+  tracing : Option (Except String String) := none
 
 /-- Where a registered thread records. -/
 structure Slot where
@@ -545,13 +575,13 @@ atomic word of `csrc/cpu/profiler_thread.c`, which every recorded operator and b
 A plain read of a word, where a shared `IO.Ref` makes each reader take the value out with an
 atomic exchange and spin while another thread holds it, so threads that record on several devices
 at once would wait for one another at every operator. -/
-@[extern "torchlean_profiler_active"]
+@[extern "torchlean_profiler_active", trusted runtime]
 opaque anyActive : BaseIO Bool
 
 /-- Count one more capture in progress (`up`), or one less. Only `Capture.start`, after it registers
 a capture, and `Capture.stop`, after it removes one from the registry, call it, so the word counts
 the captures the registry holds. -/
-@[extern "torchlean_profiler_count"]
+@[extern "torchlean_profiler_count", trusted runtime]
 opaque countActive (up : Bool) : BaseIO Unit
 
 /-- The threads that record, by thread id, and where. Only `Capture.start`, `Capture.stop` and
@@ -587,18 +617,18 @@ def Recorder.addDropped (r : Recorder) (now : Nat) : Recorder :=
 /-- The calling thread's id, the value of `IO.getTID`, read once per thread and kept in its
 thread-local storage (`csrc/cpu/profiler_thread.c`), since `IO.getTID` is a system call on
 Linux. -/
-@[extern "torchlean_thread_id"]
+@[extern "torchlean_thread_id", trusted system]
 opaque threadId : BaseIO UInt64
 
 /-- The recorder of the calling thread's cell, which it holds while it runs a capture that it
 started: taken out, so that the cell is empty until `Local.put`. A value only one thread reaches is
 never marked as shared, so Lean updates a recorder there in place, where a recorder in a reference
 that other threads reach would be copied at every update. -/
-@[extern "torchlean_thread_cell_take"]
+@[extern "torchlean_thread_cell_take", trusted system]
 opaque Local.take : BaseIO (Option Recorder)
 
 /-- Put `r` into the calling thread's cell, releasing what it held. -/
-@[extern "torchlean_thread_cell_put"]
+@[extern "torchlean_thread_cell_put", trusted system]
 opaque Local.put (r : Option Recorder) : BaseIO Unit
 
 /-- The recorder seen once a capture has stopped: it records no span, and a mark taken through it
@@ -866,7 +896,8 @@ under `Granularity.native`. -/
   let some slot ← registered | action
   let settings := slot.capture.settings
   if !settings.backward then return ← action
-  spanIn slot { kind := .backward, name } action .none (some id) (fun _ => { node := some id })
+  spanIn slot { kind := .backward, name } action (if device then settings.nodeMeter else .none)
+    (some id) (fun _ => { node := some id })
     (marks := device && settings.timing.ops) (native := device && settings.timing.native)
 
 /-- The backward span of tape node `id`, whose rule is `name`, around a pullback given as a thunk
@@ -1060,6 +1091,9 @@ structure Captured where
   /-- What the capture recorded under: its settings' choices and the devices
   (`Device.describe`). -/
   info : List (String × String) := []
+  /-- The records of the device's tracer from the capture's start to its stop, under
+  `Settings.kernels`. -/
+  activities : Array Activity := #[]
 
 /-- The process's user and system CPU milliseconds and peak resident set in kilobytes. -/
 def usage : BaseIO (Option (Nat × Nat × Nat)) :=
@@ -1074,15 +1108,18 @@ def usageCounters : Option (Nat × Nat × Nat) → Option (Nat × Nat × Nat) �
   | _, _ => []
 
 /-- The choices of the settings `s` that change what a capture measures, by name, as summaries
-record them: the device timing, operator and backward spans, shapes and `flushAt`. -/
+record them: the device timing, operator and backward spans, shapes and `flushAt`, and `kernels`
+when the tracer records. -/
 def Settings.info (s : Settings) : List (String × String) :=
   [("timing", s.timing.name), ("ops", toString s.ops), ("backward", toString s.backward),
-    ("shapes", toString s.shapes), ("flush_at", toString s.flushAt)]
+    ("shapes", toString s.shapes), ("flush_at", toString s.flushAt)] ++
+    if s.kernels then [("kernels", "true")] else []
 
 /-- Start a capture on the calling thread, storing spans with an index below `limit` on each of
 its threads, timing the device `device?`, by default the installed one (`Device.installed`): from
 now on the thread records into it, and so does every thread attached to one of its spans. `none`
-when the calling thread already records. The thread's recorder is kept in its cell (`Local`),
+when the calling thread already records. Under `Settings.kernels` the device's tracer starts
+recording first (`Capture.tracing`). The thread's recorder is kept in its cell (`Local`),
 replacing what an earlier capture left there, so `Capture.stop` runs on this thread. -/
 def Capture.start (limit : Nat) (settings : Settings := {}) (device? : Option Device := none) :
     IO (Option Capture) := do
@@ -1093,8 +1130,11 @@ def Capture.start (limit : Nat) (settings : Settings := {}) (device? : Option De
   let device ← match device? with
     | some d => pure d
     | none => Device.installed.get
+  let tracing ← if settings.kernels then
+      some <$> attempt (.error "its tracer failed to start") device.tracer.start
+    else pure none
   let c : Capture :=
-    { id, owner := tid, limit, settings, device, threads, before := ← usage }
+    { id, owner := tid, limit, settings, device, threads, before := ← usage, tracing }
   Local.put (some (← Recorder.fresh tid c))
   registry.modify (·.insert tid { capture := c })
   countActive true
@@ -1104,10 +1144,12 @@ def Capture.start (limit : Nat) (settings : Settings := {}) (device? : Option De
 Every device mark its threads hold is resolved, waiting for each device to reach it, and every
 native call of their scopes is taken (`deviceTimes`); marks and calls that were dropped or gave no
 time are an `Issue.untimed`, and stamps that leave the device clock's drift out an
-`Issue.uncorrected`. A span that is still open stays out of it (`Issue.unfinished`), and when it
-finishes it changes nothing that was returned and resolves the marks it takes. It runs on the
-thread that started `c`, which holds its recorder (`Capture.start`), and throws on any other,
-leaving the capture in progress. -/
+`Issue.uncorrected`. When its tracer records, the calling thread's device is synchronized, so the
+work it queued has run, and the tracer's records are taken and the tracer stopped; a tracer that
+did not start or dropped records is an `Issue.tracer`. A span that is still open stays out of it
+(`Issue.unfinished`), and when it finishes it changes nothing that was returned and resolves the
+marks it takes. It runs on the thread that started `c`, which holds its recorder
+(`Capture.start`), and throws on any other, leaving the capture in progress. -/
 def Capture.stop (c : Capture) : IO Captured := do
   if (← threadId) != c.owner then
     throw <| IO.userError "profiler: a capture stops on the thread that started it"
@@ -1152,8 +1194,18 @@ def Capture.stop (c : Capture) : IO Captured := do
     if devices.isEmpty then [] else [(.deviceErrorNs, (error : Int))]
   let used := (devices.fold (fun l _ (t : Timed) => t.device :: l) []).eraseDups.mergeSort
   let described ← attempt "" (c.device.describe used)
-  return { threads := recorded, issues, counterEvents, counters, devices, error
-           info := c.settings.info ++ [("devices", described)] }
+  let (activities, named, traced) ← match c.tracing with
+    | none => pure (#[], [], [])
+    | some (.error why) =>
+      pure (#[], [], [Issue.tracer c.owner 0 s!"the device's tracer did not start: {why}"])
+    | some (.ok name) => do
+      discard <| attempt () c.device.synchronize
+      let (acts, dropped) ← attempt (#[], 0) c.device.tracer.take
+      discard <| attempt () c.device.tracer.stop
+      pure (acts, [("tracer", name)], if dropped = 0 then [] else
+        [Issue.tracer c.owner dropped s!"the device's tracer ({name}) dropped {dropped} records"])
+  return { threads := recorded, issues := issues ++ traced, counterEvents, counters, devices, error
+           info := c.settings.info ++ [("devices", described)] ++ named, activities }
 
 /-- Run `action` and record the spans of the calling thread and of the threads attached to it,
 storing spans with an index below `limit` on each thread and timing the device `device?` (by
@@ -1167,3 +1219,8 @@ def capture {α : Type} (limit : Nat) (action : IO α) (settings : Settings := {
 
 end Profiler
 end TorchLean
+
+plain_options TorchLean.Profiler.DeviceTiming
+plain_options TorchLean.Profiler.Dim
+plain_options TorchLean.Profiler.Granularity
+plain_options TorchLean.Profiler.Kind

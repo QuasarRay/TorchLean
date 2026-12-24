@@ -23,10 +23,10 @@ cast and arithmetic that computes in binary32 and rounds once more
 reads back as the one NaN.
 
 This module makes every `Carrier format` a TorchLean scalar: the instances of `InverseTrig`,
-`Rounding`, `Numeric.NativeFormat`, `Numeric.QuotientArithmetic`, `Context`, `Storage` and
-`FromFloat` are stated once, for any layout. Like FloatLib's arithmetic they compute the binary32
-meaning on the widened operands and round once to the format, as ATen does for these dtypes; the
-transcendental functions are deterministic, not correctly rounded.
+`Rounding`, `Numeric.Word`, `Numeric.NativeFormat`, `Numeric.QuotientArithmetic`, `Context`,
+`Storage` and `FromFloat` are stated once, for any layout. Like FloatLib's arithmetic they compute
+the binary32 meaning on the widened operands and round once to the format, as ATen does for these
+dtypes; the transcendental functions are deterministic, not correctly rounded.
 
 The CUDA trainer stores these scalars in ATen `float16` and `bfloat16` tensors through
 `TorchLean.NN.TensorTransfer`. On the CPU these instances compute the arithmetic themselves.
@@ -53,6 +53,58 @@ instance : Rounding (Carrier format) where
   trunc x := .ofFloat32 (Rounding.trunc x.val)
   round x := .ofFloat32 (Rounding.round x.val)
   fmod x y := .ofFloat32 (Rounding.fmod x.val y.val)
+
+/-- The positive infinity word is the ones above the fraction field, below the sign. -/
+private theorem shift_eq_infinity (format : Format) :
+    (0x7FFF : UInt16) >>> format.fraction.toUInt16 <<< format.fraction.toUInt16 =
+      format.infinity := by
+  have hwidth := format.width_eq
+  have hfraction : format.fraction % 16 = format.fraction := by omega
+  have h : 32767 / 2 ^ format.fraction = 2 ^ format.exponent - 1 := by
+    have he := Nat.two_pow_pos format.exponent
+    have hf := Nat.two_pow_pos format.fraction
+    have hle := Nat.le_mul_of_pos_left (2 ^ format.fraction) he
+    rw [show 32767 = 2 ^ format.exponent * 2 ^ format.fraction - 1 by rw [← Nat.pow_add, hwidth]]
+    refine Nat.div_eq_of_lt_le ?_ ?_
+    · rw [Nat.sub_mul]; omega
+    · rw [Nat.sub_add_cancel he]; omega
+  apply UInt16.toNat_inj.1
+  simp [Format.infinity, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, hfraction, h]
+
+/-- The word of a native 16-bit value is its interchange word, with every operation on it in
+`UInt16` arithmetic. A NaN word other than the format's one NaN is not the word of its value. -/
+@[inline] instance : Numeric.Word (Carrier format) where
+  width := 16
+  toBits x := x.toBits.toBitVec
+  ofBits b := .ofBits ⟨b⟩
+  ofBits_toBits := Carrier.ofBits_toBits
+  ofNatBits n := .ofBits n.toUInt16
+  ofNatBits_eq _ := rfl
+  pushLE out x := Bytes.pushUInt16LE out x.toBits
+  pushLE_eq out x := Bytes.pushUInt16LE_eq out x.toBits
+  readLE bytes offset := .ofBits (Bytes.uint16LE bytes offset)
+  readLE_eq bytes offset := by
+    show _ = Carrier.ofBits (Bytes.wordFromLE bytes offset 2).toUInt16
+    rw [← Bytes.toNat_uint16LE, Nat.toUInt16, UInt16.ofNat_toNat]
+  readLE? bytes offset :=
+    let word : UInt16 := Bytes.uint16LE bytes offset
+    let fraction := format.fraction.toUInt16
+    if h : word &&& 0x7FFF ≤ (0x7FFF : UInt16) >>> fraction <<< fraction then
+      some ⟨word, .inl (by rwa [← shift_eq_infinity])⟩
+    else if h : word = format.nan then some ⟨word, .inr h⟩
+    else none
+  readLE?_eq bytes offset := by
+    show _ = if (Carrier.ofBits (format := format)
+        (Bytes.wordFromLE bytes offset 2).toUInt16).toBits.toNat = Bytes.wordFromLE bytes offset 2
+      then some (Carrier.ofBits (Bytes.wordFromLE bytes offset 2).toUInt16) else none
+    simp only [shift_eq_infinity, ← Bytes.toNat_uint16LE, Nat.toUInt16_eq, UInt16.ofNat_toNat,
+      UInt16.toNat_inj]
+    by_cases hle : Bytes.uint16LE bytes offset &&& 0x7FFF ≤ format.infinity
+    · simp [Carrier.ofBits, hle]
+    · by_cases hnan : Bytes.uint16LE bytes offset = format.nan
+      · rw [hnan] at hle
+        simp [Carrier.ofBits, hnan, hle]
+      · simp [Carrier.ofBits, hle, hnan, Ne.symm hnan]
 
 /-- The constants of a 16-bit layout from their words: the smallest positive normal value has
 exponent field one and a zero fraction. -/
@@ -83,6 +135,11 @@ the widened operands and round once to the format, as PyTorch's CPU loops do.
 @[inline] instance : Context (Carrier format) where
   decidableGT := inferInstance
   ratCast value := .ofRat value
+  -- The exact rational of the 16-bit word against the unit `d / 2^32` of a 32-bit draw.
+  unitBelow d x := Numeric.unitBelowModel d (Model.ofNatBits (fmt := format.model) x.toBits.toNat)
+  unitCut := ⟨fun x => Numeric.unitCutModel (Model.ofNatBits (fmt := format.model) x.toBits.toNat),
+    fun _ d _ => Numeric.unitCutModel_keeps _ d⟩
+  binary64Tables := true
   sqrtNat n := .ofFloat32 (Context.sqrtNat (α := Float32) n)
   -- With precision `p = fraction + 1`, the binary32 quotient rounded to the format is the single
   -- rounding of `x / n` for `n ≤ 2 ^ (24 - p)`: a quotient off a midpoint of the format is at

@@ -41,7 +41,8 @@ stable sort (`TorchLean.NN.PyTorch.Export.IR`).
   `k`, and `slice_prefixCoord` reads it at `Shape.prefixCoord`, which takes an index `j` along
   `dim` and the indices of a coordinate `c` of `s` along the other axes.
 * `sortBackward` and `topkBackward` write each incoming gradient entry at its source index in a
-  tensor of zeros.
+  tensor of zeros. Each binds the indices of the forward once, outside its entries, so compiled
+  code sorts each fiber once for all of them.
 -/
 
 @[expose] public section
@@ -106,12 +107,17 @@ theorem sort_fst_apply (x : Tensor α s) (dim : Fin s.rank) (descending : Bool) 
     (sort x dim descending).1 c = x (Shape.Coord.update c dim ((sort x dim descending).2 c)) :=
   Tensor.get_ofCoordFn _ c
 
-/-- `sort` with the merge-sorted index list of each fiber computed once and read at each entry. -/
+/-- `sort` with the merge-sorted index list of each fiber computed once and read at each entry. The
+fiber's entries are read once into an array before the sort, so each comparison reads two array
+entries and builds no coordinate. -/
 def sortFast (x : Tensor α s) (dim : Fin s.rank) (descending : Bool := false) :
     Tensor α s × Tensor (Fin (s.extent dim)) s :=
   let order : Tensor (Array (Fin (s.extent dim))) (s.reduce [dim] false) :=
-    Tensor.ofCoordFn fun o => ((List.finRange (s.extent dim)).mergeSort fun i j =>
-      sortLE descending (x (s.axisSource dim false o i)) (x (s.axisSource dim false o j))).toArray
+    Tensor.ofCoordFn fun o =>
+      let values := Array.ofFn fun i : Fin (s.extent dim) => x (s.axisSource dim false o i)
+      ((List.finRange (s.extent dim)).mergeSort fun i j =>
+        sortLE descending (values[i.val]'(by simp [values]))
+          (values[j.val]'(by simp [values]))).toArray
   let indices : Tensor (Fin (s.extent dim)) s := Tensor.ofCoordFn fun c =>
     (order (s.axisTarget dim c))[(Shape.Coord.get c dim).val]?.getD (Shape.Coord.get c dim)
   (Tensor.ofCoordFn fun c => x (Shape.Coord.update c dim (indices c)), indices)
@@ -122,7 +128,7 @@ private theorem sortFast_snd (x : Tensor α s) (dim : Fin s.rank) (descending : 
   apply Tensor.ext
   intro c
   rw [sort_snd_apply]
-  simp only [sortFast, Tensor.get_ofCoordFn, Shape.axisSource_axisTarget]
+  simp only [sortFast, Tensor.get_ofCoordFn, Shape.axisSource_axisTarget, Array.getElem_ofFn]
   rw [List.getElem?_toArray, List.getElem?_eq_getElem (by simp), Option.getD_some]
 
 /-- Compiled code runs `sort` as `sortFast`, which computes each fiber's order once. -/
@@ -308,20 +314,23 @@ theorem slice_prefixCoord {β : Type v} [Storage β] (y : Tensor β s) (dim : Fi
 
 /-- The vector-Jacobian product of the values of `sort`: each incoming gradient entry is written at
 the source index of its value. The indices of a fiber are a permutation of it (`perm_sort_snd`), so
-every index receives exactly one entry. -/
+every index receives exactly one entry. The indices are bound once, outside the entries. -/
 def sortBackward [Zero α] (x g : Tensor α s) (dim : Fin s.rank) (descending : Bool := false) :
     Tensor α s :=
+  let indices := (sort x dim descending).2
   Tensor.ofCoordFn fun c => (List.finRange (s.extent dim)).foldl (fun acc j =>
-    if (sort x dim descending).2 (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
+    if indices (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
       g (Shape.Coord.update c dim j)
     else acc) 0
 
 /-- The vector-Jacobian product of the values of `topk`: each incoming gradient entry is written at
-the source index of its value, and every other entry is zero. -/
+the source index of its value, and every other entry is zero. The indices are bound once, outside
+the entries. -/
 def topkBackward [Zero α] (x : Tensor α s) (k : Nat) (dim : Fin s.rank) (h : k ≤ s.extent dim)
     (g : Tensor α (s.slice [dim] [0] [k] [1])) (largest : Bool := true) : Tensor α s :=
+  let indices := (topk x k dim h largest).2
   Tensor.ofCoordFn fun c => (List.finRange k).foldl (fun acc j =>
-    if (topk x k dim h largest).2 (Shape.prefixCoord s dim k c j) = Shape.Coord.get c dim then
+    if indices (Shape.prefixCoord s dim k c j) = Shape.Coord.get c dim then
       g (Shape.prefixCoord s dim k c j)
     else acc) 0
 

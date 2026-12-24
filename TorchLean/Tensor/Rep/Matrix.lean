@@ -6,18 +6,10 @@ Authors: TorchLean Team
 module
 
 public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
-public meta import TorchLean.Tensor.Literal
 public meta import TorchLean.Tensor.Einops.Elab.Transform
 public import Mathlib.LinearAlgebra.Matrix.Trace
-public import TorchLean.Tensor.Literal
-public import Std.Tactic.BVDecide.Normalize.Prop
-import TorchLean.Tensor.Einops.Elab.Syntax
-public import Mathlib.Algebra.Order.Algebra
-public import Mathlib.Analysis.SpecialFunctions.Pow.Real
-public import TorchLean.Tensor.Einops.Elab.Einsum.Index
-public import TorchLean.Tensor.Einops.Elab.Einsum.Symbolic
-public import TorchLean.Tensor.Native.Tile
+public import TorchLean.Tensor.Einops.Elab.Einsum
+public import TorchLean.Tensor.Einops.Elab.Transform
 public import TorchLean.Tensor.Einops.Equivalence.Lowering
 public import TorchLean.Tensor.Axes
 public import TorchLean.Tensor.LinearAlgebra.Matrix
@@ -32,7 +24,9 @@ order.
 
 The theorems connect symbolic einops expressions for transpose, matrix product, trace and row
 and column sums to the corresponding mathlib matrix operations. Their dimensions are arbitrary
-natural numbers, including zero.
+natural numbers, including zero, and their scalars lie in any universe, where an einsum is its
+denotation `Einops.Semantics.denoteEinsum`. At a scalar in `Type` the einsum runs on the operator
+table, and `OpTable.Einsum.einsum_eq_denoteEinsum` rewrites it to that denotation.
 -/
 
 @[expose] public section
@@ -92,6 +86,7 @@ theorem matrixEquiv_rearrange_transpose
     (rearrange tensor "row column -> column row")
         (column, row, PUnit.unit) =
       tensor (row, column, PUnit.unit)
+  erw [Einops.OpTable.rearrange_eq_lowering]
   apply Einops.Lowering.rearrange_apply_of_linearIndex
   simp (config := { zeta := true }) only [Einops.PartialAxisLengths.set,
     Einops.PartialAxisLengths.seed, Einops.AxisId.seedLength, List.lookup_nil,
@@ -128,7 +123,6 @@ theorem matrixEquiv_einsum_mul
           "row contracted, contracted column -> row column") =
       matrixEquiv R rows contracted leftTensor *
         matrixEquiv R contracted columns rightTensor := by
-  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   ext row column
   simp only [matrixEquiv_apply, Matrix.mul_apply]
   let contractedCoordinateEquiv :
@@ -189,7 +183,6 @@ theorem einsum_diagonal_trace {dimension : Nat}
     (matrixTensor : Tensor R [dimension, dimension]) :
     (einsum matrixTensor "diagonal diagonal ->") PUnit.unit =
       Matrix.trace (matrixEquiv R dimension dimension matrixTensor) := by
-  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [Matrix.trace, Matrix.diag_apply]
   let diagonalCoordinateEquiv :
       AxisTuple
@@ -234,7 +227,6 @@ theorem einsum_row_sums (matrixTensor : Tensor R [rows, columns])
     (row : Fin rows) :
     (einsum matrixTensor "row column -> row") (row, PUnit.unit) =
       ∑ column, matrixEquiv R rows columns matrixTensor row column := by
-  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [matrixEquiv_apply]
   let columnCoordinateEquiv :
       AxisTuple
@@ -280,7 +272,6 @@ theorem einsum_column_sums (matrixTensor : Tensor R [rows, columns])
     (column : Fin columns) :
     (einsum matrixTensor "row column -> column") (column, PUnit.unit) =
       ∑ row, matrixEquiv R rows columns matrixTensor row column := by
-  rw [Einops.Lowering.einsumKernel_eq_denoteEinsum]
   simp only [matrixEquiv_apply]
   let rowCoordinateEquiv :
       AxisTuple

@@ -26,6 +26,7 @@ Notes:
 module
 
 public import TorchLean.CUDA.LibTorch.Trusted
+import TorchLean.Tensor.Trust
 
 /-!
 # CUDA Conv/Pool FFI
@@ -43,10 +44,9 @@ A pooling call takes the whole `Shape.Window` of its spatial axes: kernel extent
 mode and, for an average, bit 1 for a divisor that counts padding cells (PyTorch's
 `count_include_pad`). Each output axis has the extent `Shape.poolExtent` gives it: the floor- or
 ceil-mode window count, or zero for an empty input axis or for padding above half the kernel.
-Windows with both sides of every axis padded alike go to ATen's pools (an average only with unit
-dilation); every other window runs one step per kernel offset in row-major order on strided views,
-so a window sum adds its cells in `Tensor.poolSum`'s order and a maximum selects its cell as
-`Tensor.poolSelect` does.
+Windows with unit dilation and both sides of every axis padded alike go to ATen's pools; every other
+window runs one step per kernel offset in row-major order on strided views, so a window sum adds its
+cells in `Tensor.poolSum`'s order and a maximum selects its cell as `Tensor.poolSelect` does.
 -/
 
 @[expose] public section
@@ -72,7 +72,7 @@ Layout conventions:
   + dilation[i] * (kernelSpatial[i] - 1) + 1 + outputPadding[i] - padLow[i] - padHigh[i]` in
   `Nat`, and `0` when `inSpatial[i] = 0`.
 -/
-@[never_extract, extern "torchlean_cuda_convtranspose_fwd"]
+@[never_extract, extern "torchlean_cuda_convtranspose_fwd", trusted device Tensor.convTranspose]
 opaque Buffer.convTranspose
     (input kernel bias : @& Buffer)
     (inSpatial kernelSpatial stride padLow padHigh outputPadding dilation : @& Array Nat)
@@ -85,30 +85,35 @@ Transposed convolution backward of a batch, as one native call: the gradients
 Only the gradients whose bit is set in `need` (bit 0 for `dKernel`, 1 for `dBias`, 2 for `dInput`,
 `LibTorch.Tape.mask`) are computed; another is an empty buffer.
 -/
-@[never_extract, extern "torchlean_cuda_convtranspose_bwd"]
+@[never_extract, extern "torchlean_cuda_convtranspose_bwd", trusted device Op.convTranspose]
 opaque Buffer.convTransposeBackward
     (input kernel gradOutput : @& Buffer)
     (inSpatial kernelSpatial stride padLow padHigh outputPadding dilation : @& Array Nat)
     (samples inC outC groups : UInt32) (need : UInt32 := 7) : Buffer × Buffer × Buffer
 
-/-- Max-pooling forward, pooling each of the `inC` channels separately. -/
-@[never_extract, extern "torchlean_cuda_maxpool_fwd"]
+/-- Max-pooling forward, pooling each of the `inC` channels separately, and with `keep` the cell
+each window selects, the workspace of `Buffer.maxPoolBackward`, as binary64 numbers (an index of
+the cell in its channel's plane where both sides of every axis are padded alike and the dilation is
+`1`, else its offset in the window, `-1` for a window of padding only); without `keep` an empty
+buffer. -/
+@[never_extract, extern "torchlean_cuda_maxpool_fwd", trusted device Tensor.pool]
 opaque Buffer.maxPool
     (input : @& Buffer)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)
-    (inC : UInt32) : Buffer
+    (inC : UInt32) (keep : Bool := false) : Buffer × Buffer
 
-/-- Max-pooling backward, returning `dInput`. -/
-@[never_extract, extern "torchlean_cuda_maxpool_bwd"]
+/-- Max-pooling backward, returning `dInput`: each window's cotangent goes to the cell its
+`selection` names, the workspace `Buffer.maxPool` keeps, so the pool does not run again. -/
+@[never_extract, extern "torchlean_cuda_maxpool_bwd", trusted device Tensor.poolBackward]
 opaque Buffer.maxPoolBackward
-    (input gradOutput : @& Buffer)
+    (input selection gradOutput : @& Buffer)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)
     (inC : UInt32) : Buffer
 
 /-- Average-pooling forward, pooling each of the `inC` channels separately. Each window sum is
 divided once by its count of cells (`Tensor.poolCount`): those in the padded input when bit 1 of
 `mode` is set, those in the input otherwise. -/
-@[never_extract, extern "torchlean_cuda_avgpool_fwd"]
+@[never_extract, extern "torchlean_cuda_avgpool_fwd", trusted device Tensor.pool]
 opaque Buffer.avgPool
     (input : @& Buffer)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)
@@ -116,7 +121,7 @@ opaque Buffer.avgPool
 
 /-- Average-pooling backward, returning `dInput`. The gradient depends only on `gradOutput` and the
 geometry. -/
-@[never_extract, extern "torchlean_cuda_avgpool_bwd"]
+@[never_extract, extern "torchlean_cuda_avgpool_bwd", trusted device Tensor.poolBackward]
 opaque Buffer.avgPoolBackward
     (gradOutput : @& Buffer)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)
@@ -129,7 +134,7 @@ The native implementation requires finite nonzero `beta` and uses a maximum inpu
 positive `beta` or a minimum input pivot for negative `beta`, matching the two-dimensional path,
 and shifts by zero at an infinite pivot, as `TorchLean.Tensor.smoothMaxPoolShift` does.
 -/
-@[never_extract, extern "torchlean_cuda_smooth_maxpool_fwd"]
+@[never_extract, extern "torchlean_cuda_smooth_maxpool_fwd", trusted device Tensor.smoothMaxPool]
 opaque Buffer.smoothMaxPool
     (input : @& Buffer) (beta : Float)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)
@@ -141,7 +146,7 @@ Smooth max-pooling backward, returning `dInput`.
 It shares the forward operation's finite nonzero-`beta` contract and sign-aware max/min input
 pivot, which it keeps at an infinite pivot, so the weights of that window are NaN.
 -/
-@[never_extract, extern "torchlean_cuda_smooth_maxpool_bwd"]
+@[never_extract, extern "torchlean_cuda_smooth_maxpool_bwd", trusted device Op.smoothMaxPool]
 opaque Buffer.smoothMaxPoolBackward
     (input gradOutput : @& Buffer) (beta : Float)
     (inSpatial kernel stride padding padHigh dilation : @& Array Nat) (mode : UInt32)

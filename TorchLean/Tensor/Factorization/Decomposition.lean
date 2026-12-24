@@ -973,7 +973,7 @@ We wrote it by hand from the docstring of `jax.lax.linalg.tridiagonal_solve` in 
 It notes "`dl[0] = 0`", and under `du` "`dl[m - 1] = 0`", evidently meant of `du[m - 1]`: JAX pads
 both off-diagonals to the length `m` of `d` with an entry outside the matrix. The band here has
 the `m - 1` entries of each, so JAX's `dl[j + 1]` is `dl j` and its `du[j]` is `du j`, the entries
-that the importer's `tridiagonal_solve` (python/torchlean/_linalg.py) reads. -/
+that the importer's `tridiagonal_solve` (languages/python/torchlean/_linalg.py) reads. -/
 def IsTridiagonalSolve (dl : Fin (m - 1) → 𝕜) (d : Fin m → 𝕜) (du : Fin (m - 1) → 𝕜)
     (B X : Matrix (Fin m) (Fin r) 𝕜) : Prop :=
   tridiagonal dl d du * X = B

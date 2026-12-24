@@ -21,7 +21,7 @@ The table is in reading order. After one pass from top to bottom, each file stan
 ```lean
 let trainer := Trainer.create model
   { runtime with
-      objective := .mse
+      objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := seed }
 let trained ← trainer.train dataset { steps := steps, logEvery := 25 }
@@ -43,7 +43,7 @@ scripts/lake.sh exe torchlean quickstart_mlp --steps 20
 ```
 
 `quickstart_mlp` also takes `--seed S` and the runtime flags `--arithmetic native|ieee`,
-`--device cpu|cuda` and `--show-backend`. Training runs in binary32 (`Float32`, or FloatLib's
+`--device cpu|cuda|libtorch` and `--show-backend`. Training runs in binary32 (`Float32`, or FloatLib's
 `Binary32` with `--arithmetic ieee`) even though the signatures say `Tensor Float`, and the summary
 line prints which scalar ran.
 

@@ -8,7 +8,7 @@ module
 
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.NN.Op.Certificates
-public import TorchLean.Tensor.AdjacentSwap.Adjoint
+public import TorchLean.Tensor.Movement.AdjacentSwap.Adjoint
 public import TorchLean.Tensor.Op.Cert
 import Mathlib.Data.Fin.Tuple.Take
 
@@ -24,14 +24,14 @@ inner product identity with the stored backward. Padding with a varying value ad
 placed at its `Tensor.padPosition`s to the value times the padding mask, so it is affine in the
 input and the value together.
 
-A flip reads its input through `Tensor.flipSource`, an involution of the coordinates, so it is
-self-adjoint (`Tensor.inner_flip`). The adjoint of a permutation permutes back
-(`Tensor.permuteCLM_adjoint_apply`), and the two parts of padding are the derivatives of
-`Op.pad_hasFDerivAt` and `Op.pad_value_hasFDerivAt`, whose adjoints are the stored pullbacks by
-`Op.pad_input_backward_eq_adjoint` and `Op.pad_value_backward_eq_adjoint`. Each tensor function has
-a `fun_prop` rule of `HasPullbackAt`, so `op_deriv` composes through it. Padding has one rule with
-the value given as the item of a varying scalar tensor (`HasPullbackAt.pad`) and one with a
-fixed value (`HasPullbackAt.pad_const`).
+A flip reads its input through the graph of `Tensor.flipSource`, an involution of the coordinates,
+so it is self-adjoint (`Tensor.inner_flip`, an instance of `Tensor.inner_pull_eq_of_graph`). The
+adjoint of a permutation permutes back (`Tensor.permuteCLM_adjoint_apply`), and the two parts of
+padding are the derivatives of `Op.pad_hasFDerivAt` and `Op.pad_value_hasFDerivAt`, whose adjoints
+are the stored pullbacks by `Op.pad_input_backward_eq_adjoint` and
+`Op.pad_value_backward_eq_adjoint`. Each tensor function has a `fun_prop` rule of `HasPullbackAt`,
+so `op_deriv` composes through it. Padding has one rule with the value given as the item of a
+varying scalar tensor (`HasPullbackAt.pad`) and one with a fixed value (`HasPullbackAt.pad_const`).
 
 Concatenation along `dim` places entry `c` of input `i` at `Tensor.catCoordEquiv ⟨i, c⟩`, an
 equivalence from the coordinates of the inputs, indexed by the input, to those of the output. So
@@ -77,16 +77,15 @@ noncomputable def flipCLM (dims : List (Fin s.rank)) : Tensor ℝ s →L[ℝ] Te
     flipCLM dims y = flip y dims :=
   rfl
 
-/-- Flipping along `dims` is self-adjoint for the Euclidean inner product. -/
+/-- Flipping along `dims` is self-adjoint for the Euclidean inner product: it reads through the
+graph of the involution `flipSource dims`, which is its own inverse (`inner_pull_eq_of_graph`). -/
 theorem inner_flip (dims : List (Fin s.rank)) (u δ : Tensor ℝ s) :
-    ⟪flip u dims, δ⟫ = ⟪u, flip δ dims⟫ := by
-  rw [inner_eq_sum, inner_eq_sum]
-  refine Fintype.sum_bijective (flipSource dims) (flipSource_involutive dims).bijective _ _
-    fun c => ?_
-  change Tensor.get (Tensor.pull (flipSource dims) u) c * Tensor.get δ c =
-    Tensor.get u (flipSource dims c) *
-      Tensor.get (Tensor.pull (flipSource dims) δ) (flipSource dims c)
-  rw [Tensor.pull_apply, Tensor.pull_apply, flipSource_involutive dims c]
+    ⟪flip u dims, δ⟫ = ⟪u, flip δ dims⟫ :=
+  inner_pull_eq_of_graph (flipSource dims) (R' := fun c o => flipSource dims c = o)
+    (decR' := fun _ _ => inferInstance) (B := fun δ => flip δ dims)
+    (fun δ c => (Tensor.pull_apply (flipSource dims) δ c).trans
+      (by simp only [Finset.sum_ite_eq, Finset.mem_univ, ↓reduceIte]))
+    (fun _ _ => (flipSource_involutive dims).eq_iff.trans eq_comm) u δ
 
 end Tensor
 

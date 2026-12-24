@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Profiler.Capture
+public import TorchLean.NN.Profiler.Tracer
 public import TorchLean.Tensor.Op.Work
 public import TorchLean.CUDA.LibTorch.Buffer
 
@@ -20,15 +20,19 @@ in any Lean program:
   device selected for the calling thread (`LibTorch.Timing`, `LibTorch.currentDevice`), native
   scopes and native calls, the counts of exports run and of dropped marks,
   `LibTorch.synchronize`, the allocator meter `memoryMeter`, the native-work meter `nativeMeter`,
-  and a description of the devices used (the GPU platform and each device's compute capability).
+  a description of the devices used (the GPU platform and each device's compute capability), and
+  the CUDA tracer `cudaTracer` (`csrc/cupti/tracer.c` on CUPTI), which a capture under
+  `Config.kernels` loads and starts.
   Importing this module installs it, so captures in any program that imports it can time
   TorchLean's CUDA sessions, as their `DeviceTiming` setting says.
 - `op` is the span of one operator of the eager `Ops` instance. Its key is the operator's wire
   tag, with the shapes of its ports (`shapesTag`) under `Settings.shapes`, and its event carries
   the operator's static cost (`Op.work`: FLOPs, transcendental evaluations and, when the scalar
-  size is known, the bytes of its ports; `workTail`).
+  size is known, the bytes of its ports; `workTail`). On a device session it carries the memory
+  meter too under `Config.nodeMemory`.
 
-The LibTorch readings are measurements, trusted as `docs/TRUST_BOUNDARIES.md` describes.
+The LibTorch readings and the tracer's records are measurements, trusted as
+`docs/TRUST_BOUNDARIES.md` describes.
 -/
 
 @[expose] public section
@@ -56,17 +60,23 @@ def memoryMeter : Meter where
 
 /-- The counts of native work of the calling thread over a span (`LibTorch.nativeCounter`):
 generated kernels compiled, time in the runtime compiler, cache hits, launches of generated
-kernels, exports run (`nativeCalls`), and bytes copied from host to device and back. A span's
-difference is the work of its own thread. -/
+kernels, exports run (`nativeCalls`), bytes copied from host to device and back, device values
+read on the host, and the ATen calls of the capsule dispatch and those that launch a kernel. A
+span's difference is the work of its own thread. The meter turns the counting of ATen calls on
+when it starts (`LibTorch.setDispatchCounting`) and puts back what it found when it reads, so the
+calls are counted inside measured spans only. -/
 def nativeMeter : Meter where
   start := do
     let counted : List (Counter × LibTorch.NativeCounter) :=
       [(.compiles, .compiles), (.compileNs, .compileNs), (.cacheHits, .cacheHits),
         (.launches, .launches), (.nativeCalls, .calls), (.uploadBytes, .uploadBytes),
-        (.downloadBytes, .downloadBytes)]
+        (.downloadBytes, .downloadBytes), (.hostReads, .hostReads), (.atenCalls, .atenCalls),
+        (.atenLaunches, .atenLaunches)]
+    let counting ← LibTorch.setDispatchCounting true
     let before ← counted.mapM fun (_, n) => LibTorch.nativeCounter n
     pure { read := do
       let after ← counted.mapM fun (_, n) => LibTorch.nativeCounter n
+      discard <| LibTorch.setDispatchCounting counting
       return (counted.zip (after.zip before)).map fun ((c, _), (a, b)) => (c, (a : Int) - b) }
 
 /-- The devices `used` of the bridge, for summaries: the GPU runtime and each device's index and
@@ -79,11 +89,24 @@ def describeDevices (used : List Nat) : IO String := do
     pure s!"device {i} capability {major}.{minor}"
   return s!"{← LibTorch.platform}, {", ".intercalate caps}"
 
+/-- The path of the CUDA tracer library: `TORCHLEAN_TRACER` when it is set, else
+`lib/libtorchlean_cupti.so` of the build the running executable belongs to, beside its `bin`,
+where `scripts/lake.sh -Kcuda=true build torchlean_cupti` writes it. -/
+def cudaTracerPath : IO System.FilePath := do
+  if let some path := (← IO.getEnv "TORCHLEAN_TRACER").filter (!·.isEmpty) then return path
+  let app ← IO.appPath
+  return ((app.parent.bind (·.parent)).getD ".") / "lib" / "libtorchlean_cupti.so"
+
+/-- The CUDA tracer: `csrc/cupti/tracer.c`, on CUPTI, loaded from `cudaTracerPath` the first time
+a capture starts it (`Tracer.library`). -/
+def cudaTracer : Tracer := Tracer.library cudaTracerPath
+
 /-- The device of the LibTorch bridge: marks on torch's current stream of the calling thread's
 device (`LibTorch.Timing.mark`, whose id holds the device in bits 16 to 31, and
 `LibTorch.currentDevice`), their resolution, the native scopes and calls of each export, the
 calling thread's exports run (`NativeCounter.calls`, at least one for each call recorded) and
-dropped marks, `LibTorch.synchronize`, `memoryMeter`, `nativeMeter` and `describeDevices`. -/
+dropped marks, `LibTorch.synchronize`, `memoryMeter`, `nativeMeter`, `describeDevices` and
+`cudaTracer`. -/
 def libTorch : Device where
   mark := LibTorch.Timing.mark
   deviceOf id := ((id >>> 16) &&& 0xffff).toUInt32
@@ -98,6 +121,7 @@ def libTorch : Device where
   memory := memoryMeter
   counters := nativeMeter
   describe := describeDevices
+  tracer := cudaTracer
 
 initialize Device.install libTorch
 
@@ -118,7 +142,8 @@ def workTail (ins outs : List Port) (work : Op.Work) (scalarBytes : Nat) : Event
 `tag` with the tags `tags ()` and, under `Settings.shapes`, the ports' shapes, `node` names the
 tape node its result produced, and its event carries the static cost `work ()` (`workTail`, with
 the bytes of a scalar `scalarBytes`, `0` when they are not known). On a device session
-(`device`) it measures device time under `Granularity.op` and `Granularity.native`. The thunks
+(`device`) it measures device time under `Granularity.op` and `Granularity.native`, and runs the
+capture's `Settings.nodeMeter`. The thunks
 run only while the calling thread records into a capture with `Settings.ops`, `work` after the
 span's stop reading; otherwise this reads one native word (`anyActive`; also the registry while
 another thread records) and runs `action`. -/
@@ -131,7 +156,8 @@ another thread records) and runs `action`. -/
   if !settings.ops then return ← action
   let tags := if settings.shapes then Tags.merge [(.shapes, shapesTag ins outs)] (tags ())
     else tags ()
-  spanIn slot { kind := .op, name := tag, tags } action .none none
+  spanIn slot { kind := .op, name := tag, tags } action
+    (if device then settings.nodeMeter else .none) none
     (fun r => { workTail ins outs (work ()) scalarBytes with node := r.bind node })
     (marks := device && settings.timing.ops) (native := device && settings.timing.native)
 

@@ -32,6 +32,7 @@ Flags: `--steps N`, `--seed S`, `--arithmetic`, `--device`, and `--show-backend`
 
 namespace TorchLeanExamples.Quickstart.CustomOps
 open TorchLean
+open TorchLean.Options.Words
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "quickstart_custom_ops"
@@ -68,7 +69,7 @@ def usage : String :=
     , ""
     , "Usage:"
     , "  scripts/lake.sh exe torchlean quickstart_custom_ops [--steps N] [--seed S]"
-    , "    [--arithmetic native|ieee] [--device cpu|cuda]"
+    , "    [--arithmetic native|ieee] [--device cpu|cuda|libtorch]"
     , "    [--show-backend]"
     ]
 
@@ -101,7 +102,7 @@ def main (args : List String) : IO Unit := do
 
   let trainer := Trainer.create model
     { runtime with
-        objective := .mse
+        objective := mse
         optimizer := optim.adam { lr := 0.03 }
         seed := seed }
   let heldout : Tensor Float [2] := [0.25, -0.75]

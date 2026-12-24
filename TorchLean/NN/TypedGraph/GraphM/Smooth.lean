@@ -19,6 +19,7 @@ public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.NN.Op.Reduce
 public import TorchLean.NN.Op.Select
 public import TorchLean.NN.Op.Softmax
+public import TorchLean.NN.Op.Generate
 
 /-!
 # Smooth operators
@@ -32,7 +33,8 @@ inputs (`Tensor.NestedL2`), or through `of_cert_parts` for inputs that are a fam
 such as those of `cat`, on the L2 product of their components (`CtxVec.partsCLM`). A builder that
 records only these operators on value inputs keeps smoothness
 (`TypedGraph.GraphM.KeepsSmooth.apply_smooth`), and its reverse pass is the adjoint of the
-derivative of its output.
+derivative of its output. `smooth_ops` (`TorchLean.NN.Op.Generate`) states and proves each theorem
+of this form from the operator and its certificate, one entry per operator.
 
 `matmul`, `scaledMatmul` and `mean` are smooth in every order that covers the reduced fiber, and
 `attentionFromScores` and the fused `multiheadAttention` at every mask. `layerNorm` is smooth where
@@ -191,145 +193,35 @@ namespace Op
 
 /-! ### Pointwise operators -/
 
-/-- `add` is smooth. -/
-theorem smooth_add {s : Shape} : (Op.add (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, y, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
-    (add_prod_backward_eq_adjoint x y δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `sub` is smooth. -/
-theorem smooth_sub {s : Shape} : (Op.sub (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, y, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
-    (sub_prod_backward_eq_adjoint x y δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `neg` is smooth. -/
-theorem smooth_neg {s : Shape} : (Op.neg (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (neg_backward_eq_adjoint x δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `mul` is smooth. -/
-theorem smooth_mul {s : Shape} : (Op.mul (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, y, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
-    (mul_prod_backward_eq_adjoint x y δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `scale` is smooth in its value input, with the frozen coefficient fixed. -/
-theorem smooth_scale {s : Shape} : (Op.scale (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, c, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (scale_backward_eq_adjoint x δ c).imp_left HasFDerivAt.differentiableAt
-
-/-- `tanh` is smooth. -/
-theorem smooth_tanh {s : Shape} : (Op.tanh (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (tanh_backward_eq_adjoint x δ).imp_left HasFDerivAt.differentiableAt
-
-/-- The tanh approximation of `gelu` is smooth. -/
-theorem smooth_gelu_tanh {s : Shape} : (Op.gelu (s := s) .tanh).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (gelu_tanh_backward_eq_adjoint x δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `sigmoid` is smooth. -/
-theorem smooth_sigmoid {s : Shape} : (Op.sigmoid (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (sigmoid_backward_eq_adjoint x δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `silu` is smooth. -/
-theorem smooth_silu {s : Shape} : (Op.silu (s := s)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (silu_backward_eq_adjoint x δ).imp_left HasFDerivAt.differentiableAt
-
-/-- `softmax` along every axis is smooth. -/
-theorem smooth_softmax {s : Shape} (dim : Fin s.rank) : (Op.softmax dim).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    (softmax_backward_eq_adjoint dim x δ).imp_left HasFDerivAt.differentiableAt
+smooth_ops
+  | smooth_add {s : Shape} : Op.add (s := s) (x, y) := add_prod_backward_eq_adjoint x y
+  | smooth_sub {s : Shape} : Op.sub (s := s) (x, y) := sub_prod_backward_eq_adjoint x y
+  | smooth_neg {s : Shape} : Op.neg (s := s) x := neg_backward_eq_adjoint x
+  | smooth_mul {s : Shape} : Op.mul (s := s) (x, y) := mul_prod_backward_eq_adjoint x y
+  /-- `scale` is smooth in its value input, with the frozen coefficient fixed. -/
+  | smooth_scale {s : Shape} : Op.scale (s := s) (x, c) := fun δ => scale_backward_eq_adjoint x δ c
+  | smooth_tanh {s : Shape} : Op.tanh (s := s) x := tanh_backward_eq_adjoint x
+  /-- The tanh approximation of `gelu` is smooth. -/
+  | smooth_gelu_tanh {s : Shape} : Op.gelu (s := s) .tanh x := gelu_tanh_backward_eq_adjoint x
+  | smooth_sigmoid {s : Shape} : Op.sigmoid (s := s) x := sigmoid_backward_eq_adjoint x
+  | smooth_silu {s : Shape} : Op.silu (s := s) x := silu_backward_eq_adjoint x
+  /-- `softmax` along every axis is smooth. -/
+  | smooth_softmax {s : Shape} (dim : Fin s.rank) : Op.softmax dim x :=
+      softmax_backward_eq_adjoint dim x
 
 /-! ### Layout operators -/
 
-/-- `reshape` is smooth. -/
-theorem smooth_reshape {s t : Shape} (h : s.size = t.size) : (Op.reshape h).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ => reshape_backward_eq_adjoint h x δ
-
-/-- `permute` is smooth. -/
-theorem smooth_permute {s : Shape} (perm : Equiv.Perm (Fin s.rank)) (out : Shape)
-    (hout : out = s.permute perm) : (Op.permute perm out hout).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ => permute_backward_eq_adjoint perm out hout x δ
-
-/-- `broadcast` is smooth. -/
-theorem smooth_broadcast {s t : Shape} (dims : Fin s.rank → Fin t.rank)
-    (h : Shape.BroadcastDims s t dims) : (Op.broadcast dims h).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ => broadcast_backward_eq_adjoint dims h x δ
-
-/-- `flip` is smooth. -/
-theorem smooth_flip {s : Shape} (dims : List (Fin s.rank)) : (Op.flip dims).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ => flip_backward_eq_adjoint dims x δ
+smooth_ops
+  | smooth_reshape {s t : Shape} (h : s.size = t.size) : Op.reshape h x :=
+      reshape_backward_eq_adjoint h x
+  | smooth_permute {s : Shape} (perm : Equiv.Perm (Fin s.rank)) (out : Shape)
+      (hout : out = s.permute perm) : Op.permute perm out hout x :=
+      permute_backward_eq_adjoint perm out hout x
+  | smooth_broadcast {s t : Shape} (dims : Fin s.rank → Fin t.rank)
+      (h : Shape.BroadcastDims s t dims) : Op.broadcast dims h x :=
+      broadcast_backward_eq_adjoint dims h x
+  | smooth_flip {s : Shape} (dims : List (Fin s.rank)) : Op.flip dims x :=
+      flip_backward_eq_adjoint dims x
 
 /-- `cat` is smooth. -/
 theorem smooth_cat {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
@@ -341,65 +233,33 @@ theorem smooth_cat {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
   exact Rule.HasPullbackAt.of_cert_parts (fun n => s.set dim n) sizes
     (cat_backward_eq_adjoint dim sizes xs)
 
-/-- `gather` is smooth in its value input. -/
-theorem smooth_gather {s t : Shape} (dims : List (Fin s.rank))
-    (batchDims : List (Fin s.rank × Fin t.rank)) (h : Shape.GatherValid s t dims batchDims) :
-    (Op.gather dims batchDims h).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, index, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] (gather_backward_eq_adjoint dims batchDims h x index)
-
-/-- `embedding` is smooth in its table. -/
-theorem smooth_embedding {num dim : Nat} {t : Shape} :
-    (Op.embedding (num := num) (dim := dim) (t := t)).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨w, indices, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] (embedding_backward_eq_adjoint w indices)
-
-/-- `indexAt` is smooth. -/
-theorem smooth_indexAt {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) :
-    (Op.indexAt dim index).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] (indexAt_backward_eq_adjoint dim index x)
-
-/-- `slice` is smooth. -/
-theorem smooth_slice {s : Shape} (dims : List (Fin s.rank)) (starts stops steps : List Nat)
-    (h : Shape.SliceValid s dims starts stops steps) :
-    (Op.slice dims starts stops steps h).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] (slice_backward_eq_adjoint dims starts stops steps h x)
+smooth_ops
+  /-- `gather` is smooth in its value input. -/
+  | smooth_gather {s t : Shape} (dims : List (Fin s.rank))
+      (batchDims : List (Fin s.rank × Fin t.rank)) (h : Shape.GatherValid s t dims batchDims) :
+      Op.gather dims batchDims h (x, index) := gather_backward_eq_adjoint dims batchDims h x index
+  /-- `embedding` is smooth in its table. -/
+  | smooth_embedding {num dim : Nat} {t : Shape} :
+      Op.embedding (num := num) (dim := dim) (t := t) (w, indices) :=
+      embedding_backward_eq_adjoint w indices
+  | smooth_indexAt {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) :
+      Op.indexAt dim index x := indexAt_backward_eq_adjoint dim index x
+  | smooth_slice {s : Shape} (dims : List (Fin s.rank)) (starts stops steps : List Nat)
+      (h : Shape.SliceValid s dims starts stops steps) : Op.slice dims starts stops steps h x :=
+      slice_backward_eq_adjoint dims starts stops steps h x
 
 /-! ### Contractions, reductions and losses -/
 
-/-- `matmul` is smooth in both operands jointly, in every order that covers the inner
-dimension. -/
-theorem smooth_matmul {batchA batchB batch : Shape} {m n p : Nat} (lv rv : Bool)
-    (hl : lv = true → m = 1) (hr : rv = true → p = 1)
-    (broadcastA : Shape.CanBroadcastTo batchA batch)
-    (broadcastB : Shape.CanBroadcastTo batchB batch) (order : Tensor.ReduceOrder)
-    (hcov : order.Covers n) :
-    (Op.matmul (n := n) lv rv hl hr broadcastA broadcastB order).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨a, b, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
-    matmul_prod_backward_eq_adjoint lv rv hl hr broadcastA broadcastB order hcov a b δ
+smooth_ops
+  /-- `matmul` is smooth in both operands jointly, in every order that covers the inner
+  dimension. -/
+  | smooth_matmul {batchA batchB batch : Shape} {m n p : Nat} (lv rv : Bool)
+      (hl : lv = true → m = 1) (hr : rv = true → p = 1)
+      (broadcastA : Shape.CanBroadcastTo batchA batch)
+      (broadcastB : Shape.CanBroadcastTo batchB batch) (order : Tensor.ReduceOrder)
+      (hcov : order.Covers n) :
+      Op.matmul (n := n) lv rv hl hr broadcastA broadcastB order (a, b) :=
+      matmul_prod_backward_eq_adjoint lv rv hl hr broadcastA broadcastB order hcov a b
 
 /-- `linear` is smooth in the weights, the bias and the input jointly, at every leading shape. -/
 theorem smooth_linear {lead : Shape} {inDim outDim : Nat} :
@@ -409,44 +269,23 @@ theorem smooth_linear {lead : Shape} {inDim outDim : Nat} :
     obtain ⟨W, b, x, ⟨⟩⟩ := xs <;> cases units <;>
     exact Rule.HasPullbackAt.of_cert_nested [_, _] fun δ => linear_prod_backward_eq_adjoint W b x δ
 
-/-- `mean` is smooth, in every order that covers the reduced fiber. -/
-theorem smooth_mean {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
-    (order : Tensor.ReduceOrder) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
-    (Op.mean dims keepdim order).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨x, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [] fun δ =>
-    mean_backward_eq_adjoint dims keepdim order hcov x δ
-
-/-- `mseLoss` is smooth in the prediction and the target jointly, at both reductions. -/
-theorem smooth_mseLoss {s : Shape} (reduction : Loss.Reduction) :
-    (Op.mseLoss (s := s) reduction).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨a, b, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ => mseLoss_backward_eq_adjoint reduction a b δ
-
-
-/-- `scaledMatmul` is smooth in both operands jointly with the frozen scale fixed, in every order
-that covers the inner dimension. -/
-theorem smooth_scaledMatmul {batchA batchB batch : Shape} {m n p : Nat} (lv rv : Bool)
-    (hl : lv = true → m = 1) (hr : rv = true → p = 1)
-    (broadcastA : Shape.CanBroadcastTo batchA batch)
-    (broadcastB : Shape.CanBroadcastTo batchB batch) (order : Tensor.ReduceOrder)
-    (hcov : order.Covers n) :
-    (Op.scaledMatmul (n := n) lv rv hl hr broadcastA broadcastB order).Smooth := by
-  intro caps rule hrule
-  cases hrule
-  refine ⟨rfl, fun units xs => ?_⟩
-  obtain ⟨a, b, c, ⟨⟩⟩ := xs
-  cases units
-  exact Rule.HasPullbackAt.of_cert_nested [_] fun δ =>
-    scaledMatmul_prod_backward_eq_adjoint lv rv hl hr broadcastA broadcastB order hcov a b c δ
+smooth_ops
+  /-- `mean` is smooth, in every order that covers the reduced fiber. -/
+  | smooth_mean {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+      (order : Tensor.ReduceOrder) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+      Op.mean dims keepdim order x := mean_backward_eq_adjoint dims keepdim order hcov x
+  /-- `mseLoss` is smooth in the prediction and the target jointly, at both reductions. -/
+  | smooth_mseLoss {s : Shape} (reduction : Loss.Reduction) :
+      Op.mseLoss (s := s) reduction (a, b) := mseLoss_backward_eq_adjoint reduction a b
+  /-- `scaledMatmul` is smooth in both operands jointly with the frozen scale fixed, in every order
+  that covers the inner dimension. -/
+  | smooth_scaledMatmul {batchA batchB batch : Shape} {m n p : Nat} (lv rv : Bool)
+      (hl : lv = true → m = 1) (hr : rv = true → p = 1)
+      (broadcastA : Shape.CanBroadcastTo batchA batch)
+      (broadcastB : Shape.CanBroadcastTo batchB batch) (order : Tensor.ReduceOrder)
+      (hcov : order.Covers n) :
+      Op.scaledMatmul (n := n) lv rv hl hr broadcastA broadcastB order (a, b, c) :=
+      scaledMatmul_prod_backward_eq_adjoint lv rv hl hr broadcastA broadcastB order hcov a b c
 
 /-- `attentionFromScores` is smooth in the scores, the value and, when it has one, the multiplier
 jointly, with or without its mask input, at every mask, by its certificate at either weighting

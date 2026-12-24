@@ -7,8 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.Floats.IEEE754.BlockedDot
-public import TorchLean.Verify.Floats.IEEE754.ZeroStart
-import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Native
+public import TorchLean.Verify.Floats.IEEE754.Family
+import TorchLean.Verify.Roundoff.Analysis.Rules.Native
 
 /-!
 # Native binary32 sums and blocked dot products
@@ -162,14 +162,15 @@ theorem abs_float32_kernelEntry_sub_le (a b : ℕ → Float32) {w : ℕ} (hw : 0
 
 /-- A native ordered sum from a start whose import is zero, in any order, whose configured
 counterpart over the imports is finite, imports within `((1 + u) ^ d - 1) · ∑ |xᵢ|` of the sum of
-the imports of the entries, `d` the depth of the order's tree. -/
+the imports of the entries, `d` the depth of the order's tree without its start leaves
+(`Tensor.ReduceOrder.pruneDepth`). -/
 theorem abs_float32_fold_add_sub_sum_le (order : ReduceOrder) (n : Nat) {start : Float32}
     (hstart : (toModel (ofFloat32 start : Binary32)).toReal = 0) (value : Fin n → Float32)
     (hresult : isFinite (order.fold n (· + ·) (ofFloat32 start : Binary32)
       fun i => ofFloat32 (value i)) = true) :
     |(toModel (ofFloat32 (order.fold n (· + ·) start value) : Binary32)).toReal -
         ∑ i, (toModel (ofFloat32 (value i) : Binary32)).toReal| ≤
-      ((1 + Model.unitRoundoffAt FloatFormat.binary32) ^ (order.tree n).depth - 1) *
+      ((1 + Model.unitRoundoffAt FloatFormat.binary32) ^ order.pruneDepth n - 1) *
         ∑ i, |(toModel (ofFloat32 (value i) : Binary32)).toReal| := by
   have h := Roundoff.toReal_ofFloat32_fold_add order n start value hresult
   unfold ExecFloat.Binary.toReal at h

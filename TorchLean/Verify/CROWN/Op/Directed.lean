@@ -16,7 +16,7 @@ public import TorchLean.Tensor.Op.Table.Random
 public import TorchLean.Tensor.Op.Table.Reduce
 import TorchLean.Tensor.Op.Pointwise.Real
 import TorchLean.NN.Random.Range
-import TorchLean.NN.Gradients.Activation
+import TorchLean.NN.FDeriv.Activation
 import TorchLean.Tensor.ShapeChange.Flatten
 
 /-!
@@ -85,7 +85,7 @@ theorem EndpointOp.rules {s t : Shape} {op : Op [.value s] [.value t]} (hop : En
     exact ⟨_, _, Op.rule?_broadcast dims hb, Op.rule?_broadcast dims hb,
       fun x c => by simp only [Tensor.broadcast_apply, Tensor.map_apply],
       fun x y hxy c => by simp only [Tensor.broadcast_apply]; exact hxy _⟩
-  | indexAt dim index =>
+  | index_at dim index =>
     exact ⟨_, _, Op.rule?_indexAt dim index, Op.rule?_indexAt dim index,
       fun x c => by simp only [Tensor.reshape_apply, Tensor.slice_apply, Tensor.map_apply],
       fun x y hxy c => by simp only [Tensor.reshape_apply, Tensor.slice_apply]; exact hxy _⟩
@@ -141,8 +141,8 @@ are linear, matmul, scaledMatmul, contract, conv, layerNorm and batchNormRunning
 are cumsum, softmax, logSoftmax, maskedSoftmax, pool with any `PoolOp`, mean, and reduce by sum,
 max or min, each over any axes with either `keepdim`. The others are mseLoss and the samples rand
 and bernoulli. An operator with an element parameter (`Op.Element`, `Op.NumericElement`) qualifies
-only at the element `.scalar`, and an operator that takes a reduction order only in the left fold.
--/
+only at the element `.scalar`, and an operator that takes reduction orders only with every order
+the left fold. -/
 def Supported (o : IR.Operator) : Prop :=
   (intervalRule o).kind ≠ .unsupported
 
@@ -318,7 +318,7 @@ theorem ibp?_encloses {G : IR.Graph} {P : IR.Payload α}
   cases op <;> (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›) <;>
     (try cases ‹Tensor.ReduceOrder›) <;>
     simp only [Supported, intervalRule.eq_def, ne_eq, ite_eq_right_iff, reduceCtorEq,
-      imp_false, not_not, not_true_eq_false, not_false_eq_true] at hrule
+      imp_false, not_not, not_true_eq_false, not_false_eq_true, and_true, and_false] at hrule
   case tanh s =>
     exact encloses_bounds Op.rule?_tanh (fun _ => rfl) (fun _ => rfl)
       LawfulNonlinearBoundOps.encloses.tanh hpe hc (fun _ => id) h
@@ -807,7 +807,7 @@ theorem ibp?_encloses {G : IR.Graph} {P : IR.Payload α}
   case broadcast s t dims hb =>
     exact encloses_endpoints (.broadcast dims hb) hpe hc (fun _ hb => directed?_of_ibp? hb rfl) h
   case indexAt s dim index =>
-    exact encloses_endpoints (.indexAt dim index) hpe hc (fun _ hb => directed?_of_ibp? hb rfl) h
+    exact encloses_endpoints (.index_at dim index) hpe hc (fun _ hb => directed?_of_ibp? hb rfl) h
   case linear L n m =>
     obtain ⟨⟨Wr, br, x, ⟨⟩⟩, ⟨rW, _, vW, hr, hreadW, hxW, rb, _, vb, rfl, hreadb, hxb, rx, _, vx,
       rfl, hreadx, hxx, rfl⟩, rfl⟩ := invoke_ok (Option.some_get Op.rule?_linear_isSome).symm h
@@ -915,7 +915,8 @@ theorem ibp?_encloses {G : IR.Graph} {P : IR.Payload α}
     simp only [realCarrier, getScalar_map, item_map, MathFunctions.sqrt_real]
     exact batchNormBounds_encloses (hlh c)
       (batchNormDenominator?_encloses (Tensor.sequenceFinM_get_of_eq_some hd _)) hb
-  case layerNorm rows w _ normalized _ _ hnormalized _ =>
+  case layerNorm rows w _ normalized _ _ hnormalized _ mean =>
+    subst hrule
     obtain ⟨values, xs, rule, -, hin, hxs, hs, -, rfl⟩ := Op.invoke_eq_ok h
     rw [Op.rule?_layerNorm] at hs
     cases hs

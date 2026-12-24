@@ -19,21 +19,25 @@ first value. `Tensor.orFiniteWhere key x fallback` takes an entry of `fallback (
 entry of `key` is not finite either. Layer, batch and group normalization fall back so, at the
 fibers whose scale is not finite, to their computation on the input divided by a power of two.
 
-`Context.rescale old x f` keeps `old` when it is finite (`Context.isFinite`). Otherwise it tries
-`k = 1, ..., Nat.log2 n + 2` in order and returns the first finite
-`f (fun i => x i / 2 ^ k) (1 / 2 ^ k)`, each quotient rounded once by `Algebraic.divNat`, or `old`
-when none is finite. In the binary formats of FloatLib an overflow rounds to an infinity in the
-encoding `ieee` and to a NaN in `finiteMaxNaN` and `finiteUnsignedZero`, so either starts the
-search. In `finite` it saturates at the largest finite value, so `old` is kept. The caller's `f`
-evaluates its formula at the scaled inputs and undoes the scale from `c = 1 / 2 ^ k`. Scaling by a
-power of two avoids rounding a binary significand unless the result enters the subnormal range.
-Trying smaller scales first avoids unnecessary underflow of the inputs. The search is bounded:
-it does not guarantee that a candidate is finite or more accurate. Those properties depend on
-the inputs, the scalar format, and the formula supplied by the caller.
+`Context.rescale old x f` keeps `old` when it is finite (`Context.isFinite`). Otherwise it tries `k
+= 1, ..., Nat.log2 n + 2` in order and returns the first finite `f (fun i => x i / 2 ^ k) (1 / 2 ^
+k)`, each quotient rounded once by `Algebraic.divNat`, or `old` when none is finite.
+`Context.rescaleBy keep n old f` is the same search for a value of any type, such as a state of
+several scalars, under the test `keep`: `old` when `keep old` holds, else the first `f k` that
+`keep` accepts, else `old`. Both run the one search `Context.rescaleSearch`. In the binary formats
+of FloatLib an overflow rounds to an infinity in the encoding `ieee` and to a NaN in `finiteMaxNaN`
+and `finiteUnsignedZero`, so either starts the search. In `finite` it saturates at the largest
+finite value, so `old` is kept. The caller's `f` evaluates its formula at the scaled inputs and
+undoes the scale from `c = 1 / 2 ^ k`. Scaling by a power of two avoids rounding a binary
+significand unless the result enters the subnormal range. Trying smaller scales first avoids
+unnecessary underflow of the inputs. The search is bounded: it does not guarantee that a candidate
+is finite or more accurate. Those properties depend on the inputs, the scalar format, and the
+formula supplied by the caller.
 
 The variance `Tensor.var` and the inner sum `LogSoftmax.log1pSum` of the two-level log-softmax
-normalizer recompute their sums this way. `rescale_eq_self` reads `rescale` at a
-finite `old`.
+normalizer recompute their sums this way, and the online softmax (`Softmax.onlineAttend`,
+`Softmax.onlineWeight`) its normalizer and weighted sum, rescaled together, through `rescaleBy`.
+`rescaleBy_eq_self` and `rescale_eq_self` read both at a value that is kept.
 -/
 
 @[expose] public section
@@ -56,14 +60,30 @@ def orFinite (a : α) (b : Unit → α) : α :=
     orFinite a b = a := by
   simp [orFinite, h]
 
+/-- The first `f k` that `keep` accepts for `k = 1, ..., Nat.log2 n + 2`, in order, or `old`
+when `keep` accepts none of them: the search of `rescaleBy` and `rescale`. -/
+def rescaleSearch {β : Type} (keep : β → Bool) (n : Nat) (old : β) (f : Nat → β) : β :=
+  ((List.range (Nat.log2 n + 2)).findSome? fun k =>
+    let scaled := f (k + 1)
+    if keep scaled then some scaled else none).getD old
+
+/-- `old` when `keep old` holds. Otherwise the first `f k` that `keep` accepts for
+`k = 1, ..., Nat.log2 n + 2`, in order, or `old` when `keep` accepts none of them
+(`rescaleSearch`). -/
+def rescaleBy {β : Type} (keep : β → Bool) (n : Nat) (old : β) (f : Nat → β) : β :=
+  if keep old then old else rescaleSearch keep n old f
+
+/-- `rescaleBy keep n old f` is `old` when `keep old` holds. -/
+theorem rescaleBy_eq_self {β : Type} {keep : β → Bool} {old : β} (n : Nat) (f : Nat → β)
+    (h : keep old = true) : rescaleBy keep n old f = old := by
+  simp [rescaleBy, h]
+
 /-- `old` when it is finite (`Context.isFinite`). Otherwise the first finite value of
 `f (fun i => divNat (x i) (2 ^ k)) (divNat 1 (2 ^ k))` for `k = 1, ..., Nat.log2 n + 2`, or `old`
-when none is finite. -/
+when none is finite (`rescaleSearch` under `isFinite`). -/
 def rescale {n : Nat} (old : α) (x : Fin n → α) (f : (Fin n → α) → α → α) : α :=
   orFinite old fun _ =>
-    ((List.range (Nat.log2 n + 2)).findSome? fun k =>
-      let scaled := f (fun i => divNat (x i) (2 ^ (k + 1))) (divNat 1 (2 ^ (k + 1)))
-      if isFinite scaled then some scaled else none).getD old
+    rescaleSearch isFinite n old fun k => f (fun i => divNat (x i) (2 ^ k)) (divNat 1 (2 ^ k))
 
 /-- `rescale old x f` is `old` when `old` is finite. -/
 theorem rescale_eq_self {n : Nat} {old : α} (x : Fin n → α) (f : (Fin n → α) → α → α)

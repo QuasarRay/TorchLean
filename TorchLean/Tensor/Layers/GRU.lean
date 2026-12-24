@@ -9,6 +9,7 @@ module
 public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Layers.RNN
 public import TorchLean.Tensor.Contract
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # GRU (spec layer)
@@ -214,3 +215,5 @@ def GRU.ResetBefore.sequence {seqLen inputSize hiddenSize : Nat}
     (hidden, hidden)) inputs initialHidden
 
 end TorchLean
+
+plain_options TorchLean.GRU.Convention

@@ -537,14 +537,14 @@ matrix product `ScaledMatmulEquation` at its layout, and a ReLU of one reference
 takes `max · 0` entry by entry. Every other operator needs none. -/
 def ProductEquation (dims : Nat → Nat) (v : Nat → Nat → ℝ) (id : Nat) :
     IR.Operator → List IR.Ref → Prop
-  | ⟨_, _, .mul⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· * ·)
+  | ⟨_, _, .mul .scalar⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· * ·)
   | ⟨_, _, .relu⟩, [r] =>
       dims r.node = dims id ∧ ∀ i : Fin (dims id), v id i.val = max (v r.node i.val) 0
   | ⟨_, _, .matmul (batchA := bA) (batchB := bB) (batch := b) (m := m) (n := n) (p := p) lv rv
-      _ _ _ _⟩, [r₁, r₂] =>
+      _ _ _ _ .leftFold⟩, [r₁, r₂] =>
       MatmulEquation dims v id r₁.node r₂.node (matmulLayout lv rv bA bB b m n p)
   | ⟨_, _, .scaledMatmul (batchA := bA) (batchB := bB) (batch := b) (m := m) (n := n) (p := p) lv
-      rv _ _ _ _⟩, [r₁, r₂, r₃] =>
+      rv _ _ _ _ .leftFold⟩, [r₁, r₂, r₃] =>
       ScaledMatmulEquation dims v id r₁.node r₂.node r₃.node (matmulLayout lv rv bA bB b m n p)
   | _, _ => True
 

@@ -29,8 +29,8 @@ cites.
   `TorchLean/Verify/Certificate/NodeReplay.lean`, `TorchLean/Verify/DecimalRounding.lean`,
   `TorchLean/Verify/Floats/IEEE754.lean`, `TorchLean/Verify/Floats/IEEE754/Expressions.lean`,
   `TorchLean/Verify/Floats/Rounded.lean`, `TorchLean/Verify/LibTorch/Contract.lean`,
-  `TorchLean/Verify/LibTorch/TreeSum.lean`, `TorchLean/Verify/RuntimeApprox/RL/Backup.lean`,
-  `TorchLean/Verify/RuntimeApprox/RL/Checked.lean`,
+  `TorchLean/Verify/LibTorch/TreeSum.lean`, `TorchLean/Verify/Roundoff/RL/Backup.lean`,
+  `TorchLean/Verify/Roundoff/RL/Checked.lean`,
   `TorchLean/Verify/UniversalApproximation/BinaryMLP.lean` and
   `TorchLean/Verify/UniversalApproximation/BinaryMLP/Error.lean`.
 - IEEE Std 1788-2015, "IEEE Standard for Interval Arithmetic", doi:10.1109/IEEESTD.2015.7140721.
@@ -58,7 +58,7 @@ cites.
   Specs: `TorchLean/Verify/Floats/IEEE754/Reductions.lean`.
 - Joshua Ainslie et al. (2023), "GQA: Training Generalized Multi-Query Transformer Models from
   Multi-Head Checkpoints", arXiv:2305.13245.
-  Specs: `TorchLean/NN/Models/CausalTransformer.lean`.
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer.lean`.
 - Alshiekh, Bloem, Ehlers, Könighofer, Niekum and Topcu (2018), "Safe Reinforcement Learning via
   Shielding", AAAI 2018, 32(1), arXiv:1708.08611.
   Specs: `TorchLean/NN/RL/Environment/Safety.lean`.
@@ -73,7 +73,7 @@ cites.
   Specs: `TorchLean/NN/Models/GAN/Loss.lean`.
 - Arthur and Vassilvitskii (2007), "k-means++: The Advantages of Careful Seeding",
   SODA 2007, pp. 1027-1035, doi:10.5555/1283383.1283494.
-  Specs: `TorchLean/NN/Models/KMeans.lean`.
+  Specs: `TorchLeanExamples/Zoo/KMeans.lean`.
 - Auer, Cesa-Bianchi and Fischer (2002), "Finite-time Analysis of the Multiarmed Bandit Problem",
   Machine Learning 47(2-3), 235-256, doi:10.1023/A:1013689704352.
   Specs: `TorchLean/NN/RL/Bandits.lean`.
@@ -81,20 +81,20 @@ cites.
   arXiv:1607.06450.
   Specs: `TorchLean/NN/Models/Transformer.lean`, `TorchLean/Tensor/Layers/Normalization.lean`,
   `TorchLean/Tensor/Layers/Normalization/LayerNorm.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Normalization.lean`.
+  `TorchLean/Verify/Roundoff/NF/Normalization.lean`.
 - Barron, Gnanapragasam and Tschannen (2026), "A Fix for Softmax and Cross-Entropy",
   arXiv:2610.31642.
   Specs: `TorchLean/Tensor/Layers/Activation.lean`, `TorchLean/Tensor/Layers/Loss.lean`,
   `TorchLean/Tensor/Layers/Loss/Axis.lean` and `TorchLean/Tensor/Layers/Softmax.lean`.
 - Baum and Petrie (1966), "Statistical Inference for Probabilistic Functions of Finite State Markov
   Chains", Annals of Mathematical Statistics 37(6), 1554-1563, doi:10.1214/aoms/1177699147.
-  Specs: `TorchLean/NN/Models/HMM.lean`.
+  Specs: `TorchLeanExamples/Zoo/HMM.lean`.
 - Atilim Gunes Baydin, Barak A. Pearlmutter, Alexey Andreyevich Radul and Jeffrey Mark Siskind
   (2018), "Automatic Differentiation in Machine Learning: a Survey", JMLR 18(153), 1-43,
   arXiv:1502.05767.
   Specs: `TorchLean/NN/Softmax/FDeriv.lean`, `TorchLean/NN/Softmax/Log.lean`,
   `TorchLean/NN/Tape/AdjointOp.lean`, `TorchLean/NN/VJPOp.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Softmax.lean`.
+  `TorchLean/Verify/Roundoff/NF/Softmax.lean`.
 - Beck and Teboulle (2009), "A Fast Iterative Shrinkage-Thresholding Algorithm for Linear Inverse
   Problems", SIAM Journal on Imaging Sciences 2(1), 183-202, doi:10.1137/080716542.
   Specs: `TorchLean/NN/Models/LinearRegression.lean`.
@@ -120,7 +120,7 @@ cites.
   `TorchLean/Verify/Floats/IEEE754/Expressions.lean` and
   `TorchLean/Verify/Floats/IEEE754/Reductions.lean`.
 - Bottou and Bengio (1995), "Convergence Properties of the K-Means Algorithms", NIPS 1994.
-  Specs: `TorchLean/NN/Models/KMeans.lean`.
+  Specs: `TorchLeanExamples/Zoo/KMeans.lean`.
 - Bousquet and Elisseeff (2002), "Stability and Generalization", JMLR 2.
   Specs: `TorchLean/NN/LearningTheory/Stability.lean`.
 - G. E. P. Box and Mervin E. Muller (1958), "A Note on the Generation of Random Normal Deviates",
@@ -128,9 +128,9 @@ cites.
   Specs: `TorchLean/Tensor/Random.lean`.
 - Breiman, Friedman, Olshen and Stone (1984), "Classification and Regression Trees", Wadsworth,
   Belmont, CA.
-  Specs: `TorchLean/NN/Models/DecisionTree.lean`.
+  Specs: `TorchLeanExamples/Zoo/DecisionTree.lean`.
 - Breiman (2001), "Random Forests", Machine Learning 45(1), 5-32, doi:10.1023/A:1010933404324.
-  Specs: `TorchLean/NN/Models/RandomForest.lean`.
+  Specs: `TorchLeanExamples/Zoo/RandomForest.lean`.
 - Brockman et al. (2016), "OpenAI Gym", arXiv:1606.01540.
   Specs: `TorchLean/NN/RL/Boundary.lean`, `TorchLean/NN/RL/Gymnasium/Client.lean` and
   `TorchLean/NN/RL/Gymnasium/Session.lean`.
@@ -139,14 +139,14 @@ cites.
   Specs: `TorchLean/NN/RL/Search.lean` and `TorchLean/NN/RL/Search/Properties.lean`.
 - Chapelle (2007), "Training a Support Vector Machine in the Primal", Neural Computation 19(5),
   1155-1178, doi:10.1162/neco.2007.19.5.1155.
-  Specs: `TorchLean/NN/Models/SVM.lean`.
+  Specs: `TorchLeanExamples/Zoo/SVM.lean`.
 - Chen and Guestrin (2016), "XGBoost: A Scalable Tree Boosting System", KDD 2016, pp. 785-794,
   doi:10.1145/2939672.2939785, arXiv:1603.02754.
-  Specs: `TorchLean/NN/Models/GradientBoostedTrees.lean`.
+  Specs: `TorchLeanExamples/Zoo/GradientBoostedTrees.lean`.
 - Kyunghyun Cho, Bart van Merriënboer, Caglar Gulcehre, Dzmitry Bahdanau, Fethi Bougares, Holger
   Schwenk and Yoshua Bengio (2014), "Learning Phrase Representations using RNN Encoder-Decoder for
   Statistical Machine Translation", EMNLP 2014, pp. 1724-1734, doi:10.3115/v1/D14-1179.
-  Specs: `TorchLean/NN/Models/Recurrent.lean` and `TorchLean/Tensor/Layers/GRU.lean`.
+  Specs: `TorchLeanExamples/Zoo/Recurrent.lean` and `TorchLean/Tensor/Layers/GRU.lean`.
 - Christodoulou (2019), "Soft Actor-Critic for Discrete Action Settings", arXiv:1910.07207.
   Specs: `TorchLean/NN/RL/PolicyGradient.lean`.
 - Chung, Gulcehre, Cho and Bengio (2014), "Empirical Evaluation of Gated Recurrent Neural Networks
@@ -155,7 +155,7 @@ cites.
   Specs: `TorchLean/Tensor/Layers/GRU.lean`.
 - Matteo Cipollina, Michail Karatarakis and Freek Wiedijk (2025), "Formalized Hopfield Networks and
   Boltzmann Machines", LPAR-26, EPiC Series in Computing, arXiv:2512.07766.
-  Specs: `TorchLean/NN/Dynamics.lean` and `TorchLean/NN/Models/Hopfield.lean`.
+  Specs: `TorchLean/NN/StateSpace/Dynamics.lean` and `TorchLean/NN/Models/Hopfield.lean`.
 - Clevert, Unterthiner and Hochreiter (2016), "Fast and Accurate Deep Network Learning by
   Exponential Linear Units (ELUs)", ICLR 2016, arXiv:1511.07289.
   Specs: `TorchLean/Tensor/Layers/Activation.lean`.
@@ -164,10 +164,10 @@ cites.
   Specs: `TorchLean/NN/Robustness.lean`.
 - Cortes and Vapnik (1995), "Support-Vector Networks", Machine Learning 20(3), 273-297,
   doi:10.1007/BF00994018.
-  Specs: `TorchLean/NN/Models/SVM.lean`.
+  Specs: `TorchLeanExamples/Zoo/SVM.lean`.
 - Cover and Hart (1967), "Nearest Neighbor Pattern Classification", IEEE Transactions on Information
   Theory 13(1), 21-27, doi:10.1109/TIT.1967.1053964.
-  Specs: `TorchLean/NN/Models/KNN.lean`.
+  Specs: `TorchLeanExamples/Zoo/KNN.lean`.
 - Dao, Fu, Ermon, Rudra and Ré (2022), "FlashAttention: Fast and Memory-Efficient Exact Attention
   with IO-Awareness", arXiv:2205.14135.
   Specs: `TorchLean/Tensor/Layers/Attention.lean`.
@@ -183,16 +183,16 @@ cites.
   Specs: `TorchLean/Verify/Floats/IEEE754/Reductions.lean`.
 - Dempster, Laird and Rubin (1977), "Maximum Likelihood from Incomplete Data via the EM Algorithm",
   Journal of the Royal Statistical Society, Series B 39(1), doi:10.1111/j.2517-6161.1977.tb01600.x.
-  Specs: `TorchLean/NN/Models/GMM.lean`.
+  Specs: `TorchLeanExamples/Zoo/GMM.lean`.
 - Devlin, Chang, Lee and Toutanova (2019), "BERT: Pre-training of Deep Bidirectional Transformers
   for Language Understanding", NAACL 2019, arXiv:1810.04805.
-  Specs: `TorchLean/NN/Models/BERT.lean`.
+  Specs: `TorchLeanExamples/Zoo/BERT.lean`.
 - Dinh, Sohl-Dickstein and Bengio (2017), "Density estimation using Real NVP", ICLR 2017,
   arXiv:1605.08803.
   Specs: `TorchLean/NN/Models/NormalizingFlow.lean`.
 - Alexey Dosovitskiy et al. (2021), "An Image is Worth 16x16 Words: Transformers for Image
   Recognition at Scale", ICLR 2021, arXiv:2010.11929.
-  Specs: `TorchLean/NN/Models/ViT.lean`.
+  Specs: `TorchLeanExamples/Zoo/ViT.lean`.
 - Duchi, Hazan and Singer (2011), "Adaptive Subgradient Methods for Online Learning and Stochastic
   Optimization", JMLR 12(61), 2121-2159, https://jmlr.org/papers/v12/duchi11a.html.
   Specs: `TorchLean/NN/Optimizer/Update.lean`.
@@ -213,14 +213,14 @@ cites.
   Specs: `TorchLean/Tensor/Layers/RNN.lean`.
 - Fedus, Zoph and Shazeer (2022), "Switch Transformers: Scaling to Trillion Parameter Models with
   Simple and Efficient Sparsity", JMLR 23, arXiv:2101.03961.
-  Specs: `TorchLean/NN/MoE.lean`.
+  Specs: `TorchLean/NN/Models/MoE.lean`.
 - Agner Fog (2018), "NaN payload propagation - unresolved issues", background document of the IEEE
   754-2019 revision,
   https://grouper.ieee.org/groups/msc/ANSI_IEEE-Std-754-2019/background/nan-propagation.pdf.
   Specs: `TorchLean/Tensor/Numeric/Widening.lean`.
 - Friedman (2001), "Greedy Function Approximation: A Gradient Boosting Machine", Annals of
   Statistics 29(5), 1189-1232, doi:10.1214/aos/1013203451.
-  Specs: `TorchLean/NN/Models/GradientBoostedTrees.lean`.
+  Specs: `TorchLeanExamples/Zoo/GradientBoostedTrees.lean`.
 - Fujimoto, van Hoof and Meger (2018), "Addressing Function Approximation Error in Actor-Critic
   Methods", ICML 2018, arXiv:1802.09477.
   Specs: `TorchLean/NN/Models/ContinuousControl.lean`, `TorchLean/NN/RL/OffPolicy.lean`,
@@ -236,7 +236,7 @@ cites.
   Computing Surveys 23(1), 5-48, doi:10.1145/103162.103163.
   Specs: `TorchLean/NN/RL/Numerics/Types.lean`, `TorchLean/Verify/Floats/IEEE754/Expressions.lean`,
   `TorchLean/Verify/Floats/IEEE754/Reductions.lean`,
-  `TorchLean/Verify/RuntimeApprox/RL/Backup.lean`, `TorchLean/Verify/RuntimeApprox/RL/Checked.lean`,
+  `TorchLean/Verify/Roundoff/RL/Backup.lean`, `TorchLean/Verify/Roundoff/RL/Checked.lean`,
   `TorchLean/Verify/UniversalApproximation/BinaryMLP.lean` and
   `TorchLean/Verify/UniversalApproximation/BinaryMLP/Error.lean`.
 - Ian J. Goodfellow et al. (2014), "Generative Adversarial Nets", NIPS 2014, arXiv:1406.2661.
@@ -256,7 +256,7 @@ cites.
   `TorchLean/Tensor/Layers/StateSpace.lean`.
 - Albert Gu and Tri Dao (2024), "Mamba: Linear-Time Sequence Modeling with Selective State Spaces",
   COLM 2024, arXiv:2312.00752.
-  Specs: `TorchLean/NN/Models/Mamba.lean`, `TorchLean/NN/Models/Mamba/Block.lean`,
+  Specs: `TorchLeanExamples/Zoo/Mamba.lean`, `TorchLean/NN/Models/Mamba/Block.lean`,
   `TorchLean/NN/Models/Mamba/Recurrence.lean`, `TorchLean/NN/StateSpace.lean`,
   `TorchLean/NN/StateSpace/Causality.lean` and `TorchLean/Tensor/Layers/StateSpace.lean`.
 - Haarnoja, Zhou, Abbeel and Levine (2018), "Soft Actor-Critic: Off-Policy Maximum Entropy Deep
@@ -284,11 +284,11 @@ cites.
   Specs: `TorchLean/NN/Init/Scheme.lean`.
 - Kaiming He, Xiangyu Zhang, Shaoqing Ren and Jian Sun (2016), "Deep Residual Learning for Image
   Recognition", CVPR 2016, pp. 770-778, doi:10.1109/CVPR.2016.90, arXiv:1512.03385.
-  Specs: `TorchLean/NN/Models/ResNet.lean` and `TorchLean/NN/Models/Transformer.lean`.
+  Specs: `TorchLeanExamples/Zoo/ResNet.lean` and `TorchLean/NN/Models/Transformer.lean`.
 - Kaiming He, Xinlei Chen, Saining Xie, Yanghao Li, Piotr Dollár and Ross Girshick (2022), "Masked
   Autoencoders Are Scalable Vision Learners", CVPR 2022, pp. 15979-15988,
   doi:10.1109/CVPR52688.2022.01553, arXiv:2111.06377.
-  Specs: `TorchLean/NN/Models/MaskedPatchReconstructor.lean`.
+  Specs: `TorchLeanExamples/Zoo/MaskedPatchReconstructor.lean`.
 - Hein and Andriushchenko (2017), "Formal Guarantees on the Robustness of a Classifier against
   Adversarial Manipulation", NIPS 2017.
   Specs: `TorchLean/NN/Robustness.lean`.
@@ -298,14 +298,15 @@ cites.
   `TorchLean/Tensor/Op/Table.lean`.
 - Higham (1993), "The Accuracy of Floating Point Summation", SIAM J. Sci. Comput. 14(4), 783-799,
   doi:10.1137/0914050.
-  Specs: `TorchLean/Tensor/Reduce/FusedDot.lean`, `TorchLean/Tensor/Reduce/ReduceOrder.lean`,
-  `TorchLean/Tensor/Reduce/Schedule.lean`, `TorchLean/Tensor/Reduce/TreeError.lean`,
-  `TorchLean/Tensor/Reduce/WideSum.lean`, `TorchLean/Tensor/Reduce/ZeroStart.lean`,
+  Specs: `TorchLean/Tensor/Reduce/FusedDot.lean`, `TorchLean/Tensor/Reduce/Prune.lean`,
+  `TorchLean/Tensor/Reduce/ReduceOrder.lean`, `TorchLean/Tensor/Reduce/Schedule.lean`,
+  `TorchLean/Tensor/Reduce/TreeError.lean`, `TorchLean/Tensor/Reduce/WideSum.lean`,
+  `TorchLean/Tensor/Reduce/ZeroStart.lean`,
   `TorchLean/Verify/Floats/IEEE754/Reductions.lean`, `TorchLean/Verify/Reveal/Basic.lean`,
   `TorchLean/Verify/Reveal/Bound.lean` and `TorchLean/Verify/Reveal/Record.lean`.
 - William L. Hamilton, Rex Ying and Jure Leskovec (2017), "Inductive Representation Learning on
   Large Graphs", NeurIPS 2017, arXiv:1706.02216.
-  Specs: `TorchLean/NN/Models/GraphSAGE.lean`.
+  Specs: `TorchLeanExamples/Zoo/GraphSAGE.lean`.
 - Hinton, with Srivastava and Swersky, "Neural Networks for Machine Learning", lecture 6e slides,
   https://www.cs.toronto.edu/~tijmen/csc321/slides/lecture_slides_lec6.pdf.
   Specs: `TorchLean/NN/Optimizer/Config.lean` and `TorchLean/NN/Optimizer/Update.lean`.
@@ -314,7 +315,7 @@ cites.
   Specs: `TorchLean/NN/Models/Diffusion.lean`, `TorchLean/NN/Models/Diffusion/ForwardProcess.lean`,
   `TorchLean/NN/Models/Diffusion/ForwardProcess/Gaussian.lean`,
   `TorchLean/NN/Models/Diffusion/ImageDDIM/Training.lean`,
-  `TorchLean/NN/Models/Diffusion/Loss.lean`, `TorchLean/NN/Models/Diffusion/NoisePredictor.lean`,
+  `TorchLeanExamples/Zoo/Diffusion/Loss.lean`, `TorchLean/NN/Models/Diffusion/NoisePredictor.lean`,
   `TorchLean/NN/Models/Diffusion/ReverseDDPM.lean`, `TorchLean/NN/Models/Diffusion/Samplers.lean`
   and `TorchLean/NN/Models/Diffusion/Schedule.lean`.
 - Hochreiter and Schmidhuber (1997), "Long Short-Term Memory", Neural Computation 9(8), 1735-1780,
@@ -331,20 +332,20 @@ cites.
   Specs: `TorchLean/NN/Models/Hopfield.lean`.
 - Hotelling (1933), "Analysis of a complex of statistical variables into principal components",
   Journal of Educational Psychology 24(6), 417-441, doi:10.1037/h0071325.
-  Specs: `TorchLean/NN/Models/PCA.lean`.
+  Specs: `TorchLeanExamples/Zoo/PCA.lean`.
 - Hu, Shen and Sun (2018), "Squeeze-and-Excitation Networks", CVPR 2018, arXiv:1709.01507.
-  Specs: `TorchLean/NN/Models/MobileNet.lean`.
+  Specs: `TorchLeanExamples/Zoo/MobileNet.lean`.
 - Hu et al. (2021), "LoRA: Low-Rank Adaptation of Large Language Models", arXiv:2106.09685.
-  Specs: `TorchLean/NN/LoRA.lean`.
+  Specs: `TorchLean/NN/Models/LoRA.lean`.
 - Huang, Liu, van der Maaten and Weinberger (2017), "Densely Connected Convolutional Networks", CVPR
   2017, arXiv:1608.06993.
-  Specs: `TorchLean/NN/Models/DenseNet.lean`.
+  Specs: `TorchLeanExamples/Zoo/DenseNet.lean`.
 - Huber (1964), "Robust Estimation of a Location Parameter", Annals of Mathematical Statistics
   35(1), 73-101, doi:10.1214/aoms/1177703732.
   Specs: `TorchLean/Tensor/Layers/Loss.lean`.
 - Hwang, Lee, Park, Park and Saad (2025), "Floating-Point Neural Networks Are Provably Robust
   Universal Approximators", arXiv:2506.16065.
-  Specs: `TorchLean/Verify/Approximation/FloatInterval/Semantics.lean`.
+  Specs: `TorchLean/Verify/UniversalApproximation/FloatInterval/Semantics.lean`.
 - Ioffe and Szegedy (2015), "Batch Normalization: Accelerating Deep Network Training by Reducing
   Internal Covariate Shift", arXiv:1502.03167.
   Specs: `TorchLean/Tensor/Layers/Normalization.lean` and
@@ -361,14 +362,14 @@ cites.
   Specs: `TorchLean/Tensor/Complex.lean`.
 - Ke, Meng, Finley, Wang, Chen, Ma, Ye and Liu (2017), "LightGBM: A Highly Efficient Gradient
   Boosting Decision Tree", NIPS 2017.
-  Specs: `TorchLean/NN/Models/GradientBoostedTrees.lean`.
+  Specs: `TorchLeanExamples/Zoo/GradientBoostedTrees.lean`.
 - Diederik P. Kingma and Max Welling (2014), "Auto-Encoding Variational Bayes", ICLR 2014,
   arXiv:1312.6114.
-  Specs: `TorchLean/NN/Latent.lean`, `TorchLean/NN/Models/VAE.lean`,
+  Specs: `TorchLean/NN/Models/Latent.lean`, `TorchLean/NN/Models/VAE.lean`,
   `TorchLean/NN/Models/VAE/Autograd.lean` and `TorchLean/NN/Models/VAE/Elbo.lean`.
 - Kingma and Ba (2015), "Adam: A Method for Stochastic Optimization", ICLR 2015, arXiv:1412.6980.
   Specs: `TorchLean/NN/Optimizer/Config.lean`, `TorchLean/NN/Optimizer/Update.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Optimizers.lean`.
+  `TorchLean/Verify/Roundoff/NF/Optimizers.lean`.
 - Kingma and Dhariwal (2018), "Glow: Generative Flow with Invertible 1x1 Convolutions", NeurIPS
   2018, arXiv:1807.03039.
   Specs: `TorchLean/NN/Models/NormalizingFlow.lean`.
@@ -380,10 +381,10 @@ cites.
   Specs: `TorchLean/NN/RL/Search.lean`.
 - Krizhevsky, Sutskever and Hinton (2012), "ImageNet Classification with Deep Convolutional Neural
   Networks", NIPS 2012.
-  Specs: `TorchLean/NN/Models/CNN.lean`.
+  Specs: `TorchLeanExamples/Zoo/CNN.lean`.
 - LeCun, Bottou, Bengio and Haffner (1998), "Gradient-based learning applied to document
   recognition", Proceedings of the IEEE 86(11), 2278-2324, doi:10.1109/5.726791.
-  Specs: `TorchLean/NN/Models/CNN.lean`.
+  Specs: `TorchLeanExamples/Zoo/CNN.lean`.
 - Leshno, Lin, Pinkus and Schocken (1993), "Multilayer feedforward networks with a nonpolynomial
   activation function can approximate any function", Neural Networks 6(6).
   Specs: `TorchLean/NN/UniversalApproximation.lean`.
@@ -403,18 +404,18 @@ cites.
   Mathematical Programming 45, 503-528, doi:10.1007/BF01589116.
   Specs: `TorchLean/NN/Optimizer/LBFGS.lean`.
 - Liu et al. (2025), "KAN: Kolmogorov-Arnold Networks", ICLR 2025, arXiv:2404.19756.
-  Specs: `TorchLean/NN/Models/KAN.lean`.
+  Specs: `TorchLeanExamples/Zoo/KAN.lean`.
 - Lloyd (1982), "Least squares quantization in PCM", IEEE Transactions on Information Theory 28(2),
   129-137, doi:10.1109/TIT.1982.1056489.
-  Specs: `TorchLean/NN/Models/KMeans.lean`.
+  Specs: `TorchLeanExamples/Zoo/KMeans.lean`.
 - Loshchilov and Hutter (2019), "Decoupled Weight Decay Regularization", ICLR 2019,
   arXiv:1711.05101.
   Specs: `TorchLean/NN/Optimizer/Config.lean`, `TorchLean/NN/Optimizer/GD/Convergence.lean`,
-  `TorchLean/NN/Optimizer/Update.lean` and `TorchLean/Verify/RuntimeApprox/NF/Optimizers.lean`.
+  `TorchLean/NN/Optimizer/Update.lean` and `TorchLean/Verify/Roundoff/NF/Optimizers.lean`.
 - Lu Lu, Pengzhan Jin, Guofei Pang, Zhongqiang Zhang and George Em Karniadakis (2021), "Learning
   nonlinear operators via DeepONet based on the universal approximation theorem of operators",
   Nature Machine Intelligence 3, 218-229, arXiv:1910.03193.
-  Specs: `TorchLean/NN/Models/DeepONet.lean`.
+  Specs: `TorchLeanExamples/Zoo/DeepONet.lean`.
 - Madry et al. (2017), "Towards Deep Learning Models Resistant to Adversarial Attacks", ICLR 2018.
   Specs: `TorchLean/NN/Robustness.lean`.
 - Xudong Mao et al. (2017), "Least Squares Generative Adversarial Networks", ICCV 2017,
@@ -428,10 +429,10 @@ cites.
   Specs: `TorchLean/Verify/CROWN/Op/ExecCROWN.lean`.
 - Mikolov, Chen, Corrado and Dean (2013), "Efficient Estimation of Word Representations in Vector
   Space", arXiv:1301.3781.
-  Specs: `TorchLean/NN/Models/Word2Vec.lean` and `TorchLean/Tensor/Layers/Embedding.lean`.
+  Specs: `TorchLeanExamples/Zoo/Word2Vec.lean` and `TorchLean/Tensor/Layers/Embedding.lean`.
 - Mikolov, Sutskever, Chen, Corrado and Dean (2013), "Distributed Representations of Words and
   Phrases and their Compositionality", NIPS 2013, arXiv:1310.4546.
-  Specs: `TorchLean/NN/Models/Word2Vec.lean`.
+  Specs: `TorchLeanExamples/Zoo/Word2Vec.lean`.
 - Mnih et al. (2015), "Human-level control through deep reinforcement learning", Nature 518(7540),
   529-533, doi:10.1038/nature14236.
   Specs: `TorchLean/NN/RL/DQN.lean`, `TorchLean/NN/RL/DQN/Agent.lean`,
@@ -455,12 +456,12 @@ cites.
   Specs: `TorchLean/NN/Optimizer/LBFGS.lean`.
 - Aaron van den Oord, Oriol Vinyals and Koray Kavukcuoglu (2017), "Neural Discrete Representation
   Learning", NIPS 2017, arXiv:1711.00937.
-  Specs: `TorchLean/NN/Latent.lean`, `TorchLean/NN/Models/VQVAE.lean`,
+  Specs: `TorchLean/NN/Models/Latent.lean`, `TorchLean/NN/Models/VQVAE.lean`,
   `TorchLean/NN/Models/VQVAE/Autograd.lean` and `TorchLean/NN/Models/VQVAE/Loss.lean`.
 - Pearson (1901), "On Lines and Planes of Closest Fit to Systems of Points in Space", The London,
   Edinburgh, and Dublin Philosophical Magazine and Journal of Science 2(11), 559-572,
   doi:10.1080/14786440109462720.
-  Specs: `TorchLean/NN/Models/PCA.lean`.
+  Specs: `TorchLeanExamples/Zoo/PCA.lean`.
 - Pinkus (1999), "Approximation theory of the MLP model in neural networks", Acta Numerica 8.
   Specs: `TorchLean/NN/UniversalApproximation.lean`.
 - Polyak and Juditsky (1992), "Acceleration of Stochastic Approximation by Averaging", SIAM J.
@@ -468,16 +469,16 @@ cites.
   Specs: `TorchLean/NN/RL/DQN.lean` and `TorchLean/NN/RL/DQN/SoftUpdate.lean`.
 - Ofir Press and Lior Wolf (2017), "Using the Output Embedding to Improve Language Models", EACL
   2017, arXiv:1608.05859.
-  Specs: `TorchLean/NN/Models/CausalTransformer/LanguageModel.lean`.
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer/LanguageModel.lean`.
 - Rabiner (1989), "A Tutorial on Hidden Markov Models and Selected Applications in Speech
   Recognition", Proceedings of the IEEE 77(2), 257-286, doi:10.1109/5.18626.
-  Specs: `TorchLean/NN/Models/HMM.lean`.
+  Specs: `TorchLeanExamples/Zoo/HMM.lean`.
 - Alec Radford, Jeffrey Wu, Rewon Child, David Luan, Dario Amodei and Ilya Sutskever (2019),
   "Language Models are Unsupervised Multitask Learners", OpenAI report.
-  Specs: `TorchLean/NN/Models/CausalTransformer.lean`.
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer.lean`.
 - Radford et al. (2021), "Learning Transferable Visual Models From Natural Language Supervision",
   ICML 2021, arXiv:2103.00020.
-  Specs: `TorchLean/NN/Models/CLIP.lean`.
+  Specs: `TorchLeanExamples/Zoo/CLIP.lean`.
 - Colin Raffel, Noam Shazeer, Adam Roberts, Katherine Lee, Sharan Narang, Michael Matena, Yanqi
   Zhou, Wei Li and Peter J. Liu (2020), "Exploring the Limits of Transfer Learning with a Unified
   Text-to-Text Transformer", JMLR 21(140).
@@ -488,14 +489,14 @@ cites.
   Specs: `TorchLean/NN/Models/Hopfield.lean`.
 - Danilo Jimenez Rezende, Shakir Mohamed and Daan Wierstra (2014), "Stochastic Backpropagation and
   Approximate Inference in Deep Generative Models", ICML 2014, arXiv:1401.4082.
-  Specs: `TorchLean/NN/Latent.lean`, `TorchLean/NN/Models/VAE.lean` and
+  Specs: `TorchLean/NN/Models/Latent.lean`, `TorchLean/NN/Models/VAE.lean` and
   `TorchLean/NN/Models/VAE/Elbo.lean`.
 - Ronneberger, Fischer and Brox (2015), "U-Net: Convolutional Networks for Biomedical Image
   Segmentation", MICCAI 2015, LNCS, pp. 234-241, doi:10.1007/978-3-319-24574-4_28, arXiv:1505.04597.
-  Specs: `TorchLean/NN/Models/UNet.lean`.
+  Specs: `TorchLeanExamples/Zoo/UNet.lean`.
 - Rosenblatt (1958), "The perceptron: A probabilistic model for information storage and organization
   in the brain", Psychological Review 65(6), 386-408, doi:10.1037/h0042519.
-  Specs: `TorchLean/NN/Models/Perceptron.lean`.
+  Specs: `TorchLeanExamples/Zoo/Perceptron.lean`.
 - Rosin (2011), "Multi-armed bandits with episode context", Annals of Mathematics and Artificial
   Intelligence 61(3), 203-230, doi:10.1007/s10472-011-9258-6.
   Specs: `TorchLean/NN/RL/Search.lean`.
@@ -510,7 +511,7 @@ cites.
   Specs: `TorchLean/Tensor/Layers/Normalization/LayerNorm.lean`.
 - Sandler, Howard, Zhu, Zhmoginov and Chen (2018), "MobileNetV2: Inverted Residuals and Linear
   Bottlenecks", CVPR 2018, arXiv:1801.04381.
-  Specs: `TorchLean/NN/Models/MobileNet.lean`.
+  Specs: `TorchLeanExamples/Zoo/MobileNet.lean`.
 - Schaul, Quan, Antonoglou and Silver (2015), "Prioritized Experience Replay", ICLR 2016,
   arXiv:1511.05952.
   Specs: `TorchLean/NN/RL/Replay.lean`.
@@ -525,7 +526,6 @@ cites.
 - John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford and Oleg Klimov (2017), "Proximal
   Policy Optimization Algorithms", arXiv:1707.06347.
   Specs: `TorchLean/NN/Models/PPO.lean`, `TorchLean/NN/RL/Boundary.lean`,
-  `TorchLean/NN/RL/Numerics/Intervals.lean`, `TorchLean/NN/RL/Numerics/PPO.lean`,
   `TorchLean/NN/RL/PPO/ActorCritic.lean`, `TorchLean/NN/RL/PPO/Collect.lean`,
   `TorchLean/NN/RL/PPO/Rollout.lean`, `TorchLean/NN/RL/PPO/Training.lean`,
   `TorchLean/NN/RL/PolicyGradient.lean`, `TorchLean/NN/RL/PolicyGradient/Autograd.lean`,
@@ -540,7 +540,7 @@ cites.
   Networks: The Sparsely-Gated Mixture-of-Experts Layer", arXiv:1701.06538.
   Specs: `TorchLean/Tensor/Layers/MoE.lean`.
 - Noam Shazeer (2020), "GLU Variants Improve Transformer", arXiv:2002.05202.
-  Specs: `TorchLean/NN/Models/CausalTransformer.lean`, `TorchLean/NN/Models/T5.lean` and
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer.lean`, `TorchLean/NN/Models/T5.lean` and
   `TorchLean/NN/Models/Transformer.lean`.
 - Shi, Zhang, Chang, Huang and Hsieh (2020), "Robustness Verification for Transformers", ICLR 2020,
   arXiv:2002.06622.
@@ -554,7 +554,7 @@ cites.
   Specs: `TorchLean/NN/RL/Search.lean` and `TorchLean/NN/RL/Search/AlphaZero.lean`.
 - Simonyan and Zisserman (2015), "Very Deep Convolutional Networks for Large-Scale Image
   Recognition", ICLR 2015, arXiv:1409.1556.
-  Specs: `TorchLean/NN/Models/CNN.lean`.
+  Specs: `TorchLeanExamples/Zoo/CNN.lean`.
 - Singh, Gehr, Püschel and Vechev (2019), "An Abstract Domain for Certifying Neural Networks", Proc.
   ACM Program. Lang. 3 (POPL), pp. 1-30, doi:10.1145/3290354.
   Specs: `TorchLean/Verify/CROWN/Activation.lean`.
@@ -577,7 +577,7 @@ cites.
   Specs: `TorchLean/Tensor/Random.lean`.
 - Su, Lu, Pan, Murtadha, Wen and Liu (2021), "RoFormer: Enhanced Transformer with Rotary Position
   Embedding", arXiv:2104.09864.
-  Specs: `TorchLean/NN/Layer/RoPE.lean`, `TorchLean/NN/Models/CausalTransformer.lean` and
+  Specs: `TorchLean/NN/Layer/RoPE.lean`, `TorchLeanExamples/Zoo/CausalTransformer.lean` and
   `TorchLean/Tensor/Layers/PositionalEncoding.lean`.
 - Sutskever, Martens, Dahl and Hinton (2013), "On the importance of initialization and momentum in
   deep learning", ICML 2013, PMLR 28(3), pp. 1139-1147.
@@ -595,7 +595,7 @@ cites.
   Specs: `TorchLean/NN/Robustness.lean`.
 - Tan and Le (2019), "EfficientNet: Rethinking Model Scaling for Convolutional Neural Networks",
   ICML 2019, arXiv:1905.11946.
-  Specs: `TorchLean/NN/Models/MobileNet.lean`.
+  Specs: `TorchLeanExamples/Zoo/MobileNet.lean`.
 - Tanaka and Yatabe (2026), "Learn and Verify: A Framework for Rigorous Verification of
   Physics-Informed Neural Networks", arXiv:2601.19818.
   Specs: `TorchLean/Verify/ODE.lean`.
@@ -607,19 +607,19 @@ cites.
   Specs: `TorchLean/NN/Models/LinearRegression.lean`.
 - Hugo Touvron et al. (2023), "LLaMA: Open and Efficient Foundation Language Models",
   arXiv:2302.13971.
-  Specs: `TorchLean/NN/Models/CausalTransformer.lean`.
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer.lean`.
 - Towers, Kwiatkowski, Terry et al. (2024), "Gymnasium: A Standard Interface for Reinforcement
   Learning Environments", arXiv:2407.17032.
   Specs: `TorchLean/NN/RL/Boundary.lean`.
 - Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Łukasz
   Kaiser and Illia Polosukhin (2017), "Attention Is All You Need", NIPS 2017, arXiv:1706.03762.
-  Specs: `TorchLean/NN/Attention/CausalMask.lean`, `TorchLean/NN/Models/BERT.lean`,
+  Specs: `TorchLean/NN/Attention/CausalMask.lean`, `TorchLeanExamples/Zoo/BERT.lean`,
   `TorchLean/NN/Models/Transformer.lean`, `TorchLean/Tensor/Layers/Attention.lean`,
   `TorchLean/Tensor/Layers/PositionalEncoding.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Attention.lean`.
+  `TorchLean/Verify/Roundoff/NF/Attention.lean`.
 - Veličković, Cucurull, Casanova, Romero, Liò and Bengio (2018), "Graph Attention Networks", ICLR
   2018, arXiv:1710.10903.
-  Specs: `TorchLean/NN/Models/GAT.lean`.
+  Specs: `TorchLeanExamples/Zoo/GAT.lean`.
 - Vyas et al. (2024), "SOAP: Improving and Stabilizing Shampoo using Adam", arXiv:2409.11321.
   Specs: `TorchLean/NN/Optimizer/SOAP.lean`.
 - Wang, Zhang, Xu, Lin, Jana, Hsieh and Kolter (2021), "Beta-CROWN: Efficient Bound Propagation with
@@ -670,7 +670,7 @@ cites.
 - Zhang and Sennrich (2019), "Root Mean Square Layer Normalization", NeurIPS 2019, arXiv:1910.07467.
   Specs: `TorchLean/NN/Models/Transformer.lean`, `TorchLean/Tensor/Layers/Normalization.lean`,
   `TorchLean/Tensor/Layers/Normalization/LayerNorm.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Normalization.lean`.
+  `TorchLean/Verify/Roundoff/NF/Normalization.lean`.
 - Zhao, Zhang, Chen, Wang, Anandkumar and Tian (2024), "GaLore: Memory-Efficient LLM Training by
   Gradient Low-Rank Projection", ICML 2024, arXiv:2403.03507.
   Specs: `TorchLean/NN/Optimizer/Update.lean`.
@@ -683,15 +683,15 @@ cites.
 - Bellman (1957), Dynamic Programming, Princeton University Press.
   Specs: `TorchLean/NN/RL/MDP.lean`.
 - Bertsekas, Dynamic Programming and Optimal Control, Vol. I, Athena Scientific.
-  Specs: `TorchLean/NN/FinsetSup.lean`.
+  Specs: `TorchLean/NN/RL/FinsetSup.lean`.
 - Bertsekas (2012), Dynamic Programming and Optimal Control, Vol. II, 4th ed., Athena Scientific.
   Specs: `TorchLean/NN/RL/MDP/Bellman.lean`.
 - Bishop (2006), Pattern Recognition and Machine Learning, Springer, doi:10.1007/978-0-387-45528-0.
-  Specs: `TorchLean/NN/Models/GMM.lean`, `TorchLean/NN/Models/LogisticRegression.lean`,
-  `TorchLean/NN/Models/PCA.lean` and `TorchLean/NN/Models/Perceptron.lean`.
+  Specs: `TorchLeanExamples/Zoo/GMM.lean`, `TorchLeanExamples/Zoo/LogisticRegression.lean`,
+  `TorchLeanExamples/Zoo/PCA.lean` and `TorchLeanExamples/Zoo/Perceptron.lean`.
 - de Boor (1978), A Practical Guide to Splines, Applied Mathematical Sciences, Springer,
   doi:10.1007/978-1-4612-6333-3.
-  Specs: `TorchLean/NN/Models/KAN.lean`.
+  Specs: `TorchLeanExamples/Zoo/KAN.lean`.
 - Boyd and Vandenberghe (2004), Convex Optimization, Cambridge University Press.
   Specs: `TorchLean/NN/Optimizer/GD/StrongConvexity.lean`.
 - Dwork and Roth (2014), The Algorithmic Foundations of Differential Privacy, Foundations and Trends
@@ -702,7 +702,7 @@ cites.
   Specs: `TorchLean/Tensor/Factorization.lean`.
 - Andreas Griewank and Andrea Walther (2008), Evaluating Derivatives: Principles and Techniques of
   Algorithmic Differentiation, 2nd ed., SIAM, doi:10.1137/1.9780898717761.
-  Specs: `TorchLean/NN/Tape/AdjointOp.lean` and `TorchLean/Verify/RuntimeApprox/NF/Softmax.lean`.
+  Specs: `TorchLean/NN/Tape/AdjointOp.lean` and `TorchLean/Verify/Roundoff/NF/Softmax.lean`.
 - E. Hairer, S. P. Nørsett and G. Wanner (1993), Solving Ordinary Differential Equations I, Springer
   Series in Computational Mathematics, doi:10.1007/978-3-540-78862-1.
   Specs: `TorchLean/NN/Models/Diffusion/Samplers.lean`.
@@ -710,9 +710,9 @@ cites.
   doi:10.1137/1.9780898718027.
   Specs: `TorchLean/Verify/Floats/IEEE754/Expressions.lean`,
   `TorchLean/Verify/Floats/IEEE754/Reductions.lean`,
-  `TorchLean/Verify/RuntimeApprox/NF/Attention.lean`,
-  `TorchLean/Verify/RuntimeApprox/NF/Normalization.lean`,
-  `TorchLean/Verify/RuntimeApprox/OptimizerContract.lean`,
+  `TorchLean/Verify/Roundoff/NF/Attention.lean`,
+  `TorchLean/Verify/Roundoff/NF/Normalization.lean`,
+  `TorchLean/Verify/Roundoff/OptimizerContract.lean`,
   `TorchLean/Verify/UniversalApproximation/BinaryMLP.lean` and
   `TorchLean/Verify/UniversalApproximation/BinaryMLP/Error.lean`.
 - Howard (1960), Dynamic Programming and Markov Processes, MIT Press.
@@ -721,7 +721,7 @@ cites.
   Specs: `TorchLean/NN/RL/Boundary.lean`.
 - Moore, Kearfott and Cloud (2009), Introduction to Interval Analysis, SIAM,
   doi:10.1137/1.9780898717716.
-  Specs: `TorchLean/Tensor/Numeric/Enclosure.lean` and `TorchLean/Verify/Numeric/Interval.lean`.
+  Specs: `TorchLean/Tensor/Numeric/Enclosure.lean` and `TorchLean/Tensor/Numeric/Interval.lean`.
 - NIST Digital Library of Mathematical Functions (DLMF), https://dlmf.nist.gov/.
   Specs: `TorchLean/Tensor/Erf.lean`, `TorchLean/Tensor/Special/Bessel.lean`,
   `TorchLean/Tensor/Special/Gamma.lean`, `TorchLean/Tensor/Special/GammaCDF.lean`,
@@ -730,7 +730,7 @@ cites.
   Specs: `TorchLean/NN/Softmax/FDeriv.lean`.
 - Puterman (1994), Markov Decision Processes: Discrete Stochastic Dynamic Programming, Wiley,
   doi:10.1002/9780470316887.
-  Specs: `TorchLean/NN/FinsetSup.lean`, `TorchLean/NN/RL/MDP.lean`,
+  Specs: `TorchLean/NN/RL/FinsetSup.lean`, `TorchLean/NN/RL/MDP.lean`,
   `TorchLean/NN/RL/MDP/Bellman.lean` and `TorchLean/NN/RL/PPO/ActorCritic.lean`.
 - Shalev-Shwartz and Ben-David (2014), Understanding Machine Learning: From Theory to Algorithms,
   Cambridge University Press.
@@ -743,9 +743,9 @@ cites.
   `TorchLean/NN/RL/Numerics/Intervals.lean`, `TorchLean/NN/RL/Numerics/Returns.lean`,
   `TorchLean/NN/RL/PPO/ActorCritic.lean`, `TorchLean/NN/RL/PolicyGradient.lean`,
   `TorchLean/NN/RL/PolicyGradient/Autograd.lean`, `TorchLean/NN/RL/Tabular.lean` and
-  `TorchLean/Verify/RuntimeApprox/RL/Backup.lean`.
+  `TorchLean/Verify/Roundoff/RL/Backup.lean`.
 - Vapnik (1995), The Nature of Statistical Learning Theory, Springer, doi:10.1007/978-1-4757-2440-0.
-  Specs: `TorchLean/NN/Models/SVM.lean`.
+  Specs: `TorchLeanExamples/Zoo/SVM.lean`.
 
 ## Software and documentation
 
@@ -756,7 +756,7 @@ cites.
 - einops v0.8.2, https://github.com/arogozhnikov/einops, at commit
   8e911db71f2e693a0c434b041180388c685ed06f.
   Specs: `TorchLean/Tensor/Einops/Check/Einsum.lean`,
-  `TorchLean/Tensor/Einops/Lowering/Einsum.lean`, `TorchLean/Tensor/Einops/Syntax/Lexer.lean` and
+  `TorchLean/Tensor/Einops/Semantics/Einsum.lean`, `TorchLean/Tensor/Einops/Syntax/Lexer.lean` and
   `TorchLean/Tensor/Shape/Coord.lean`.
 - ExBLAS, reproducible BLAS kernels, https://github.com/riakymch/exblas.
   Specs: `TorchLean/Verify/Floats/IEEE754/Reductions.lean`.
@@ -790,7 +790,7 @@ cites.
   Specs: `TorchLean/NN/RL/MDP.lean`, `TorchLean/NN/RL/MDP/Bellman.lean` and
   `TorchLean/Tensor/Numeric/InverseTrig/Real.lean`.
 - Mathlib documentation, https://leanprover-community.github.io/mathlib4_docs/ (unpinned).
-  Specs: `TorchLean/NN/FinsetSup.lean`.
+  Specs: `TorchLean/NN/RL/FinsetSup.lean`.
 - micrograd, by Andrej Karpathy, https://github.com/karpathy/micrograd.
   Specs: `TorchLean/NN/Tape/CPU.lean`.
 - NumPy documentation, the .npy format,
@@ -802,8 +802,8 @@ cites.
   https://docs.nvidia.com/cuda/cuda-math-api/index.html.
   Specs: `TorchLean/CUDA/Kernel/Emit.lean`.
 - openai/gpt-2 source, https://github.com/openai/gpt-2, src/model.py.
-  Specs: `TorchLean/NN/Models/CausalTransformer.lean` and
-  `TorchLean/NN/Models/CausalTransformer/LanguageModel.lean`.
+  Specs: `TorchLeanExamples/Zoo/CausalTransformer.lean` and
+  `TorchLeanExamples/Zoo/CausalTransformer/LanguageModel.lean`.
 - OpenAI Spinning Up documentation, Soft Actor-Critic,
   https://spinningup.openai.com/en/latest/algorithms/sac.html (unpinned).
   Specs: `TorchLean/NN/RL/OffPolicy/Autograd.lean`.
@@ -812,12 +812,12 @@ cites.
 - PyTorch 2.8 documentation, https://docs.pytorch.org/docs/2.8/, and the PyTorch v2.8.0 source.
   Specs: `TorchLean/NN/IR/Pointwise.lean`, `TorchLean/NN/Loss.lean`,
   `TorchLean/NN/Models/Autoencoder.lean`,
-  `TorchLean/NN/Models/CausalTransformer/LanguageModel.lean`,
-  `TorchLean/NN/Models/Diffusion/Loss.lean`, `TorchLean/NN/Models/LinearRegression.lean`,
-  `TorchLean/NN/Models/LogisticRegression.lean`, `TorchLean/NN/Models/MLP.lean`,
-  `TorchLean/NN/Models/Recurrent.lean`, `TorchLean/NN/Models/Recurrent/Stack.lean`,
-  `TorchLean/NN/Models/SVM.lean`, `TorchLean/NN/Models/Transformer.lean`,
-  `TorchLean/NN/Models/ViT.lean`, `TorchLean/NN/Optimizer/Config.lean`,
+  `TorchLeanExamples/Zoo/CausalTransformer/LanguageModel.lean`,
+  `TorchLeanExamples/Zoo/Diffusion/Loss.lean`, `TorchLean/NN/Models/LinearRegression.lean`,
+  `TorchLeanExamples/Zoo/LogisticRegression.lean`, `TorchLean/NN/Models/MLP.lean`,
+  `TorchLeanExamples/Zoo/Recurrent.lean`, `TorchLean/NN/Models/Recurrent/Stack.lean`,
+  `TorchLeanExamples/Zoo/SVM.lean`, `TorchLean/NN/Models/Transformer.lean`,
+  `TorchLeanExamples/Zoo/ViT.lean`, `TorchLean/NN/Optimizer/Config.lean`,
   `TorchLean/NN/Optimizer/Constructor.lean`, `TorchLean/NN/Optimizer/Update.lean`,
   `TorchLean/NN/RL/Eval.lean`, `TorchLean/NN/RL/PolicyGradient/Autograd.lean`,
   `TorchLean/NN/Tape/AdjointOp.lean`, `TorchLean/NN/VJPOp.lean`, `TorchLean/Tensor/ArgMax.lean`,
@@ -842,7 +842,7 @@ cites.
   `TorchLean/Tensor/Scatter.lean`, `TorchLean/Tensor/Shape.lean`, `TorchLean/Tensor/Sort.lean`,
   `TorchLean/Tensor/Statistics.lean`, `TorchLean/Tensor/Window.lean`, `TorchLean/Tensor/Word.lean`,
   `TorchLean/Verify/CROWN/FlatBox/Conv.lean`, `TorchLean/Verify/CROWN/Op.lean`,
-  `TorchLean/Verify/LibTorch/Contract.lean` and `TorchLean/Verify/Numeric/ApproxEq.lean`.
+  `TorchLean/Verify/LibTorch/Contract.lean` and `TorchLean/Tensor/Numeric/ApproxEq.lean`.
 - PyTorch 2.13 documentation, https://docs.pytorch.org/docs/2.13/.
   Specs: `TorchLean/Tensor/ConfiguredBinary/Frexp.lean`, `TorchLean/Tensor/Elementwise.lean`,
   `TorchLean/Tensor/Erf.lean`, `TorchLean/Tensor/Factorization/Correctness.lean`,
@@ -853,28 +853,28 @@ cites.
 - PyTorch documentation, https://docs.pytorch.org/docs/stable/ (unpinned).
   Specs: `TorchLean/NN/Attention/CausalMask.lean`, `TorchLean/NN/Builder/Attention.lean`,
   `TorchLean/NN/FDeriv.lean`, `TorchLean/NN/FDeriv/MLP.lean`, `TorchLean/NN/FDeriv/Params.lean`,
-  `TorchLean/NN/Gradients/Activation.lean`, `TorchLean/NN/Gradients/Linear.lean`,
+  `TorchLean/NN/FDeriv/Activation.lean`, `TorchLean/NN/FDeriv/Linear.lean`,
   `TorchLean/NN/Init.lean`, `TorchLean/NN/Init/Scheme.lean`, `TorchLean/NN/Layer.lean`,
-  `TorchLean/NN/Layer/Recurrent.lean`, `TorchLean/NN/Lipschitz/TensorNorm.lean`,
+  `TorchLean/NN/Layer/Recurrent.lean`, `TorchLean/NN/Robustness/TensorNorm.lean`,
   `TorchLean/NN/Norm/LayerNorm.lean`, `TorchLean/NN/NormalCDF.lean`, `TorchLean/NN/Optimizer.lean`,
   `TorchLean/NN/PyTorch/Export.lean`, `TorchLean/NN/Softmax/FDeriv.lean`,
   `TorchLean/NN/Softmax/Log.lean`, `TorchLean/NN/Tape/CPU.lean`, `TorchLean/NN/Tape/Graph.lean`,
   `TorchLean/NN/Tape/Lowering.lean`, `TorchLean/NN/Tape/RealGraph/FDeriv.lean`,
   `TorchLean/NN/Trainer/Scheduler.lean`, `TorchLean/NN/Vec.lean`,
-  `TorchLean/Verify/Robustness/MLP.lean`, `TorchLean/Verify/RuntimeApprox/NF/Attention.lean` and
-  `TorchLean/Verify/RuntimeApprox/NF/Softmax.lean`.
+  `TorchLean/NN/Robustness/MLP.lean`, `TorchLean/Verify/Roundoff/NF/Attention.lean` and
+  `TorchLean/Verify/Roundoff/NF/Softmax.lean`.
 - PyTorch Geometric documentation, https://pytorch-geometric.readthedocs.io/en/latest/ (unpinned),
   and PyTorch Geometric 2.6.
-  Specs: `TorchLean/NN/Models/GAT.lean` and `TorchLean/NN/Models/GCN.lean`.
+  Specs: `TorchLeanExamples/Zoo/GAT.lean` and `TorchLean/NN/Models/GCN.lean`.
 - ReproBLAS, binned reproducible BLAS, https://bebop.cs.berkeley.edu/reproblas/.
   Specs: `TorchLean/Verify/Floats/IEEE754/Reductions.lean`.
 - scikit-learn 1.9.1, its user guide, API reference and source. Two specs cite version 1.9.
-  Specs: `TorchLean/NN/Models/DecisionTree.lean`, `TorchLean/NN/Models/GMM.lean`,
-  `TorchLean/NN/Models/GradientBoostedTrees.lean`, `TorchLean/NN/Models/KMeans.lean`,
-  `TorchLean/NN/Models/KNN.lean`, `TorchLean/NN/Models/LinearRegression.lean`,
-  `TorchLean/NN/Models/NaiveBayes.lean`, `TorchLean/NN/Models/PCA.lean`,
-  `TorchLean/NN/Models/Perceptron.lean`, `TorchLean/NN/Models/RandomForest.lean` and
-  `TorchLean/NN/Models/SVM.lean`.
+  Specs: `TorchLeanExamples/Zoo/DecisionTree.lean`, `TorchLeanExamples/Zoo/GMM.lean`,
+  `TorchLeanExamples/Zoo/GradientBoostedTrees.lean`, `TorchLeanExamples/Zoo/KMeans.lean`,
+  `TorchLeanExamples/Zoo/KNN.lean`, `TorchLean/NN/Models/LinearRegression.lean`,
+  `TorchLeanExamples/Zoo/NaiveBayes.lean`, `TorchLeanExamples/Zoo/PCA.lean`,
+  `TorchLeanExamples/Zoo/Perceptron.lean`, `TorchLeanExamples/Zoo/RandomForest.lean` and
+  `TorchLeanExamples/Zoo/SVM.lean`.
 - splitmix.c, by Sebastiano Vigna (2015), https://prng.di.unimi.it/splitmix.c.
   Specs: `TorchLean/Tensor/Random.lean`.
 - Stable-Baselines3 documentation, the `A2C` module,
@@ -892,7 +892,7 @@ cites.
   Specs: `TorchLean/Tensor/ConfiguredBinary.lean`.
 - state-spaces/mamba source, https://github.com/state-spaces/mamba,
   mamba_ssm/modules/mamba_simple.py.
-  Specs: `TorchLean/NN/Models/Mamba.lean` and `TorchLean/NN/Models/Mamba/Recurrence.lean`.
+  Specs: `TorchLeanExamples/Zoo/Mamba.lean` and `TorchLean/NN/Models/Mamba/Recurrence.lean`.
 - TorchRL documentation, https://docs.pytorch.org/rl/.
   Specs: `TorchLean/NN/RL.lean`, `TorchLean/NN/RL/Environment.lean` and `TorchLean/NN/RL/MDP.lean`.
 - ValidSDP, `libvalidsdp/fsum.v`, https://github.com/validsdp/validsdp.

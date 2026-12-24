@@ -6,6 +6,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Rep.Pointwise -- shake: keep
+import TorchLean.Tensor.Trust
 
 /-!
 # Certified native pointwise kernels
@@ -92,7 +93,7 @@ Apply `op` elementwise to two packed `Float` buffers, truncating to the shorter 
 Compiled code calls `torchlean_float_array_binary`, which selects `op` once and runs one IEEE
 binary64 loop.
 -/
-@[extern "torchlean_float_array_binary"]
+@[extern "torchlean_float_array_binary", trusted host]
 def floatBufferBinary (op : BinaryOp) (left right : @& FloatArray) : FloatArray :=
   ⟨Array.zipWith (floatBinary op) left.data right.data⟩
 
@@ -134,7 +135,7 @@ so each entry has the bits of the promoted `Float` operation.
 The `_data` and `_apply` theorems of `promoteLeft` prove the semantics of this body, and
 compiled code calls the trusted C loop `torchlean_byte_float_array_binary`.
 -/
-@[extern "torchlean_byte_float_array_binary"]
+@[extern "torchlean_byte_float_array_binary", trusted host]
 def byteFloatBufferBinary (op : BinaryOp) (left : @& ByteArray) (right : @& FloatArray) :
     FloatArray :=
   ⟨Array.zipWith (fun x y => floatBinary op x.toFloat y) left.data right.data⟩
@@ -145,7 +146,7 @@ Apply `op` elementwise to packed `Float`s and packed bytes converted by `UInt8.t
 The theorems of `promoteRight` prove the semantics of this body, and compiled code calls the
 trusted C loop `torchlean_float_byte_array_binary`.
 -/
-@[extern "torchlean_float_byte_array_binary"]
+@[extern "torchlean_float_byte_array_binary", trusted host]
 def floatByteBufferBinary (op : BinaryOp) (left : @& FloatArray) (right : @& ByteArray) :
     FloatArray :=
   ⟨Array.zipWith (fun x y => floatBinary op x y.toFloat) left.data right.data⟩

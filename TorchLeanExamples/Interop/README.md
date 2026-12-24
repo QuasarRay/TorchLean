@@ -42,7 +42,7 @@ the difference cannot change the predicted class, and checks the file with `lean
 reports the decision as inconclusive. Training and test accuracy are measured, not proved.
 
 ```bash
-scripts/lake.sh build verify TorchLean.Verify.Robustness.LipschitzCertified
+scripts/lake.sh build verify TorchLean.NN.Robustness.LipschitzCertified
 uv run TorchLeanExamples/Interop/JAX/mnist.py /tmp/torchlean-mnist
 ```
 
@@ -54,11 +54,12 @@ and `summary.json`.
 ordinary `nn` models. Its [README](PyTorch/README.md) lists the models and the commands.
 
 `Imported.lean` is `torchlean imported`: it loads a capture document, such as one written by
-`torchlean.onnx`, as a model (`IR.Imported`), writes its output on a batch of inputs, or trains its
-state with SGD through `Trainer.create` ([docs/ONNX.md](../../docs/ONNX.md)). `Safetensors.lean` is
-`torchlean safetensors`: it builds TorchLean's GPT-2, BERT or LLaMA from a Hugging Face directory,
-reads `model.safetensors` through the architecture's name map, runs the model on given tokens, and
-inspects and copies safetensors files ([docs/SAFETENSORS.md](../../docs/SAFETENSORS.md)).
+`torchlean.onnx`, as a model (`IR.Imported`), writes its output on batches of inputs, or trains its
+state with SGD through `Trainer.create` and saves it ([docs/ONNX.md](../../docs/ONNX.md)).
+`Safetensors.lean` is `torchlean safetensors`: it builds TorchLean's GPT-2, BERT or LLaMA from a
+Hugging Face directory, reads `model.safetensors` through the architecture's name map, runs the
+model on given tokens, and inspects and copies safetensors files
+([docs/SAFETENSORS.md](../../docs/SAFETENSORS.md)).
 
 ## Documentation
 

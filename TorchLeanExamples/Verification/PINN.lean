@@ -9,6 +9,7 @@ module
 public import TorchLeanExamples.Verification.ODE.AST
 public import TorchLeanExamples.Verification.PINN.Architecture
 public import TorchLean.NN.Json
+public import TorchLean.Verify.Certificate.JSON
 public import TorchLean.NN.IR.Tangent
 public import TorchLean.Verify.CROWN.Op.Exec
 public import TorchLean.Verify.Report
@@ -53,6 +54,7 @@ open Lean.Json
 /-- Parse an interval object `{ "lo": ..., "hi": ... }` with finite, ordered endpoints. -/
 def parseInterval (ctx : String) (j : Json) :
     Except String (FloatLib.Numerics.Interval Float) := do
+  Json.checkKeys ctx ["lo", "hi"] j
   let o ← Json.object ctx j
   let lower ← Json.finiteFloat s!"{ctx}.lo" (← Json.field ctx "lo" o)
   let upper ← Json.finiteFloat s!"{ctx}.hi" (← Json.field ctx "hi" o)
@@ -65,6 +67,7 @@ def parseInterval (ctx : String) (j : Json) :
 intervals. -/
 def parseIntervals (ctx : String) (j : Json) (expected : Nat) :
     Except String (Array (FloatLib.Numerics.Interval Float)) := do
+  Json.checkKeys ctx ["lo", "hi"] j
   let o ← Json.object ctx j
   let lowerEndpoints ←
     Json.finiteFloats s!"{ctx}.lo" (← Json.field ctx "lo" o)
@@ -104,6 +107,7 @@ structure SolutionBounds where
 /-- Parse one finite-difference `u_bounds` entry. -/
 def parseSolutionBounds (ctx : String) (j : Json) :
     Except String SolutionBounds := do
+  Json.checkKeys ctx ["x", "u_minus", "u", "u_plus"] j
   let o ← Json.object ctx j
   let x ← Json.finiteFloat s!"{ctx}.x" (← Json.field ctx "x" o)
   let previous ← parseInterval s!"{ctx}.u_minus" (← Json.field ctx "u_minus" o)
@@ -266,14 +270,16 @@ def axisDerivativeBounds (D : Derivatives Float) (xB : FlatBox Float) (inDim : N
     (outputInterval "derivative" D.graph boxes i).toOption
   (intervalAt 1, if D.hasSecond then intervalAt 3 else none)
 
-/-- Parse a PINN certificate JSON, requiring a PDE string, a positive spacing `h`, a radius `eps`
-that passes `Verification.validateRadius`, at least one point and bound arrays with one entry per
-point. `Json.asFloat?` reads a zero as `+0.0`, so the radius `-0.0`, which `validateRadius`
-rejects, comes only from a negative decimal. -/
+/-- Parse a PINN certificate JSON of the format `torchlean.pinn`, version 1, requiring a PDE string,
+a positive spacing `h`, a radius `eps` that passes `Verification.validateRadius`, at least one point
+and bound arrays with one entry per point, and no unknown field. `Json.asFloat?` reads a zero as
+`+0.0`, so the radius `-0.0`, which `validateRadius` rejects, comes only from a negative decimal. -/
 def parseCertificate (j : Json) : Except String Certificate := do
-  let o ← Json.object "PINN certificate" j
-  let po ← Json.object "PINN certificate.pinn"
-    (← Json.field "PINN certificate" "pinn" o)
+  let o ← Json.certificate "PINN certificate" "torchlean.pinn"
+    ["model", "pinn", "residual_bounds", "residual_bounds_deriv", "u_bounds"] j
+  let pinn ← Json.field "PINN certificate" "pinn" o
+  Json.checkKeys "PINN certificate.pinn" ["pde", "domain", "h", "eps", "points"] pinn
+  let po ← Json.object "PINN certificate.pinn" pinn
   -- The PDE expression is required. A default such as `u''(x) = 0` would use prime and equality
   -- syntax that `parseExpr` rejects, so a missing field could only fail later with a parse error.
   let pdeStr ←

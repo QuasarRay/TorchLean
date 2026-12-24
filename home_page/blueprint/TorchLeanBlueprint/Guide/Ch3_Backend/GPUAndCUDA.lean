@@ -26,6 +26,7 @@ open Verso.Genre.Manual.InlineLean
 -- under `TorchLean.Backend`. Opening both keeps the code blocks inside Verso's column width, and
 -- the printed output still names every capsule and profile in full.
 open TorchLean
+open TorchLean.Options.Words
 open Backend
 
 -- The plan report prints wider than this file's 100-column limit, so its `leanOutput` block asks
@@ -84,7 +85,7 @@ of torch: the bridge's own device calls go to the HIP runtime, and generated ker
 hipRTC. A ROCm torch names its devices `cuda`, so the `cuda` device and its settings keep their
 meaning on AMD GPUs. {src "scripts/README.md"}[`scripts/README.md`] lists the ROCm settings.
 
-In Lean, `backend := .maintained .cuda` selects the GPU, and on the command line `--device gpu` and
+In Lean, `backend := cuda` selects the GPU, and on the command line `--device gpu` and
 `--device cuda` both do. For a scalar type with native GPU tensors, an unavailable runtime is an
 error. A model session over a scalar type without native tensor support runs on the CPU tape with a
 diagnostic, without converting its values to a narrower type. Custom computations go further: they
@@ -209,8 +210,8 @@ The `op` field is the wire record of a registered operator, attributes included.
 are built from contracts. A `KernelContract` holds every capsule field except `op`, `provider` and
 `device`, with each contract field reduced to its explanation and evidence, and a
 `LibTorch.OpKernel.ofOp` entry carries one in its `contract?` field. `KernelContract.capsule` builds
-the capsule of a contract for an operator, and `LibTorch.implementation.capsule? op` returns the
-capsule of the contract of the entry for `op`.
+the capsule of a contract for an operator, and `(LibTorch.implementation .cuda).capsule? op` returns
+the capsule of the contract of the entry for `op`.
 
 Shape, storage layout, forward values and backward values each have their own descriptor. For a
 `[2,3]` by `[3,4]` matrix product, the LibTorch capsule records:
@@ -225,7 +226,7 @@ def gpuMatmul :
     (Shape.CanBroadcastTo.refl [])
 
 #eval do
-  let cuda := LibTorch.implementation
+  let cuda := LibTorch.implementation .cuda
   let some c := cuda.capsule? gpuMatmul
     | IO.println "no CUDA capsule"
   IO.println c.name
@@ -239,16 +240,16 @@ def gpuMatmul :
 libtorch.matmul
 shape: guarded at runtime by LibTorch bridge size/rank checks at the Lean/native boundary
 layout: guarded at runtime by LibTorch bridge dtype, device, contiguity, and element-count checks
-value: covered by test suite TorchLeanTest.CUDA.Graph
-vjp: covered by test suite TorchLeanTest.CUDA.Graph
+value: covered by test suite TorchLeanTest.CUDA.Parity
+vjp: covered by test suite TorchLeanTest.CUDA.Parity
 ```
 
 Shape and layout name the runtime check at the boundary, and value and VJP name the test suite
-`TorchLeanTest.CUDA.Graph`. These are different kinds of assurance: a guard checks the current
-call, while a test suite compares results on its selected cases. Printing a suite's name doesn't
-run it or certify that a particular build passed it. No entry claims a theorem that ATen refines
-the specification, and the `implementationDefined` reduction policy further limits which
-arithmetic certificates apply.
+`TorchLeanTest.CUDA.Parity`, the operator sweep. These are different kinds of assurance: a guard
+checks the current call, while a test suite compares results on its selected cases. Printing a
+suite's name doesn't run it or certify that a particular build passed it. No entry claims a
+theorem that ATen refines the specification, and the `implementationDefined` reduction policy
+further limits which arithmetic certificates apply.
 
 ## Contract Fields
 
@@ -311,11 +312,12 @@ product:
 ```lean (name := gpuHandlerIdentity)
 -- Same operation, different provider and device.
 #eval do
-  let cuda := LibTorch.implementation
+  let cuda := LibTorch.implementation .cuda
   let some selected := cuda.capsule? gpuMatmul
     | IO.println "no CUDA capsule"
   let entry :=
-    (Reference.contract gpuMatmul).capsule .reference .cpu
+    (Reference.contract gpuMatmul).capsule
+      Backend.Provider.reference cpu
       gpuMatmul
   let shown (c : KernelCapsule) : String :=
     s!"{c.name} @ {c.device.cliName}"
@@ -342,7 +344,7 @@ descriptor itself is unchanged:
 ```lean (name := gpuMisplacedEvidence)
 -- Valid value evidence in the wrong field.
 #eval do
-  let cuda := LibTorch.implementation
+  let cuda := LibTorch.implementation .cuda
   let some good := cuda.capsule? gpuMatmul
     | IO.println "no CUDA capsule"
   let moved :=
@@ -365,13 +367,14 @@ modified capsule.
 
 # Kernels Generated From Operator Rules
 
-`LibTorch.OpKernel.generated op` is a second CUDA table, under the provider `torchLean`. Its
-entries run kernels that `Kernel.Program.of` builds from the scalar functions of the operator's
-rule in `Op.rule?`, at binary32 and binary64, and the emitter turns them into CUDA or HIP source
-when an entry first runs. The table covers `reciprocal`, `leakyReLU`, `elu`, `softplus` with its
-linear tail, `clamp` with frozen or tensor bounds on either side or both, `sign`, `safeInv`,
-`safeDiv`, `addcmul`, `addcdiv`, `fma` and `lerp`, plus an entry that uploads the cast of a Boolean
-condition.
+`LibTorch.OpKernel.generated op` is a second CUDA table, under the provider `torchLean`. Its entries
+run kernels that `Kernel.Program.of` builds from the scalar functions of the operator's rule in
+`Op.rule?`, at binary32 and binary64, and the emitter turns them into CUDA or HIP source when an
+entry first runs. In binary16 and bfloat16 the binary32 kernel runs with each operation rounded to
+the format, except for `fma`, which rounds once and has no kernel there. The table covers
+`reciprocal`, `leakyReLU`, `elu`, `softplus` with its linear tail, `clamp` with frozen or tensor
+bounds on either side or both, `sign`, `safeInv`, `safeDiv`, `addcmul`, `addcdiv`, `fma` and `lerp`,
+plus an entry that uploads the cast of a Boolean condition.
 
 Each kernel's expression evaluates to the function it was built from
 (`Kernel.Program.evalAt_eq_reference`), and the emitted statements keep its order of operations
@@ -380,19 +383,21 @@ Each kernel's expression evaluates to the function it was built from
 the rules' scalar functions. The kernels compile with floating-point contraction off and correctly
 rounded division, so the device rounds each operation of a kernel as the CPU tape does. The
 device's arithmetic, the runtime compiler and the buffers each entry passes to its kernels are not
-covered by these proofs, and `TorchLeanTest.CUDA.Generated` compares every entry's values and
-gradients with the CPU tape. A few pieces come from outside the generated code: ELU's exponential
+covered by these proofs, and `TorchLeanTest.CUDA.Parity` compares every entry's values and
+gradients with the CPU session. A few pieces come from outside the generated code: ELU's exponential
 and the exponential, `log1p` and sigmoid of softplus come from the vendor math library, and
 `addcdiv`'s pullbacks, `lerp`'s magnitude of the weight and the values of `clamp` come from the
 bridge's buffer operations, as in LibTorch's own entries. The entries' contracts record this.
 
 The planner prefers LibTorch's entry. It takes the generated one where LibTorch has none, or where
 the recorded device checks refused LibTorch's capsule on the linked backend (`Backend.Admission`,
-described with the device tests below). An operator whose rule needs a function the kernel
-language doesn't express, such as a transcendental function, a square root, rounding to an integer,
-a NaN test or ReLU's NaN-propagating maximum, has no generated entry. The test checks that the
-pointwise operators with a tensor result and neither entry are exactly the ones it lists, each with
-its reason.
+described with the device tests below). An operator without a generated entry runs on LibTorch's
+entry or on the CPU: one whose rule calls a transcendental function (which the device's math
+library computes otherwise than the CPU), rounds to an integer, rounds a step once that a kernel's
+rounded operations do not compute (`rsqrt`'s pullback, `hypot`) or copies the sign bit of a NaN
+(`copysign`), and `fmax`, `fmin` and `smoothAbs`, whose rules the kernel language expresses but no
+generated entry computes. The test checks that the pointwise operators with a tensor result and
+neither entry are exactly the ones it lists, each with its reason.
 
 # Planning, Selection and Execution
 
@@ -466,9 +471,9 @@ trusted-external capsules: none
     layout: libtorch-cuda-view layout compatibility for matmul; guarded at runtime by LibTorch
     bridge dtype, device, contiguity, and element-count checks
     value: matmul forward refines its TorchLean semantics; covered by test suite
-    TorchLeanTest.CUDA.Graph
+    TorchLeanTest.CUDA.Parity
     vjp: matmul torchlean-tape VJP refines its TorchLean semantics; covered by test suite
-    TorchLeanTest.CUDA.Graph
+    TorchLeanTest.CUDA.Parity
 ```
 
 The report names two runtime guards and one test suite for both the value and the VJP contract.
@@ -507,7 +512,7 @@ The profile lookup is pure, so it names the CUDA profile even in this CPU-only g
 ```lean (name := gpuDeviceTable)
 -- A recognized device name and its maintained profile.
 #eval do
-  for d in [Device.cpu, .cuda] do
+  for d in [Device.cpu, cuda] do
     let profile := Profile.maintainedForDevice d
     IO.println s!"{d.cliName}: {profile.name}"
 ```
@@ -589,7 +594,7 @@ capsules register no VJP, and the table has no capsule for the last operator:
 -- The capsule and VJP mode the CUDA table gives each
 -- operator.
 #eval do
-  let cuda := LibTorch.implementation
+  let cuda := LibTorch.implementation .cuda
   let ops : List (Σ ins outs, Op ins outs) :=
     [⟨_, _, gpuMatmul⟩, ⟨_, _, Op.relu (s := [4])⟩,
      ⟨_, _, Op.topkMask (s := [4]) ⟨0, by decide⟩ 2⟩,
@@ -650,8 +655,8 @@ In the public API, `nn.functional.rfft` and `nn.functional.irfft` transform the 
 any leading batch dimensions. A real tensor of shape `[2, 3, 5]` produces packed coefficients of
 shape `[2, 3, 3, 2]`: six independent length-five transforms, each storing three complex bins. Pass
 `batch := [2, 3]` and the positive-length witness, and `n := 5` to the inverse. Both operations
-accept `path := .denseReference` for the dense computation. An empty batch is allowed, but the
-transform length must be positive.
+accept `path := denseReference` for the dense computation. An empty batch
+is allowed, but the transform length must be positive.
 
 # Batched Attention
 
@@ -791,14 +796,14 @@ all-blocked case included.
 
 The attention regression suite covers masked forward values, $`\mathrm dQ`, $`\mathrm dK`,
 $`\mathrm dV` and fully blocked rows, on concrete cases. FlashAttention's online schedule is
-`Tensor.scaledDotProductAttention` with `schedule := .online blocks`: online softmax over blocks
-of keys of any size, for score matrices with any leading batch axes. Over the reals it computes the
-two-pass value for every block size (`Tensor.scaledDotProductAttention_online_eq`), and
-`TorchLean.Verify.RuntimeApprox.OnlineSoftmax` bounds the rounding error of its one-query iterator
-in every IEEE format. GPU attention composes LibTorch primitives and doesn't run this schedule.
-On the CUDA tape, two-pass attention keeps the softmax probabilities, which its pullback reads, and
-not the scaled scores, which only its forward reads, so a recorded attention holds one
-`[rows, keys]` matrix per head.
+`Tensor.scaledDotProductAttention` with `schedule := online blocks`: online softmax
+over blocks of keys of any size, for score matrices with any leading batch axes. Over the reals it
+computes the two-pass value for every block size (`Tensor.scaledDotProductAttention_online_eq`), and
+`TorchLean.Verify.Roundoff.OnlineSoftmax` bounds the rounding error of its one-query iterator
+in every IEEE format. GPU attention composes LibTorch primitives and doesn't run this schedule. On
+the CUDA tape, two-pass attention keeps the softmax probabilities, which its pullback reads, and not
+the scaled scores, which only its forward reads, so a recorded attention holds one `[rows, keys]`
+matrix per head.
 
 # Reduction Order
 
@@ -829,6 +834,12 @@ libtorch.matmul: reduction=implementation-defined
 proof may quantify over that fold. `implementation-defined` leaves the GPU reduction tree, with its
 block and warp geometry, to the implementation. A certificate for a fixed-left fold can't assume
 that this kernel performs the same sequence of rounded additions.
+
+Other operations do keep the declared order on the GPU. A cumulative sum in the left fold or a
+blocked order, a sum or mean over an axis in any order but the left fold, and a scatter that adds
+have kernels of our own, which add in that order without floating-point atomics and give the CPU's
+bits, any two NaNs counted as equal.
+The kernels are trusted, and `TorchLeanTest.CUDA.Parity` compares their words with the CPU's.
 
 Reduction order is one of several choices that affect native floating-point values:
 
@@ -900,20 +911,20 @@ This definition configures a run when it is called, and elaborating it doesn't t
 ```lean (name := gpuConfigure)
 open TorchLean.LibTorch in
 def gpuConfigure : IO Unit := do
-  setMatmulPrecision .ieee
-  setConvPrecision .ieee
+  setMatmulPrecision ieee
+  setConvPrecision ieee
   setDeterministic true
   IO.println (← version)
   IO.println s!"deterministic: {← getDeterministic}"
 ```
 
 The adapter starts with IEEE precision requested for matrix multiplication and cuDNN convolution,
-and `setMatmulPrecision .tf32` and `setConvPrecision .tf32` permit TF32 for the corresponding
-binary32 operations. These are runtime permissions, not changes to a tensor's stored dtype:
-binary64 buffers stay binary64. Neither `.ieee` nor `.tf32` establishes agreement with a FloatLib
-evaluation or fixes every intermediate rounding step. Arbitrary FloatLib formats remain available
-to the numerical specifications and interpreters, but these controls don't make GPU tensors
-arbitrary-precision.
+and `setMatmulPrecision tf32` and `setConvPrecision tf32`, with FloatLib's format `tf32` opened by
+name, permit TF32 for the corresponding binary32 operations. These are runtime permissions, not
+changes to a tensor's stored dtype: binary64 buffers stay binary64. Neither `ieee` nor `tf32`
+establishes agreement with a FloatLib evaluation or fixes every intermediate rounding step.
+Arbitrary FloatLib formats remain available to the numerical specifications and interpreters, but
+these controls don't make GPU tensors arbitrary-precision.
 
 `setDeterministic true` requests strict deterministic algorithms and disables cuDNN benchmarking.
 An operation without a deterministic implementation then reports an error instead of proceeding
@@ -949,7 +960,8 @@ configuration.
 Memory reporting follows the same rule: `LibTorch.MemoryStats.read` observes the native counters
 when the action runs. Device selection is effectful as well. `deviceCount` reports the visible
 devices, `currentDevice` reads the index selected for the calling thread, `setDevice` selects the
-process's device, and `withDevice` selects one for the calling thread while an action runs. The
+process's device, and `withDevice` selects one for the calling thread while an action runs. A
+session, trainer or graph run selects a device of its own backend for its calls (`withRuntime`). The
 selection decides where uploads, random tensors and constants made from a value alone
 (`Buffer.full`) are created; a constant made for a buffer (`Buffer.fullLike`, `zerosLike`) is
 created on that buffer's device. A buffer stays on the
@@ -1016,6 +1028,42 @@ the call, and calling it after every operation throws away useful reuse. To time
 `LibTorch.synchronize` waits for the selected device's work; record whether a measurement includes
 that synchronization.
 
+# Data That Stays on the Device
+
+Uploading the same inputs at every step is wasted work, and for a small model it is most of the
+step: a two-layer GCN on Cora would upload its 15.5 MB feature matrix at every update. TorchLean
+keeps such data on the device in two ways, both within one byte budget.
+
+A bound dataset stays on the device. On a CUDA session, `Session.bind` uploads the value inputs of
+every sample once, when the dataset fits the budget, and keeps its class labels and token ids on
+the host. A step then records the kept buffers at its positions as its inputs, so nothing is staged
+or uploaded for them, and `Samples.meanLoss`, `Samples.predict` and `Samples.accuracy` read the
+same buffers. `accuracy` takes the argmax of each prediction on the device and adds up the hits
+there, so the host reads one count a sample instead of the logits. `Trainer.train` binds its data
+this way.
+
+An unchanged host array is uploaded once. The trainer records its inputs as resident uploads
+(`Buffer.ofFloatArrayIO` and `Buffer.ofBinary32ArrayIO` with `resident := true`), and the device
+cache that keeps constants and masks finds such an array again by its address. The cache holds a
+reference to the array, and Lean never changes an array in place while another reference exists,
+so the same address means the same words. A replay region reads a cached input as a buffer made
+outside the region, which the replay copies on the device, so a replayed step uploads nothing for
+it either. An array that only the cache still holds can't be given again, and its entry goes at
+the next insertion.
+
+The budget is 1 GiB by default, and a program can set another for the process:
+
+```lean (name := gpuResidentBudget)
+def gpuResidentBudget : IO Unit := do
+  let bytes ← LibTorch.DeviceCache.budget
+  IO.println s!"device budget: {bytes} bytes"
+  LibTorch.DeviceCache.setBudget (4 * 2 ^ 30)
+```
+
+A dataset or an array larger than the budget takes the plain path and is uploaded at every step.
+Either way the device holds the words of the plain upload; the private test
+suite compares them word for word.
+
 # Device Tests
 
 Build against the SDK selected for the run, then run the maintained device checks:
@@ -1039,12 +1087,12 @@ the exercised cases only.
 
 `Backend.Admission.runs` records the checked runs of `gpu_checks list`, the subset of these checks
 that runs one per process on a GPU node. On an NVIDIA A100 with CUDA 13.0 and torch 2.13.0, all 38
-checks passed. On an AMD Instinct MI355X with HIP 7.2 and torch 2.13.0+rocm7.2, 36 of 37 passed.
-The one failure is the `numerics` check: ROCm's ATen cross-entropy returns zero for a loss that
-TorchLean's semantics compute as the least subnormal number. That run refuses no capsule, because
-refusing cross-entropy over an error that small would block too many models. On AMD GPUs ATen's
-kernel therefore runs it, and its result can differ from TorchLean's semantics in that subnormal
-tail. A capsule that
+checks passed. On LibTorch's CPU device with torch 2.13.0, all 19 passed. On an AMD Instinct MI355X
+with HIP 7.2 and torch 2.13.0+rocm7.2, 36 of 37 passed. The one failure is the `numerics` check:
+ROCm's ATen cross-entropy returns zero for a loss that TorchLean's semantics compute as the least
+subnormal number. That run refuses no capsule, because refusing cross-entropy over an error that
+small would block too many models. On AMD GPUs ATen's kernel therefore runs it, and its result can
+differ from TorchLean's semantics in that subnormal tail. A capsule that
 a recorded run does refuse is not selected on that backend, and its operator runs on a generated
 entry or fails to select, with the refusal in the message.
 

@@ -42,9 +42,11 @@ argument goes through the enclosure lemma of each operation, such as `Interval.m
 
 
 open FloatLib.Numerics (Interval MathFunctions)
+open FloatLib.Floats.Formats.BinaryInterchange (Model)
 
 namespace TorchLeanExamples.Verification.ODE.AST
 open TorchLean
+open TorchLean.Options.Words
 
 open CROWN
 
@@ -185,7 +187,9 @@ def Arith.eval {α ι : Type} [Storage α] [Context α] [BoundOps α] [Nonlinear
   | fuel + 1 =>
     match e with
     | .const lo hi =>
-      Ival.finite? ⟨ofFloat lo (mode := .down), ofFloat hi (mode := .up)⟩
+      Ival.finite?
+        ⟨ofFloat lo (mode := down),
+          ofFloat hi (mode := up)⟩
     | .leaf x => do Ival.finite? (Ival.toInterval (← leaf x))
     | .add a b => do
       let x ← eval ops leaf a fuel

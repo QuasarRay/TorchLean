@@ -19,10 +19,8 @@ on row `p` of the next level as input `inputs` at index `p`. Every level is then
 over its rows, and the passes run from the deepest level up. A step carries the arithmetic of its
 expression, any `Kernel.Arithmetic`, and its results and their theorems hold in every one; the
 device runs a step only with a `Kernel.Scalar` instance of that arithmetic
-(`TorchLean.Tree.Step.runDevice`). Compiled code computes the rows of a level in runs, each run
-after the first in a task of its own (`Step.level_eq_levelFast`), so the rows of a large level are
-spread over the cores. A step uses only the numbers of index and scalar slots of its rows, not the
-signature, so levels that other recursion schemes build run through the same passes.
+(`TorchLean.Tree.Step.runDevice`). A step uses only the numbers of index and scalar slots of its
+rows, not the signature, so levels that other recursion schemes build run through the same passes.
 
 `Fold.eval_eq_reference` is a certificate about one layer: if input `inputs` holds the reference
 results of the children, the step gives the reference result of the layer. `Fold.eval_of_decode`
@@ -160,70 +158,6 @@ def level (S : Step α m s) (read : Kernel.Reader α) (level : Arena.Level α)
     S.expr.eval S.arithmetic (reader read S.inputs below)
       (rowScope.env level.tag[k] (fun i => (level.index[i]?.bind (·[k]?)).getD 0)
         (fun j => (level.scalar[j]?.bind (·[k]?)).getD default))
-
-/-- The rows of `level` cut into runs of `grain` rows, or of one row when `grain` is zero, each run
-after the first computed in a task of its own, and the runs appended in order. -/
-def levelRuns (grain : Nat) (S : Step α m s) (read : Kernel.Reader α) (level : Arena.Level α)
-    (below : Array (Except Kernel.Error α)) : Array (Except Kernel.Error α) :=
-  let n := level.tag.size
-  let g := max grain 1
-  let run (r : Nat) := (Array.range (min g (n - r * g))).map fun k =>
-    S.expr.eval S.arithmetic (reader read S.inputs below) (level.env m s (r * g + k))
-  let tasks := (List.range ((n - 1) / g)).map fun r => Task.spawn fun _ => run (r + 1)
-  tasks.foldl (fun out t => out ++ t.get) (run 0)
-
-private theorem foldl_runs {β : Type} (g n : Nat) (f : Nat → β) : ∀ m : Nat,
-    (List.range m).foldl (fun out r =>
-        out ++ (Array.range (min g (n - r * g))).map fun k => f (r * g + k)) #[] =
-      (Array.range (min (m * g) n)).map f
-  | 0 => by simp
-  | m + 1 => by
-    rw [List.range_succ, List.foldl_append, foldl_runs g n f m, List.foldl_cons, List.foldl_nil]
-    by_cases h : n ≤ m * g
-    · have h1 : min (m * g) n = n := Nat.min_eq_right h
-      have h2 : min ((m + 1) * g) n = n := Nat.min_eq_right (by rw [Nat.succ_mul]; omega)
-      have h3 : n - m * g = 0 := by omega
-      simp [h1, h2, h3]
-    · have h1 : min (m * g) n = m * g := Nat.min_eq_left (by omega)
-      have h2 : min ((m + 1) * g) n = m * g + min g (n - m * g) := by
-        rw [Nat.succ_mul]; omega
-      rw [h1, h2, Array.range_add, Array.map_append, Array.map_map]
-      rfl
-
-private theorem foldl_tasks {β : Type} (g n : Nat) (hg : 0 < g) (f : Nat → β) :
-    ((List.range ((n - 1) / g)).map fun r => Task.spawn fun _ =>
-        (Array.range (min g (n - (r + 1) * g))).map fun k => f ((r + 1) * g + k)).foldl
-      (fun out t => out ++ t.get) ((Array.range (min g (n - 0 * g))).map fun k => f (0 * g + k)) =
-      (Array.range n).map f := by
-  have key := foldl_runs g n f ((n - 1) / g + 1)
-  rw [List.range_succ_eq_map, List.foldl_cons, List.foldl_map] at key
-  have hmin : min (((n - 1) / g + 1) * g) n = n := by
-    apply Nat.min_eq_right
-    have := Nat.lt_div_mul_add (a := n - 1) hg
-    rw [Nat.succ_mul]; omega
-  rw [hmin] at key
-  rw [List.foldl_map]
-  simpa [Task.spawn] using key
-
-/-- Cutting the rows of a level into runs gives the same results, at every grain. -/
-theorem levelRuns_eq_level (S : Step α m s) (read : Kernel.Reader α) (level : Arena.Level α)
-    (below : Array (Except Kernel.Error α)) (grain : Nat) :
-    S.levelRuns grain read level below = S.level read level below := by
-  rw [levelRuns, foldl_tasks (max grain 1) _ (by omega) fun k =>
-    S.expr.eval S.arithmetic (reader read S.inputs below) (level.env m s k)]
-  refine Array.ext (by simp [Step.level]) fun k hk _ => ?_
-  have hk' : k < level.tag.size := by simpa using hk
-  simp [Step.level, Arena.Level.env, hk']
-
-/-- `Step.levelRuns` with runs of 256 rows. -/
-def levelFast (S : Step α m s) (read : Kernel.Reader α) (level : Arena.Level α)
-    (below : Array (Except Kernel.Error α)) : Array (Except Kernel.Error α) :=
-  S.levelRuns 256 read level below
-
-/-- Compiled code computes the rows of a level in runs of 256 rows, in parallel. -/
-@[csimp] theorem level_eq_levelFast : @level = @levelFast := by
-  funext α m s _ S read level below
-  exact (levelRuns_eq_level S read level below 256).symm
 
 /-- The results of the rows of level `r` of an arena, computed one level at a time from the
 deepest level up. -/

@@ -1,6 +1,6 @@
 import VersoManual
 import TorchLean.NN.IR.Loaded
-import TorchLean.Verify.JSON
+import TorchLean.Verify.Certificate.JSON
 import TorchLean.CUDA.LibTorch.Buffer
 import TorchLean.NN.LibTorch.Tape
 import TorchLeanBlueprint.Bib
@@ -151,8 +151,8 @@ Python tool reading the same file uses `9.9` without a warning.
 The refusal happens while reading the text. A parsed `Json` object keeps one value per key, so a
 checker that receives an object built some other way can't tell that a key was repeated. The
 examples on this page also print back the values they used (the region example echoes `lo` and
-`hi` in its accepting message), so the checked values can be compared with the file. Echoing the
-recognized fields doesn't report unknown fields that the schema ignores.
+`hi` in its accepting message), so the checked values can be compared with the file. TorchLean's own
+readers also refuse a field their format doesn't name (`Json.checkKeys`).
 
 ## Input Regions
 
@@ -236,7 +236,8 @@ theorem is applied.
 
 # Captured Graph Documents
 
-The Python package {srcDir "python/torchlean"}[`python/torchlean`] captures a supported
+The Python package {srcDir "languages/python/torchlean"}[`languages/python/torchlean`] captures a
+supported
 `nn.Module` with `torch.export` or FX {Informal.citep pytorch2019}[], and its JAX capture reads a
 jaxpr. Both write a capture document whose `"artifact"` field holds a typed artifact of format
 `torchlean.ir`. The format name, the record version, the operator codes and the pointwise forms
@@ -362,10 +363,12 @@ reference runtime, for a program that runs on a given device (the CPU by default
 ```leanOutput ffiThm (whitespace := lax)
 @TorchLean.IR.load_ok : ∀ {document : Json}
   {device : TorchLean.Backend.Device}
+  {tensors : TorchLean.IR.Tensors}
   {p : TorchLean.IR.Program}
   {P : TorchLean.IR.Program.Payload
     TorchLean.IR.Program.Machine.reference},
-  TorchLean.IR.load document device = Except.ok (p, P) →
+  TorchLean.IR.load document device tensors =
+      Except.ok (p, P) →
     p.check TorchLean.IR.Program.Machine.reference =
         Except.ok () ∧
       P.check p = Except.ok ()
@@ -385,8 +388,8 @@ operator correctly {Informal.citep necula1997}[].
 
 In {srcDir "TorchLean/NN/IR"}[`TorchLean/NN/IR`] the checker has two kinds of callers. Backends and
 exporters use its `Except String Unit` result to obtain a readable error. Proofs state its success
-(`p.check .reference = .ok ()`) as a hypothesis or conclusion, so both uses share one definition of
-a well-formed program.
+(`p.check IR.Program.Machine.reference = .ok ()`) as a hypothesis or conclusion, so both uses share
+one definition of a well-formed program.
 
 ## Shape Checking Versus Semantic Equality
 %%%
@@ -417,9 +420,11 @@ def ffiDenote (text : String) : String :=
   | .error e => s!"rejected: {e}"
   | .ok (program, payload) =>
     let result : Except String _ := do
-      let x ← TorchLean.IR.loadValue .reference ffiInput
+      let x ← TorchLean.IR.loadValue
+        TorchLean.IR.Program.Machine.reference ffiInput
       let (outputs, _) ←
-        program.eval .reference payload #[x]
+        program.eval TorchLean.IR.Program.Machine.reference
+          payload #[x]
       outputs.mapM TorchLean.IR.Program.Value.words
     match result with
     | .error e => s!"eval error: {e}"
@@ -561,8 +566,8 @@ parameters.
 
 ## ONNX Import
 
-The module `torchlean.onnx` of {srcDir "python/torchlean"}[`python/torchlean`] lowers a
-static-shape ONNX fragment. It works like the StableHLO importer: each ONNX
+The module `torchlean.onnx` of {srcDir "languages/python/torchlean"}[`languages/python/torchlean`]
+lowers a static-shape ONNX fragment. It works like the StableHLO importer: each ONNX
 operator becomes the `jax.lax` calls that its schema specifies, following the function body where
 the schema gives one (`LayerNormalization`, `Softmax`, `Gelu`), and the Jaxpr importer lowers the
 trace, so one table maps every primitive to the registered operators of the IR. Values that depend
@@ -686,16 +691,18 @@ open TorchLean.LibTorch in
 @Buffer.ofFloatArray : FloatArray → optParam DType DType.float32 → Buffer
 ```
 ```leanOutput ffiToken
-@Buffer.ofFloatArrayIO : FloatArray → optParam DType DType.float32 → IO Buffer
+@Buffer.ofFloatArrayIO : FloatArray → optParam DType DType.float32 → optParam Bool false → IO Buffer
 ```
 
 In both signatures the dtype argument selects binary32, binary64, binary16 or bfloat16 storage, and
-binary16 and bfloat16 values round on the host. Nothing in the first signature expresses allocation
-effects or release-sensitive identity, and for an ordinary pure function, common subexpression
-elimination can reuse the result of identical calls. `ofFloatArray` is marked `@[never_extract]`,
-which in the pinned Lean compiler suppresses both closed-term extraction and common subexpression
-elimination for the primitive. Its pure type still doesn't express when the upload happens, how
-allocation can fail, or when releasing a buffer is safe.
+binary16 and bfloat16 values round on the host. The `IO` entry's last argument, `resident`, makes it
+look the host array up in the device cache first, so an unchanged array is uploaded once
+({ref "gpu-and-cuda"}[GPU Execution] has the details). Nothing in the first signature expresses
+allocation effects or release-sensitive identity, and for an ordinary pure function, common
+subexpression elimination can reuse the result of identical calls. `ofFloatArray` is marked
+`@[never_extract]`, which in the pinned Lean compiler suppresses both closed-term extraction and
+common subexpression elimination for the primitive. Its pure type still doesn't express when the
+upload happens, how allocation can fail, or when releasing a buffer is safe.
 
 The effectful entry point declares the native call itself in `IO`. `ofFloatArrayIO a` describes an
 action: executing it performs the upload at that point in the surrounding `IO` sequence, and

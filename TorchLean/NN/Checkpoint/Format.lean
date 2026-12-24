@@ -10,6 +10,7 @@ public import Init.System.IO
 public import TorchLean.NN.Data.Parsing
 public import TorchLean.Tensor.Bytes
 import TorchLean.NN.Data.Monad
+import TorchLean.Tensor.Trust
 
 /-!
 # Binary Checkpoint IO
@@ -21,9 +22,10 @@ same-directory replacement a reader never sees a partially written checkpoint. A
 has asked the system to sync the file and its directory (`syncPath`), so it survives a power loss
 where the platform and the file system sync them.
 
-Every binary format starts with a stable family magic followed by an unsigned 64-bit version.
-Because the two fields are separate, a reader can tell a foreign file from a known checkpoint
-written in an unsupported format version.
+A state checkpoint starts with a stable family magic followed by an unsigned 64-bit version
+(`Format`), and the blocks of a run or optimizer checkpoint with a number of the family's letters
+and the version (`Checkpoint.Blocks.magic`). So a reader can tell a foreign file from a known
+checkpoint written in an unsupported format version.
 -/
 
 @[expose] public section
@@ -98,7 +100,7 @@ Windows nothing is synced, so there a return promises nothing. With `skipUnreada
 this process may not open for reading (`EACCES`, `EPERM`), as a directory that others may only pass
 through, is passed over too. Every other failure, to open `path` or to sync it, is an error.
 -/
-@[extern "torchlean_sync_path"]
+@[extern "torchlean_sync_path", trusted system]
 opaque syncPath (path : @& System.FilePath) (skipUnreadable : Bool := false) : IO Unit
 
 /--
@@ -106,7 +108,7 @@ The target of the symbolic link `path` (`readlink`), or `none` if `path` is not 
 target that is not UTF-8 is an error, since no `System.FilePath` names it. Windows builds read no
 links and return `none`.
 -/
-@[extern "torchlean_read_link"]
+@[extern "torchlean_read_link", trusted system]
 opaque readLink? (path : @& System.FilePath) : IO (Option System.FilePath)
 
 /--

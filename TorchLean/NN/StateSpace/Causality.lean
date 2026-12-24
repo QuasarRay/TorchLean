@@ -10,7 +10,7 @@ public import TorchLean.NN.StateSpace.Scan
 public import TorchLean.NN.Models.Mamba.Block
 public import TorchLean.NN.Models.Mamba.Recurrence
 public import TorchLean.NN.Models.S4
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 
 /-!
 # Causality of S4/Mamba-style recurrent blocks

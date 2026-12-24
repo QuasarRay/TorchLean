@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
-"""Tabulate profiler overhead measurements and compare TorchLean's profiler with torch's.
+"""Tabulate profiler overhead measurements and compare TorchLean's profiler with torch's, or set
+a TorchLean run's device work beside its PyTorch twin's.
 
   profiler_compare.py FILE... [--md OUT.md] [--json OUT.json]
+
+A FILE that is a TorchLean summary (`summary-N.json` of a run under
+`TORCHLEAN_PROFILE_KERNELS=1`) or a twin's summary (`twin.json` of `profiler_torch.py trace`) is a
+side of a device-work comparison: each TorchLean summary is set beside each twin, in four tables of
+per-step figures from the `step` rows' totals over their steps (kernels, their device time, copies
+by direction with their bytes, memsets, host waits, graph launches, host time), the phases, the
+node families (operator and backward rows, their names compared without case or underscores, so
+TorchLean's `crossEntropy` meets torch's `cross_entropy`) and the kernel families of the kernel
+tables. A phase's figures are the work queued while it ran, its operators' included; a node
+family's are the work its own spans queued; all of them per step.
 
 Each FILE is the JSON of `torchlean profile_overhead --out FILE` or of
 `scripts/bench/profiler_torch.py --out FILE`: blocks of steps, each under one mode, with the
@@ -262,6 +273,124 @@ def pair_table(lean, lrow, ldoc, torch, tdoc):
     return "\n".join(lines)
 
 
+# ## Device work beside the twin's
+
+STEP_FIGURES = [("kernels", "kernels"), ("kernel time", "kernel_ns"), ("copies to the device",
+                "h2d_copies"), ("bytes to the device", "h2d_bytes"), ("copies from it",
+                "d2h_copies"), ("bytes from it", "d2h_bytes"), ("copies on it", "d2d_copies"),
+                ("bytes on it", "d2d_bytes"), ("memsets", "memsets"), ("host waits", "syncs"),
+                ("time waited", "sync_ns"), ("graph launches", "graph_launches"),
+                ("kernels in graphs", "graph_kernels")]
+
+
+def is_side(doc):
+    """Whether `doc` is a side of a device-work comparison."""
+    return doc.get("schema") in ("torchlean-profiler-summary-1", "torchlean-profiler-twin-1")
+
+
+def side_label(path, doc):
+    """A short name for a side."""
+    if doc.get("schema") == "torchlean-profiler-twin-1":
+        return "torch {} ({})".format(doc.get("torch", "?"), path)
+    return "TorchLean {} ({})".format(doc.get("build", {}).get("lean", "?"), path)
+
+
+def figures(doc):
+    """The per-step figures of a side: steps, the totals of its step rows over them, and its
+    phases, node families and kernel families, each with its own spans' counters summed."""
+    rows = doc.get("rows", [])
+    steps_rows = [r for r in rows if r["kind"] == "step"]
+    steps = sum(r["calls"] for r in steps_rows)
+    per = max(1, steps)
+    step = {k: sum(r.get("total_" + k, 0) for r in steps_rows) / per for _, k in STEP_FIGURES}
+    step["host_ns"] = sum(r["total_ns"] for r in steps_rows) / per
+
+    def group(kinds, name, prefix=""):
+        out = {}
+        for r in rows:
+            if r["kind"] not in kinds:
+                continue
+            g = out.setdefault((r["kind"], name(r["name"])), {"calls": 0})
+            g["calls"] += r["calls"]
+            for _, k in STEP_FIGURES:
+                g[k] = g.get(k, 0) + r.get(prefix + k, 0)
+        return out
+
+    normal = lambda n: n.lower().replace("_", "")
+    families = {}
+    for k in doc.get("kernels", []):
+        f = families.setdefault(k["family"], [0, 0])
+        f[0] += k["calls"]
+        f[1] += k["device_ns"]
+    return {"steps": steps, "per": per, "step": step, "phases": group({"phase"}, str, "total_"),
+            "nodes": group({"op", "backward"}, normal), "families": families}
+
+
+def number(x, unit=""):
+    """A per-step figure: nanoseconds as milliseconds, bytes as megabytes, else one decimal."""
+    if unit == "ns":
+        return "{:.3f} ms".format(x / 1e6)
+    if unit == "bytes":
+        return "{:.3f} MB".format(x / 1e6)
+    return "{:.1f}".format(x)
+
+
+def unit_of(key):
+    return "ns" if key.endswith("_ns") else ("bytes" if key.endswith("_bytes") else "")
+
+
+def device_tables(lpath, lean, tpath, twin):
+    """The Markdown tables of a TorchLean side and a twin side, per step."""
+    a, b = figures(lean), figures(twin)
+    la, lb = side_label(lpath, lean), side_label(tpath, twin)
+    out = ["### {} beside {}".format(la, lb), "",
+           "{} and {} steps; every figure is per step: a phase's is the work queued while it "
+           "ran, a node family's the work its own spans queued.".format(a["steps"], b["steps"]),
+           "",
+           "| per step | TorchLean | torch |", "|---|---|---|",
+           "| host time | {} | {} |".format(number(a["step"]["host_ns"], "ns"),
+                                          number(b["step"]["host_ns"], "ns"))]
+    for title, k in STEP_FIGURES:
+        out.append("| {} | {} | {} |".format(title, number(a["step"][k], unit_of(k)),
+                                             number(b["step"][k], unit_of(k))))
+    out += ["", "| phase | TorchLean kernels | kernel time | torch kernels | kernel time |",
+            "|---|---|---|---|---|"]
+    for name in sorted({n for _, n in a["phases"]} | {n for _, n in b["phases"]}):
+        cells = []
+        for f in (a, b):
+            g = f["phases"].get(("phase", name))
+            cells += ["-", "-"] if g is None else [number(g["kernels"] / f["per"]),
+                                                    number(g["kernel_ns"] / f["per"], "ns")]
+        out.append("| {} | {} |".format(name, " | ".join(cells)))
+    out += ["", "| node family | TorchLean calls | kernels/call | kernel time | torch calls "
+            "| kernels/call | kernel time |", "|---|---|---|---|---|---|---|"]
+    keys = sorted(set(a["nodes"]) | set(b["nodes"]),
+                  key=lambda k: -max(a["nodes"].get(k, {}).get("kernel_ns", 0),
+                                     b["nodes"].get(k, {}).get("kernel_ns", 0)))
+    for key in keys:
+        cells = []
+        for f in (a, b):
+            g = f["nodes"].get(key)
+            if g is None or not g["calls"]:
+                cells += ["-", "-", "-"]
+            else:
+                cells += [number(g["calls"] / f["per"]), number(g["kernels"] / g["calls"]),
+                          number(g["kernel_ns"] / f["per"], "ns")]
+        if any(c not in ("-", "0.0", "0.000 ms") for c in cells[1:3] + cells[4:6]):
+            out.append("| {} {} | {} |".format(key[0], key[1], " | ".join(cells)))
+    out += ["", "| kernel family | TorchLean kernels | kernel time | torch kernels | kernel time |",
+            "|---|---|---|---|---|"]
+    for fam in sorted(set(a["families"]) | set(b["families"]),
+                      key=lambda f: -max(a["families"].get(f, [0, 0])[1],
+                                         b["families"].get(f, [0, 0])[1])):
+        cells = []
+        for f in (a, b):
+            calls, ns = f["families"].get(fam, [0, 0])
+            cells += [number(calls / f["per"]), number(ns / f["per"], "ns")]
+        out.append("| {} | {} |".format(fam, " | ".join(cells)))
+    return "\n".join(out)
+
+
 def main():
     """Read the files, print the tables and write them where asked."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -270,6 +399,7 @@ def main():
     ap.add_argument("--json")
     args = ap.parse_args()
     docs = []
+    sides = []
     for path in args.files:
         try:
             with open(path, encoding="utf-8") as f:
@@ -277,9 +407,12 @@ def main():
         except (OSError, ValueError) as e:
             print("profiler_compare: cannot read {}: {}".format(path, e), file=sys.stderr)
             return 2
+        if is_side(doc):
+            sides.append((path, doc))
+            continue
         if doc.get("tool") not in ("torchlean", "torch") or "blocks" not in doc:
-            print("profiler_compare: {} is not an overhead measurement".format(path),
-                  file=sys.stderr)
+            print("profiler_compare: {} is neither an overhead measurement nor a summary of "
+                  "device work".format(path), file=sys.stderr)
             return 2
         docs.append((path, doc))
     try:
@@ -289,6 +422,13 @@ def main():
         return 2
     docs = [(paths, doc) + mode_stats(doc) for paths, doc in merged]
     sections = [mode_table(doc, stats) for _, doc, stats, _ in docs]
+    leans = [(p, d) for p, d in sides if d["schema"] == "torchlean-profiler-summary-1"]
+    twins = [(p, d) for p, d in sides if d["schema"] == "torchlean-profiler-twin-1"]
+    if sides and not (leans and twins):
+        print("profiler_compare: a device-work comparison needs a TorchLean summary and a "
+              "twin's summary", file=sys.stderr)
+        return 2
+    sections += [device_tables(lp, ld, tp, td) for lp, ld in leans for tp, td in twins]
     for _, ldoc, lean, lrow in docs:
         for _, tdoc, torch, _ in docs:
             if (ldoc["tool"], tdoc["tool"]) == ("torchlean", "torch") and \
@@ -300,9 +440,15 @@ def main():
         with open(args.md, "w", encoding="utf-8") as f:
             f.write(text)
     if args.json:
+        def plain(f):
+            return dict(f, phases={k[1]: v for k, v in f["phases"].items()},
+                        nodes={" ".join(k): v for k, v in f["nodes"].items()})
+        out = [{"files": p, "label": label(d), "modes": s} for p, d, s, _ in docs]
+        out += [{"device_work": {"files": [lp, tp], "torchlean": plain(figures(ld)),
+                                 "torch": plain(figures(td))}}
+                for lp, ld in leans for tp, td in twins]
         with open(args.json, "w", encoding="utf-8") as f:
-            json.dump([{"files": p, "label": label(d), "modes": s} for p, d, s, _ in docs], f,
-                      indent=1)
+            json.dump(out, f, indent=1)
             f.write("\n")
     return 0
 

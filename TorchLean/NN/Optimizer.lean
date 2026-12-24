@@ -462,20 +462,20 @@ Muon (Jordan et al., 2024, `optim.TensorOptimizer.muon`): momentum, with each pa
 orthogonalized as `orthogonalizer` says.
 
 Each parameter's state holds the backend that `orthogonalizer` returns for its shape
-(`optim.Muon.State`), and the host update is `optim.Muon.update`. With `.newtonSchulz config`, the
+(`optim.Muon.State`), and the host update is `optim.Muon.update`. With a Newton-Schulz `config`, the
 default at `options.nsSteps` iterations, every matrix parameter's direction is orthogonalized by
 Newton-Schulz iterations (`optim.Muon.NewtonSchulz.orthogonalizer config`), and the other
 parameters take the momentum direction. When every state's backend is Newton-Schulz with one
 configuration, and the states agree on the other settings, the CUDA trainer runs the same
 algorithm on the device (`optim.Native.muon`), chosen from those states.
 
-With `.custom backend`, the caller's backend turns the momentum buffer, or its Nesterov look-ahead,
+With a caller's orthogonalizer `backend`, it turns the momentum buffer, or its Nesterov look-ahead,
 into the direction of every parameter, and the update runs on the host. With `nesterov := false`
-the identity backend `.custom optim.Muon.Orthogonalizer.id` moves each parameter as
+the identity orthogonalizer `optim.Muon.Orthogonalizer.id` moves each parameter as
 `optim.TensorOptimizer.sgd { lr, momentum := some momentum }` does
 (`optim.Muon.update_parameters_eq_sgd`).
 
-PyTorch analogy for `.newtonSchulz config`:
+PyTorch analogy for a Newton-Schulz `config`:
 `torch.optim.Muon(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=config.steps)`, with its
 non-matrix parameters in a momentum-SGD group of the same learning rate.
 -/

@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.BERT
+public import TorchLeanExamples.Zoo.BERT
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -35,6 +35,7 @@ accuracies show the fit, not accuracy on unseen pairs.
 
 namespace TorchLeanExamples.Models.Sequence.BERT
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.Classical.Fit (mix)
 
 /-- Evaluation pairs, the ones the generator draws after the training pairs. -/
@@ -104,9 +105,10 @@ def model (seed count : Nat) : nn.BERT config [count] :=
 /-- `Loss.bert` of the training pairs, with their token ids as data. -/
 def objective (seed : Nat) :
     ObjectiveDef (Fin vocabulary) (model seed trainingPairs).stateShapes
-      (config.valueInputs .ids [trainingPairs] ++
+      (config.valueInputs ids [trainingPairs] ++
         [config.tokenShape [trainingPairs], config.nspShape [trainingPairs]])
-      (config.dataInputs .ids [trainingPairs] ++ [config.tokenShape [trainingPairs]]) :=
+      (config.dataInputs ids [trainingPairs] ++
+        [config.tokenShape [trainingPairs]]) :=
   (model seed trainingPairs).objective
 
 /-- Default run settings: Adam at rate `0.005`. -/
@@ -132,7 +134,7 @@ all training pairs, and return the loss before the first step and after the last
 masked-token and next-sentence accuracies on the `pairs` pairs after them. Fails unless `runtime`
 selects native binary32 arithmetic. -/
 def fit (runtime : Trainer.RunConfig) (steps : Nat) : IO (Float × Float × Nat × Nat) := do
-  unless runtime.arithmetic == .native && (runtime.precision matches .binary32) &&
+  unless runtime.arithmetic == native && (runtime.precision matches .binary32) &&
       runtime.mixed.isNone do
     throw <| IO.userError "bert: trains in native binary32 only"
   let module ← nn.ObjectiveModule.instantiate (objective runtime.seed) runtime.toConfig

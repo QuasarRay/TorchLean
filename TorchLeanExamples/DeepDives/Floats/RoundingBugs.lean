@@ -25,20 +25,20 @@ public import TorchLean.Tensor.Context.Real
 public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.StandardModel
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
 public import FloatLib.Numerics.MixedError.Basic
-public import TorchLean.Verify.RuntimeApprox.Constants
-public import TorchLean.Verify.RuntimeApprox.NF.CROWN
+public import TorchLean.Verify.Roundoff.Constants
+public import TorchLean.Verify.Roundoff.NF.CROWN
 public import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Verify.Floats.IEEE754.Expressions
-public import TorchLean.Verify.RuntimeApprox.NF.Attention
-public import TorchLean.Verify.RuntimeApprox.NF.Convolution
-public import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-public import TorchLean.Verify.RuntimeApprox.NF.Normalization
-public import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-public import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
+public import TorchLean.Verify.Roundoff.NF.Attention
+public import TorchLean.Verify.Roundoff.NF.Convolution
+public import TorchLean.Verify.Roundoff.NF.EndToEnd
+public import TorchLean.Verify.Roundoff.NF.Normalization
+public import TorchLean.Verify.Roundoff.NF.Optimizers
+public import TorchLean.Verify.Roundoff.NF.ReductionOps
 public import TorchLean.Verify.Floats.IEEE754.Reductions
-public import TorchLean.Verify.RuntimeApprox.TransformerBlock
+public import TorchLean.Verify.Roundoff.TransformerBlock
 public import TorchLean.Tensor.Layers.Loss.Axis
-public import TorchLean.NN.Models.GradientBoostedTrees
+public import TorchLeanExamples.Zoo.GradientBoostedTrees
 import FloatLib.Numerics.Enclosure.Elementary.Proof
 import TorchLean.NN.Loss.Clamp
 import TorchLean.NN.Loss.Cosine
@@ -46,7 +46,7 @@ public import FloatLib.Tactic.Numerics.Attribute
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.ShapeChange.Flatten
 public import TorchLean.Tensor.Tactic.Init
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Distillation
+public import TorchLean.Verify.Roundoff.Analysis.Distillation
 
 /-!
 # Rounding bugs in standard formulas, and their stable replacements
@@ -182,7 +182,7 @@ def crossEntropyLogitsDeriv {s : Shape} (axis : Nat) [Shape.AxisInBounds axis s]
     Tensor α s :=
   let probs := softmax (α := α) (s := s) axis logits
   let targetMass :=
-    castShape (Tensor.reduce .sum target [⟨axis, Shape.AxisInBounds.proof⟩] false)
+    castShape (Tensor.reduce ReduceOp.sum target [⟨axis, Shape.AxisInBounds.proof⟩] false)
       (Shape.reduce_singleton _ _)
   let grad := (probs *
     Tensor.broadcast targetMass s _ (s.eraseIdx_broadcastDims axis)) - target
@@ -276,10 +276,13 @@ def SoftmaxCrossEntropy.checkCollapse (precision : Precision α) : IO Unit := do
     (precision.nearAll (Tensor.softmaxBackward z t ⟨0, Nat.one_pos⟩) fun i =>
       if i = 0 then 2 * e / (1 + 2 * e) ^ 2 else -e / (1 + 2 * e) ^ 2)
   expect s!"{precision.name} cross-entropy keeps the loss"
-    (precision.near (Tensor.crossEntropy .logits z t ⟨0, Nat.one_pos⟩) normalizer)
+    (precision.near (Tensor.crossEntropy Loss.CrossEntropy.InputKind.logits z t ⟨0, Nat.one_pos⟩)
+      normalizer)
   expect s!"{precision.name} cross-entropy keeps the target gradient"
     (precision.nearAll
-      (Tensor.scale (Tensor.crossEntropyBackwardInput .logits z t ⟨0, Nat.one_pos⟩) 1) fun i =>
+      (Tensor.scale
+        (Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits z t ⟨0, Nat.one_pos⟩)
+          1) fun i =>
       if i = 0 then -2 * e / (1 + 2 * e) else e / (1 + 2 * e))
 
 end Collapse
@@ -328,7 +331,7 @@ target log-probability, loss and target gradient decode to zero, and an absolute
 about one machine epsilon accepts the zero gradient. The mixed bound
 `MixedError · (-c) (32 u) (32 η)`, which adds 32 units of the format's underflow allowance `η` to
 the relative tolerance of `SoftmaxCrossEntropy`, rejects it and accepts the target gradient of
-`Tensor.crossEntropyBackwardInput .logits`, which is finite and negative.
+`Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits`, which is finite and negative.
 
 The kernel evaluates the floating-point formulas with the `MathFunctions` and `Context`
 instances of each format. In these IEEE formats `exp`, `log`, `log1p` and `expm1` are FloatLib's
@@ -362,9 +365,11 @@ def standardGradient (m : α) : α :=
   (StandardSoftmax.crossEntropyLogitsDeriv 0 (logits m)
     SoftmaxCrossEntropy.target).getScalar 0
 
-/-- The target entry of `Tensor.crossEntropyBackwardInput .logits` at `logits m`. -/
+/-- The target entry of `Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits` at
+`logits m`. -/
 def gradient (m : α) : α :=
-  (Tensor.crossEntropyBackwardInput .logits (logits m) SoftmaxCrossEntropy.target ⟨0,
+  (Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits (logits m)
+    SoftmaxCrossEntropy.target ⟨0,
       by exact Nat.zero_lt_succ _⟩).getScalar 0
 
 end Formulas
@@ -382,7 +387,7 @@ theorem gradient_real (m : ℝ) : gradient m = -tailMass (2 * m) := by
   have coordinate : gradient m = -1 + Real.exp m / (Real.exp m + 2 * Real.exp (-m)) := by
     have hdenom : axisMeanDenominator [3] ⟨0, Shape.AxisInBounds.proof⟩ = 1 := rfl
     simp only [gradient, Tensor.crossEntropyBackwardInput,
-        Tensor.logSoftmax_real _ _ .twoLevel, hdenom]
+        Tensor.logSoftmax_real _ _ LogSoftmax.Normalizer.twoLevel, hdenom]
     simp [Vec.logSoftmaxBackward_apply, Vec.softmax_apply, Vec.sumExp,
       Fin.sum_univ_three, logits, SoftmaxCrossEntropy.target] at connected ⊢
     rw [connected]
@@ -733,7 +738,7 @@ noncomputable def oneSubCos (p t : List ℕ) : ℝ :=
 /-- Over the reals the cosine loss over every axis is the direct one. -/
 theorem cosineLoss_real {s : Shape} (p t : Tensor ℝ s) (keepdim : Bool) (epsilon : ℝ)
     (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
-    cosineLoss p t (List.finRange s.rank) keepdim epsilon o = Direct.cosineLoss p t epsilon :=
+    (cosineLoss p t (List.finRange s.rank) keepdim epsilon) o = Direct.cosineLoss p t epsilon :=
   Tensor.cosineLoss_eq_one_sub_dot p t keepdim epsilon o
 
 /-- Over the reals the Gini impurity is the direct one. -/
@@ -830,8 +835,8 @@ def bfloat16DirectLoss : BFloat16 :=
 
 /-- The bfloat16 loss of `cosineLoss` over the one axis. -/
 def bfloat16StableLoss : BFloat16 :=
-  cosineLoss (vector bfloat16Prediction) (vector bfloat16Target) (List.finRange _) false
-    Algebraic.defaultEpsilon ()
+  (cosineLoss (vector bfloat16Prediction) (vector bfloat16Target) (List.finRange _) false
+    Algebraic.defaultEpsilon) ()
 
 /-- The bfloat16 inputs decode to their natural numbers, so `bfloat16ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -896,8 +901,8 @@ def binary32DirectLoss : Binary32 :=
 
 /-- The binary32 loss of `cosineLoss` over the one axis. -/
 def binary32StableLoss : Binary32 :=
-  cosineLoss (vector binary32Prediction) (vector binary32Target) (List.finRange _) false
-    Algebraic.defaultEpsilon ()
+  (cosineLoss (vector binary32Prediction) (vector binary32Target) (List.finRange _) false
+    Algebraic.defaultEpsilon) ()
 
 /-- The binary32 inputs decode to their natural numbers, so `binary32ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -964,8 +969,8 @@ def binary64DirectLoss : Binary64 :=
 
 /-- The binary64 loss of `cosineLoss` over the one axis. -/
 def binary64StableLoss : Binary64 :=
-  cosineLoss (vector binary64Prediction) (vector binary64Target) (List.finRange _) false
-    Algebraic.defaultEpsilon ()
+  (cosineLoss (vector binary64Prediction) (vector binary64Target) (List.finRange _) false
+    Algebraic.defaultEpsilon) ()
 
 /-- The binary64 inputs decode to their natural numbers, so `binary64ExactLoss` is the exact loss
 of the decoded inputs. -/
@@ -1069,9 +1074,10 @@ Cross-entropy of probabilities and binary cross-entropy clamp a probability into
 take the logarithm of the rounded value. That rounding is an absolute error of up to half the unit
 roundoff `u`, which the logarithm passes on to a loss of about `epsilon`. Once `epsilon` is below
 `u / 2`, `1 - epsilon` rounds to one and the loss to zero.
-`Tensor.crossEntropy (.probabilities epsilon)` and `Loss.BinaryCrossEntropy.term` take that
-logarithm as `log1p (-epsilon)`, so no `1 - epsilon` is rounded before it. Over the reals both are
-the standard formulas (`crossEntropy_real`, `binaryCrossEntropy_real`).
+`Tensor.crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon)` and
+`Loss.BinaryCrossEntropy.term` take that logarithm as `log1p (-epsilon)`, so no `1 - epsilon` is
+rounded before it. Over the reals both are the standard formulas (`crossEntropy_real`,
+`binaryCrossEntropy_real`).
 
 The input is a certain prediction: one class of probability one, with target one, whose exact
 loss is `-log (1 - epsilon)` at the decoded epsilon. In binary32 at `epsilon = 1e-8` and in
@@ -1100,7 +1106,7 @@ namespace Standard
 /-- Standard cross-entropy of probabilities: the logarithm of each probability clamped into
 `[epsilon, 1 - epsilon]`, with `1 - epsilon` rounded. -/
 def crossEntropy {s : Shape} (epsilon : α) (x target : Tensor α s) (dim : Fin s.rank)
-    (reduction : Loss.Reduction := .mean) : α :=
+    (reduction : Loss.Reduction := Loss.Reduction.mean) : α :=
   let clamp := fun v : α =>
     let v := if v > epsilon then v else epsilon
     if v < (1 : α) - epsilon then v else (1 : α) - epsilon
@@ -1143,7 +1149,8 @@ variable {α : Type} [Storage α] [Context α]
 
 /-- The cross-entropy of `certain` against the target `certain`. -/
 def loss (epsilon : α) : α :=
-  Tensor.crossEntropy (.probabilities epsilon) CrossEntropyClamp.certainPrediction
+  Tensor.crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon)
+    CrossEntropyClamp.certainPrediction
       CrossEntropyClamp.certainPrediction ⟨0, by decide⟩
 
 /-- The standard cross-entropy of `certain` against the target `certain`. -/
@@ -1161,7 +1168,7 @@ noncomputable def exactLoss (x : ℝ) : ℝ := -Real.log (1 - x)
 /-- Over the reals the cross-entropy of probabilities is the standard one. -/
 theorem crossEntropy_real {s : Shape} (x target : Tensor ℝ s) (dim : Fin s.rank) (epsilon : ℝ)
     (reduction : Loss.Reduction) :
-    Tensor.crossEntropy (.probabilities epsilon) x target dim reduction =
+    Tensor.crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon) x target dim reduction =
       Standard.crossEntropy epsilon x target dim reduction := by
   cases reduction <;> exact Tensor.crossEntropy_probabilities_eq x target dim epsilon _
 
@@ -1531,7 +1538,7 @@ def bfloat16StandardLoss : BFloat16 :=
 
 /-- The bfloat16 loss of `cosineLoss` over the one axis at `epsilon = 0`. -/
 def bfloat16StableLoss : BFloat16 :=
-  cosineLoss (vector bfloat16Prediction) (vector bfloat16Target) (List.finRange _) false 0 ()
+  (cosineLoss (vector bfloat16Prediction) (vector bfloat16Target) (List.finRange _) false 0) ()
 
 /-- The standard loss decodes to zero, which is not within `u √(2 L)` of the exact loss `L`. -/
 theorem bfloat16_standard :
@@ -1570,7 +1577,7 @@ def binary32StandardLoss : Binary32 :=
 
 /-- The binary32 loss of `cosineLoss` over the one axis at `epsilon = 0`. -/
 def binary32StableLoss : Binary32 :=
-  cosineLoss (vector binary32Prediction) (vector binary32Target) (List.finRange _) false 0 ()
+  (cosineLoss (vector binary32Prediction) (vector binary32Target) (List.finRange _) false 0) ()
 
 /-- The standard loss decodes to zero, which is not within `u √(2 L)` of the exact loss `L`. -/
 theorem binary32_standard :
@@ -1610,7 +1617,7 @@ def binary64StandardLoss : Binary64 :=
 
 /-- The binary64 loss of `cosineLoss` over the one axis at `epsilon = 0`. -/
 def binary64StableLoss : Binary64 :=
-  cosineLoss (vector binary64Prediction) (vector binary64Target) (List.finRange _) false 0 ()
+  (cosineLoss (vector binary64Prediction) (vector binary64Target) (List.finRange _) false 0) ()
 
 /-- The standard loss decodes to `2⁻⁵²`. It is not within `u √(2 L)` of the exact loss `L`, yet
 an absolute tolerance of `1e-15` accepts it. -/
@@ -1702,17 +1709,19 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange FloatLib.Numerics
 conditions the kernel decides. -/
 theorem backward_self_binary32 (c : Shape.Coord [3]) :
     ExecFloat.Binary.toRat? (Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-      (SoftmaxCrossEntropy.teacher : Tensor Binary32 [3]) SoftmaxCrossEntropy.teacher .mean c) =
+      (SoftmaxCrossEntropy.teacher : Tensor Binary32 [3]) SoftmaxCrossEntropy.teacher
+        Loss.Reduction.mean c) =
       some 0 :=
-  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ .mean (by decide)
+  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ Loss.Reduction.mean (by decide)
     (by decide +kernel) (by decide +kernel) c
 
 /-- The same in bfloat16. -/
 theorem backward_self_bfloat16 (c : Shape.Coord [3]) :
     ExecFloat.Binary.toRat? (Tensor.distillLossBackward ⟨0, Shape.AxisInBounds.proof⟩
-      (SoftmaxCrossEntropy.teacher : Tensor BFloat16 [3]) SoftmaxCrossEntropy.teacher .mean c) =
+      (SoftmaxCrossEntropy.teacher : Tensor BFloat16 [3]) SoftmaxCrossEntropy.teacher
+        Loss.Reduction.mean c) =
       some 0 :=
-  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ .mean (by decide)
+  Roundoff.distillLossBackward_self ⟨0, Shape.AxisInBounds.proof⟩ _ Loss.Reduction.mean (by decide)
     (by decide +kernel) (by decide +kernel) c
 
 /-- The check `SoftmaxCrossEntropy.checkDistillZero` in binary64: every coordinate of the

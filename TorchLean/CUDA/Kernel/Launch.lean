@@ -7,6 +7,7 @@ module
 
 public import TorchLean.CUDA.Kernel.Emit
 public import TorchLean.CUDA.Kernel.Emit.Binary
+import TorchLean.Tensor.Trust
 
 /-!
 # Native execution of generated custom operations
@@ -69,7 +70,7 @@ def Launch.ofScalar {α : Type} (scalar : Scalar α) (inputs : Nat)
     (expr : Expr α [.index] .scalar) : Except String Launch :=
   Launch.of scalar.precision (fun x => (scalar.toBits x).toNat) inputs expr
 
-@[never_extract, extern "torchlean_kernel_run_bytes"]
+@[never_extract, extern "torchlean_kernel_run_bytes", trusted generated Kernel.Expr.evalAt]
 private opaque executeBytes (source : @& String) (format : UInt32) (width : UInt64)
     (inputs : @& Array ByteArray) (count : UInt64) : IO ByteArray
 

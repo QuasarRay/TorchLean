@@ -23,8 +23,7 @@ The `.npy` subset that TorchLean's native training examples use:
   element beyond that rounded to nearest),
 - C-order arrays, and Fortran-order arrays converted to C order when loaded whole,
 - decoding to one flat `FloatArray` in C order (`NPY.read`, `NPY.parse`), of the whole array or,
-  with the option `leadingPrefix`, of the requested leading rows only, or to one `FloatArray` per
-  index along the leading axis (`readBlocks`, `parseBlocks`).
+  with the option `leadingPrefix`, of the requested leading rows only.
 
 The loader is a runtime bridge for trusted experiment artifacts, narrow on purpose and outside the
 formal tensor semantics. Tensor construction happens in `TorchLean.NN.Data.Source`, which keeps
@@ -60,24 +59,9 @@ structure Contents where
   values : FloatArray
 
 /--
-A `.npy` payload decoded as one `FloatArray` per index along the leading axis.
-
-`values.size` is the leading dimension and every block holds the product of the trailing
-dimensions, so `shape = #[d₀] ++ tail` gives `values.size = d₀` and
-`values[i]!.size = tail.foldl (· * ·) 1`.
--/
-structure Blocks where
-  /-- Dtype string as stored in the header, for example `"<f4"` or `"<f8"`. -/
-  dtype : String
-  /-- Logical array shape as stored in the header. -/
-  shape : Array Nat
-  /-- One decoded block per index along the leading axis, in order. -/
-  values : Array FloatArray
-
-/--
 Validated NPY metadata, without reading or allocating the numeric payload.
 
-Dimensions and the element count fit an addressable payload. The full, prefix and block readers
+Dimensions and the element count fit an addressable payload. The full and prefix readers
 check separately that the payload is present, since a truncated file can carry a valid header.
 -/
 structure Header where
@@ -93,16 +77,6 @@ structure Header where
   elementBytes : Nat
   /-- Product of the validated dimensions, which is 1 for a scalar array. -/
   elementCount : Nat
-
-/-- How a leading-axis block decode is spread across tasks. -/
-inductive Parallelism where
-  /-- Decode every block on the calling thread. -/
-  | sequential
-  /-- Spread the blocks across at most `n` tasks. -/
-  | tasks (n : Nat)
-  /-- Spread the blocks across the platform's hardware concurrency. -/
-  | auto
-  deriving Repr, BEq
 
 /--
 Convert a linear C-order index to the corresponding linear Fortran-order index.
@@ -312,31 +286,6 @@ def rangeDecoder (tag dtype : String) (bs : ByteArray) (dataStart : Nat) :
   | some decode => .ok decode
   | none => .error (formatError tag s!"unsupported dtype: {dtype}")
 
-/-- Element count below which spreading a decode across tasks does not pay.
-
-A task costs a scheduling round trip that only a reasonably large slice earns back, so this
-bounds the task count from above by `totalElements / minElementsPerTask`. -/
-def minElementsPerTask : Nat := 1 <<< 16
-
-/-- Resolve a `Parallelism` request against a payload into an actual task count, at least 1.
-
-Three bounds apply, and the smallest wins:
-
-- The caller's request, or the platform's hardware concurrency for `auto`.
-- The number of blocks. A block is the smallest piece this can hand back whole, so raising
-  the task count past `nBlocks` would mean cutting a block in half and copying the halves
-  back together afterwards, and that copy costs more than the extra task saves. The
-  leading dimension is therefore a hard ceiling on this decode's parallelism.
-- `totalElements / minElementsPerTask`, so small payloads stay on one thread.
--/
-def resolveTaskCount (p : Parallelism) (nBlocks totalElements : Nat) : Nat :=
-  let requested :=
-    match p with
-    | .sequential => 1
-    | .tasks n => n
-    | .auto => (System.Platform.Internal.getHardwareConcurrency ()).toNat
-  max 1 (min (min (max 1 requested) nBlocks) (totalElements / minElementsPerTask))
-
 /-- Validate a C-order leading prefix and retain only its requested shape and element count. -/
 def prefixHeader (tag : String) (hdr : Header) (expectedShape : Array Nat) :
     Except String Header := do
@@ -359,25 +308,6 @@ def prefixHeader (tag : String) (hdr : Header) (expectedShape : Array Nat) :
   | _, _ =>
       throw <| formatError tag s!"shape mismatch: expected {expectedShape}, got {hdr.shape}"
 
-/--
-Validate that a header describes C-order leading-axis blocks, returning the block count and the
-element count per block.
-
-Fortran-order and scalar arrays are rejected here, before any payload is read: a Fortran-order
-file interleaves every leading-axis block across the payload, so neither the contiguity nor the
-independence of the blocks holds, and a scalar has no leading axis to cut along.
--/
-def blocksLayout (tag : String) (hdr : Header) : Except String (Nat × Nat) := do
-  if hdr.fortran then
-    throw <| formatError tag "leading-axis block loading requires C-order NPY arrays"
-  match hdr.shape[0]? with
-  | some d0 =>
-      let tail := hdr.shape.extract 1 hdr.shape.size
-      return (d0, tail.foldl (fun acc n => acc * n) 1)
-  | none =>
-      throw <| formatError tag
-        "leading-axis block loading requires a leading axis; scalar arrays have none"
-
 /-- Decode a validated full or prefix payload, checking its byte range before reserving values. -/
 def decodePayload (tag : String) (hdr : Header) (bs : ByteArray) :
     Except String Contents := do
@@ -387,46 +317,6 @@ def decodePayload (tag : String) (hdr : Header) (bs : ByteArray) :
   let raw := decode 0 hdr.elementCount
   let values ← if hdr.fortran then reorderFortranToC tag hdr.shape raw else pure raw
   return { dtype := hdr.dtype, shape := hdr.shape, values }
-
-/--
-Decode a validated C-order payload as one block per leading-axis index, checking its byte range
-before reserving values.
-
-For a C-order array of shape `(d₀, d₁, …, dₖ)` each leading-axis block is physically contiguous,
-so the `d₀` blocks are independent and therefore support either sequential or concurrent decoding.
-`parallelism` sets how many tasks that uses, within the bounds `resolveTaskCount` applies. One
-bound is `d₀`, so a file with a small leading axis is decoded with at most `d₀` tasks however many
-cores are free.
--/
-def decodeBlocks (tag : String) (hdr : Header) (bs : ByteArray)
-    (parallelism : Parallelism) : Except String Blocks := do
-  let (d0, blockSize) ← blocksLayout tag hdr
-  if hdr.dataStart + hdr.elementCount * hdr.elementBytes > bs.size then
-    throw <| formatError tag "NPY data truncated"
-  let decode ← rangeDecoder tag hdr.dtype bs hdr.dataStart
-  let block : Nat → FloatArray := fun b => decode (b * blockSize) ((b + 1) * blockSize)
-  let nTasks := resolveTaskCount parallelism d0 hdr.elementCount
-  let blocks :=
-    if nTasks ≤ 1 then
-      (Array.range d0).map block
-    else
-      -- Each task decodes a run of consecutive blocks, since the task count follows the machine
-      -- and the block count follows the file.
-      --
-      -- `Task.spawn` takes the work as a `Unit → α` closure, which is what keeps the decode
-      -- inside the task body. A pure expression handed to an `IO`-level spawn can be floated out
-      -- onto the spawning thread, and the fan-out then runs sequentially at the single-threaded
-      -- rate.
-      let perTask := (d0 + nTasks - 1) / nTasks
-      let groups : Array (Task (Array FloatArray)) :=
-        (Array.range nTasks).map fun t =>
-          let lo := t * perTask
-          let hi := min d0 (lo + perTask)
-          Task.spawn (fun _ => (Array.range (hi - lo)).map (fun k => block (lo + k)))
-      -- Regrouping moves one pointer per block, so it carries none of the per-element cost that
-      -- joining decoded payloads would.
-      groups.foldl (fun acc g => acc ++ g.get) (Array.emptyWithCapacity d0)
-  return { dtype := hdr.dtype, shape := hdr.shape, values := blocks }
 
 /--
 Read exactly the requested bytes with `Data.readExact`, rejecting an early end of file. A
@@ -484,30 +374,10 @@ def parse (tag : String) (bs : ByteArray) (leadingPrefix : Option (Array Nat) :=
   decodePayload tag (← leadingPrefix.elim (pure hdr) (prefixHeader tag hdr)) bs
 
 /--
-Parse a C-order `.npy` file into one `FloatArray` per index along the leading axis.
-
-Use this when the consumer wants the blocks apart anyway: one channel, one band, one batch
-element at a time. The blocks are decoded concurrently under the bounds `resolveTaskCount`
-describes, and the result does not depend on the task count.
-
-`parse` serves a consumer that wants one flat payload, and it decodes on one thread by design.
-A concurrent flat decode would fill several separate arrays and then copy them into one contiguous
-result. That final copy walks every element a second time, costs several times as much as the
-concurrent decode itself, and holds the pieces and the result in memory at once. Splitting the
-work pays only when the pieces are what the caller wants.
-
-Fortran-order and scalar arrays are rejected, as `blocksLayout` explains.
--/
-def parseBlocks (tag : String) (bs : ByteArray)
-    (parallelism : Parallelism := .auto) : Except String Blocks := do
-  let hdr ← Header.parse tag bs
-  decodeBlocks tag hdr bs parallelism
-
-/--
 Read validated metadata without reading the payload.
 
 Version 1.0 and 2.0 headers up to one MiB are supported. Dtype, storage-order syntax, dimensions
-and shape products are validated, and `read` and `readBlocks` check that the payload, or the
+and shape products are validated, and `read` checks that the payload, or the
 requested prefix of it, is complete.
 -/
 def readHeader (path : System.FilePath) : IO (Except String Header) :=
@@ -529,21 +399,6 @@ def read (path : System.FilePath) (leadingPrefix : Option (Array Nat) := none) :
     let selected : Header ←
       (leadingPrefix.elim (pure hdr) (prefixHeader "npy" hdr) : Except String Header)
     ExceptT.mk (readPayload handle selected)
-
-/--
-Read a C-order `.npy` file as one `FloatArray` per index along the leading axis.
-
-The header is validated for block loading before the payload is read, so a Fortran-order or scalar
-file is rejected without reading its payload. The payload itself is read with the same bounded
-chunks as `read`, and truncation is rejected.
--/
-def readBlocks (path : System.FilePath)
-    (parallelism : Parallelism := .auto) : IO (Except String Blocks) := do
-  IO.FS.withFile path .read fun handle => ExceptT.run do
-    let hdr ← ExceptT.mk (readHeaderFromHandle handle)
-    let _ ← blocksLayout "npy" hdr
-    let bytes ← ExceptT.mk (readBytes handle (hdr.elementCount * hdr.elementBytes))
-    return ← decodeBlocks "npy" { hdr with dataStart := 0 } bytes parallelism
 
 end NPY
 end Data

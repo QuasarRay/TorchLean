@@ -1,27 +1,27 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
-import TorchLean.NN.Models.Generative
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.Generative
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
 import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -30,7 +30,7 @@ import TorchLean.NN.Trainer.Train
 import TorchLean.NN.Data.Image
 import TorchLean.NN.Models.Diffusion.Schedule
 import TorchLean.NN.Models.Diffusion.ForwardProcess
-import TorchLean.NN.Models.Diffusion.Loss
+import TorchLeanExamples.Zoo.Diffusion.Loss
 import TorchLean.NN.Models.Diffusion.ImageDDIM.Training
 import TorchLean.NN.Models.VAE
 import TorchLean.NN.Models.VQVAE
@@ -45,7 +45,8 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device
+open TorchLean
+open TorchLean.Options.Words
 open Diffusion
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
@@ -88,9 +89,10 @@ the commands that produced them.
 
 # Implementation Layers
 
-The code is organized in three layers. Apart from the commands and `TorchLean/NN/Latent.lean`,
-their modules are in `TorchLean/NN/Models`, and the table gives paths relative to it. The module,
-not the directory, separates the code a command runs from the definitions a theorem is about:
+The code is organized in three layers. Apart from `TorchLean/NN/Models/Latent.lean` and the paths
+under `TorchLeanExamples/`, their modules are in `TorchLean/NN/Models`, and the table gives paths
+relative to it. The module, not the directory, separates the code a command runs from the
+definitions a theorem is about:
 
 :::table +header
 *
@@ -99,13 +101,15 @@ not the directory, separates the code a command runs from the definitions a theo
   * Contents
 *
   * runnable API
-  * `Generative.lean`, `Diffusion/NoisePredictor.lean`, and `TorchLeanExamples/Models/Generative`
+  * `TorchLeanExamples/Zoo/Generative.lean`, `Diffusion/NoisePredictor.lean`, and
+    `TorchLeanExamples/Models/Generative`
   * runtime constructors and helpers for schedules, training samples, and denoiser architectures
 *
   * executable spec
   * `Diffusion.lean`, `Diffusion/Schedule.lean`, `Diffusion/ForwardProcess.lean`,
     `Diffusion/ReverseDDPM.lean`, `Diffusion/PFODE.lean`, `Diffusion/ImageDDIM.lean`,
-    `Diffusion/Loss.lean`, `VAE.lean`, `VQVAE.lean`, `GAN.lean`, and `TorchLean/NN/Latent.lean`
+    `TorchLeanExamples/Zoo/Diffusion/Loss.lean`, `VAE.lean`, `VQVAE.lean`, `GAN.lean`, and
+    `TorchLean/NN/Models/Latent.lean`
   * scalar-parametric model definitions, total and side-effect free
 *
   * theory
@@ -591,7 +595,7 @@ output shape and the initial prediction:
 ```lean (name := genDenoiserRun)
 #eval do
   let m ← nn.Module.instantiate (nn.build 7 genDenoiser)
-    { backend := .maintained cpu }
+    { backend := cpu }
   m.eval
   let out ← m.forward (Tensor.full genIn 0.25)
   IO.println s!"{out}"
@@ -728,7 +732,7 @@ L_{\mathrm{recon}}=\|x-\widehat x\|_2^2.`
 
 The reusable backbone has widths
 `dataWidth -> hiddenWidth -> latentWidth -> hiddenWidth -> dataWidth`, with ReLU hidden activations
-and an unconstrained output. The runnable CIFAR example appends `nn.op .sigmoid` because its
+and an unconstrained output. The runnable CIFAR example appends `nn.op Op.sigmoid` because its
 normalized targets lie in $`[0,1]`; the constructor leaves the output activation to the caller,
 since it depends on the data domain.
 
@@ -1123,9 +1127,9 @@ def genD : nn.Builder (nn.Sequential genData genScore) :=
 
 #eval do
   let g ← nn.Module.instantiate (nn.build 1 genG)
-    { backend := .maintained cpu }
+    { backend := cpu }
   let d ← nn.Module.instantiate (nn.build 2 genD)
-    { backend := .maintained cpu }
+    { backend := cpu }
   g.eval
   d.eval
   let z : Tensor Float32 [1, 2] := [[0.5, -0.5]]

@@ -125,7 +125,7 @@ inductive Guard.Denotes (format : Format) : String → List (Nat × UInt64) → 
 /-- An emitted unsigned literal decodes to its value. -/
 theorem Atom.parse_indexLiteral (format : Format) (n : UInt64) :
     Atom.parse format .index (indexLiteral n) = some (.index n) := by
-  exact Atom.parse_render format (Atom.index n : Atom format.Value Name .index)
+  exact Atom.parse_render (vendor := false) format (Atom.index n : Atom format.Value Name .index)
 
 /-- The emitted checks decode to one check per input, in order. -/
 theorem Guard.denotes_extentChecks (format : Format) (need : Array UInt64) :
@@ -259,7 +259,7 @@ theorem denotes_emit (format : Format) (arithmetic : Arithmetic format.Value)
         let index := block.toUInt64 * blockSize.toUInt64 + thread.toUInt64
         if index ≥ count then some (.ok none)
         else some ((expr.eval arithmetic read (Env.output index)).map some)) := by
-  have hBody := @Statement.denotes_lower_checked format arithmetic read inputs size load hRead
+  have hBody := @Statement.denotes_lower_checked false format arithmetic read inputs size load hRead
     [.index] .scalar (Target.lower expr) Names.output 0 (Names.output_before 0)
   have hEval := fun (locals : Locals format.Value) (index : UInt64) =>
     eval_lower (Target.lower expr) Names.output 0 (locals.set .index index)

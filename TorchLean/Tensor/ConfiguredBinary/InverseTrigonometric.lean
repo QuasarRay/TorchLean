@@ -27,7 +27,7 @@ in `atan2 (±0, -0) = ±π` and `atan2 (±∞, +∞) = ±π/4`. We copied the ca
 F.9.1.4 of WG14 N1256. `TorchLeanTest.IR.Pointwise.runBinary32` checks the binary32 words against
 eager PyTorch on CPU, at 12 inputs each for `atan`, `asin` and `acos` and 22 pairs for `atan2`.
 
-`TorchLean.Verify.RuntimeApprox.InverseTrigonometric` proves the rounding and the finiteness of the
+`TorchLean.Verify.Roundoff.InverseTrigonometric` proves the rounding and the finiteness of the
 results at finite inputs in the domain of an IEEE format, and the special values.
 Lifted to configured binary values through the format's codec, they form the `InverseTrig`
 instance of every configured format, so `Op.atan`, `Op.asin`, `Op.acos` and `Op.atan2` evaluate

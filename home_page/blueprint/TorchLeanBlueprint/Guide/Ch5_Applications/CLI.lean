@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,6 +37,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: the commands of the `torchlean` and `verify` executables. -/
@@ -137,7 +138,7 @@ def main (args : List String) : IO Unit := do
 
   let trainer := Trainer.create model
     { runtime with
-        objective := .mse
+        objective := mse
         optimizer := optim.adam { lr := 0.03 }
         seed := seed }
   ...
@@ -433,7 +434,7 @@ The shared runtime parser recognizes these flags:
   * Flag
   * Meaning
 *
-  * `--device auto|cpu|gpu|cuda`
+  * `--device auto|cpu|gpu|cuda|libtorch`
   * requested execution device
 *
   * `--arithmetic native|ieee|complex`
@@ -485,7 +486,7 @@ Training:
   --metrics-out DIR  per-update losses in DIR/log.jsonl, median time in DIR/result.json
 
 Runtime:
-  --device auto|cpu|gpu|cuda
+  --device auto|cpu|gpu|cuda|libtorch
   --arithmetic native
   --seed N           runtime seed (default: 0)
   --show-backend     print backend capsules as they are selected
@@ -506,7 +507,7 @@ scripts/lake.sh exe torchlean quickstart_mlp --device rocm --steps 1
 ```
 
 ```terminal +output
-error: quickstart_mlp: unknown device rocm (known devices: cpu|gpu|cuda)
+error: quickstart_mlp: unknown device rocm (known devices: cpu|gpu|cuda|libtorch)
 ```
 
 The request exits with status `1` and doesn't fall back to the CPU. AMD GPUs have no device name of

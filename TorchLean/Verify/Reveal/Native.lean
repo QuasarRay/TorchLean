@@ -23,10 +23,10 @@ import TorchLean.Verify.Reveal.Native
 open TorchLean.Reveal
 
 -- The probe values of binary32 as `Float32`: a unit, the large value and the run length.
-#eval let p := float32 .binary32; (p.unit, p.big, p.chunk)
+#eval let p := float32 Params.binary32; (p.unit, p.big, p.chunk)
 
 -- Units added to the large value are absorbed; the one added after it cancels is counted.
-#eval let p := float32 .binary32; p.read (p.big + p.unit + p.unit + p.negBig + p.unit)
+#eval let p := float32 Params.binary32; p.read (p.big + p.unit + p.unit + p.negBig + p.unit)
 ```
 
 ## Contents
@@ -43,11 +43,11 @@ open TorchLean.Reveal
 ## Revealing the tree of your own kernel
 
 Take the parameters of the format your kernel adds in and pass `float p` as the probe of a
-`TorchLean.Reveal.Kernel` (`TorchLean.Reveal.Run`), for a kernel in Lean, in a library or in another
-process. Its `Kernel.reveal` rejects a record unless every probe counts the units outside the meet
-of its two entries in the revealed tree (`Probe.check`); no theorem proves this of native values.
-When a kernel reads its inputs in a narrower format than it adds in, take the parameters of the
-narrower one if they fit the wider one, as those of binary16 and bfloat16 fit binary32.
+`TorchLean.Reveal.Kernel` (`TorchLean.Verify.Reveal.Run`), for a kernel in Lean, in a library or in
+another process. Its `Kernel.reveal` rejects a record unless every probe counts the units outside
+the meet of its two entries in the revealed tree (`Probe.check`); no theorem proves this of native
+values. When a kernel reads its inputs in a narrower format than it adds in, take the parameters of
+the narrower one if they fit the wider one, as those of binary16 and bfloat16 fit binary32.
 
 ## Trust
 
@@ -155,3 +155,11 @@ in binary32, every probe result is then no whole number of units, and the reveal
 def float32 (p : Params) : Probe Float32 := native Float.toFloat32 Float32.toFloat p
 
 end TorchLean.Reveal
+
+/-- The parameters of a format's probe are written as FloatLib's name of the format, `binary64`,
+`binary32`, `binary16` or `bfloat16`. -/
+plain_options TorchLean.Reveal.Params where
+  | FloatFormat.binary64 => .binary64
+  | FloatFormat.binary32 => .binary32
+  | FloatFormat.binary16 => .binary16
+  | FloatFormat.bfloat16 => .bfloat16

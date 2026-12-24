@@ -14,7 +14,7 @@ Tensor gate(b_lean_obj_arg x, b_lean_obj_arg w, double scale) {
   TORCHLEAN_CHECK(a.numel() == b.numel() && a.scalar_type() == b.scalar_type(),
                   "downstream gate: the buffers differ in size or dtype");
   return add(aten<"mul.Tensor">(aten<"mul.Tensor">(a, b), scalar_for(a, scale)),
-             aten<"tanh">(a));
+             math_function<"tanh">(a));
 }
 
 // The function `offset` calls first, if the check has set one.
@@ -67,10 +67,10 @@ extern "C" LEAN_EXPORT void torchlean_downstream_set_offset_hook(void (*hook)())
 
 // The text of the reproducible product's kernel that the bridge's cache keeps for `key` under
 // this library's owner, `downstream`, from `generate` (a Lean
-// `Unit → TorchLean.Kernel.Matmul.Launch`) when it keeps none.
+// `Unit → TorchLean.Kernel.CUDA.Direct`) when it keeps none.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_downstream_source(b_lean_obj_arg key,
                                                                 b_lean_obj_arg generate) {
-  const auto launch = matmul_source("downstream", string_of(key), generate);
+  const auto launch = direct_source("downstream", string_of(key), generate);
   const auto& text = *launch.kernel.text;
   return lean_mk_string_from_bytes(text.data(), text.size());
 }

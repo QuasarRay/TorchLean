@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.Stable.Certificate
-import TorchLean.Verify.RuntimeApprox.InverseTrigonometric
+import TorchLean.Verify.Roundoff.InverseTrigonometric
 
 /-!
 # Programs that round once

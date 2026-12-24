@@ -44,7 +44,7 @@ backend uses the operator to select a kernel under a recorded contract.
 
 An operator fixes one function, including its exceptional values. IEEE square root returns NaN at
 $`-1`, while $`\sqrt{\max(x,0)}` returns zero there, and a checker that clamped while the model
-executed the raw operation would verify a different function. `Op.sqrt .unclamped` is the IEEE
+executed the raw operation would verify a different function. `Op.sqrt unclamped` is the IEEE
 square root, and a program requests the clamped form explicitly.
 
 The table lives in {src "TorchLean/Tensor/Op/Table.lean"}[`TorchLean/Tensor/Op/Table.lean`], its
@@ -99,8 +99,8 @@ tensor whose entries are indices below the extent of that axis. `select` is PyTo
 `torch.where`, with its condition at a Boolean port, and the ports of its data are those of its
 element argument (see Ports And Element Sorts below). At its defaults `clamp` takes both
 bounds as frozen scalars, so the ports after its input reduce to `[Port.frozen [], Port.frozen []]`;
-`Op.clamp .both .tensor` takes them as values of the input's shape, which receive the rest of the
-gradient by the tie rule (`Tensor.ClampTies`). An operator value doesn't
+`Op.clamp both Op.ClampBound.tensor` takes them as values of the input's shape, which receive the
+rest of the gradient by the tie rule (`Tensor.ClampTies`). An operator value doesn't
 know the scalar type, so a scalar attribute such as an epsilon, a slope or a frozen clamp bound
 travels as data, at a port that never receives a gradient.
 
@@ -202,9 +202,10 @@ components, decode the words or evaluate the program once for the check and the 
 `Op.invoke`, the storage forward and the tape call `check`, and no recorder calls `forward`, so a
 value the pullback needs is computed once.
 
-Each arm of `Op.rule?` is restated by an equation lemma named after its constructor, `Op.rule?_<op>`
-(the two forms of `cast` have `Op.rule?_cast_bool` and `Op.rule?_cast_index`). So a proof about one
-operator rewrites with its lemma instead of unfolding the whole table:
+Each arm of `Op.rule?` has an equation lemma named after its constructor, `Op.rule?_<op>` (the two
+forms of `cast` have `Op.rule?_cast_bool` and `Op.rule?_cast_index`). The command `rule_lemmas`
+declares them: it reads the right side from the arm and proves the equation by `rfl`. So a proof
+about one operator rewrites with its lemma instead of unfolding the whole table:
 
 ```lean (name := regSpecRelu)
 #check @Op.rule?_relu
@@ -360,9 +361,9 @@ distinct axes for `reduce` and `mean`:
 ```lean (name := regCheck)
 -- A max pool with a zero kernel extent, and a sum over a
 -- repeated axis.
-#eval (Op.pool (s := [1, 4]) .max
+#eval (Op.pool (s := [1, 4]) Tensor.PoolOp.max
   ⟨![1, 0], ![1, 1], ![0, 0], ![0, 0], ![1, 1]⟩ false).check
-#eval (Op.reduce (s := [2, 3]) .sum
+#eval (Op.reduce (s := [2, 3]) Tensor.ReduceOp.sum
   [⟨1, by decide⟩, ⟨1, by decide⟩] false
   (by intro h; cases h <;> contradiction)).check
 ```

@@ -17,7 +17,7 @@ import TorchLean.Tensor.Rep.Reindex
 /-!
 # Flattening shaped values
 
-`flatOfSome` flattens a shaped real value into the flat tensor the bound passes work on. The
+`flatOfSome` flattens a shaped value into the flat tensor the bound passes work on. The
 lemmas say how flattening commutes with pointwise maps and when two flat values are equal.
 -/
 
@@ -31,9 +31,8 @@ open TorchLean.Tensor
 
 noncomputable section
 
-/-- Flatten a real tensor of any shape into a `FlatTensor ℝ` whose length is the size of its
-shape. -/
-def flatOfSome (t : SomeTensor ℝ) : FlatTensor ℝ :=
+/-- Flatten a tensor of any shape into a `FlatTensor` whose length is the size of its shape. -/
+def flatOfSome {α : Type} [Storage α] (t : SomeTensor α) : FlatTensor α :=
   ⟨t.shape.size, Tensor.reshape t.tensor [_] (Shape.size_vector _).symm⟩
 
 end

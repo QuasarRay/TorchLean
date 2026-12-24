@@ -12,6 +12,7 @@ public import TorchLean.NN.RL.DQN.SoftUpdate
 public import TorchLean.NN.RL.Search.AlphaZero
 public import TorchLean.NN.Module.Auxiliary
 public import TorchLeanTest.Harness.CUDA
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Evaluation outside the training step, and auxiliary parameter sets, on the device
@@ -31,8 +32,8 @@ theorem: the device arithmetic is trusted (`docs/TRUST_BOUNDARIES.md`).
 * `checkCopy runtime`: a copy keeps its values when the original changes; a frozen alias follows
   the original and takes no gradient.
 * `checkPredictor`: the CUDA predictor of an MLP agrees with the host interpreter
-  (`nn.Sequential.functionalCall`) to `1e-12`, and a call uploads its input and downloads its
-  output and nothing else, after an update of the parameters as before it.
+  (`nn.Sequential.functionalCall`) to `1e-12`, and a call on a new input uploads it and downloads
+  its output and nothing else, after an update of the parameters as before it.
 * `checkOffPolicy`: SAC and TD3 agents on CUDA: an update reads nothing back, since its critic
   targets are computed on the device, and an action reads back the actor's output; no parameter
   crosses, so neither a policy-delay update downloads the critics and the actor nor an update
@@ -41,8 +42,9 @@ theorem: the device arithmetic is trusted (`docs/TRUST_BOUNDARIES.md`).
   next-value matrices and what the optimizer step of its objective reads back alone, a value reads
   back one row, and four updates on CUDA and on the CPU from one seed give losses within `1e-9` of
   each other.
-* `checkAlphaZero`: an AlphaZero leaf evaluation on CUDA reads back the priors' logits and the
-  value and agrees with the CPU agent of the same seed to `1e-12`.
+* `checkAlphaZero`: an AlphaZero leaf evaluation on CUDA uploads a new observation once, which both
+  networks read, reads back the priors' logits and the value, and agrees with the CPU agent of the
+  same seed to `1e-12`.
 -/
 
 @[expose] public section
@@ -51,10 +53,11 @@ namespace TorchLeanTest.CUDA.Auxiliary
 open TorchLean TorchLean.LibTorch
 
 /-- The CUDA runtime. -/
-def cuda : Session.Config := { backend := .maintained Backend.Device.cuda }
+def cuda : IO Session.Config := do
+  pure { backend := .maintained (← Harness.Runtime.device) }
 
 /-- The binary64 words of every entry of a pack, in order. -/
-def words {α : Type} [Storage α] [TensorTransfer α] :
+def words {α : Type} [Storage α] [Context α] [TensorTransfer α] :
     {ss : List Shape} → TensorPack α ss → IO (Array UInt64)
   | [], .nil => pure #[]
   | _ :: _, .cons t rest => do
@@ -84,10 +87,10 @@ def checkPolyakAt (α : Type) [Storage α] [Context α] [FromFloat α] [TensorTr
     expected := Pack.zipWith (fun o t => Tensor.zipWith (RL.DQN.updateTarget tau) o t)
       onlineValues expected
     -- The online parameters' device values are made before the measured update.
-    if runtime.isCUDA then discard <| ParamList.cudaValues online
+    if runtime.usesLibTorch then discard <| ParamList.cudaValues online
     let ((), down, up) ← Harness.CUDA.traffic <|
       ParamList.update runtime (optim.Polyak.rule tau) target online
-    if runtime.isCUDA && k == 1 && (down != 0 || up != 0) then
+    if runtime.usesLibTorch && k == 1 && (down != 0 || up != 0) then
       throw <| IO.userError s!"Polyak {label}: the second update moved {down} bytes down and \
         {up} up"
     unless (← words (← ParamList.values target)) == (← words expected) do
@@ -106,13 +109,13 @@ def checkAliased (runtime : Session.Config) : IO Unit := do
   let forward : ParamList Float [[3, 5], [3, 5]] := .cons a (.cons b .nil)
   let swapped : ParamList Float [[3, 5], [3, 5]] := .cons b (.cons a .nil)
   let before ← words (← ParamList.values forward)
-  if runtime.isCUDA then
+  if runtime.usesLibTorch then
     discard <| ParamList.cudaValues forward
   ParamList.update runtime (optim.Polyak.rule 1) forward swapped
   let after ← words (← ParamList.values swapped)
   unless after == before do
     throw <| IO.userError s!"ParamList.update with aliased lists \
-      ({if runtime.isCUDA then "CUDA" else "host"}): the targets are not the sources' values \
+      ({if runtime.usesLibTorch then "CUDA" else "host"}): the targets are not the sources' values \
       before the update"
   -- A parameter at two target positions takes the step of its last position from its old value,
   -- the step `alone` takes by itself.
@@ -124,7 +127,7 @@ def checkAliased (runtime : Session.Config) : IO Unit := do
   let sources : ParamList Float [[3, 5], [3, 5]] := .cons q (.cons r .nil)
   let once : ParamList Float [[3, 5]] := .cons alone .nil
   let last : ParamList Float [[3, 5]] := .cons r .nil
-  if runtime.isCUDA then
+  if runtime.usesLibTorch then
     discard <| ParamList.cudaValues twice
     discard <| ParamList.cudaValues sources
     discard <| ParamList.cudaValues once
@@ -134,12 +137,12 @@ def checkAliased (runtime : Session.Config) : IO Unit := do
   let want ← words (← ParamList.values once)
   unless got == want do
     throw <| IO.userError s!"ParamList.update with a target at two positions \
-      ({if runtime.isCUDA then "CUDA" else "host"}): not the step of its last position"
+      ({if runtime.usesLibTorch then "CUDA" else "host"}): not the step of its last position"
 
 /-- `checkCopy` as the module docstring states it. -/
 def checkCopy (runtime : Session.Config) : IO Unit := do
   let original ← ParamList.ofPack (α := Float) (polyakPack 0)
-  if runtime.isCUDA then discard <| ParamList.cudaValues original
+  if runtime.usesLibTorch then discard <| ParamList.cudaValues original
   let copy ← ParamList.copy runtime original
   let aliases := ParamList.frozen original
   let before ← words (← ParamList.values copy)
@@ -159,11 +162,12 @@ def mlp : nn.Sequential [5, 4] [5, 3] :=
 /-- `checkPredictor` as the module docstring states it. -/
 def checkPredictor : IO Unit := do
   let parameters ← ParamList.ofPlan (α := Float) (nn.Sequential.init mlp)
-    (nn.Sequential.roles mlp) cuda
-  let predict ← nn.Sequential.predictor mlp cuda parameters
-  let input : Tensor Float [5, 4] := fixture _ 0.25
-  discard <| predict input
+    (nn.Sequential.roles mlp) (← cuda)
+  let predict ← nn.Sequential.predictor mlp (← cuda) parameters
+  discard <| predict (fixture _ 0.25)
   for round in [0:2] do
+    -- A new input each call: an input the device already holds is not uploaded again.
+    let input : Tensor Float [5, 4] := fixture _ (1.25 + round.toFloat)
     let (output, down, up) ← Harness.CUDA.traffic (predict input)
     unless down == 5 * 3 * 8 && up == 5 * 4 * 8 do
       throw <| IO.userError s!"predictor: a call moved {down} bytes down and {up} up, \
@@ -179,7 +183,7 @@ def checkPredictor : IO Unit := do
       (Pack.zipWith (fun t _ => Tensor.map (· + 0.125) t) (← ParamList.values parameters)
         (← ParamList.values parameters))
     discard <| ParamList.cudaValues shifted
-    ParamList.update cuda (optim.Polyak.rule 1) parameters shifted
+    ParamList.update (← cuda) (optim.Polyak.rule 1) parameters shifted
 
 /-- The networks of the off-policy checks: one observation of 3 features, one action, two hidden
 layers of 64. -/
@@ -215,9 +219,9 @@ def checkOffPolicyAt (label : String) (create : IO (RL.OffPolicy.Agent 3 1)) (ou
 /-- `checkOffPolicy` as the module docstring states it. -/
 def checkOffPolicy : IO Unit := do
   checkOffPolicyAt "SAC"
-    (RL.OffPolicy.Agent.create models { RL.OffPolicy.Config.sac with batchSize := 8 } cuda) 2
+    (RL.OffPolicy.Agent.create models { RL.OffPolicy.Config.sac with batchSize := 8 } (← cuda)) 2
   checkOffPolicyAt "TD3"
-    (RL.OffPolicy.Agent.create models { RL.OffPolicy.Config.td3 with batchSize := 8 } cuda) 1
+    (RL.OffPolicy.Agent.create models { RL.OffPolicy.Config.td3 with batchSize := 8 } (← cuda)) 1
 
 /-- A convolutional Q-network on observations of 16 features read as one `4 × 4` channel: a
 `3 × 3` convolution into four channels, ReLU, and a linear layer to `n` values. -/
@@ -255,7 +259,7 @@ def dqnLosses (runtime : Session.Config) : IO (Array Float × RL.DQN.Agent 16 3)
 
 /-- `checkDQN` as the module docstring states it. -/
 def checkDQN : IO Unit := do
-  let (deviceLosses, agent) ← dqnLosses cuda
+  let (deviceLosses, agent) ← dqnLosses (← cuda)
   let (hostLosses, _) ← dqnLosses {}
   for (d, h) in deviceLosses.zip hostLosses do
     unless Float.abs (d - h) ≤ 1e-9 * max 1 (Float.abs h) do
@@ -263,7 +267,7 @@ def checkDQN : IO Unit := do
         CPU losses {hostLosses}"
   -- The optimizer step of the same objective alone, on a batch of the same shapes.
   let q := nn.build 0 (convQ 3 8)
-  let module ← nn.ObjectiveModule.instantiate (α := Float) (RL.DQN.objectiveDef q) cuda
+  let module ← nn.ObjectiveModule.instantiate (α := Float) (RL.DQN.objectiveDef q) (← cuda)
   let step ← nn.ObjectiveModule.packStep module dqnConfig.optimizer
   let observations : Tensor Float [8, 16] := fixture _ 0.7
   let pack : TensorPack Float [[8, 16], [8]] := .cons observations (.cons (fixture _ 0.9) .nil)
@@ -285,15 +289,16 @@ def checkDQN : IO Unit := do
 def checkAlphaZero : IO Unit := do
   let config : RL.Search.AlphaZero.Config := { batchSize := 4 }
   Random.manualSeed 0
-  let device ← RL.Search.AlphaZero.Agent.create 6 3 config cuda
+  let device ← RL.Search.AlphaZero.Agent.create 6 3 config (← cuda)
   Random.manualSeed 0
   let host ← RL.Search.AlphaZero.Agent.create 6 3 config {}
-  let observation : Tensor Float [6] := fixture _ 0.4
-  discard <| device.evaluate observation
+  discard <| device.evaluate (fixture _ 0.4)
+  -- A new observation, uploaded once and read by both networks from the device.
+  let observation : Tensor Float [6] := fixture _ 1.4
   let ((devicePrior, deviceValue), down, up) ← Harness.CUDA.traffic (device.evaluate observation)
-  unless down == (3 + 1) * 8 && up == 2 * 6 * 8 do
+  unless down == (3 + 1) * 8 && up == 6 * 8 do
     throw <| IO.userError s!"AlphaZero leaf: {down} bytes down and {up} up, expected \
-      {(3 + 1) * 8} and {2 * 6 * 8}"
+      {(3 + 1) * 8} and {6 * 8}"
   let (hostPrior, hostValue) ← host.evaluate observation
   let gap := (devicePrior.toArray.zip hostPrior.toArray).foldl
     (fun m (a, b) => max m (Float.abs (a - b))) (Float.abs (deviceValue - hostValue))
@@ -302,9 +307,9 @@ def checkAlphaZero : IO Unit := do
 
 /-- The CUDA checks of this module. -/
 def run : IO Unit := do
-  checkPolyak cuda
-  checkAliased cuda
-  checkCopy cuda
+  checkPolyak (← cuda)
+  checkAliased (← cuda)
+  checkCopy (← cuda)
   checkPredictor
   checkOffPolicy
   checkDQN

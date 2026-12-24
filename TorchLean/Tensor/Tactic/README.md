@@ -9,6 +9,9 @@ You can use these tactics with the tensor library alone.
 - `except_cases` splits a successful `Except` computation.
 - `reduce_order` proves the coverage and the depth bound of a reduction order.
 
+The command `with_float_twin` (`FloatTwin.lean`) states a law of the native `Float32` and elaborates
+it again at `Float`.
+
 The `autograd`, `op_deriv` and `converges` tactics are in
 [`TorchLean/NN/Tactic`](../../NN/Tactic/README.md).
 
@@ -21,13 +24,13 @@ open TorchLean TorchLean.Einops
 
 example {R : Type} [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
     (checked : Einops.Einsum) (inputs : checked.InputTensors R) :
-    Lowering.einsum checked inputs = Semantics.denoteEinsum checked inputs := by
+    OpTable.Einsum.einsum checked inputs = Semantics.denoteEinsum checked inputs := by
   verify
 ```
 
-`Verify/Lowering.lean` registers `Lowering.einsum_eq_denoteEinsum` for `verify`, so the statement
-holds for every checked einsum plan and every input: the executable lowering equals the tensor
-semantics `Semantics.denoteEinsum`.
+`Verify/Lowering.lean` registers `OpTable.Einsum.einsum_eq_denoteEinsum` for `verify`, so the
+statement holds for every checked einsum plan and every input: the einsum on the operator table
+equals the tensor semantics `Semantics.denoteEinsum`.
 
 ## Building and using it
 
@@ -36,7 +39,7 @@ tactic it uses:
 
 - `Verify.lean`: `verify`, `verify?`, which shows the rules and checks used, and the `@[verify]`
   attribute that registers a checker's soundness theorem. `Verify/Lowering.lean` registers the
-  theorems for checked einsum plans.
+  theorems for the programs of checked einops plans.
 - `Einops.lean` and `Einops/`: `einops`. `Einops/Report.lean` adds `einops?`, which explains a
   tensor transformation without closing the goal.
 - `TensorShape.lean`: `tensor_shape` and the `@[tensor_shape_simps]` attribute.

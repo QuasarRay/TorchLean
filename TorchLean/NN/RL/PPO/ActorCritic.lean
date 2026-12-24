@@ -16,7 +16,6 @@ public import TorchLean.NN.Module -- shake: keep
 public import TorchLean.NN.Sequential.Execution -- shake: keep
 public import TorchLean.NN.RL.Numerics.Advantage -- shake: keep
 public import TorchLean.NN.RL.Numerics.Intervals -- shake: keep
-public import TorchLean.NN.RL.Numerics.PPO -- shake: keep
 public import TorchLean.NN.RL.PPO.Collect -- shake: keep
 public import TorchLean.NN.RL.PPO.Training -- shake: keep
 

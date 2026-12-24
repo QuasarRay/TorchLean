@@ -8,8 +8,13 @@ module
 
 public import TorchLean.NN.Json
 public import TorchLean.NN.IR.Flow
+public import TorchLean.NN.IR.Names
+public import TorchLean.NN.IR.Program.Graph
+public import TorchLean.NN.IR.Tensors
 import all Lean.Data.Json.Basic
 import all Lean.Data.Json.FromToJson.Basic
+import Std.Data.TreeMap.Raw.Lemmas
+import TorchLean.Tensor.Rep.Traversal.Sequence
 
 /-!
 # Operator graph artifacts (`torchlean.ir`)
@@ -33,8 +38,15 @@ whose arrays `nodes`, `scalars` and `constants` are parallel columns with one en
 step, its element type (`DType.toJson`) or null, and for a constant step the entries of its tensor
 in row-major order, each encoded as a natural number (for a floating-point value, its bit
 representation; `Program.PortType.decode` gives the encoding of each port type), null at every
-other step. A step is identified by its position in `nodes`, an output by the pair
-`[step, output]`, and `outputs` lists the outputs the program returns.
+other step. A constant's entries are an array of words or, in a capture document of version 2,
+the name of an entry of the document's tensors file (`Tensors.words`), which `Artifact.ofJson`
+reads from the tensors it is given. A step is identified by its position in `nodes`, an output by
+the pair `[step, output]`, and `outputs` lists the outputs the program returns.
+
+An artifact may also have the member `"names"`, the names of its steps by position (`IR.Names`:
+layer paths, calls, `let` names, phase and role). `Artifact.toJson` writes it only for an artifact
+with names, so an artifact without names has exactly the members above, and `Artifact.ofJson`
+reads an object with it or without it. Loading and running an artifact read no names.
 
 A step is an object with exactly one key, which names its form:
 
@@ -66,15 +78,25 @@ Decoding is structural. `Artifact.ofJson` checks the format name, decodes each r
 `Op.decode` and each element type with `DType.ofJsonUnchecked`, and rejects columns of different
 lengths, but it checks no reference, port or constant against the steps.
 `Artifact.ofJson_toJson` proves that decoding the JSON of any artifact returns that artifact, from
-the round trips of the record JSON (`TorchLean.Json.opRecord_ofOpRecord`), `Op.decode_encode`,
-`DType.ofJsonUnchecked_toJson` and `Json.leanName_ofLeanName`. These round trips are about `Json`
+the round trips of an operator's record (`opOfJson_ofOpRecord`),
+`DType.ofJsonUnchecked_toJson` and `Json.leanName_ofLeanName`, whatever tensors it is given, since
+`Artifact.toJson` writes every constant as an array of words. These round trips are about `Json`
 values, so printing JSON as text and parsing it back are outside them.
 
 `Artifact.load` does the semantic checks for one runtime (`Program.Machine`) and builds the
 payload: it type-checks the program, decodes the constants (`PortType.decode`), takes the custom
 operations and calls from a registry (`Program.Env`), and fixes the device that the platform steps
 read. `Artifact.load_ok` proves that the program of an artifact it accepts passes `Program.check`
-and its payload `Payload.check`.
+and its payload `Payload.check`. `Artifact.loadProgram` does the checks of `Artifact.load` at the
+reference runtime with no registered custom operations or calls without decoding the constants: it
+checks the count and the bounds of each constant's words (`PortType.checkWords`, computing each
+tensor's bound once), under which `PortType.decode .reference` reads them
+(`PortType.decode_of_checkWords`), and `Artifact.loadProgram_ok` proves that its program is the
+artifact's and passes `Program.check .reference`. In the other direction `Program.Value.words`
+gives the element type, shape and words of a value of the reference runtime
+(`Program.Value.words_eq_ok`), and `Artifact.ofGraph` writes the artifact of a graph at one element
+type, every node with a value port a step at it, whose program is that graph again
+(`Artifact.program_graph?_ofGraph`).
 
 ## Control flow
 
@@ -87,12 +109,15 @@ and `["while", T, B]` with a test `T` and a body `B`. An artifact without contro
 plain format. `FlowArtifact.ofJson` checks the format name and the flow version,
 `FlowArtifact.ofJson_toJson` proves the same round trip, and `FlowArtifact.load` loads every block
 with `Artifact.load`; `FlowArtifact.load_ok` proves the facts of `Artifact.load_ok` for each block.
+`FlowArtifact.loadPrograms` checks every block with `Artifact.loadProgram`
+(`FlowArtifact.loadPrograms_ok`).
 -/
 
 @[expose] public section
 
 open Lean TorchLean.Json
 open TorchLean.Tensor (ReduceOrder)
+open TorchLean.Numeric (shiftRight_eq_zero_iff)
 open FloatLib.Numerics (ReductionTree)
 
 namespace TorchLean.Json
@@ -113,8 +138,8 @@ def ofOrderTree : ReductionTree (Option Nat) → Json
 
 /-- A reduction order from its JSON: `"leftFold"`, `"pairwise"`, `"halving"`, `{"blocked": 4}`,
 `{"tree": [[null, 0], 1]}` (`orderTree`), `["split", 4, inner, outer]`,
-`["stride", 4, inner, outer]` or `["reverse", order]`, with the orders inside written the same
-way. -/
+`["stride", 4, inner, outer]`, `["reverse", order]` or `["grid", 256, 65535]`, with the orders
+inside written the same way. -/
 def reduceOrder : Json → Except String ReduceOrder
   | .str "leftFold" => return .leftFold
   | .str "pairwise" => return .pairwise
@@ -125,8 +150,10 @@ def reduceOrder : Json → Except String ReduceOrder
   | .arr ⟨[.str "stride", lanes, inner, outer]⟩ =>
       return .stride (← nat "op field.order" lanes) (← reduceOrder inner) (← reduceOrder outer)
   | .arr ⟨[.str "reverse", order]⟩ => return .reverse (← reduceOrder order)
+  | .arr ⟨[.str "grid", width, blocks]⟩ =>
+      return .grid (← nat "op field.order" width) (← nat "op field.order" blocks)
   | .arr _ => throw "IR import: a reduction order array is [\"split\", width, inner, outer], \
-      [\"stride\", lanes, inner, outer] or [\"reverse\", order]"
+      [\"stride\", lanes, inner, outer], [\"reverse\", order] or [\"grid\", width, blocks]"
   | value => do
       let [(kind, inner)] := (← object "op field.order" value).toList
         | throw s!"IR import: a reduction order has one key, its form, not {value.compress}"
@@ -147,6 +174,7 @@ def ofReduceOrder : ReduceOrder → Json
   | .stride lanes inner outer =>
       Json.arr #["stride", toJson lanes, ofReduceOrder inner, ofReduceOrder outer]
   | .reverse order => Json.arr #["reverse", ofReduceOrder order]
+  | .grid width blocks => Json.arr #["grid", toJson width, toJson blocks]
 
 /-- One field of a registered operator's codec record, from an object with exactly one key, the
 field's form: `{"shape": [2, 3]}`, `{"shapes": [[2], []]}`, `{"nat": 1}`, `{"nats": [0, 2]}`,
@@ -339,6 +367,9 @@ theorem reduceOrder_ofReduceOrder (order : ReduceOrder) :
   | reverse order horder =>
       rw [ofReduceOrder, reduceOrder, horder]
       rfl
+  | grid width blocks =>
+      rw [ofReduceOrder, reduceOrder, nat_toJson, nat_toJson]
+      rfl
   | leftFold | pairwise | halving => rfl
 
 /-- An order field reads back. -/
@@ -479,6 +510,29 @@ theorem Ref.ofJson_toJson (r : Ref) : Ref.ofJson r.toJson = .ok r := by
   simp only [Ref.toJson, Ref.ofJson, array, bind, Except.bind]
   simp [nat_toJson, NatPolicy.admits, pure, Except.pure]
 
+/-- The operator of the JSON that `ofOpRecord` writes of its wire record, decoded with `Op.decode`.
+A record of a version other than `Op.Wire.formatVersion` is refused with both versions. -/
+def opOfJson (json : Json) : Except String (Σ ins outs, Op ins outs) := do
+  discard <| exactObject "op" ["version", "tag", "fields"] json
+  let record ← opRecord json
+  unless record.version = Op.Wire.formatVersion do
+    throw s!"IR import: the record {record.tag} has version {record.version}, not \
+      {Op.Wire.formatVersion}; capture the program again with this version of TorchLean"
+  let some operator := Op.decode record
+    | throw s!"IR import: the record {record.tag} does not decode"
+  pure operator
+
+/-- Decoding the JSON of an operator's wire record returns the operator. -/
+theorem opOfJson_ofOpRecord (o : Σ ins outs, Op ins outs) :
+    opOfJson (ofOpRecord (Op.encode o)) = .ok o := by
+  have hv : (Op.encode o).version = Op.Wire.formatVersion := by
+    by_contra h
+    exact Option.some_ne_none o ((Op.decode_encode o).symm.trans (ite_eq_right h))
+  have hx : exactObject "op" ["version", "tag", "fields"] (ofOpRecord (Op.encode o)) = .ok _ :=
+    exactObject_ofList (by simp) rfl
+  simp only [opOfJson, bind, Except.bind, hx, opRecord_ofOpRecord, hv, Op.decode_encode]
+  rfl
+
 /-- The JSON of a node, one key naming its form: `{"input": {"index": 0, "port": P}}`,
 `{"const": P}`, or `{"op": {"record": R, "inputs": [[0, 0], [1, 0]]}}` with `R` the operator's
 wire record (`ofOpRecord`). -/
@@ -489,7 +543,7 @@ def Node.toJson : Node → Json
   | .op o refs => Json.mkObj [("op", Json.mkObj [("record", ofOpRecord (Op.encode o)),
       ("inputs", Json.arr (refs.map Ref.toJson))])]
 
-/-- The node of the JSON `Node.toJson` writes, its record decoded with `Op.decode`. -/
+/-- The node of the JSON `Node.toJson` writes, its record decoded with `opOfJson`. -/
 def Node.ofJson (json : Json) : Except String Node := do
   let [(form, value)] := (← object "node" json).toList
     | throw s!"IR import: a node has exactly one key, its form, not {json.compress}"
@@ -501,25 +555,11 @@ def Node.ofJson (json : Json) : Except String Node := do
   | "const" => pure (.const (← Port.ofJson value))
   | "op" =>
       let o ← exactObject "node" ["record", "inputs"] value
-      let recordJson ← field "node" "record" o
-      discard <| exactObject "op" ["version", "tag", "fields"] recordJson
-      let record ← opRecord recordJson
-      let some operator := Op.decode record
-        | throw s!"IR import: the record {record.tag} does not decode"
+      let operator ← opOfJson (← field "node" "record" o)
       pure (.op operator (← (← array "node.inputs" (← field "node" "inputs" o)).mapM Ref.ofJson))
   | other => throw s!"IR import: unknown node form {other}"
 
 end TorchLean.IR
-
-namespace TorchLean.Json
-
-/-- Decoding the encodings of an array returns the array when `dec` inverts `enc`. -/
-theorem mapM_map_eq_ok {β : Type} {enc : β → Json} {dec : Json → Except String β}
-    (h : ∀ x, dec (enc x) = .ok x) (xs : Array β) : (xs.map enc).mapM dec = .ok xs := by
-  rw [Array.mapM_map, show dec ∘ enc = (pure ·) from funext h, Array.mapM_pure]
-  simp [pure, Except.pure]
-
-end TorchLean.Json
 
 namespace TorchLean.IR
 
@@ -554,11 +594,9 @@ theorem Node.ofJson_toJson (n : Node) : Node.ofJson n.toJson = .ok n := by
       field_ofList (by simp) (by simp)
       have hmap : (refs.map Ref.toJson).mapM Ref.ofJson = .ok refs :=
         Json.mapM_map_eq_ok Ref.ofJson_toJson refs
-      have hx : exactObject "op" ["version", "tag", "fields"]
-          (ofOpRecord (Op.encode o)) = .ok _ := exactObject_ofList (by simp) rfl
       simp (disch := simp) only [Node.toJson, Node.ofJson, Json.mkObj, object,
-        toList_ofList_singleton, bind, Except.bind, exactObject_ofList, hr, hin, hx,
-        opRecord_ofOpRecord, Op.decode_encode, array, hmap]
+        toList_ofList_singleton, bind, Except.bind, exactObject_ofList, hr, hin,
+        opOfJson_ofOpRecord, array, hmap]
       rfl
 
 /-- The format name of artifacts. -/
@@ -692,11 +730,7 @@ def Program.Step.ofJson (json : Json) : Except String Program.Step := do
       pure (.platform choices.toList)
   | "pullback" =>
       let o ← exactObject "node" ["record", "inputs", "cotangents"] value
-      let recordJson ← field "node" "record" o
-      discard <| exactObject "op" ["version", "tag", "fields"] recordJson
-      let record ← opRecord recordJson
-      let some operator := Op.decode record
-        | throw s!"IR import: the record {record.tag} does not decode"
+      let operator ← opOfJson (← field "node" "record" o)
       let inputs ← (← array "node.inputs" (← field "node" "inputs" o)).mapM Ref.ofJson
       let cotangents ← (← array "node.cotangents" (← field "node" "cotangents" o)).mapM
         cotangentOfJson
@@ -795,16 +829,14 @@ theorem Program.Step.ofJson_toJson (n : Program.Step) :
           ("cotangents", Json.arr (cotangents.map fun rs => Json.arr (rs.map Ref.toJson)))]
           compare) = .ok (Json.arr (cotangents.map fun rs => Json.arr (rs.map Ref.toJson))) :=
         field_ofList (by simp) (by simp)
-      have hx : exactObject "op" ["version", "tag", "fields"]
-          (ofOpRecord (Op.encode o)) = .ok _ := exactObject_ofList (by simp) rfl
       have hcot : (cotangents.map fun rs => Json.arr (rs.map Ref.toJson)).mapM cotangentOfJson =
           .ok cotangents :=
         Json.mapM_map_eq_ok (fun rs => by
           simp only [cotangentOfJson, array, bind, Except.bind,
             Json.mapM_map_eq_ok Ref.ofJson_toJson]) cotangents
       simp (disch := simp) only [Program.Step.toJson, Program.Step.ofJson, Json.mkObj, object,
-        toList_ofList_singleton, exactObject_ofList, bind, Except.bind, hr, hi, hc, hx,
-        opRecord_ofOpRecord, Op.decode_encode, array, Json.mapM_map_eq_ok Ref.ofJson_toJson,
+        toList_ofList_singleton, exactObject_ofList, bind, Except.bind, hr, hi, hc,
+        opOfJson_ofOpRecord, array, Json.mapM_map_eq_ok Ref.ofJson_toJson,
         hcot]
       rfl
   | «assert» holds value port message =>
@@ -839,8 +871,11 @@ structure Artifact.Step where
   words : Option (Array Nat)
   deriving DecidableEq, Repr
 
-/-- A typed program with the data of its constants: a graph of artifact steps. -/
-structure Artifact extends Graph Artifact.Step
+/-- A typed program with the data of its constants: a graph of artifact steps, and the names of
+its steps (`IR.Names`), none by default. Nothing that loads or runs an artifact reads the names. -/
+structure Artifact extends Graph Artifact.Step where
+  /-- The names of the steps, by position. -/
+  names : Names := {}
   deriving DecidableEq, Repr
 
 /-- The program of an artifact: its typed steps and its outputs. -/
@@ -851,112 +886,159 @@ def wordsToJson : Option (Array Nat) → Json
   | some words => Lean.toJson words.toList
   | none => .null
 
-/-- The encoded entries of the JSON `wordsToJson` writes. -/
-def wordsOfJson : Json → Except String (Option (Array Nat))
-  | .null => pure none
-  | json => some <$> nats "artifact.constants" json
+/-- The encoded entries of the step `s`: null, an array of words (the JSON `wordsToJson` writes),
+or, at a constant step, the name of an entry of `tensors` that holds the constant's type
+(`Tensors.words`). -/
+def wordsOfJson (s : Program.Typed) (json : Json) (tensors : Tensors := ∅) :
+    Except String (Option (Array Nat)) :=
+  match json, s.step with
+  | .null, _ => pure none
+  | .str name, .node (.const port) =>
+      some <$> tensors.words "artifact.constants" (Program.PortType.ofPort s.scalar port)
+        (.str name)
+  | json, _ => some <$> nats "artifact.constants" json
 
-/-- Decoding the JSON of a step's encoded entries returns them. -/
-theorem wordsOfJson_wordsToJson : (w : Option (Array Nat)) → wordsOfJson (wordsToJson w) = .ok w
+/-- Decoding the JSON of a step's encoded entries returns them, whatever the step and the
+tensors. -/
+theorem wordsOfJson_wordsToJson (s : Program.Typed) (w : Option (Array Nat))
+    (tensors : Tensors := ∅) : wordsOfJson s (wordsToJson w) tensors = .ok w := by
+  cases w with
   | none => rfl
-  | some words => by
+  | some words =>
       simp only [wordsToJson, toJson_list, wordsOfJson]
       rw [← toJson_list, nats_toJson]
       rfl
 
-/-- The JSON of an artifact: `{"format": "torchlean.ir", "nodes": [...], "outputs": [...],
-"scalars": [...], "constants": [...]}`, the columns of its steps: each step, its scalar
-(`scalarToJson`) and its encoded entries or null (`wordsToJson`). -/
-def Artifact.toJson (a : Artifact) : Json :=
-  Json.mkObj [("format", Json.str formatName),
+/-- An artifact's step from its entries of the columns `nodes` (decoded), `scalars` (decoded) and
+`constants`, with its encoded entries read by `wordsOfJson`. -/
+def Artifact.Step.ofColumns (tensors : Tensors) :
+    (Program.Step × Option DType) × Json → Except String Artifact.Step
+  | ((step, scalar), json) => do pure ⟨⟨step, scalar⟩, ← wordsOfJson ⟨step, scalar⟩ json tensors⟩
+
+/-- The members of the JSON of an artifact without its names: the format name and the columns of
+its steps, each step, its scalar (`scalarToJson`) and its encoded entries or null
+(`wordsToJson`). -/
+def Artifact.columns (a : Artifact) : List (String × Json) :=
+  [("format", Json.str formatName),
     ("nodes", Json.arr ((a.nodes.map (·.typed.step)).map Program.Step.toJson)),
     ("outputs", Json.arr (a.outputs.map Ref.toJson)),
     ("scalars", Json.arr ((a.nodes.map (·.typed.scalar)).map scalarToJson)),
     ("constants", Json.arr ((a.nodes.map (·.words)).map wordsToJson))]
 
-/-- The steps of the columns `nodes`, `scalars` and `constants` of one length, paired by
-position. -/
-def Artifact.steps (nodes : Array Program.Step) (scalars : Array (Option DType))
-    (constants : Array (Option (Array Nat))) : Array Artifact.Step :=
-  (nodes.zip (scalars.zip constants)).map fun (n, d, w) => ⟨⟨n, d⟩, w⟩
+/-- The JSON of an artifact: `{"format": "torchlean.ir", "nodes": [...], "outputs": [...],
+"scalars": [...], "constants": [...]}` (`Artifact.columns`), with `"names"` (`Names.toJson`) only
+where the artifact has names, so an artifact without names is written as before. -/
+def Artifact.toJson (a : Artifact) : Json :=
+  Json.mkObj (a.columns ++ if a.names.entries.isEmpty then [] else [("names", a.names.toJson)])
 
-/-- Pairing the columns of steps gives back the steps. -/
-theorem Artifact.steps_columns (nodes : Array Artifact.Step) :
-    Artifact.steps (nodes.map (·.typed.step)) (nodes.map (·.typed.scalar)) (nodes.map (·.words)) =
-      nodes := by
-  apply Array.ext
-  · simp [Artifact.steps]
-  · intro i _ _
-    simp [Artifact.steps]
+/-- The columns of steps, paired by position, read back as the steps. -/
+theorem Artifact.Step.mapM_ofColumns (nodes : Array Artifact.Step) (tensors : Tensors) :
+    (((nodes.map (·.typed.step)).zip (nodes.map (·.typed.scalar))).zip
+      ((nodes.map (·.words)).map wordsToJson)).mapM (Artifact.Step.ofColumns tensors) =
+        .ok nodes := by
+  have h : ((nodes.map (·.typed.step)).zip (nodes.map (·.typed.scalar))).zip
+      ((nodes.map (·.words)).map wordsToJson) =
+        nodes.map fun s => ((s.typed.step, s.typed.scalar), wordsToJson s.words) := by
+    apply Array.ext <;> simp
+  rw [h]
+  refine Json.mapM_map_eq_ok (fun s => ?_) nodes
+  simp only [Artifact.Step.ofColumns, wordsOfJson_wordsToJson]
+  rfl
+
+/-- The keys of the JSON of an artifact, with `"names"` where `named`. -/
+def Artifact.keys (named : Bool) : List String :=
+  ["format", "nodes", "outputs", "scalars", "constants"] ++ if named then ["names"] else []
 
 /-- The artifact of the JSON `Artifact.toJson` writes, rejected where its columns have different
-lengths. Decoding is structural: nothing else is checked against the steps (`Artifact.load`
-checks). -/
-def Artifact.ofJson (json : Json) : Except String Artifact := do
-  let o ← exactObject "artifact" ["format", "nodes", "outputs", "scalars", "constants"] json
+lengths, with each constant named by an entry of `tensors` read from it at the constant's type
+(`wordsOfJson`). An object
+without `"names"` has no names. Decoding is structural: nothing else is checked against the steps
+(`Artifact.load` checks, and reads no names). -/
+def Artifact.ofJson (json : Json) (tensors : Tensors := ∅) : Except String Artifact := do
+  let named := (← object "artifact" json).contains "names"
+  let o ← exactObject "artifact" (Artifact.keys named) json
   let name ← string "artifact.format" (← field "artifact" "format" o)
   unless name = formatName do throw s!"IR import: format {name}, not {formatName}"
   let nodes ← (← array "artifact.nodes" (← field "artifact" "nodes" o)).mapM Program.Step.ofJson
   let outputs ← (← array "artifact.outputs" (← field "artifact" "outputs" o)).mapM Ref.ofJson
   let scalars ← (← array "artifact.scalars" (← field "artifact" "scalars" o)).mapM scalarOfJson
-  let constants ← (← array "artifact.constants" (← field "artifact" "constants" o)).mapM
-    wordsOfJson
+  let constants ← array "artifact.constants" (← field "artifact" "constants" o)
   unless scalars.size = nodes.size ∧ constants.size = nodes.size do
     throw s!"IR import: {nodes.size} nodes, {scalars.size} scalars and {constants.size} word \
       entries"
-  pure ⟨⟨Artifact.steps nodes scalars constants, outputs⟩⟩
+  let steps ← ((nodes.zip scalars).zip constants).mapM (Artifact.Step.ofColumns tensors)
+  let names ← if named then field "artifact" "names" o >>= Names.ofJson else pure {}
+  pure { nodes := steps, outputs, names }
 
-/-- Decoding the JSON of any artifact returns it. -/
-theorem Artifact.ofJson_toJson (a : Artifact) : Artifact.ofJson a.toJson = .ok a := by
-  rcases a with ⟨⟨nodes, outputs⟩⟩
-  have hf : field "artifact" "format" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
-      ("nodes", Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)),
-      ("outputs", Json.arr (outputs.map Ref.toJson)),
-      ("scalars", Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)),
-      ("constants", Json.arr ((nodes.map (·.words)).map wordsToJson))] compare) =
-        .ok (Json.str formatName) :=
-    field_ofList (by simp) (by simp)
-  have hn : field "artifact" "nodes" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
-      ("nodes", Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)),
-      ("outputs", Json.arr (outputs.map Ref.toJson)),
-      ("scalars", Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)),
-      ("constants", Json.arr ((nodes.map (·.words)).map wordsToJson))] compare) =
-      .ok (Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)) :=
-    field_ofList (by simp) (by simp)
-  have ho : field "artifact" "outputs" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
-      ("nodes", Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)),
-      ("outputs", Json.arr (outputs.map Ref.toJson)),
-      ("scalars", Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)),
-      ("constants", Json.arr ((nodes.map (·.words)).map wordsToJson))] compare) =
-      .ok (Json.arr (outputs.map Ref.toJson)) :=
-    field_ofList (by simp) (by simp)
-  have hs : field "artifact" "scalars" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
-      ("nodes", Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)),
-      ("outputs", Json.arr (outputs.map Ref.toJson)),
-      ("scalars", Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)),
-      ("constants", Json.arr ((nodes.map (·.words)).map wordsToJson))] compare) =
-      .ok (Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)) :=
-    field_ofList (by simp) (by simp)
-  have hc : field "artifact" "constants" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
-      ("nodes", Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson)),
-      ("outputs", Json.arr (outputs.map Ref.toJson)),
-      ("scalars", Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson)),
-      ("constants", Json.arr ((nodes.map (·.words)).map wordsToJson))] compare) =
-      .ok (Json.arr ((nodes.map (·.words)).map wordsToJson)) :=
-    field_ofList (by simp) (by simp)
-  simp (disch := simp) only [Artifact.toJson, Artifact.ofJson, Json.mkObj,
-    exactObject_ofList, bind, Except.bind, hf, hn, ho, hs, hc,
+/-- An object whose members are those of an artifact's columns and, exactly where it holds
+`"names"`, the JSON of the artifact's names, decodes to the artifact, whatever the tensors. -/
+theorem Artifact.ofJson_members (a : Artifact) {tensors : Tensors} {l : List (String × Json)}
+    {named : Bool}
+    (hd : l.Pairwise (fun a b => ¬ compare a.1 b.1 = .eq))
+    (hmem : ∀ {k v}, (k, v) ∈ a.columns → (k, v) ∈ l)
+    (hkeys : l.map Prod.fst = Artifact.keys named)
+    (hnames : (if named then field "artifact" "names" (Std.TreeMap.Raw.ofList l compare) >>=
+      Names.ofJson else pure {}) = (.ok a.names : Except String Names)) :
+    Artifact.ofJson (.obj (Std.TreeMap.Raw.ofList l compare)) tensors = .ok a := by
+  rcases a with ⟨⟨nodes, outputs⟩, names⟩
+  have hf {k : String} {v : Json} (h : (k, v) ∈ Artifact.columns ⟨⟨nodes, outputs⟩, names⟩) :
+      field "artifact" k (Std.TreeMap.Raw.ofList l compare) = .ok v :=
+    field_ofList hd (hmem h)
+  have hc : (Std.TreeMap.Raw.ofList l compare).contains "names" = named := by
+    rw [Std.TreeMap.Raw.contains_ofList, hkeys]
+    cases named <;> simp [Artifact.keys]
+  simp only [Artifact.ofJson, object, hc, exactObject_ofList hd hkeys, bind, Except.bind,
+    hf (k := "format") (v := Json.str formatName) (by simp [Artifact.columns]),
+    hf (k := "nodes") (v := Json.arr ((nodes.map (·.typed.step)).map Program.Step.toJson))
+      (by simp [Artifact.columns]),
+    hf (k := "outputs") (v := Json.arr (outputs.map Ref.toJson)) (by simp [Artifact.columns]),
+    hf (k := "scalars") (v := Json.arr ((nodes.map (·.typed.scalar)).map scalarToJson))
+      (by simp [Artifact.columns]),
+    hf (k := "constants") (v := Json.arr ((nodes.map (·.words)).map wordsToJson))
+      (by simp [Artifact.columns]),
     string, array, Json.mapM_map_eq_ok Program.Step.ofJson_toJson,
     Json.mapM_map_eq_ok Ref.ofJson_toJson, Json.mapM_map_eq_ok scalarOfJson_scalarToJson,
-    Json.mapM_map_eq_ok wordsOfJson_wordsToJson]
-  simp [Artifact.steps_columns, pure, Except.pure]
+    Artifact.Step.mapM_ofColumns]
+  simp only [↓reduceIte, Array.size_map, and_self]
+  cases named
+  · simp only [Bool.false_eq_true, ↓reduceIte, pure, Except.pure, Except.ok.injEq] at hnames ⊢
+    subst hnames
+    rfl
+  · simp only [↓reduceIte] at hnames ⊢
+    rcases hfn : field "artifact" "names" (Std.TreeMap.Raw.ofList l compare) with e | v <;>
+      simp only [hfn, bind, Except.bind, reduceCtorEq] at hnames ⊢
+    rw [hnames]
+    rfl
+
+/-- Decoding the JSON of any artifact returns it, whatever the tensors. -/
+theorem Artifact.ofJson_toJson (a : Artifact) (tensors : Tensors := ∅) :
+    Artifact.ofJson a.toJson tensors = .ok a := by
+  unfold Artifact.toJson Json.mkObj
+  by_cases h : a.names.entries.isEmpty
+  · simp only [h, ↓reduceIte, List.append_nil]
+    refine Artifact.ofJson_members a (named := false) (by simp [Artifact.columns]) id
+      (by simp [Artifact.columns, Artifact.keys]) ?_
+    rcases a with ⟨g, ⟨es⟩⟩
+    simp only [Array.isEmpty_iff] at h
+    subst h; rfl
+  · simp only [h, Bool.false_eq_true, ↓reduceIte]
+    have hd : (a.columns ++ [("names", a.names.toJson)]).Pairwise
+        (fun a b => ¬ compare a.1 b.1 = .eq) := by simp [Artifact.columns]
+    refine Artifact.ofJson_members a (named := true) hd (List.mem_append_left _)
+      (by simp [Artifact.columns, Artifact.keys]) ?_
+    have hf : field "artifact" "names" (Std.TreeMap.Raw.ofList
+        (a.columns ++ [("names", a.names.toJson)]) compare) = .ok a.names.toJson :=
+      field_ofList hd (by simp)
+    rw [hf]
+    exact Names.ofJson_toJson _
 
 /-- The tensor of a typed port from its encoded entries in row-major order. At a value, frozen or
 detached port each entry is an interchange word of the port's scalar type, decoded by `R.read`
 (for a floating-point type, its bit representation); at a Boolean port it is zero or one; at an
-integer port it is a bit pattern below `2 ^ width`; and at an index port each entry takes
-`bounds.length` components (component `k` of entry `j` at position `j * bounds.length + k`), each
-below its bound. A count that does not match the shape is an error. -/
+integer port it is a bit pattern below `2 ^ width`, as the shift by the width tells
+(`Numeric.shiftRight_eq_zero_iff`); and at an index port each entry takes `bounds.length` components
+(component `k` of entry `j` at position `j * bounds.length + k`), each below its bound. A count that
+does not match the shape is an error. -/
 def Program.PortType.decode (R : Program.Machine) : (t : Program.PortType) → Array Nat →
     Except String (t.Carrier R)
   | ⟨⟨.value, s⟩, some d⟩, words | ⟨⟨.frozen, s⟩, some d⟩, words
@@ -979,13 +1061,128 @@ def Program.PortType.decode (R : Program.Machine) : (t : Program.PortType) → A
       unless words.size = s.size do
         throw "IR artifact: the word count does not match the tensor shape"
       Tensor.generateFlatM s fun j =>
-        if h : words[j.val]! < 2 ^ width then pure (BitVec.ofNatLT _ h)
+        if h : words[j.val]! >>> width = 0 then pure (BitVec.ofNatLT _ (shiftRight_eq_zero_iff.1 h))
         else throw "IR artifact: a word exceeds its integer width"
   | ⟨⟨.index bounds, s⟩, _⟩, words => do
       unless words.size = s.size * bounds.length do
         throw "IR artifact: the component count does not match the index tensor"
       Tensor.generateFlatM s fun j =>
         Port.IndexTuple.ofComponents bounds fun k => (words[j.val * bounds.length + k]! : Int)
+
+/-- The checks of `PortType.decode .reference` on the encoded entries of a tensor, without decoding
+them: the count, as `decode` checks it, and each entry against the bound of the port's type,
+computed once per tensor: `Reference.wordBound` at a value, frozen or detached port, 2 at a Boolean
+port and `2 ^ width` at an integer port. A word out of bounds gives `decode`'s error. An index
+port, whose components each have their own bound, is decoded. -/
+def Program.PortType.checkWords : (t : Program.PortType) → Array Nat → Except String Unit
+  | ⟨⟨.value, s⟩, some d⟩, words | ⟨⟨.frozen, s⟩, some d⟩, words
+  | ⟨⟨.detached, s⟩, some d⟩, words => do
+      unless words.size = s.size do
+        throw "IR artifact: the word count does not match the tensor shape"
+      unless words.isEmpty do
+        let bound ← Reference.wordBound d
+        if let some word := words.find? (bound ≤ ·) then discard (Reference.read d word)
+  | ⟨⟨.value, _⟩, none⟩, _ | ⟨⟨.frozen, _⟩, none⟩, _ | ⟨⟨.detached, _⟩, none⟩, _ =>
+      throw "IR artifact: a value port without a scalar"
+  | ⟨⟨.bool, s⟩, _⟩, words => do
+      unless words.size = s.size do
+        throw "IR artifact: the word count does not match the tensor shape"
+      unless words.all (· < 2) do throw "IR artifact: a Boolean word is zero or one"
+  | ⟨⟨.integer _ width, s⟩, _⟩, words => do
+      unless words.size = s.size do
+        throw "IR artifact: the word count does not match the tensor shape"
+      let bound := 2 ^ width
+      unless words.all (· < bound) do throw "IR artifact: a word exceeds its integer width"
+  | t@⟨⟨.index _, _⟩, _⟩, words => discard (t.decode .reference words)
+
+/-- The words `PortType.checkWords` accepts are words that `PortType.decode .reference` reads. -/
+theorem Program.PortType.decode_of_checkWords {t : Program.PortType} {words : Array Nat}
+    (h : t.checkWords words = .ok ()) : (t.decode .reference words).isOk = true := by
+  have hmem (s : Shape) (hs : words.size = s.size) (j : Fin s.size) : words[j.val]! ∈ words := by
+    rw [getElem!_pos words j.val (by omega)]
+    exact Array.getElem_mem _
+  have hfail {α : Type} {m : String} {x : Except String α} (hx : x = .error m) :
+      (discard x : Except String Unit) ≠ .ok () := by
+    subst hx; simp [discard, Functor.mapConst, Except.map]
+  rcases t with ⟨⟨kind, s⟩, d⟩
+  cases kind with
+  | scalar role =>
+      cases d with
+      | none => cases role <;> simp [checkWords, throw, throwThe, MonadExceptOf.throw] at h
+      | some d =>
+          cases role <;>
+          · by_cases hs : words.size = s.size
+            swap
+            · simp [checkWords, hs, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+            simp only [decode, hs, ↓reduceIte]
+            refine @Tensor.generateFlatM_isOk_of_forall _ _ (Machine.reference.storage d) _ _
+              fun j => ?_
+            have hw := hmem s hs j
+            by_cases he : words.isEmpty = true
+            · simp only [Array.isEmpty_iff] at he
+              simp [he] at hw
+            cases hb : Reference.wordBound d with
+            | error e =>
+                simp [checkWords, hs, he, hb, bind, Except.bind] at h
+            | ok bound =>
+                cases hf : words.find? (bound ≤ ·) with
+                | some word =>
+                    have hw' := Array.find?_some hf
+                    have hr : (Reference.read d word).isOk = false := by
+                      cases hr' : (Reference.read d word).isOk
+                      · rfl
+                      · obtain ⟨b, hb', hlt⟩ := Reference.read_isOk.1 hr'
+                        rw [hb] at hb'; cases hb'; simp at hw'; omega
+                    cases hr' : Reference.read d word with
+                    | error e =>
+                        simp only [checkWords, hs, he, hb, hf, ↓reduceIte, bind, Except.bind,
+                          Bool.false_eq_true] at h
+                        exact absurd h (hfail hr')
+                    | ok v => rw [hr'] at hr; cases hr
+                | none =>
+                    have hlt : words[j.val]! < bound := by
+                      have := Array.find?_eq_none.1 hf _ hw
+                      simpa using this
+                    exact Reference.read_isOk.2 ⟨bound, hb, hlt⟩
+  | bool =>
+      by_cases hs : words.size = s.size
+      swap
+      · simp [checkWords, hs, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+      cases hall : words.all (· < 2) with
+      | false => simp_all [checkWords, throw, throwThe, MonadExceptOf.throw]
+      | true =>
+          simp only [decode, hs, ↓reduceIte, pure, Except.pure]
+          apply Tensor.generateFlatM_isOk_of_forall
+          intro j
+          have hlt : words[j.val]! < 2 := by
+            have := Array.all_eq_true_iff_forall_mem.1 hall _ (hmem s hs j)
+            simpa using this
+          generalize words[j.val]! = w at hlt
+          rcases w with _ | _ | w
+          · rfl
+          · rfl
+          · omega
+  | integer signed width =>
+      by_cases hs : words.size = s.size
+      swap
+      · simp [checkWords, hs, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+      cases hall : words.all (· < 2 ^ width) with
+      | false => simp_all [checkWords, throw, throwThe, MonadExceptOf.throw]
+      | true =>
+          simp only [decode, hs, ↓reduceIte, pure, Except.pure]
+          apply Tensor.generateFlatM_isOk_of_forall
+          intro j
+          have hlt : words[j.val]! < 2 ^ width := by
+            have := Array.all_eq_true_iff_forall_mem.1 hall _ (hmem s hs j)
+            simpa using this
+          have hshift : words[j.val]! >>> width = 0 := shiftRight_eq_zero_iff.2 hlt
+          simp [hshift, Except.isOk, Except.toBool]
+  | index bounds =>
+      cases hd : decode .reference ⟨⟨.index bounds, s⟩, d⟩ words with
+      | error e =>
+          simp only [checkWords] at h
+          exact absurd h (hfail hd)
+      | ok x => rfl
 
 /-- The program of an artifact and its payload under `R` for a program that runs on `device`, the
 custom operations and calls taken from `env`. The checks run in this order: (1) the program passes
@@ -1034,6 +1231,186 @@ theorem Artifact.load_ok {R : Program.Machine} {env : Program.Env R} {a : Artifa
   obtain ⟨⟨⟩, hP, h⟩ := Except.bind_eq_ok_iff.1 h
   cases h
   exact ⟨rfl, hc, hP⟩
+
+/-- The checks of `Artifact.load` at the reference runtime with no registered custom operations or
+calls, without decoding the constants: (1) the program passes `Program.check .reference`; (2) step
+by step, a constant step has words that `PortType.checkWords` accepts at its type, so that
+`PortType.decode .reference` reads them (`PortType.decode_of_checkWords`), no other step has words,
+and no step is a custom operation or a call, which the empty registry has none of. The errors are
+those of `Artifact.load`. It returns the artifact's program. -/
+def Artifact.loadProgram (a : Artifact) : Except String Program := do
+  let p := a.program
+  p.check .reference
+  a.nodes.size.forM fun i _ => do
+    let s := a.nodes[i]
+    match s.typed.step, s.words with
+    | .node (.const port), some words =>
+        ((Program.PortType.ofPort s.typed.scalar port).checkWords words).mapError
+          (s!"IR artifact: step {i}: " ++ ·)
+    | .node (.const _), none => throw s!"IR artifact: step {i}: a constant without words"
+    | _, some _ => throw s!"IR artifact: step {i}: words for a step that reads no constant"
+    | .node (.op ⟨_, _, .custom name _ _⟩ _), none =>
+        throw s!"IR artifact: step {i}: no operation registered for the custom operator {name}"
+    | .call name _ _ _, none =>
+        throw s!"IR artifact: step {i}: no implementation registered for {name}"
+    | _, none => pure ()
+  pure p
+
+/-- The program `Artifact.loadProgram` returns is the artifact's, and it passes
+`Program.check .reference`. -/
+theorem Artifact.loadProgram_ok {a : Artifact} {p : Program} (h : a.loadProgram = .ok p) :
+    p = a.program ∧ p.check .reference = .ok () := by
+  unfold Artifact.loadProgram at h
+  obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨⟨⟩, -, h⟩ := Except.bind_eq_ok_iff.1 h
+  cases h
+  exact ⟨rfl, hc⟩
+
+/-- The element type, shape and complete words of a value under the reference runtime: its
+entries (`Program.Value.entries`) written by `Reference.write`, so a binary value keeps its
+signed zeros and NaN payloads and an integer value its two's-complement words. -/
+def Program.Value.words (v : IR.Program.Value .reference) :
+    Except String (DType × Shape × Array Nat) := do
+  let ⟨d, s, y⟩ ← v.entries
+  let entries := @Tensor.toArray _
+    (IR.Program.Machine.reference.entryStorage d) s y
+  pure (d, s, ← entries.mapM fun x =>
+    Reference.write d (cast (IR.Program.entry_reference d) x))
+
+/-- The entries of a value are of its element type and its port's shape. -/
+theorem Program.Value.entries_eq_ok {R : IR.Program.Machine} {v : IR.Program.Value R}
+    {e : Σ d : DType, Σ s : Shape, @Tensor (IR.Program.Entry R.Carrier d) s (R.entryStorage d)}
+    (h : v.entries = .ok e) : v.type.dtype? = some e.1 ∧ v.type.port.shape = e.2.1 := by
+  obtain ⟨⟨⟨k, s⟩, sc⟩, x⟩ := v
+  cases k with
+  | bool =>
+      simp only [IR.Program.Value.entries, pure, Except.pure, Except.ok.injEq] at h
+      subst h
+      exact ⟨rfl, rfl⟩
+  | integer signed width =>
+      simp only [IR.Program.Value.entries, pure, Except.pure, Except.ok.injEq] at h
+      subst h
+      exact ⟨rfl, rfl⟩
+  | index bounds => simp [IR.Program.Value.entries, throw, throwThe, MonadExceptOf.throw] at h
+  | scalar role =>
+      cases sc with
+      | none =>
+          cases role <;>
+            simp [IR.Program.Value.entries, throw, throwThe, MonadExceptOf.throw] at h
+      | some d =>
+          cases role <;>
+          · simp only [IR.Program.Value.entries] at h
+            split at h
+            · simp only [pure, Except.pure, Except.ok.injEq] at h
+              subst h
+              exact ⟨rfl, rfl⟩
+            · simp [throw, throwThe, MonadExceptOf.throw] at h
+
+/-- A value of index tuples has no entries, so no words. -/
+theorem Program.Value.words_index {v : IR.Program.Value .reference} {bounds : List Nat}
+    (hk : v.type.port.kind = .index bounds) {r : DType × Shape × Array Nat}
+    (h : v.words = .ok r) : False := by
+  obtain ⟨⟨⟨k, s⟩, sc⟩, x⟩ := v
+  simp only at hk
+  subst hk
+  simp [Program.Value.words, IR.Program.Value.entries, throw, throwThe, MonadExceptOf.throw,
+    bind, Except.bind] at h
+
+/-- An array that a map into `Except` turns into `ys` has the size of `ys`. -/
+private theorem size_of_mapM_eq_ok {α β ε : Type} {f : α → Except ε β} {xs : Array α}
+    {ys : Array β} (h : xs.mapM f = .ok ys) : ys.size = xs.size := by
+  rw [Array.mapM_eq_mapM_toList] at h
+  cases hl : xs.toList.mapM f with
+  | error e => simp [hl, Functor.map, Except.map] at h
+  | ok l =>
+      simp only [hl, Functor.map, Except.map, Except.ok.injEq] at h
+      subst h
+      simpa using (List.mapM_eq_ok_iff_forall₂.1 hl).length_eq.symm
+
+/-- **The words of a value are of its element type and shape**, one word per entry. -/
+theorem Program.Value.words_eq_ok {v : IR.Program.Value .reference} {d : DType} {s : Shape}
+    {a : Array Nat} (h : v.words = .ok (d, s, a)) :
+    v.type.dtype? = some d ∧ v.type.port.shape = s ∧ a.size = Shape.size s := by
+  unfold Program.Value.words at h
+  obtain ⟨⟨d', s', y⟩, he, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨ws, hws, h⟩ := Except.bind_eq_ok_iff.1 h
+  simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at h
+  obtain ⟨rfl, rfl, rfl⟩ := h
+  obtain ⟨hd, hs⟩ := Program.Value.entries_eq_ok he
+  exact ⟨hd, hs, (size_of_mapM_eq_ok hws).trans
+    (@Tensor.toArray_size _ (IR.Program.Machine.reference.entryStorage _) _ _)⟩
+
+/-- The scalar of the step of a graph node at the element type `d`: `d` at a node with a value,
+frozen or detached port, and none at a node of Boolean, integer or index ports only, as
+`Program.checkScalar` asks. -/
+def Artifact.nodeScalar (d : DType) (n : Node) : Option DType :=
+  if (Program.Step.node n).ports.any (·.kind.isScalar) then some d else none
+
+/-- The artifact of a graph at the element type `d` of the reference runtime: every node a step,
+at `d` where it has a value, frozen or detached port (`nodeScalar`), and every constant written as
+the words of its value (`Program.Value.words`). A custom node, a constant without a value or of
+another port, and a constant without words, such as one of index tuples, are refused with the
+node's id. -/
+def Artifact.ofGraph (g : Graph) (d : DType)
+    (payload : @Payload (Reference.Carrier d) (Reference.storage d)) : Except String Artifact :=
+  letI := Reference.storage d
+  do
+  let words ← g.nodes.mapIdxM fun i n => match n with
+    | .const port => do
+        let some c := payload.const? i
+          | throw s!"IR artifact: node {i}: a constant without a value"
+        unless c.1 == port do throw s!"IR artifact: node {i}: a constant of another port"
+        let (_, _, w) ← (Program.Value.ofErased (R := .reference) (some d) c).words
+        pure (some w)
+    | .op ⟨_, _, .custom name _ _⟩ _ =>
+        throw s!"IR artifact: node {i}: the custom operation {name} has no step at a scalar"
+    | _ => pure none
+  pure { nodes := g.nodes.mapIdx fun i n => ⟨⟨.node n, Artifact.nodeScalar d n⟩, words[i]?.join⟩,
+         outputs := g.outputs }
+
+/-- **The program of the artifact of a graph is that graph at `d`**, where some node has a value,
+frozen or detached port (`Program.graph?` of a graph of Boolean, integer and index steps only gives
+no scalar). -/
+theorem Artifact.program_graph?_ofGraph {g : Graph} {d : DType}
+    {payload : @Payload (Reference.Carrier d) (Reference.storage d)} {a : Artifact}
+    (h : Artifact.ofGraph g d payload = .ok a)
+    (hv : g.nodes.any (fun n => (Program.Step.node n).ports.any (·.kind.isScalar)) = true) :
+    a.program.graph? = some (g, some d) := by
+  obtain ⟨nodes, outputs⟩ := g
+  unfold Artifact.ofGraph at h
+  obtain ⟨words, -, h⟩ := Except.bind_eq_ok_iff.1 h
+  simp only [pure, Except.pure, Except.ok.injEq] at h
+  subst h
+  have hnodes : ((nodes.mapIdx fun i n =>
+      (⟨⟨.node n, Artifact.nodeScalar d n⟩, words[i]?.join⟩ : Artifact.Step)).map (·.typed)) =
+      nodes.map fun n => (⟨.node n, Artifact.nodeScalar d n⟩ : Program.Typed) := by
+    apply Array.ext <;> simp
+  have hsteps : ∀ l : List Node, (l.map Program.Step.node).mapM Program.Step.node? = some l := by
+    intro l
+    induction l with
+    | nil => rfl
+    | cons n l ih => simp [List.mapM_cons, Program.Step.node?, ih]
+  have hd : ∀ e ∈ nodes.toList.filterMap (Artifact.nodeScalar d), e = d := by
+    intro e he
+    obtain ⟨n, -, hn⟩ := List.mem_filterMap.1 he
+    unfold Artifact.nodeScalar at hn
+    split at hn
+    · exact (Option.some.inj hn).symm
+    · cases hn
+  have hne : nodes.toList.filterMap (Artifact.nodeScalar d) ≠ [] := by
+    rw [← Array.any_toList] at hv
+    obtain ⟨n, hn, hp⟩ := List.any_eq_true.1 hv
+    refine List.ne_nil_of_mem (a := d) (List.mem_filterMap.2 ⟨n, hn, ?_⟩)
+    simp [Artifact.nodeScalar, hp]
+  unfold Program.graph?
+  simp only [Artifact.program, hnodes, Array.toList_map, List.map_map, Function.comp_def,
+    hsteps, Option.bind_eq_bind, Option.bind_some]
+  obtain ⟨e, l, hl⟩ := List.exists_cons_of_ne_nil hne
+  have he : e = d := hd e (by rw [hl]; exact List.mem_cons_self)
+  subst he
+  simp only [List.filterMap_map, Function.comp_def] at hl ⊢
+  rw [hl]
+  simpa using fun x hx => hd x (hl ▸ List.mem_cons_of_mem e hx)
 
 /-- The version of the flow wire format (`FlowArtifact`), which `FlowArtifact.ofJson` requires. -/
 def Flow.formatVersion : Nat := 1
@@ -1130,8 +1507,9 @@ def FlowArtifact.toJson (a : FlowArtifact) : Json :=
     ("fuel", Lean.toJson a.fuel), ("flow", a.flow.toJson Artifact.toJson)]
 
 /-- The flow artifact of the JSON `FlowArtifact.toJson` writes, of flow version
-`Flow.formatVersion` only. Decoding is structural, as for `Artifact.ofJson`. -/
-def FlowArtifact.ofJson (json : Json) : Except String FlowArtifact := do
+`Flow.formatVersion` only, with each constant named by an entry of `tensors` read from it.
+Decoding is structural, as for `Artifact.ofJson`. -/
+def FlowArtifact.ofJson (json : Json) (tensors : Tensors := ∅) : Except String FlowArtifact := do
   let o ← exactObject "artifact" ["format", "version", "fuel", "flow"] json
   let name ← string "artifact.format" (← field "artifact" "format" o)
   unless name = formatName do throw s!"IR import: format {name}, not {formatName}"
@@ -1139,10 +1517,11 @@ def FlowArtifact.ofJson (json : Json) : Except String FlowArtifact := do
   unless version = Flow.formatVersion do
     throw s!"IR import: flow version {version}, not {Flow.formatVersion}"
   let fuel ← nat "artifact.fuel" (← field "artifact" "fuel" o)
-  pure ⟨← Flow.ofJson Artifact.ofJson (← field "artifact" "flow" o), fuel⟩
+  pure ⟨← Flow.ofJson (Artifact.ofJson · tensors) (← field "artifact" "flow" o), fuel⟩
 
-/-- Decoding the JSON of any flow artifact returns it. -/
-theorem FlowArtifact.ofJson_toJson (a : FlowArtifact) : FlowArtifact.ofJson a.toJson = .ok a := by
+/-- Decoding the JSON of any flow artifact returns it, whatever the tensors. -/
+theorem FlowArtifact.ofJson_toJson (a : FlowArtifact) (tensors : Tensors := ∅) :
+    FlowArtifact.ofJson a.toJson tensors = .ok a := by
   rcases a with ⟨flow, fuel⟩
   have hf : field "artifact" "format" (Std.TreeMap.Raw.ofList [("format", Json.str formatName),
       ("version", Lean.toJson Flow.formatVersion), ("fuel", Lean.toJson fuel),
@@ -1162,7 +1541,8 @@ theorem FlowArtifact.ofJson_toJson (a : FlowArtifact) : FlowArtifact.ofJson a.to
     field_ofList (by simp) (by simp)
   simp (disch := simp) only [FlowArtifact.toJson, FlowArtifact.ofJson, Json.mkObj,
     exactObject_ofList, bind, Except.bind, hf, hv, hu, hl, string, nat_toJson,
-    Flow.ofJson_toJson Artifact.ofJson_toJson]
+    Flow.ofJson_toJson (block := Artifact.toJson) (read := (Artifact.ofJson · tensors))
+      (fun a => Artifact.ofJson_toJson a tensors)]
   rfl
 
 /-- The flow of a flow artifact's programs and payloads under `R` for a program that runs on
@@ -1182,5 +1562,22 @@ theorem FlowArtifact.load_ok {R : Program.Machine} {env : Program.Env R} {a : Fl
   intro b hb
   obtain ⟨c, hc, hl⟩ := Flow.mapM_blocks h b hb
   exact ⟨c, hc, Artifact.load_ok hl⟩
+
+/-- The flow of a flow artifact's programs, each block checked by `Artifact.loadProgram`, in order,
+with nothing beside each program: the checks of `FlowArtifact.load` at the reference runtime with no
+registered custom operations or calls, without decoding the constants. -/
+def FlowArtifact.loadPrograms (a : FlowArtifact) : Except String (Flow (Program × Unit)) :=
+  a.flow.mapM fun b => do pure (← b.loadProgram, ())
+
+/-- Each program of the flow that `FlowArtifact.loadPrograms` returns is a block's program, which
+passes `Program.check .reference`. -/
+theorem FlowArtifact.loadPrograms_ok {a : FlowArtifact} {flow : Flow (Program × Unit)}
+    (h : a.loadPrograms = .ok flow) :
+    ∀ b ∈ flow.blocks, ∃ c ∈ a.flow.blocks, b.1 = c.program ∧ b.1.check .reference = .ok () := by
+  intro b hb
+  obtain ⟨c, hc, hl⟩ := Flow.mapM_blocks h b hb
+  obtain ⟨p, hp, hl⟩ := Except.bind_eq_ok_iff.1 hl
+  cases hl
+  exact ⟨c, hc, Artifact.loadProgram_ok hp⟩
 
 end TorchLean.IR

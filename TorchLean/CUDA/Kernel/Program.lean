@@ -15,9 +15,10 @@ A `Program` keeps the Lean function supplied to the frontend together with a pro
 expression gives the same result at every output index, failed reads included. `Elementwise n f`
 ties that reference to a scalar function `f` of `n` scalars (`Fn`), applied to inputs `0` to `n - 1`
 read in order (`Reader.apply`); unary and binary tensor functions are its instances of one and two
-inputs (`Elementwise.reference_eq_unary`, `Elementwise.reference_eq_binary`).
-`Program.eval_targetLower_eq_reference` and `Program.eval_emitLower_eq_reference` carry the
-certificate through scoping and through CUDA name allocation.
+inputs. `Fn.applyAt` applies `f` to `n` scalars, and `Reader.apply_eq_ok` says that where every read
+succeeds, `Reader.apply` is `Fn.applyAt` at the values read. `Program.eval_targetLower_eq_reference`
+and `Program.eval_emitLower_eq_reference` carry the certificate through scoping and through CUDA
+name allocation.
 
 The certificate is about Lean semantics. `Kernel.CUDA.denotes_emit` relates it to the rendered
 native source, and its compilation by the runtime compiler (NVRTC, or hipRTC in a ROCm build) and
@@ -61,6 +62,24 @@ def Reader.apply {α : Type} (read : Reader α) (index : UInt64) :
     let x ← read start index
     Reader.apply read index n (start + 1) (f x)
 
+/-- `f` applied to `n` scalars, the first first. -/
+def Fn.applyAt {α : Type} : (n : Nat) → Fn α n → (Fin n → α) → α
+  | 0, f, _ => f
+  | n + 1, f, v => Fn.applyAt n (f (v 0)) fun i => v i.succ
+
+/-- Where the reads of inputs `start` to `start + n - 1` at `index` succeed with `v`, `Reader.apply`
+is `f` applied to `v`. -/
+theorem Reader.apply_eq_ok {α : Type} {read : Reader α} {index : UInt64} :
+    ∀ {n start : Nat} {f : Fn α n} {v : Fin n → α},
+      (∀ i : Fin n, read (start + i) index = .ok (v i)) →
+        Reader.apply read index n start f = .ok (Fn.applyAt n f v)
+  | 0, _, _, _, _ => rfl
+  | n + 1, start, f, v, h => by
+      have h0 := h 0
+      simp only [Fin.val_zero, Nat.add_zero] at h0
+      simp only [Reader.apply, h0, bind, Except.bind, Fn.applyAt]
+      exact Reader.apply_eq_ok fun i => by simpa [Nat.add_assoc, Nat.add_comm 1] using h i.succ
+
 /-- A program whose reference reads inputs `0` to `n - 1` at the output index, in that order, and
 applies the scalar function `f` of `n` scalars. -/
 structure Elementwise {α : Type} (n : Nat) (f : Fn α n) where
@@ -69,23 +88,16 @@ structure Elementwise {α : Type} (n : Nat) (f : Fn α n) where
   /-- The reference reads inputs `0` to `n - 1` at the output index, in order, and applies `f`. -/
   reference_eq : ∀ read index, program.reference read index = Reader.apply read index n 0 f
 
-/-- A program of one input reads input `0` at the output index and applies `f`. -/
-theorem Elementwise.reference_eq_unary {α : Type} {f : α → α} (elementwise : Elementwise 1 f)
-    (read : Reader α) (index : UInt64) :
-    elementwise.program.reference read index = (do
-      let x ← read 0 index
-      pure (f x)) :=
-  elementwise.reference_eq read index
-
-/-- A program of two inputs reads inputs `0` and `1` at the output index, in that order, and
-applies `f`. -/
-theorem Elementwise.reference_eq_binary {α : Type} {f : α → α → α}
-    (elementwise : Elementwise 2 f) (read : Reader α) (index : UInt64) :
-    elementwise.program.reference read index = (do
-      let x ← read 0 index
-      let y ← read 1 index
-      pure (f x y)) :=
-  elementwise.reference_eq read index
+/-- `elementwise` as a GPU program, or why it has none: a program that calls a function of the
+device's math library (`Expr.callsVendor`) has none, since that library need not give the CPU's
+results. -/
+def Elementwise.forDevice {α : Type} {n : Nat} {f : Fn α n} (elementwise : Elementwise n f) :
+    Except String (Elementwise n f) :=
+  if elementwise.program.expression.callsVendor then
+    .error "kernel: the function calls an exponential, logarithm, hyperbolic or trigonometric \
+      function, which the device's math library computes, whose results the CPU's need not have; \
+      only the absolute value and the square root run on the GPU"
+  else .ok elementwise
 
 /-- The scoped target before CUDA name allocation preserves the original source function. -/
 theorem Program.eval_targetLower_eq_reference {α : Type} (program : Program α) (read : Reader α)

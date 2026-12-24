@@ -40,6 +40,7 @@ The standard TorchLean runtime flags such as `--arithmetic ieee` or `--device cu
 
 namespace TorchLeanExamples.DeepDives.Sequential
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.DeepDives.Sequential.MLP
 
 open TorchLean.Tensor
@@ -79,7 +80,7 @@ def run (args : List String) : IO Unit := do
     { optimizer := optim.sgd { lr := 0.1 } }
   let trainer :=
     Trainer.create model <|
-    { runConfig with objective := .mse }
+    { runConfig with objective := mse }
   trainer.printSummary
   let trained ← trainer.train dataset { steps := 3, logTitle := "Sequential tutorial" }
   trained.printSummary

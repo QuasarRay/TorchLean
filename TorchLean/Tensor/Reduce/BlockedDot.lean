@@ -17,6 +17,7 @@ value, then one partial per block of `w` entries, left to right. They differ ins
 the order chains the block's entries from its first one and the kernel chains fused multiply-adds
 from `zero`.
 
+`fold_blocked` writes the order as a fold over its blocks' chains (`chainAt`), and
 `fold_blocked_eq_kernelEntry` states when the two are the same function: with the multiply-add
 `fun x y acc => add acc (mul x y)`, which rounds the product before adding it, and a `zero` that
 `add` leaves alone on the left, the kernel from a start value is the `blocked w` fold of the
@@ -109,6 +110,28 @@ theorem eval_blocks_range' {w : Nat} (hw : 0 < w) (step : β → β → β) (g :
 termination_by n => n
 decreasing_by omega
 
+/-- The chain of the `len` values from position `lo` on, from the first of them: a block of the
+order `blocked w`. -/
+def chainAt (step : β → β → β) (value : Nat → β) (lo len : Nat) : β :=
+  (List.range' (lo + 1) (len - 1)).foldl (fun y i => step y (value i)) (value lo)
+
+/-- The order `blocked w` steps from the start value through the chains of its blocks of `w`
+consecutive entries, the last one cut at the end. -/
+theorem fold_blocked {w : Nat} (hw : 0 < w) (step : β → β → β) (value : Nat → β) (start : β)
+    (n : Nat) :
+    (blocked w).fold n step start (fun i => value i) =
+      (List.range' 0 (blockCount w n)).foldl
+        (fun x u => step x (chainAt step value (u * w) (min w (n - u * w)))) start := by
+  have hleaves : ((List.finRange n).map some).map
+      (fun x : Option (Fin n) => x.elim start fun i => value i) = (List.range' 0 n).map value := by
+    rw [List.map_map, ← List.range_eq_range', ← List.map_coe_finRange_eq_range, List.map_map]
+    rfl
+  refine (eval_blocks_congr w step (fun x : Option (Fin n) => x.elim start fun i => value i) id
+    (.leaf none) (.leaf start) ((List.finRange n).map some) ((List.range' 0 n).map value) rfl
+    (hleaves.trans (List.map_id _).symm)).trans ?_
+  rw [eval_blocks_range' hw]
+  simp only [Nat.zero_add, chainAt]
+
 /-- **The blocked order is the kernel's order.** With the multiply-add that rounds the product
 and then adds it, and a `zero` that `add` leaves alone on the left, FloatLib's blocked dot product
 from a start value is the `blocked w` fold of the products, for every `add` and `mul`. -/
@@ -116,18 +139,8 @@ theorem fold_blocked_eq_kernelEntry (mul add : β → β → β) (zero : β)
     (hzero : ∀ x, add zero x = x) (a b : Nat → β) {w : Nat} (hw : 0 < w) (K : Nat) (start : β) :
     (blocked w).fold K add start (fun i => mul (a i) (b i)) =
       kernelEntry (fun x y acc => add acc (mul x y)) add zero a b w K (some start) := by
-  have hleaves : ((List.finRange K).map some).map
-      (fun x : Option (Fin K) => x.elim start fun i => mul (a i) (b i)) =
-      (List.range' 0 K).map fun i => mul (a i) (b i) := by
-    rw [List.map_map, ← List.range_eq_range', ← List.map_coe_finRange_eq_range, List.map_map]
-    rfl
-  have hblocks := eval_blocks_congr w add
-    (fun x : Option (Fin K) => x.elim start fun i => mul (a i) (b i)) id (.leaf none)
-    (.leaf start) ((List.finRange K).map some) ((List.range' 0 K).map fun i => mul (a i) (b i))
-    rfl (hleaves.trans (List.map_id _).symm)
-  refine hblocks.trans ?_
-  rw [eval_blocks_range' hw]
-  simp only [kernelEntry, Nat.zero_add]
+  rw [fold_blocked hw add (fun i => mul (a i) (b i))]
+  simp only [kernelEntry, chainAt]
   refine List.foldl_ext _ _ _ fun x u hu => ?_
   have hu' : u * w < K :=
     mul_lt_of_lt_blockCount hw (by simpa using (List.mem_range'_1.mp hu).2)

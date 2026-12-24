@@ -23,7 +23,7 @@ Muon and SOAP, each with a self-contained update rule (PyTorch: `torch.optim.SGD
 scalar.
 
 Two runtime optimizers take a backend from the caller. `optim.Optimizer.muon` takes an
-orthogonalization backend in place of Muon's Newton-Schulz (`(orthogonalizer := .custom backend)`),
+orthogonalization backend in place of Muon's Newton-Schulz (`(orthogonalizer := backend)`),
 and `optim.Optimizer.galoreSGD` wraps SGD in GaLore-style gradient projection with the caller's
 projector; its name says which update rule owns the optimizer state.
 -/

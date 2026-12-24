@@ -7,13 +7,10 @@ Authors: TorchLean Team
 module
 public import TorchLean.Verify.CROWN.BoundOps
 public import TorchLean.Verify.CROWN.FlatBox
-public meta import TorchLean.Tensor.Einops.Elab.Einsum
-public meta import TorchLean.Tensor.Einops.Elab.Pack
 public meta import TorchLean.Tensor.Literal
-public meta import TorchLean.Tensor.Einops.Elab.Transform
-public meta import TorchLean.Tensor.Tactic.Einops.Report
 public import TorchLean.Tensor.Reduce.Fold
 public import TorchLean.Verify.Tensor
+public import TorchLean.Tensor.Options.Words
 
 
 /-!
@@ -37,11 +34,6 @@ inductive Algorithm where
   /-- Directed CROWN: the backward pass met with interval propagation (`CROWN.Op.outputBoxCROWN?`),
   which rounds coefficients and constants outward at a rounded scalar. -/
   | crown
-  /-- Fixed-relaxation alpha-CROWN with the ReLU phases IBP proves, without beta splits or a
-  branch-and-bound search. Its forward pass `CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra
-  `LawfulContext α`, which `trained.verify` does not ask for, so `trained.verify` rejects it with an
-  error that names `crown`. -/
-  | alphaCROWN
   deriving DecidableEq, Repr
 
 namespace Algorithm
@@ -50,7 +42,6 @@ namespace Algorithm
 def name : Algorithm → String
   | .ibp => "IBP"
   | .crown => "CROWN"
-  | .alphaCROWN => "Alpha-CROWN (IBP phases)"
 
 /-- An algorithm prints as its report name, `Algorithm.name`. -/
 instance : ToString Algorithm where
@@ -160,14 +151,18 @@ end Result
 Complete report returned by `trained.verify`: the request, the bounds the selected algorithm
 produced, and the property evaluated on them.
 
-`checked` and `evaluated` record that the radius passed `validateRadius` and that `result` is
-`Result.fromBounds property bounds`, so every report has passed the checks of `Report.fromBounds`.
-They concern the numbers alone. That `bounds` enclose the model's outputs on the input region is
-not recorded: at a scalar without `LawfulBoundOps`, such as host `Float` or binary32, no theorem
-says so.
+`checked`, `checkedCenter` and `evaluated` record that the radius passed `validateRadius`, that the
+center passed `validateCenter`, and that `result` is `Result.fromBounds property bounds`, so every
+report has passed the checks of `Report.fromBounds`. They concern the numbers alone. That `bounds`
+enclose the model's outputs on the input region is not recorded: at a scalar without
+`LawfulBoundOps`, such as host `Float` or binary32, no theorem says so.
 -/
 structure Report where
-  /-- Radius of the checked input region around the supplied center tensor. -/
+  /-- Shape of the model's input. -/
+  inputShape : Shape
+  /-- Center of the checked input region. -/
+  center : Tensor Float inputShape
+  /-- Radius of the checked input region, the L∞ ball around `center`. -/
   radius : Float
   /-- Output property evaluated from the output enclosure. -/
   property : Property
@@ -179,25 +174,30 @@ structure Report where
   result : Result property
   /-- The radius is finite and its sign bit is clear. -/
   checked : validateRadius radius = .ok ()
+  /-- The center has finite entries. -/
+  checkedCenter : validateCenter center = .ok ()
   /-- The bounds are finite and ordered, and `result` is the property evaluated on them. -/
   evaluated : Result.fromBounds property bounds = .ok result
 
 namespace Report
 
 /--
-Build a report after checking that the radius is finite with a clear sign bit, that the bounds are
-finite with `lo ≤ hi`, and that the property can be evaluated.
+Build a report after checking that the center is finite, that the radius is finite with a clear sign
+bit, that the bounds are finite with `lo ≤ hi`, and that the property can be evaluated.
 
 Whether the bounds enclose the model's outputs is the caller's responsibility. These run-time
 checks look only at the numbers and cannot establish it.
 -/
-def fromBounds (radius : Float) (bounds : CROWN.FlatBox Float)
+def fromBounds {σ : Shape} (center : Tensor Float σ) (radius : Float) (bounds : CROWN.FlatBox Float)
     (property : Property := .outputBounds)
     (algorithm : Algorithm := .crown) :
     Except String Report :=
-  match checked : validateRadius radius, evaluated : Result.fromBounds property bounds with
-  | .ok (), .ok result => pure { radius, property, algorithm, bounds, result, checked, evaluated }
-  | .error e, _ | .ok (), .error e => throw e
+  match checked : validateRadius radius, checkedCenter : validateCenter center,
+      evaluated : Result.fromBounds property bounds with
+  | .ok (), .ok (), .ok result =>
+      pure { inputShape := σ, center, radius, property, algorithm, bounds, result, checked,
+             checkedCenter, evaluated }
+  | .error e, _, _ | .ok (), .error e, _ | .ok (), .ok (), .error e => throw e
 
 /-- One-line human-readable verification summary. -/
 def summary (report : Report) : String :=
@@ -221,3 +221,6 @@ end Report
 end Verification
 
 end TorchLean
+
+plain_options TorchLean.Verification.Algorithm
+plain_options TorchLean.Verification.Property

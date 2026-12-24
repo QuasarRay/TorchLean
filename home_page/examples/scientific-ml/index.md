@@ -211,11 +211,11 @@ coordinate:
 def model : nn.Builder (nn.Sequential [64, 100 + 1] [64, 1]) := do
   let branch ← nn.mlp 100 40 { hiddenWidths := [40] } (batchShape := [64])
   let trunk ← nn.Sequential![nn.mlp 1 40 { hiddenWidths := [40] } (batchShape := [64]),
-    nn.op .relu]
+    nn.op Op.relu]
   pure (nn.deepONet branch trunk)
 ```
 
-The test `TorchLeanTest.Models.EncoderDecoder` trains a DeepONet on the antiderivatives of
+A private test trains a DeepONet on the antiderivatives of
 $$a \sin(\pi x) + c \cos(\pi x)$$ at 8 sensors.
 
 ## A PINN for a Poisson Problem
@@ -341,6 +341,6 @@ contained/missed counts. With `--strict`, misses make the command fail.
 
 - [`TorchLeanExamples.Models.Operators.FNOBurgers`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Models/Operators/FNOBurgers.lean)
 - [`TorchLean.NN.Models.FNO`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/NN/Models/FNO.lean)
-- [`TorchLean.NN.Models.DeepONet`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/NN/Models/DeepONet.lean)
+- [`TorchLeanExamples.Zoo.DeepONet`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Zoo/DeepONet.lean)
 - [`TorchLeanExamples/Verification/PINN`](https://github.com/lean-dojo/TorchLean/tree/main/TorchLeanExamples/Verification/PINN)
 - [`TorchLeanExamples.Verification.PINN.DatasetCheck`](https://github.com/lean-dojo/TorchLean/blob/main/TorchLeanExamples/Verification/PINN/DatasetCheck.lean)

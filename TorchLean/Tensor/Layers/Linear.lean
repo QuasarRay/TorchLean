@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 public import TorchLean.Tensor.Sequence
 public import TorchLean.Tensor.Constructors
 public import TorchLean.Tensor.Contract
@@ -36,8 +36,9 @@ along the final axis of a tensor of any shape, with the bias optional.
 
 On one input our `W x + b` is `torch.nn.functional.linear` (PyTorch 2.8 docs), `y = x Aᵀ + b`
 with `A : (out_features, in_features)`. The sum is hand-written: output entry `i` adds
-`W i k * x k` to zero in increasing `k`, and the bias comes after it
-(`TorchLean.Tensor.getScalar_contract_matvec`). `Op.linear` runs `Linear.batchForward`
+`W i k * x k` to zero in the order `order` of `forward` and `batchForward`, in increasing `k` in the
+left fold, the default (`TorchLean.Tensor.getScalar_contract_matvec`), and the bias comes after it.
+The gradients sum in the left fold. `Op.linear` runs `Linear.batchForward` in the operator's order
 (`TorchLean.Op.rule?_linear_forward`).
 -/
 
@@ -89,15 +90,16 @@ def Linear.mapM {m : Type → Type} [Monad m] {α β : Type} [Storage α] [Stora
 
 /--
 The affine map of one sample: `y = W x + b`, the forward value of `batchForward` at the empty
-leading shape.
+leading shape. Each output entry adds its products from zero in the order `order` (the left fold
+by default, `Tensor.contract`), and the bias comes after the sum.
 
 PyTorch analogue: `torch.nn.functional.linear`.
 -/
 def Linear.forward {inDim outDim : Nat}
   (m : Linear α inDim outDim)
-  (input : Tensor α [inDim]) :
+  (input : Tensor α [inDim]) (order : ReduceOrder := .leftFold) :
   Tensor α [outDim] :=
-  Tensor.contract m.weight input _ _ [outDim] .matvec + m.bias
+  Tensor.contract m.weight input _ _ [outDim] .matvec (order := order) + m.bias
 
 /--
 Input gradient of `y = W x + b` on one sample: `∂L/∂x = Wᵀ (∂L/∂y)`, computed as the vector-matrix
@@ -124,15 +126,16 @@ structure Linear.Gradients (α : Type) [Storage α] (leading : Shape) (inDim out
 deriving Repr
 
 /--
-The affine map `W x + b` applied independently at every index of the leading shape `leading`.
+The affine map `W x + b` applied independently at every index of the leading shape `leading`, each
+inner product in the order `order` (`Linear.forward`).
 
 PyTorch analogue: `torch.nn.functional.linear` on an input with leading axes.
 -/
 def Linear.batchForward (leading : Shape) {inDim outDim : Nat}
   (m : Linear α inDim outDim)
-  (input : Tensor α (leading ++ [inDim])) :
+  (input : Tensor α (leading ++ [inDim])) (order : ReduceOrder := .leftFold) :
   Tensor α (leading ++ [outDim]) :=
-  Tensor.mapLeading leading (forward m) input
+  Tensor.mapLeading leading (fun x => forward m x order) input
 
 /--
 The weight gradient of `batchForward`. At the empty leading shape it is the outer product
@@ -203,10 +206,10 @@ namespace TorchLean.Tensor
 Apply `output = input * weightᵀ + bias` along the final axis.
 
 Every leading axis is preserved: the `EndsWith` instance reads the leading axes off the input
-shape, and the result is `Linear.batchForward` over them. The weight layout is
-`[outputWidth, inputWidth]`, matching PyTorch's `linear` convention, and Lean infers `inputWidth`
-from the input tensor type. Without a `bias` the bias is zero: in a binary format that gives
-`input * weightᵀ` itself, whose entries, sums folded from `+0`, are never `-0`.
+shape, and the result is `Linear.batchForward` over them, each inner product in the order `order`.
+The weight layout is `[outputWidth, inputWidth]`, matching PyTorch's `linear` convention, and Lean
+infers `inputWidth` from the input tensor type. Without a `bias` the bias is zero: in a binary
+format that gives `input * weightᵀ` itself, whose entries, sums folded from `+0`, are never `-0`.
 
 Example:
 ```lean
@@ -224,12 +227,12 @@ def linear {α : Type} [TorchLean.Storage α] [Add α] [Mul α] [Zero α]
     [endsWith : Shape.EndsWith inputWidth shape]
     (input : Tensor α shape)
     (weight : Tensor α [outputWidth, inputWidth])
-    (bias : Option (Tensor α [outputWidth]) := none) :
+    (bias : Option (Tensor α [outputWidth]) := none) (order : ReduceOrder := .leftFold) :
     Tensor α (shape.replaceLast outputWidth) :=
   Tensor.castShape
     (Linear.batchForward endsWith.witness.leadingShape
       { weight := weight, bias := bias.getD (Tensor.zeros [outputWidth]) }
-      (Tensor.castShape input endsWith.witness.leadingShape_append.symm))
+      (Tensor.castShape input endsWith.witness.leadingShape_append.symm) order)
     (endsWith.witness.leadingShape_append_replaceLast outputWidth)
 
 end TorchLean.Tensor

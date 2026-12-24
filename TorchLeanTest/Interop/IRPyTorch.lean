@@ -30,9 +30,9 @@ at every pair and
 mean over an empty axis, the values and indices of `topk` at ties, the draws of key `0`, `mulDiv` at
 triples where it selects its factors and where it rounds the exact `a b / c` once, the first and
 second tangent graphs of `y ↦ 1 / y` along the constant seed `1`, which have `mulDiv` and
-`mulDivTangent` nodes, and matrix products whose vector operands have batch axes or whose batch is
-wider than the operands'. Their results must equal `Graph.eval`'s bit for bit in `Float` and
-`Float32`, a NaN matching any NaN.
+`mulDivTangent` nodes, matrix products whose vector operands have batch axes or whose batch is
+wider than the operands', and rows read by `gather` and by `embedding` at int64 indices. Their
+results must equal `Graph.eval`'s bit for bit in `Float` and `Float32`, a NaN matching any NaN.
 
 Each graph is emitted at `nativeKernels := false` first (`emitted`). That must reject exactly the
 graphs that have a row in `PyTorch.nativeRow?`, the operators whose PyTorch kernel or gradient is
@@ -82,7 +82,7 @@ reject `g` when `native` and write it otherwise; a rejected `g` is then written 
 `nativeKernels := true`. -/
 def emitted (g : IR.Graph) (P : IR.Payload Float) (native : Bool)
     (name := "ExportedIRModel") (dtype := "torch.float64") : Except String String := do
-  let emit (nativeKernels : Bool) := PyTorch.emit ⟨g, P, #[], #[]⟩
+  let emit (nativeKernels : Bool) := PyTorch.emit ⟨g, P, #[], #[], {}⟩
     { className := name, dtypeExpr := dtype, includeTrainingSkeleton := false, nativeKernels }
   match emit false, native with
   | .ok module, false => pure module
@@ -175,6 +175,42 @@ def run.checkCases.program.cases.topkGraph : Except String IR.Graph :=
     (large.take 1 ++ i ++ small.take 1 ++ j)
   b.build #[y.headD x]
 
+/-- An input `[4, 2]` read at the indices `[2, 3]` held by the words of an int64 constant: its rows
+by `gather`, then, with a Boolean constant `[3]` broadcast over the rows as a mask, those entries or
+the entries of an int8 constant plus themselves, the indices encoded again, and the rows by
+`embedding`. -/
+def run.checkCases.program.cases.indexGraph {α : Type} [Storage α] [Context α]
+    [Op.Capabilities α] : Except String (IR.Graph × IR.Payload α) := do
+  let words : Tensor (BitVec 64) [2, 3] := Tensor.ofFlatFn fun i => #[3, 0, 2, 2, 1, 3][i.val]!
+  let mask : Tensor Bool [3] := Tensor.ofFlatFn fun i => i.val != 1
+  let bytes : Tensor (BitVec 8) [2, 3, 2] :=
+    Tensor.ofFlatFn fun i => BitVec.ofInt 8 (i.val * 13 - 70)
+  let b : IR.Graph.Builder := {}
+  let (b, x) := b.input 0 (.value [4, 2])
+  let (b, w) := b.const (.integer true 64 [2, 3])
+  let (b, m) := b.const (.bool [3])
+  let (b, k) := b.const (.integer true 8 [2, 3, 2])
+  let (b, i) := b.op (Op.decodeIndex (s := [2, 3]) [4] true 64 (by decide)) [w]
+  let (b, rows) := b.op (Op.gather (s := [4, 2]) (t := [2, 3]) [⟨0, by decide⟩] [] (by decide))
+    (x :: i)
+  let (b, kept) := b.op (Op.broadcast (s := [3]) (t := [2, 3, 2]) (fun _ => ⟨1, by decide⟩)
+    (by decide) .bool) [m]
+  let (b, twice) := b.op (Op.add (s := [2, 3, 2]) (.integer true 8)) [k, k]
+  let (b, other) := b.op (Op.cast (s := [2, 3, 2]) (.integer true 8)) twice
+  let (b, chosen) := b.op (Op.select (s := [2, 3, 2])) (kept ++ rows ++ other)
+  let (b, again) := b.op (Op.encodeIndex (s := [2, 3]) [4] true 32) i
+  let (b, back) := b.op (Op.cast (s := [2, 3]) (.integer true 32)) again
+  let (b, flat) := b.op (Op.reshape (s := [2, 3, 2]) (t := [12]) (by decide)) chosen
+  let (b, tail) := b.op (Op.reshape (s := [2, 3]) (t := [6]) (by decide)) back
+  let (b, looked) := b.op (Op.embedding (num := 4) (dim := 2) (t := [2, 3])) (x :: i)
+  let (b, last) := b.op (Op.reshape (s := [2, 3, 2]) (t := [12]) (by decide)) looked
+  let (b, y) := b.op (Op.cat (s := [12]) ⟨0, by decide⟩ [12, 6, 12]) (flat ++ tail ++ last)
+  let P : IR.Payload α := { const? := fun n =>
+    if n == w.node then some ⟨.integer true 64 [2, 3], words⟩
+    else if n == m.node then some ⟨.bool [3], mask⟩
+    else if n == k.node then some ⟨.integer true 8 [2, 3, 2], bytes⟩ else none }
+  pure (← b.build #[y.headD x], P)
+
 /-- A scalar input `p` broadcast to a scalar, then the uniform draws of `[2, 3]` from key `0` and
 the Bernoulli mask of `[2, 3]` from key `0` with keep probability `p`, concatenated. -/
 def run.checkCases.program.cases.drawsGraph : Except String IR.Graph :=
@@ -255,7 +291,8 @@ def run.checkCases.program.cases.reciprocal.tangent (α : Type) [Storage α] [Co
     (second : Bool) : Except String (IR.Graph × IR.Payload α) := do
   let b : IR.Graph.Builder := {}
   let (b, y) := b.input 0 (.value [6])
-  let (b, P, one) := b.constValue ({} : IR.Payload α) ⟨.value [6], Tensor.full [6] 1⟩
+  let (b, C, one) := b.constValue #[] ⟨.value [6], Tensor.full [6] 1⟩
+  let P := ({} : IR.Payload α).withConsts C
   let (b, q) := b.op (Op.div (s := [6]) .none) [one, y]
   let seed (j : Nat) : Option IR.Ref := if j = 0 then some one else none
   let (g, P, _) ← (← b.build #[q.headD y]).tangent P seed
@@ -294,6 +331,12 @@ def run.checkCases.program.cases.reciprocal (second : Bool) : Case :=
   | .ok (g, P), .ok (_, Q) => ⟨.ok g, [6], [reciprocal.points], true, P, Q⟩
   | .error e, _ | _, .error e => ⟨.error e, [6], [], true, {}, {}⟩
 
+/-- The case of `cases.indexGraph`. -/
+def run.checkCases.program.cases.index : Case :=
+  match indexGraph (α := Float), indexGraph (α := Float32) with
+  | .ok (g, P), .ok (_, Q) => ⟨.ok g, [4, 2], [#[1, -2, 0.5, -0.0, 4, 1 / 0, 7, 8]], true, P, Q⟩
+  | .error e, _ | _, .error e => ⟨.error e, [4, 2], [], true, {}, {}⟩
+
 /-- The cases: the extrema and `relu` at every pair of `cases.specials`, the product at fibers
 whose regrouped partial products overflow (`2⁻¹⁰²³ · 1 · 2¹⁰²³ · 2` in binary64,
 `2⁻¹⁴⁹ · 1 · 2¹²⁷ · 2` in binary32) and the mean over an empty axis. They end with `topk` at ties
@@ -301,8 +344,9 @@ of `+0` and `-0`, of `1`, of `3` and of two NaNs, the draws at keep probabilitie
 `1 / 2`, a NaN, `-1`, `2`, `+∞`, the first draw and `3 / 4`, `mulDiv` at the triples of
 `cases.mulDivPoints` and the two tangents of the reciprocal at `reciprocal.points`, then the matrix
 products whose vector operands have batch axes or whose batch is wider than the broadcast of the
-operands'. Every graph but `cases.topkGraph` has a row of `PyTorch.nativeRow?`: a broadcast, an
-extremum, a reduction or a mean over an axis, a division or a matrix product. -/
+operands', and the reads at integer, index and Boolean ports of `cases.indexGraph`. Every graph but
+`cases.topkGraph` has a row of `PyTorch.nativeRow?`: a broadcast, an extremum, a reduction or a
+mean over an axis, a division, a matrix product or a gather. -/
 def run.checkCases.program.cases : List Case :=
   [ ⟨cases.extremaGraph, [7], [cases.specials], true, {}, {}⟩
   , ⟨cases.productGraph, [2, 3, 2],
@@ -320,7 +364,8 @@ def run.checkCases.program.cases : List Case :=
   , cases.reciprocal true
   , ⟨cases.vectorBatchGraph, [2, 3], [#[1, 2, 3, 4, 5, 6]], true, {}, {}⟩
   , ⟨cases.batchVectorGraph, [2, 3], [#[1, 2, 3, 4, 5, 6]], true, {}, {}⟩
-  , ⟨cases.widerBatchGraph, [3, 3], [#[1, -2, 3, 4, 5, -6, 7, 8, 9]], true, {}, {}⟩ ]
+  , ⟨cases.widerBatchGraph, [3, 3], [#[1, -2, 3, 4, 5, -6, 7, 8, 9]], true, {}, {}⟩
+  , cases.index ]
 
 /-- The bit patterns of the value output of `g` with constants `P` in `α`, on the input of shape `s`
 with entries `x`. -/

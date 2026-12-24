@@ -25,7 +25,7 @@ public import TorchLean.NN.Text.Generation
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 public import TorchLeanExamples.Models.Training
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 
 /-!
 # GPU GPT-2 Corpus Trainer
@@ -45,10 +45,12 @@ training on a corpus file is `torchlean gpt2 --data-file PATH`.
 
 @[expose] public section
 
-open TorchLean.Backend.Device
 
 namespace TorchLeanExamples.Models.Sequence.TextGPT2
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- Runner subcommand name of the corpus trainer. -/
 def exeName : String := "text_gpt2"
@@ -472,8 +474,8 @@ def BPE.trainCorpus {tokenCount : Nat} (runtime : Session.Config)
   let trainer := Trainer.create BPE.model <|
     { runtime with
         optimizer := optim.adam { lr := 1e-3 }
-        target := .labels BPE.tokenShape [] BPE.vocabularySize
-        objective := .crossEntropy 2 }
+        target := Target.labels BPE.tokenShape [] BPE.vocabularySize
+        objective := crossEntropy 2 }
   trainer.printSummary
   /-
   The trainer sees only windows of local vocabulary ids. Mapping ids back to GPT-2 tokens for

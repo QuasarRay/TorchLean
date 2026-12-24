@@ -8,6 +8,7 @@ module
 
 -- The checker implementation is loaded for execution, and its data contracts come through the
 -- ordinary import below.
+public meta import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Verify.NumericalCertificate
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Tactic.Init
@@ -131,7 +132,7 @@ namespace MLP
 
 /-- The product of an `[m, n]` matrix and an `[n, p]` matrix. -/
 def matmul (m n p : Nat) : Op [.value [m, n], .value [n, p]] [.value [m, p]] :=
-  .matmul (batchA := []) (batchB := []) (batch := []) false false (fun h => nomatch h)
+  Op.matmul (batchA := []) (batchB := []) (batch := []) false false (fun h => nomatch h)
     (fun h => nomatch h) (Shape.CanBroadcastTo.refl []) (Shape.CanBroadcastTo.refl [])
 
 /-- A two-layer matrix MLP expressed only with registered operators. -/
@@ -200,5 +201,40 @@ def replay : Except String (CheckedExecution Binary32) := do
   execute payload inputs certificate
 
 end MLP
+
+/-!
+## A sum in the order of the CUDA route
+
+The default order of model sums and means is the grid of the CUDA sum (`ReduceOrder.cudaTree`).
+Its range is the order's fold of interval additions from `+0` (`sumRange`), every lane starting
+from the point `+0`, and the replay runs the same grid.
+-/
+
+namespace Sum
+
+/-- The sum of four entries in the order `cudaTree`. -/
+def graph : IR.Graph :=
+  { nodes := #[.input 0 (.value [4]),
+      .op ⟨_, _, Op.reduce (s := [4]) Tensor.ReduceOp.sum [⟨0, by decide⟩] false (by simp)
+        Tensor.ReduceOrder.cudaTree⟩ #[⟨0, 0⟩]]
+    outputs := #[⟨1, 0⟩] }
+
+/-- The input's entries in $[1, 2]$. -/
+def sources : Array (SourceRange Binary32) := #[
+  { nodeId := 0, enclosure := interval 0x3f800000 0x40000000 }
+]
+
+/-- Generate and check the range trace and kernel plan for the portable CPU profile. -/
+def certificate : Except String (Checked Binary32) :=
+  generateChecked Backend.Profile.checkedCPU graph sources
+
+/-- Replay the graph at the entries `1.5` in the bit-level binary32 interpreter. -/
+def replay : Except String (CheckedExecution Binary32) := do
+  let certificate <- certificate
+  execute {} [⟨.value [4], Tensor.full [4] (ofBits32 0x3fc00000)⟩] certificate
+
+#guard replay.isOk
+
+end Sum
 
 end TorchLeanExamples.DeepDives.Floats.GraphNumericalCertificate

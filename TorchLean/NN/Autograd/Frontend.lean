@@ -14,8 +14,8 @@ public meta import Lean.Meta.Eqns
 public meta import TorchLean.CUDA.Kernel.Elab
 public import TorchLean.CUDA.Kernel.Elab
 public import TorchLean.Tensor.Promotion
-public import TorchLean.NN.Ops.Pure
-public import TorchLean.NN.Ops.Tensor
+public import TorchLean.NN.Program.Ops.Pure
+public import TorchLean.NN.Program.Ops.Tensor
 public import TorchLean.Tensor.Op.Cert
 
 /-!
@@ -24,7 +24,7 @@ public import TorchLean.Tensor.Op.Cert
 `Function.run` uses this internal frontend when recording an ordinary scalar or tensor function. It
 maps `+`, `-`, `*`, `/` and negation to `Op.add`, `Op.sub`, `Op.mul`, `Op.div .none` and `Op.neg`,
 on scalars `Context.sigmoid`, `tanh`, `exp`, `log`, `sin`, `cos`, `abs` and `sqrt` to `Op.sigmoid`,
-`Op.tanh`, `Op.exp`, `Op.log`, `Op.sin`, `Op.cos`, `Op.abs` and `Op.sqrt .unclamped` when the
+`Op.tanh`, `Op.exp`, `Op.log`, `Op.sin`, `Op.cos`, `Op.abs` and `Op.sqrt unclamped` when the
 recorder proves that the operator computes the source function in the recording's context (it
 unfolds the function otherwise), and on tensors `Tensor.relu`, `Tensor.sigmoid`, `Tensor.tanh`,
 `Tensor.square`, `Tensor.sum` and `Tensor.matmul` to their operators. Other definitions are unfolded
@@ -66,12 +66,22 @@ shape, `Function.run` records it at shape `[]` and lifts that recording to every
 `Recording.elementwise`, and no theorem covers the lifted program. That the eager tape computes the
 same values, and that over `ℝ` its backward is the adjoint of the derivative, rest on the
 derivative certificates and the graph-composition theorems and are not part of this check. A
-foreign backend's implementation lies outside it. The element context is the recording's own,
-which `Function.run` finds by instance search, local instances included. The theorem holds in that
-context, and the gradient is the operators' pullbacks evaluated in it. The derivative certificates
-are proved over `ℝ` only. In a floating-point context the gradient differs from the real
-derivative by rounding error, and in a context whose arithmetic is not the usual arithmetic of
+foreign backend's implementation lies outside it. The element context is the parameter of
+`Recording`, which `Function.run` finds by instance search, local instances included. The theorem
+holds in that context, and the gradient is the operators' pullbacks evaluated in it. The derivative
+certificates are proved over `ℝ` only. In a floating-point context the gradient differs from the
+real derivative by rounding error, and in a context whose arithmetic is not the usual arithmetic of
 the scalar the gradient need not be related to the derivative of the source at all.
+
+`record_named_function% f` records the same program, which also runs the computation of each
+`let` value inside the named region of its name and each definition it unfolds, and the whole
+program when `f` is a constant, inside the region of a call of that definition (`Ops.scoped`,
+`IR.Names.Frame`). Instances, projections and matchers are not calls. Only the verifier recorder
+reads the regions: it gives the steps it records there the `let` names and calls
+(`TorchLean.IR.lowerForward`), innermost first. Every other interpreter, the pure one of the
+theorem included, runs them unchanged, so the theorem is the same. `recordFunction` is the recording
+itself, which returns the program and its theorem to an elaborator that reads a function, as a claim
+about a function does.
 
 The call site's input supplies the element type and shape. Captured scalars and tensors are
 constants and receive no gradient. Scalar conditionals inspect the current value and record only
@@ -167,61 +177,52 @@ end TorchLean.Ops
 
 namespace TorchLean.autograd
 
-/-- An element context and a program written against the `Ops` interface. -/
-structure Recording (α : Type) [Storage α] (input output : Shape) where
-  /-- The element context the program runs in. -/
-  context : Context α
+/-- A program written against the `Ops` interface over the scalar's element context. -/
+structure Recording (α : Type) [Storage α] [Context α] (input output : Shape) where
   /-- The program from an input reference to an output reference, for every monad with an
-  `Ops` instance over `context`. -/
-  program : ∀ {m : Type → Type}, [Monad m] →
-    [@Ops m α _ context] →
-    @Ops.Ref m α _ context _ input →
-    m (@Ops.Ref m α _ context _ output)
+  `Ops` instance over the element context. -/
+  program : ∀ {m : Type → Type}, [Monad m] → [Ops m α] →
+    Ops.Ref (m := m) (α := α) input → m (Ops.Ref (m := m) (α := α) output)
 
 /--
 Lift scalar control flow to every entry of a tensor: `nn.functional.mapLeading` over the whole
 shape, whose `Ops.mapBatch` is a balanced traversal of the flattened entries. No unselected branch
 is evaluated. GPU arithmetic and backward stay on the GPU, and scalar decisions synchronize to Lean.
 -/
-def Recording.elementwise {α : Type} [Storage α] {shape : Shape}
-    (recording : Recording α [] []) : Recording α shape shape :=
-  letI : Context α := recording.context
-  { context := recording.context
-    program := fun {_m} _ _ x =>
-      Ops.Ref.cast (List.append_nil shape) <$>
-        nn.functional.mapLeading shape (s := []) (t := [])
-          (Ops.Ref.cast (List.append_nil shape).symm x) recording.program }
+def Recording.elementwise {α : Type} [Storage α] [Context α] {shape : Shape}
+    (recording : Recording α [] []) : Recording α shape shape where
+  program := fun {_m} _ _ x =>
+    Ops.Ref.cast (List.append_nil shape) <$>
+      nn.functional.mapLeading shape (s := []) (t := [])
+        (Ops.Ref.cast (List.append_nil shape).symm x) recording.program
 
 /-- Execute in a fresh eager session, owned until backward or explicit close. The program
 computes with the scalar's own arithmetic, so a configured scalar keeps its bit representation on
 the CUDA tape where the device supports its format (`Session.Config.tapeDevice`). -/
-def Recording.run {α : Type} [Storage α] [TensorTransfer α]
+def Recording.run {α : Type} [Storage α] [Context α] [TensorTransfer α]
     {input output : Shape} (recording : Recording α input output)
     (value : Tensor α input) (device : Backend.Device) (grad : Bool := true) :
-    IO (TapedValue α input output) :=
-  letI : Context α := recording.context
-  do
-    let session ← Session.create (α := α) { backend := .maintained device } (encodedTape := true)
-    try
-      let argument ← session.input value (requiresGrad := grad)
-      let result ← recording.program (m := SessionM α)
-        argument session
-      let value ← session.getValue result
-      let openTape ← IO.mkRef true
-      let close : IO Unit := do
-        if ← openTape.swap false then session.resetTape
-      let pullback (seed : Tensor α output) : IO (Tensor α input) := do
-        unless ← openTape.swap false do
-          throw <| IO.userError "autograd: this recording has already been consumed or closed"
-        try
-          let gradients ← session.backwardDenseAll result seed
-          Session.grad gradients argument
-        finally
-          session.resetTape
-      return ⟨value, session.options.device, pullback, close⟩
-    catch error =>
-      session.resetTape
-      throw error
+    IO (TapedValue α input output) := do
+  let session ← Session.create (α := α) { backend := .maintained device } (encodedTape := true)
+  try
+    let argument ← session.input value (requiresGrad := grad)
+    let result ← recording.program (m := SessionM α) argument session
+    let value ← session.getValue result
+    let openTape ← IO.mkRef true
+    let close : IO Unit := do
+      if ← openTape.swap false then session.resetTape
+    let pullback (seed : Tensor α output) : IO (Tensor α input) := do
+      unless ← openTape.swap false do
+        throw <| IO.userError "autograd: this recording has already been consumed or closed"
+      try
+        let gradients ← session.backwardDenseAll result seed
+        Session.grad gradients argument
+      finally
+        session.resetTape
+    return ⟨value, session.options.device, pullback, close⟩
+  catch error =>
+    session.resetTape
+    throw error
 
 end TorchLean.autograd
 
@@ -275,10 +276,13 @@ private structure Env where
   inputShape : Lean.Expr
   tensorMode : Bool
   coord : Lean.Expr
+  /-- Whether the program runs each `let` value and each unfolded call inside its named region
+  (`Ops.scoped`). -/
+  named : Bool := false
 
 private instance : Inhabited Env :=
   ⟨⟨default, default, default, default, default, default, default, default, default, default, false,
-    default⟩⟩
+    default, false⟩⟩
 
 /-- A source variable in scope: its reference, its value in `Id` and the proof relating them. -/
 private structure ScopeEntry where
@@ -573,6 +577,33 @@ private def proveFact (env : Env) (exact : Bool) (shape topW : Lean.Expr) (tenso
     mkExpectedTypeHint (mkAppN (mkConst ``Tensor.ext [Level.zero])
       #[env.scalar, env.storage, shape, topW, srcW, ← mkLambdaFVars #[i] pi]) goal
 
+/-- The computation `comp`, of a reference of shape `shape`, inside the named region `frame` when
+the recording names its regions, and `comp` itself otherwise. -/
+private def inRegion (env : Env) (frame : Lean.Expr) (shape comp : Lean.Expr) : Lean.Expr :=
+  if env.named then
+    mkAppN (mkConst ``Ops.scoped)
+      #[env.monad, env.scalar, env.storage, env.context, env.ops, refType env shape, frame, comp]
+  else comp
+
+/-- The region of a `let` value named `name`, none for a name the source did not write. -/
+private def valueFrame (name : Name) : Option Lean.Expr :=
+  if name.isAnonymous || name.hasMacroScopes || name.isInternal then none
+  else some (mkApp (mkConst ``IR.Names.Frame.value) (mkStrLit name.toString))
+
+/-- The region of a call of the definition `name`, none for an instance, a projection, a matcher or
+an internal name, which no source names as a function. -/
+private def callFrame (name : Name) : MetaM (Option Lean.Expr) := do
+  if name.isInternal || name.hasMacroScopes || (← isInstance name) ||
+      (← getProjectionFnInfo? name).isSome || (← isMatcher name) then
+    return none
+  return some (mkApp (mkConst ``IR.Names.Frame.call) (mkStrLit name.toString))
+
+/-- The recorded computation `r` inside the region `frame?`, where there is one. -/
+private def within (env : Env) (frame? : Option Lean.Expr) (r : Recorded) : Recorded :=
+  match frame? with
+  | some frame => { r with comp := inRegion env frame r.shape r.comp }
+  | none => r
+
 /-- The `Ops.apply` call built by `build` from the argument tuple of `refs`. -/
 private def call (resultType : Lean.Expr) (refs : Array Lean.Expr)
     (build : Syntax.Term → TermElabM Syntax.Term) : TermElabM Lean.Expr := do
@@ -665,7 +696,7 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
         #[env.scalar, env.storage, shape, source, env.coord]) (goalOf value)
     return { comp, value, proof, shape, tensorKind }
   if let .letE name type val body _ := source then
-    let e ← record env scope fuel val
+    let e := within env (valueFrame name) (← record env scope fuel val)
     return ← withLocalDeclD name type fun y => do
       withLocalDeclD `value (refType env e.shape) fun ref => do
       withLocalDeclD `v (tensorTy env e.shape) fun v => do
@@ -688,9 +719,12 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
   let fn := source.getAppFn
   -- A locally named function is an ordinary Lean function: record its body.
   if fn.isFVar then
-    if let some value := (← fn.fvarId!.getDecl).value? then
+    let decl ← fn.fvarId!.getDecl
+    if let some value := decl.value? then
       let r ← record env scope fuel (mkAppN value args).headBeta
-      return { r with proof := ← mkExpectedTypeHint r.proof (goalOf r.value) }
+      let frame := if decl.userName.hasMacroScopes then none else
+        some (mkApp (mkConst ``IR.Names.Frame.call) (mkStrLit decl.userName.toString))
+      return within env frame { r with proof := ← mkExpectedTypeHint r.proof (goalOf r.value) }
   let head := fn.constName?.getD .anonymous
   -- An operator node: call the operator on the references of `children`, the recorded arguments
   -- before the last `trailing` ones, in the order `pattern`, and prove that its forward is the
@@ -924,11 +958,14 @@ private partial def record (env : Env) (scope : List ScopeEntry) (fuel : Nat)
             let proof := mkAppN (mkConst ``TorchLean.autograd.iterate_induction)
               #[T, R, stepV, init.value, zero, succ, count]
             let proof ← mkExpectedTypeHint proof (goalOf value)
-            return { comp, value, proof, shape, tensorKind }
+            return within env (← callFrame name) { comp, value, proof, shape, tensorKind }
   if let some unfolded ← unfoldDefinition? source then
     unless unfolded == source do
       let r ← record env scope fuel unfolded
-      return { r with proof := ← mkExpectedTypeHint r.proof (goalOf r.value) }
+      let frame ← match fn.constName? with
+        | some name => callFrame name
+        | none => pure none
+      return within env frame { r with proof := ← mkExpectedTypeHint r.proof (goalOf r.value) }
   throwError "recording: unsupported recorded calculation {source}; \
     use an existing Runtime operation"
 
@@ -951,19 +988,29 @@ recording annotation.
 -/
 syntax (name := recordFunctionStx) "record_function% " term:max : term
 
+/--
+`record_function% f` whose program runs each `let` value of `f` and each definition it unfolds
+inside its named region (`Ops.scoped`: `IR.Names.Frame.value` and `IR.Names.Frame.call`), and the
+whole program inside the call of `f` when `f` is a constant. The verifier recorder gives the steps
+it records there those names (`TorchLean.IR.lowerForward`); every other interpreter, the pure one
+of the generated theorem included, runs the regions unchanged.
+-/
+syntax (name := recordNamedFunctionStx) "record_named_function% " term:max : term
+
 open Lean Meta Elab Term
 
-/-- Elaborates `record_function% f` as an `Ops` computation of the expected program type, and adds
-a kernel-checked auxiliary theorem (kind `_recordedArithmetic`) that the computation, run by the
-pure interpreter `TorchLean.instOpsId`, is `f`: `∀ t, program t = Tensor.map f t` for a scalar
-function `f`, `program t = f t` for a tensor function and `program t = Tensor.scalar (f t)` for a
-function from a tensor to a scalar. A scalar function of two scalars reads the last two references,
-of one shape, and `program t u = Tensor.zipWith f t u`. An operation whose source instance computes
-something other than its recorded operator is an error. -/
-@[term_elab recordFunctionStx]
-def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx do
-  let `(record_function% $source) := stx | throwUnsupportedSyntax
-  let some expectedType := expectedType? | throwError "recording: missing program type"
+/-- **The recording of `original`** as an `Ops` computation of the program type `expectedType`, with
+the kernel-checked auxiliary theorem (kind `_recordedArithmetic`) that the computation, run by the
+pure interpreter `TorchLean.instOpsId`, is `original`: `∀ t, program t = Tensor.map f t` for a
+scalar function `f`, `program t = f t` for a tensor function and `program t = Tensor.scalar (f t)`
+for a function from a tensor to a scalar. A scalar function of two scalars reads the last two
+references, of one shape, and `program t u = Tensor.zipWith f t u`. With `regions`, the program
+also runs each `let` value and each unfolded definition in its named region, and the whole program
+in the region of a call of `original` where it is a constant. An operation whose source instance
+computes something other than its recorded operator is an error. Returns the program and the
+theorem. -/
+def recordFunction (original : Lean.Expr) (regions : Bool) (expectedType : Lean.Expr) :
+    TermElabM (Lean.Expr × Lean.Expr) :=
   forallTelescopeReducing expectedType fun locals resultType => do
     let some input := locals.back? | throwError "recording: expected a reference input"
     let inputType ← instantiateMVars (← inferType input)
@@ -977,7 +1024,6 @@ def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx d
       throwError "recording: expected a program over a monad with an `Ops` instance"
     let arguments := inputType.getAppArgs
     let scalar := arguments[1]!
-    let original ← elabTerm source none
     -- Expand a locally bound function, so that its body is recorded.
     let function ← whnf original
     let .forallE binder domain rest _ ← whnf (← inferType function) |
@@ -1031,14 +1077,15 @@ def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx d
         { scalar := arguments[1]!, storage := arguments[2]!, context := arguments[3]!
           monad := arguments[0]!, monadInst, ops := arguments[4]!, idM, idMonad
           idOps, inputShape, tensorMode
-          coord := if tensorMode then mkConst ``PUnit.unit [Level.one] else j }
+          coord := if tensorMode then mkConst ``PUnit.unit [Level.one] else j, named := regions }
       withLocalDeclD binder domain fun entry => do
       withLocalDeclD `hin (rel env inputShape tensorMode t entry) fun hin => do
         let top : ScopeEntry :=
           { source := entry, ref := firstInput, value := t, proof := hin, shape := inputShape,
             tensorKind := tensorMode }
         -- The second argument's tensor, entry and relation, none for a function of one argument.
-        let withSecond (k : Array Lean.Expr → TermElabM Lean.Expr) : TermElabM Lean.Expr :=
+        let withSecond (k : Array Lean.Expr → TermElabM (Lean.Expr × Lean.Expr)) :
+            TermElabM (Lean.Expr × Lean.Expr) :=
           match second? with
           | none => k #[]
           | some (binder', domain', _) => do
@@ -1055,6 +1102,10 @@ def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx d
               ([top, second], #[t, u], #[entry, entry'], #[entry, hin, entry', hin'])
           | _ => ([top], #[t], #[entry], #[entry, hin])
         let root ← record env scope 4096 (mkAppN function entries).headBeta
+        -- The program is a call of the function it records.
+        let root ← match original.constName? with
+          | some name => pure (within env (← callFrame name) root)
+          | none => pure root
         let comp ← instantiateMVars root.comp
         if (sources.push j).any (root.value.containsFVar ·.fvarId!) then
           throwError "recording: internal error, the recorded value depends on the source input"
@@ -1106,7 +1157,18 @@ def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx d
         let equation := mkApp3 (mkConst ``Eq [Level.one]) (tensorTy env root.shape) run target
         let statement ← mkForallFVars tensors equation
         let proof ← mkLambdaFVars tensors (← mkExpectedTypeHint proof equation)
-        discard <| addChecked statement proof ((← getMainModule) ++ `_recordedArithmetic)
-        return program
+        let fact ← addChecked statement proof ((← getMainModule) ++ `_recordedArithmetic)
+        return (program, fact)
+
+/-- Elaborates `record_function% f` and `record_named_function% f` as the program of
+`recordFunction` at the expected program type, which also adds its theorem. -/
+@[term_elab recordFunctionStx, term_elab recordNamedFunctionStx]
+def Elab.elabRecordFunction : TermElab := fun stx expectedType? => withRef stx do
+  let (source, regions) ← match stx with
+    | `(record_function% $source) => pure (source, false)
+    | `(record_named_function% $source) => pure (source, true)
+    | _ => throwUnsupportedSyntax
+  let some expectedType := expectedType? | throwError "recording: missing program type"
+  return (← recordFunction (← elabTerm source none) regions expectedType).1
 
 end TorchLean.autograd

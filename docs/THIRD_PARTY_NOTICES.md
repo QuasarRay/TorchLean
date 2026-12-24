@@ -10,17 +10,18 @@ data, the helper scripts below place it under the ignored `data/` directory.
 ## Lean Ecosystem and Build Dependencies
 
 The main Lean dependencies are pinned in `lake-manifest.json`, in the guide's
-`home_page/blueprint/lake-manifest.json` and in the Python binding's
-`python/native/lake-manifest.json`. The packages share `.lake/packages/`, where Lake fetches
-their source and license files.
+`home_page/blueprint/lake-manifest.json`, in the Python extension's
+`languages/python/lake-manifest.json` and in the Rust bridge's `languages/rust/lake-manifest.json`. The packages
+share `.lake/packages/`, where Lake fetches their source and license files.
 
 | Component | Role in TorchLean | Notice |
 | --- | --- | --- |
 | Lean 4, Lake, and Std | Compiler, package manager, and standard library, selected by `lean-toolchain`. | Source project: `leanprover/lean4`. |
 | mimalloc 3.4.5 | Private allocator object for TorchLean's Linux native executables and shared libraries, with one patch to the wakeup of its arena purge (`ARENA_PATCHES`). TorchLean does not modify the allocator of the installed Lean toolchain. | Source project: `microsoft/mimalloc`, MIT licensed. `scripts/lean_allocator.py` pins and checks the source archive, which includes `LICENSE`, and the toolchain's `lean/mimalloc.h`. |
 | Mathlib | Formal mathematics used by specifications, proofs, probability, real analysis, tensors, and optimization files. | Source project: `leanprover-community/mathlib4`, pinned to the Lean 4.37 line here. Mathlib is Apache-2.0 licensed. |
-| FloatLib | Configurable executable scalars, reference semantics, generic rounding theory, and arithmetic refinement proofs. | Source project: `lean-dojo/FloatLib`, required at its `main` branch in `lakefile.lean` and locked in `lake-manifest.json` to the commit of FloatLib 4.5.0. MIT licensed; its license and third-party notices are included with the dependency. |
-| Batteries, Aesop, Qq, ProofWidgets, LeanSearchClient, importGraph, plausible, Cli, leansqlite, MD4Lean, BibtexQuery, UnicodeBasic, lean_vir, nerodia | Lean ecosystem packages pulled directly or transitively for proofs, tactics, widgets, documentation, dependency analysis, command-line tooling, and the optional Python binding (nerodia). | Their license files are fetched with the Lake package cache. |
+| FloatLib | Configurable executable scalars, reference semantics, generic rounding theory, and arithmetic refinement proofs. | Source project: `lean-dojo/FloatLib`, required in `lakefile.lean` at the commit of FloatLib 4.6.0. MIT licensed; its license and third-party notices are included with the dependency. |
+| Batteries, Aesop, Qq, ProofWidgets, LeanSearchClient, importGraph, plausible, Cli, leansqlite, MD4Lean, BibtexQuery, UnicodeBasic, lean_vir, nerodia | Lean ecosystem packages pulled directly or transitively for proofs, tactics, widgets, documentation, dependency analysis, command-line tooling, and the Python package's optional extension (nerodia). | Their license files are fetched with the Lake package cache. |
+| Aeneas | Lean library of the Rust translation that the optional Rust bridge (`languages/rust/`) reads: its models of Rust's integers, slices, vectors and arrays, and its tactics. Only that package depends on it. | Source project: `AeneasVerif/aeneas`, Apache-2.0 licensed. `languages/rust/lakefile.toml` requires its Lean 4.37 bump `b1c188c1` from the fork `Robertboy18/aeneas`, open upstream as AeneasVerif/aeneas#1670. |
 | doc-gen4 | Generates the API documentation built by `scripts/docs/build_site.sh`. | Source project: `leanprover/doc-gen4`, Apache-2.0 licensed. |
 | Verso, VersoBlueprint, verso-slides, SubVerso, Illuminate | Build the TorchLean guide, including its Formalization Map. | Upstream Lean documentation tooling. `scripts/docs/build_site.sh` applies a Lean 4.37 compatibility [patch](../home_page/blueprint/verso-blueprint-4.37.patch), Apache-2.0 licensed, to the pinned VersoBlueprint commit. |
 | CUDA toolkit and NVIDIA runtime libraries | Dependencies of the selected CUDA-enabled LibTorch SDK when building with `scripts/lake.sh -Kcuda=true build`. | Users provide a compatible SDK and toolkit installation. |
@@ -88,6 +89,7 @@ artifacts below are included for offline examples and checks:
 | PyTorch weights | `TorchLeanExamples/Interop/PyTorch/{CNN,MLP,Transformer}/*.json` | Written by `train_cnn.py`, `train_mlp.py` and `export_transformer.py` beside them. |
 | Recorded IR captures | `TorchLeanTest/IR/*.json` | PyTorch and JAX programs with their inputs and the framework's outputs, captured by `torchlean`'s PyTorch and JAX imports. The docstrings of `PrimitiveImport.lean`, `TupleImport.lean` and `MoEImport.lean` describe each one. |
 | Recorded StableHLO modules | `scripts/checks/stablehlo/` | Small test functions written as StableHLO by JAX 0.12.1, TensorFlow 2.22.0 and PyTorch 2.8.0 with torch_xla 2.8.0. `records.json` gives the source, the arguments and the producer's outputs of each. |
+| Rust translation | `languages/rust/TorchLeanRustTest/Smoke.lean` | Aeneas's translation of the crate in `languages/rust/fixture/`, written by `charon cargo --preset=aeneas` (Charon 0.1.343) and `aeneas -backend lean` (Aeneas `ab0f2177`), with a license header and a docstring added and the `set_option` lines Aeneas writes at the top removed. |
 | Revealed summation orders | `TorchLeanExamples/Reveal/orders.tsv` | Records of `torchlean reveal_order` on the example kernels of `Order.lean` and `kernel.py`, on an NVIDIA A100 and an Intel Xeon CPU, at the counts 1 to 64 and 1024. |
 | Alpha-beta-CROWN-style leaf artifacts | `TorchLeanExamples/Verification/AbCROWN/*.json` | Compact raw/converted terminal-leaf artifacts for the TorchLean consistency checker. The external verifier and its search are producers outside the checks. |
 | ODE/PINN/spline/camera certificate fixtures | `TorchLeanExamples/Verification/{Geometry3D,ODE,PINN,Splines}/` | Small curated artifacts produced by local scripts or hand-written fixtures so verification commands run offline. Larger trained checkpoints stay outside git. |

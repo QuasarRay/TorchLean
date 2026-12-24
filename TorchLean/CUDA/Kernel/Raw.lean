@@ -14,12 +14,11 @@ Lean's `Float` and `Float32` hold a single NaN. In the logical model every NaN i
 and `Float.toBits` gives it one encoding, so a `Float` cannot carry a NaN payload or a signaling
 NaN, and an arena of them cannot either. `Raw α` holds a value of the scalar type `α` as its word
 of `Numeric.Word.width α` bits, so every word is a different value (`Raw.toBits_ofBits`, and the
-instance of `TorchLean.Bits`) and every word read back is the word written
-(`Raw.toNat_toBits_ofNatBits`). `Raw Float` and `Raw Float32` hold binary64 and binary32 values as
-their encodings, a `BitVec 64` and a `BitVec 32`. With them the round trips of
-`TorchLean.Tree.Arena.Columns.ofBlocks_words_scalars` and
-`TorchLean.Tree.Arena.decode_ofBlocks_encode`, which hold for every scalar type, return each
-word as it was, NaN payloads included. So do the device blocks of `Arena.upload` and
+instance of `TorchLean.Bits`) and every word read back is the word written. `Raw Float` and
+`Raw Float32` hold binary64 and binary32 values as their encodings, a `BitVec 64` and a `BitVec 32`.
+With them the round trips of `TorchLean.Tree.Arena.Columns.ofBlocks_words_scalars` and
+`TorchLean.Tree.Arena.decode_ofBlocks_encode`, which hold for every scalar type, return each word as
+it was, NaN payloads included. So do the device blocks of `Arena.upload` and
 `Tree.DeviceArena.download`, and kernels that only move scalars, such as the nodes of an unfold that
 reads them from an input.
 
@@ -85,13 +84,6 @@ theorem toBits_ofBits (b : BitVec (Numeric.Word.width α)) :
 /-- Every word of `Raw α` is the word of one value. -/
 instance : TorchLean.Bits (Raw α) where
   toBits_ofBits := toBits_ofBits
-
-/-- A word read with `Numeric.Word.ofNatBits` is held as it was read: the word of `ofNatBits n` is
-`n` modulo `2 ^ width`. -/
-theorem toNat_toBits_ofNatBits (n : Nat) :
-    (Numeric.Word.toBits (Numeric.Word.ofNatBits n : Raw α)).toNat =
-      n % 2 ^ Numeric.Word.width α :=
-  BitVec.toNat_ofNat n _
 
 /-- Words compute in the representation of `α` and with its arithmetic, decoded with `decode` and
 encoded with `encode`. -/

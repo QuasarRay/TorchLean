@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.Recurrent
+public import TorchLeanExamples.Zoo.Recurrent
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -50,6 +50,7 @@ open TorchLean.Data
 
 namespace TorchLeanExamples.Models.Supervised.LSTMRegression
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.TrainCommand
 
 /-- Runner subcommand: `scripts/lake.sh exe torchlean lstm_regression ...`. -/
@@ -188,7 +189,7 @@ def train (runtime : Session.Config)
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .mse }
+          objective := mse }
   trainer.train
     (Data.fromSamples samples)
     (flags.training.toTrainOptions

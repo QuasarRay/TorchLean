@@ -4,7 +4,7 @@ import TorchLean.Verify.Certificate.IBP
 import TorchLean.Verify.Certificate.IBPNode
 import TorchLean.Verify.Certificate.CROWNNode
 -- The parse layer demonstrated below lives here rather than in the checker file.
-import TorchLean.Verify.JSON
+import TorchLean.Verify.Certificate.JSON
 -- The interval pass exercised under "Recomputing Interval Bounds" needs the tensor literal
 -- notation, the builder and evaluator of graphs of registered operators, and the interval pass
 -- with its soundness theorem.
@@ -349,7 +349,8 @@ def tryLeaf (label text : String) : IO Unit := do
   | .ok value =>
     try
       let box ←
-        IO.ofExcept (parseEndpoints "leaf" value)
+        IO.ofExcept (parseEndpoints "leaf" value
+          ["lb", "threshold"])
       let lb ← IO.ofExcept do
         let lbValue ← value.field "lb" "leaf"
         DecimalJson.Value.rats "leaf.lb" lbValue
@@ -900,6 +901,17 @@ lengths, while each leaf's `lb` and `threshold` must have matching lengths of th
 length is the number of property expressions and can differ from `input_dim`. The format tag selects
 this interpretation of the fields, but it doesn't attach a soundness proof to their numeric
 contents.
+
+# Proofs Of Complete Verifiers
+
+A complete verifier splits the input region until every piece has a bound that settles the property.
+`verify -- certificate` checks such a proof against an ONNX network and a VNN-LIB property. The
+proof names the splits and gives the slopes and multipliers of each piece, and the checker
+recomputes every bound from them in exact integer arithmetic, so a wrong slope can only make the
+check fail.
+`TorchLean.Certificate.Branch.verify_sound_real` turns acceptance into a theorem about the
+network over the reals, and `TorchLean.Certificate.Branch.Network.verify_sound` into one about
+every run of its graph in binary32. Without arguments the command checks a small bundled network.
 
 # Converting Producer Output
 

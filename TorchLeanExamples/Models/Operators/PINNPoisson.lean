@@ -33,20 +33,19 @@ residuals it prints are measured at the sample points only.
 
 namespace TorchLeanExamples.Models.Operators.PINNPoisson
 open TorchLean
+open TorchLean.Options.Words
 
-open Activation.Kind
-open Activation.Kind (tanh)
 
 /--
 A smooth neural field on one point. Tanh activations give it the nonzero second derivatives that
 the equation residual needs.
 -/
 def model : nn.Sequential [1] [1] :=
-  nn.build 7 (nn.mlp 1 1 { hiddenWidths := [8], activation := tanh })
+  nn.build 7 (nn.mlp 1 1 { hiddenWidths := [8], activation := Op.tanh })
 
 /-- The same field on a batch of `n` points, with the state shapes and initial state of `model`. -/
 def field (n : Nat) : nn.Sequential [n, 1] [n, 1] :=
-  nn.build 7 (nn.mlp 1 1 { hiddenWidths := [8], activation := tanh } [n])
+  nn.build 7 (nn.mlp 1 1 { hiddenWidths := [8], activation := Op.tanh } [n])
 
 /-- The state shapes of the field. -/
 abbrev stateShapes : List Shape := nn.Sequential.stateShapes model
@@ -80,30 +79,31 @@ def objective : ObjectiveDef Unit stateShapes [[5, 1], [2, 1]] where
     let along ← Ops.const (m := m) (α := α) (Tensor.full [5, 1] 1)
     let jet ← autograd.Model.jetRef (field 5) (state.cast (field_stateShapes 5).symm) points.head
       [along, along]
-    let edges ← nn.Sequential.forwardState (field 2) .eval (state.cast (field_stateShapes 2).symm)
+    let edges ← nn.Sequential.forwardState (field 2) eval
+      (state.cast (field_stateShapes 2).symm)
       points.tail.head
     let some second := jet.back?
       | do
           Ops.fail (m := m) (α := α) "pinn: the jet has no coefficients"
           Ops.const (m := m) (α := α) (Tensor.zeros [])
     let two ← Ops.const (m := m) (α := α) (Tensor.full [5, 1] 2)
-    let residual ← Ops.apply (m := m) (α := α) (.add (s := [5, 1])) (second, two, ())
+    let residual ← Ops.apply (m := m) (α := α) (Op.add (s := [5, 1])) (second, two, ())
     let squares ← nn.functional.square (m := m) (α := α) residual
     let equation ← nn.functional.mean (m := m) (α := α) squares
     let edgeSquares ← nn.functional.square (m := m) (α := α) edges
     let edge ← nn.functional.mean (m := m) (α := α) edgeSquares
-    let total ← Ops.apply (m := m) (α := α) (.add (s := [])) (equation, edge, ())
+    let total ← Ops.apply (m := m) (α := α) (Op.add (s := [])) (equation, edge, ())
     let half ← Ops.const (m := m) (α := α) (Tensor.full [] ((1 / 2 : ℚ) : α))
-    Ops.apply (m := m) (α := α) (.mul (s := [])) (half, total, ())
+    Ops.apply (m := m) (α := α) (Op.mul (s := [])) (half, total, ())
 
 /--
 `steps` SGD updates at learning rate `rate` from the initial state, on `device`, in binary64.
 `report` receives the number of each update and the objective before it.
 -/
-def fit (steps : Nat) (rate : Float := 0.01) (device : Backend.Device := .cpu)
+def fit (steps : Nat) (rate : Float := 0.01) (device : Backend.Device := cpu)
     (report : Nat → Float → IO Unit := fun _ _ => pure ()) :
     IO (TensorPack Float stateShapes) := do
-  let module ← nn.ObjectiveModule.instantiate objective { backend := .maintained device } Float
+  let module ← nn.ObjectiveModule.instantiate objective { backend := device } Float
     (initialState? := some (nn.initialState model))
   let opt := optim.Optimizer.sgd (α := Float) (paramShapes := stateShapes) { lr := rate }
   let mut st ← module.initOptimizer opt
@@ -115,9 +115,9 @@ def fit (steps : Nat) (rate : Float := 0.01) (device : Backend.Device := .cpu)
   module.state
 
 /-- The objective at `state` on `device`, in binary64. -/
-def objectiveAt (state : TensorPack Float stateShapes) (device : Backend.Device := .cpu) :
+def objectiveAt (state : TensorPack Float stateShapes) (device : Backend.Device := cpu) :
     IO Float := do
-  let module ← nn.ObjectiveModule.instantiate objective { backend := .maintained device } Float
+  let module ← nn.ObjectiveModule.instantiate objective { backend := device } Float
     (initialState? := some state)
   pure (← ScalarTrainer.loss module inputs .nil).item
 
@@ -125,7 +125,7 @@ def objectiveAt (state : TensorPack Float stateShapes) (device : Backend.Device 
 Fit the equation and boundary conditions with SGD at learning rate `0.01` on `device`, then print
 the prediction against the exact solution `1 - x²` at seven points.
 -/
-def train (steps : Nat := 1500) (device : Backend.Device := .cpu) : IO Unit := do
+def train (steps : Nat := 1500) (device : Backend.Device := cpu) : IO Unit := do
   IO.println s!"initial residual objective: {← objectiveAt (nn.initialState model) device}"
   let state ← fit steps (device := device) (report := fun step loss =>
     if step % 50 == 0 then IO.println s!"step {step}: {loss}" else pure ())
@@ -138,10 +138,10 @@ def train (steps : Nat := 1500) (device : Backend.Device := .cpu) : IO Unit := d
     IO.println s!"x={x}: prediction={output[0]}, exact={1 - x*x}"
 
 /-- The usage line. -/
-def usage : String := "usage: torchlean pinn [steps] [--device cpu|cuda]"
+def usage : String := "usage: torchlean pinn [steps] [--device cpu|cuda|libtorch]"
 
-/-- Run with the default 1500 steps, or with the step count given, on the CPU or with
-`--device cuda` on the GPU. -/
+/-- Run with the default 1500 steps, or with the step count given, on the CPU or on
+the device given. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
   if CLI.isHelpRequested args then
@@ -149,12 +149,11 @@ def main (args : List String) : IO Unit := do
     return
   let rec parse : List String → Nat → Backend.Device → Except String (Nat × Backend.Device)
     | [], steps, device => .ok (steps, device)
-    | "--device" :: "cpu" :: rest, steps, _ => parse rest steps .cpu
-    | "--device" :: "cuda" :: rest, steps, _ => parse rest steps .cuda
+    | "--device" :: device :: rest, steps, _ => do parse rest steps (← Backend.Device.parse device)
     | count :: rest, _, device => match count.toNat? with
       | some steps => parse rest steps device
       | none => .error usage
-  match parse args 1500 .cpu with
+  match parse args 1500 cpu with
   | .ok (steps, device) => train steps device
   | .error message => throw <| IO.userError message
 

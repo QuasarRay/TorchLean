@@ -47,29 +47,33 @@ def dataReaders {β Δ : Type} [Storage β] : {ss : List Shape} → (Δ → Tens
   | [], _ => .nil
   | _ :: _, read => .cons (fun d => Pack.head (read d)) (dataReaders fun d => Pack.tail (read d))
 
+/-- The builder that records the program `f` on the input variables of the context `Γ`, and its
+data tensors through the readers of `read` (`dataReaders`): what `lowerToTypedGraph` lowers. -/
+def recording {α : Type} [Storage α] [Context α] {Γ : List Shape} {τ : Shape}
+    {dataSs : List Shape} {β : Type} [Storage β] (f : Program α Γ τ dataSs β) (Δ : Type)
+    (read : Δ → TensorPack β dataSs) :
+    TypedGraph.GraphM.WithData α Δ Γ (TypedGraph.GraphM.Var τ) := do
+  let vs ← TypedGraph.GraphM.inputVars (α := α) (Δ := Δ) (Γ := Γ)
+  CurriedRef.uncurry (ss := dataSs) (Ref := fun s => Δ → Tensor β s)
+    (CurriedRef.uncurry (ss := Γ) (f (m := TypedGraph.GraphM.WithData α Δ Γ)) vs)
+    (dataReaders read)
+
 /--
-Lower a TorchLean program at the scalar `α` to a reusable `TypedGraph` over graph data `Δ`.
+Lower a TorchLean program at the scalar `α` to a reusable `TypedGraph` over graph data `Δ`: the
+graph of its `recording`.
 
 The program's data tensors are read from the graph's data by `read`; for a program without data
 ports `Δ` is `Unit` by default. The graph retains a typed reference to the value returned by the
 program, which may be an input or any recorded node. Scalar outputs use the same path with shape
-`[]`.
+`[]`. Where the recording lowers the program's pure run (`Program.Lowers`), the graph computes the
+program's value (`Program.lowerToTypedGraph_forward`).
 -/
 def lowerToTypedGraph {α : Type} [Storage α] [Context α]
     {paramShapes inputShapes : List Shape} {τ : Shape} {dataSs : List Shape} {β : Type} [Storage β]
     (f : Program α (paramShapes ++ inputShapes) τ dataSs β) (Δ : Type := Unit)
     (read : Δ → TensorPack β dataSs := by exact fun _ => Pack.nil) :
-    IO (TypedGraph α (paramShapes ++ inputShapes) τ Δ) := do
-  let Γ : List Shape := paramShapes ++ inputShapes
-  let build :
-      TypedGraph.GraphM.WithData α Δ Γ (TypedGraph.GraphM.Var τ) := do
-    let vs ← TypedGraph.GraphM.inputVars (α := α) (Δ := Δ) (Γ := Γ)
-    CurriedRef.uncurry (ss := dataSs) (Ref := fun s => Δ → Tensor β s)
-      (CurriedRef.uncurry (ss := Γ)
-        (f (m := TypedGraph.GraphM.WithData α Δ Γ)) vs)
-      (dataReaders read)
-  IO.ofExcept (TypedGraph.lower (α := α) (Δ := Δ) (Γ := Γ)
-    (τ := τ) build)
+    IO (TypedGraph α (paramShapes ++ inputShapes) τ Δ) :=
+  IO.ofExcept (TypedGraph.lower (recording f Δ read))
 
 end Program
 
@@ -108,10 +112,9 @@ def shapes : Selection paramShapes inputShapes → List Shape
   | .positions chosen => chosen.map (paramShapes ++ inputShapes).get
 
 /-- The tensors of a pack at `positions`, in the order of `positions`. -/
-def gather {α : Type} [Storage α] {shapes : List Shape} (pack : TensorPack α shapes) :
-    (positions : List (Fin shapes.length)) → TensorPack α (positions.map shapes.get)
-  | [] => .nil
-  | position :: rest => .cons (Pack.get pack position) (gather pack rest)
+def gather {α : Type} [Storage α] {shapes : List Shape} (pack : TensorPack α shapes)
+    (positions : List (Fin shapes.length)) : TensorPack α (positions.map shapes.get) :=
+  (Pack.fill pack.get).reindex shapes.get
 
 /-- The tensors of the arguments that `selection` keeps, from a parameter pack and an input
 pack. -/

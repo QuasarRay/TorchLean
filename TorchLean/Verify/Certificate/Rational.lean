@@ -8,7 +8,7 @@ module
 
 public import TorchLean.Tensor.Algebra
 public import TorchLean.Tensor.Context.Rational
-public import TorchLean.Verify.CROWN.BoundOps.Lawful
+public import TorchLean.Verify.CROWN.BoundOps.Rational
 public import TorchLean.Verify.CROWN.FlatBox.Affine
 
 /-!
@@ -18,49 +18,11 @@ The cast from rational to real tensors (`realTensor`) commutes with the operatio
 propagation. The lemmas cover sums, matrix products, the positive and negative parts of a weight
 matrix, ReLU and its relaxations, affine propagation and `IBP.linear`. A bound computed over ℚ thus
 casts to the bound that the same computation gives over ℝ, with no floating-point rounding or
-transcendental approximation involved. The scoped instance `instBoundOpsRat` uses exact rational
-operations for both directed endpoints, and the scoped instance `instLawfulBoundOpsRat` makes ℚ with
-these operations a lawful bound dictionary.
+transcendental approximation involved. The exact rational endpoint operations are the scoped
+instances of `TorchLean.Verify.CROWN.BoundOps.Rational`.
 -/
 
 @[expose] public section
-
-namespace TorchLean.RationalAlgebraic
-
-open CROWN
-
-/-- Rationals have no NaN, so the IEEE maximum `Context.maximum` is `max`. -/
-theorem maximum_eq_max (a b : ℚ) : Context.maximum a b = max a b :=
-  Context.maximum_eq_max (fun _ => by simp [Algebraic.isNaN]) (fun _ _ _ => rfl)
-    (fun _ _ => Iff.rfl) a b
-
-/-- Rationals have no NaN, so the IEEE minimum `Context.minimum` is `min`. -/
-theorem minimum_eq_min (a b : ℚ) : Context.minimum a b = min a b :=
-  Context.minimum_eq_min (fun _ => by simp [Algebraic.isNaN]) (fun _ _ _ => rfl)
-    (fun _ _ => Iff.rfl) a b
-
-/-- Rational certificate arithmetic is exact, `BoundOps.exact ℚ`. -/
-scoped instance instBoundOpsRat : BoundOps ℚ := .exact ℚ
-
-/-- The rational arithmetic dictionary satisfies the real enclosure laws. -/
-noncomputable scoped instance instLawfulBoundOpsRat : LawfulBoundOps ℚ where
-  toReal := fun q => (q : ℝ)
-  lt_iff a b := (Rat.cast_lt (K := ℝ)).symm
-  toReal_zero := Rat.cast_zero
-  toReal_one := Rat.cast_one
-  toReal_max a b := Rat.cast_max a b
-  toReal_min a b := Rat.cast_min a b
-  toReal_maximum a b := by rw [maximum_eq_max]; exact Rat.cast_max a b
-  toReal_minimum a b := by rw [minimum_eq_min]; exact Rat.cast_min a b
-  toReal_eq_of_beq h := by rw [beq_iff_eq.mp h]
-  addDown_le a b := by simp [BoundOps.addDown]
-  le_addUp a b := by simp [BoundOps.addUp]
-  subDown_le a b := by simp [BoundOps.subDown]
-  le_subUp a b := by simp [BoundOps.subUp]
-  mulDown_le a b := by simp [BoundOps.mulDown]
-  le_mulUp a b := by simp [BoundOps.mulUp]
-
-end TorchLean.RationalAlgebraic
 
 namespace TorchLean.Certificate.Rational
 
@@ -279,11 +241,13 @@ noncomputable def realRelax (r : ReLU.Relaxation ℚ) : ReLU.Relaxation ℝ :=
     intro i
     simp [ReLU.propagateAffine, realAffine_eq, realTensor, realRelax]
 
-private theorem cast_minimum (a b : ℚ) :
+/-- The real of the IEEE minimum of two rationals is the IEEE minimum of their reals. -/
+theorem cast_minimum (a b : ℚ) :
     ((Context.minimum a b : ℚ) : ℝ) = Context.minimum (a : ℝ) (b : ℝ) := by
   rw [RationalAlgebraic.minimum_eq_min, Context.minimum_real, Rat.cast_min]
 
-private theorem cast_maximum (a b : ℚ) :
+/-- The real of the IEEE maximum of two rationals is the IEEE maximum of their reals. -/
+theorem cast_maximum (a b : ℚ) :
     ((Context.maximum a b : ℚ) : ℝ) = Context.maximum (a : ℝ) (b : ℝ) := by
   rw [RationalAlgebraic.maximum_eq_max, Context.maximum_real, Rat.cast_max]
 

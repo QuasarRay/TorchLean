@@ -13,6 +13,7 @@ public import TorchLean.NN.Loss.Clamp
 public import TorchLean.NN.Loss.Cosine
 public import TorchLean.Tensor.Elementwise.Real
 public import TorchLean.Tensor.Factorization.Correctness
+public import TorchLean.NN.IR.Order
 
 /-!
 # Derivative certificates of the loss operators
@@ -1018,7 +1019,7 @@ theorem Tensor.hasPullbackAt_cosineLoss {s : Shape} (x t : Tensor ℝ s)
       (Tensor.cosineLossBackward x t dims keepdim ε) x where
   hasFDerivAt := by
     refine Tensor.hasFDerivAt_of_coordinates _ _ x fun o => ?_
-    have hF : (fun y => Tensor.cosineLoss y t dims keepdim ε o) =
+    have hF : (fun y => (Tensor.cosineLoss y t dims keepdim ε) o) =
         fun y => 1 - ⟪Tensor.pullCLM (s.reduceSource dims keepdim o) y,
           Tensor.pull (s.reduceSource dims keepdim o) t⟫ /
           (max ‖Tensor.pullCLM (s.reduceSource dims keepdim o) y‖ ε *
@@ -1201,117 +1202,189 @@ its numerical branches. -/
 
 end Tensor
 
+/-- Over `ℝ`, `Tensor.mseLoss a b` is `‖toVec a - toVec b‖ ^ 2 / meanDenominator s`, the squared
+Euclidean distance of the two tensors over their number of entries. -/
+theorem Tensor.mseLoss_eq_norm_sq_div {s : Shape} (a b : Tensor ℝ s) :
+    Tensor.mseLoss a b =
+      ‖Tensor.toVec a - Tensor.toVec b‖ ^ 2 / (Tensor.meanDenominator s : ℝ) := by
+  have hsub : Tensor.toVec (a - b) = Tensor.toVec a - Tensor.toVec b := by
+    refine ext_inner_right ℝ fun w => ?_
+    rw [← Tensor.toVec_ofVec (s := s) w, ← Tensor.dot_eq_inner_toVec, inner_sub_left,
+      ← Tensor.dot_eq_inner_toVec, ← Tensor.dot_eq_inner_toVec, Tensor.dot_eq_inner,
+      Tensor.dot_eq_inner, Tensor.dot_eq_inner, inner_sub_left]
+  rw [Tensor.mseLoss_of_isFinite a b (Context.isFinite_real _), Context.divNat_real, ← hsub,
+    ← real_inner_self_eq_norm_sq]
+  congr 1
+  exact (Tensor.dot_eq_repDotProduct (a - b) (a - b)).trans
+    (Tensor.dot_eq_inner_toVec (a - b) (a - b))
+
 namespace Op
 
 variable {s : Shape}
 
 /-! ## Smooth losses -/
 
-/-- At every pair of inputs and both reductions, the squared error is differentiable jointly in
-the prediction and the target, and the stored backward, `(2 / n) (a - b)` at `.mean` or
-`2 (a - b)` at `.sum` and its negation scaled by the cotangent, is the adjoint of its
-derivative. -/
+/-- At every pair of inputs and both reductions, the squared error is differentiable jointly in the
+prediction and the target, and the stored backward, `(2 / n) (a - b)` at `.mean` or `2 (a - b)` at
+`.sum` and its negation scaled by the cotangent, is the adjoint of its derivative. It holds in every
+order of the sums of `Op.mseLoss`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`).
+-/
 @[op_cert TorchLean.Op.mseLoss derivative 0 1]
 theorem mseLoss_backward_eq_adjoint (reduction : Loss.Reduction) (a b : Tensor ℝ s)
-    (δ : Tensor ℝ .scalar) :
+    (δ : Tensor ℝ .scalar)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.mseLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.mseLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, ())).1)
       (WithLp.toLp 2 (a, b)) ∧
     WithLp.toLp 2
-        ((((Op.mseLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
+        ((((Op.mseLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+            (a, b, ())
           (δ, ())).1,
-        (((Op.mseLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
+        (((Op.mseLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+            (a, b, ())
           (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.mseLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.mseLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
+  have e : (Op.mseLoss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.mseLoss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.mseLoss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   cases reduction <;> op_deriv [Tensor.scale, Tensor.neg]
 
 /-- At every prediction and both reductions, the Poisson loss is differentiable in the prediction,
 and the stored backward, `exp x - t` scaled by the cotangent and divided by `n` at `.mean`, is the
-adjoint of its derivative. -/
+adjoint of its derivative. It holds in every order of the sums of `Op.poissonNLLLoss`, since over
+`ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.poissonNLLLoss derivative 0]
 theorem poissonNLLLoss_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
-    (δ : Tensor ℝ .scalar) :
+    (δ : Tensor ℝ .scalar)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.poissonNLLLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.poissonNLLLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (y, t, ())).1) x ∧
-    (((Op.poissonNLLLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, ())
+    (((Op.poissonNLLLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, ())
         (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.poissonNLLLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.poissonNLLLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (y, t, ())).1) x).adjoint δ := by
+  have e : (Op.poissonNLLLoss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.poissonNLLLoss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.poissonNLLLoss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   op_deriv [Tensor.scale, Op.rule?_poissonNLLLoss]
 
-/-- At every prediction and both reductions, the log-cosh loss is differentiable in the
-prediction, and the stored backward, `tanh (x - t)` scaled by the cotangent and divided by `n` at
-`.mean`, is the adjoint of its derivative. -/
+/-- At every prediction and both reductions, the log-cosh loss is differentiable in the prediction,
+and the stored backward, `tanh (x - t)` scaled by the cotangent and divided by `n` at `.mean`, is
+the adjoint of its derivative. It holds in every order of the sums of `Op.logCoshLoss`, since over
+`ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.logCoshLoss derivative 0]
 theorem logCoshLoss_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
-    (δ : Tensor ℝ .scalar) :
+    (δ : Tensor ℝ .scalar)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.logCoshLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1) x ∧
-    (((Op.logCoshLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, ())
+        (((Op.logCoshLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1) x ∧
+    (((Op.logCoshLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, ())
         (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.logCoshLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1)
+        (((Op.logCoshLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1)
         x).adjoint δ := by
+  have e : (Op.logCoshLoss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.logCoshLoss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.logCoshLoss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   have h := fun c => hasDerivAt_log_cosh ((x - t) c)
   op_deriv [Tensor.scale]
 
-/-- At every pair of logits and targets, every axis and both reductions, the logits cross-entropy
-is differentiable jointly in the logits and the target, and the stored backward of both inputs is
-the adjoint of its derivative. -/
+/-- At every pair of logits and targets, every axis and both reductions, the logits cross-entropy is
+differentiable jointly in the logits and the target, and the stored backward of both inputs is the
+adjoint of its derivative. It holds in every order of the sums of `Op.crossEntropy`, since over `ℝ`
+each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.crossEntropy derivative 0 1]
 theorem crossEntropy_backward_eq_adjoint (dim : Fin s.rank) (reduction : Loss.Reduction)
-    (a b : Tensor ℝ s) (δ : Tensor ℝ .scalar) :
+    (a b : Tensor ℝ s) (δ : Tensor ℝ .scalar)
+    (denominatorOrder order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.crossEntropy dim reduction .logits).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, ())).1)
       (WithLp.toLp 2 (a, b)) ∧
     WithLp.toLp 2
-        ((((Op.crossEntropy dim reduction .logits).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
+        ((((Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
           (δ, ())).1,
-        (((Op.crossEntropy dim reduction .logits).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
+        (((Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).backward (a, b, ())
           (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.crossEntropy dim reduction .logits).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
+  have e : (Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+      (order := order)).rule? (α := ℝ) = (Op.crossEntropy dim reduction .logits).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.crossEntropy dim reduction .logits (denominator := denominatorOrder)
+        (order := order)) (.inl rfl)
+  simp only [e]
   op_deriv [Tensor.scale, Tensor.logSoftmaxBackward_full_mul]
 
-/-- At every pair of student and teacher logits, every axis and both reductions, the
-distillation loss is differentiable in the student logits, and the stored backward, the student
-softmax minus the teacher softmax (over the number of fibers at `.mean`), scaled by the cotangent,
-is the adjoint of its derivative. -/
+/-- At every pair of student and teacher logits, every axis and both reductions, the distillation
+loss is differentiable in the student logits, and the stored backward, the student softmax minus the
+teacher softmax (over the number of fibers at `.mean`), scaled by the cotangent, is the adjoint of
+its derivative. It holds in every order of the sums of `Op.distillLoss` that `Op.check` admits,
+since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.distillLoss derivative 0]
 theorem distillLoss_backward_eq_adjoint (dim : Fin s.rank) (reduction : Loss.Reduction)
-    (x t : Tensor ℝ s) (δ : Tensor ℝ .scalar) :
+    (x t : Tensor ℝ s) (δ : Tensor ℝ .scalar)
+    (denominatorOrder order : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.distillLoss dim reduction (denominator := denominatorOrder) (order := order)).check =
+        .ok () := by rfl) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.distillLoss dim reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1) x ∧
-    (((Op.distillLoss dim reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, ()) (δ, ())).1 =
+        (((Op.distillLoss dim reduction (denominator := denominatorOrder) (order := order)).rule?
+            (α := ℝ) |>.get rfl).forward (y, t, ())).1) x ∧
+    (((Op.distillLoss dim reduction (denominator := denominatorOrder) (order := order)).rule?
+        (α := ℝ) |>.get rfl).backward (x, t, ()) (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.distillLoss dim reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1)
+        (((Op.distillLoss dim reduction (denominator := denominatorOrder) (order := order)).rule?
+            (α := ℝ) |>.get rfl).forward (y, t, ())).1)
         x).adjoint δ := by
+  have e : (Op.distillLoss dim reduction (denominator := denominatorOrder)
+      (order := order)).rule? (α := ℝ) = (Op.distillLoss dim reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.distillLoss dim reduction (denominator := denominatorOrder)
+        (order := order)) (.inr hc)
+  simp only [e]
   cases reduction <;> op_deriv [Tensor.scale, Tensor.logSoftmaxBackward_full_mul,
     Tensor.logSoftmaxBackward_softmax, Op.rule?_distillLoss]
 
 /-! ## Absolute error -/
 
-/-- Where no entry of the prediction equals the target, the absolute error is differentiable in
-the prediction at both reductions, and the stored backward, the sign of `x - t` scaled by the
-cotangent and divided by `n` at `.mean`, is the adjoint of its derivative. -/
+/-- Where no entry of the prediction equals the target, the absolute error is differentiable in the
+prediction at both reductions, and the stored backward, the sign of `x - t` scaled by the cotangent
+and divided by `n` at `.mean`, is the adjoint of its derivative. It holds in every order of the sums
+of `Op.l1Loss`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.l1Loss derivative 0]
 theorem l1Loss_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
-    (δ : Tensor ℝ .scalar) (hx : ∀ c, x c ≠ t c) :
+    (δ : Tensor ℝ .scalar) (hx : ∀ c, x c ≠ t c)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.l1Loss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1) x ∧
-    (((Op.l1Loss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, ()) (δ, ())).1 =
+        (((Op.l1Loss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1) x ∧
+    (((Op.l1Loss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, ()) (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.l1Loss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1)
+        (((Op.l1Loss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1)
         x).adjoint δ := by
+  have e : (Op.l1Loss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.l1Loss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.l1Loss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   have h : ∀ c, HasDerivAt (fun d : ℝ => |d|) (SignType.sign ((x - t) c) : ℝ) ((x - t) c) :=
     fun c => hasDerivAt_abs (by rw [Tensor.sub_apply]; exact sub_ne_zero.mpr (hx c))
   op_deriv [Tensor.scale, Op.rule?_l1Loss]
@@ -1332,18 +1405,27 @@ theorem l1Loss_backward_eq (reduction : Loss.Reduction) (x t : Tensor ℝ s)
 
 /-! ## Hinge loss -/
 
-/-- Where no entry of `x * t` equals one, the hinge loss is differentiable in the prediction at
-both reductions, and the stored backward, `-t` on the entries with `x * t < 1` scaled by the
-cotangent and divided by `n` at `.mean`, is the adjoint of its derivative. -/
+/-- Where no entry of `x * t` equals one, the hinge loss is differentiable in the prediction at both
+reductions, and the stored backward, `-t` on the entries with `x * t < 1` scaled by the cotangent
+and divided by `n` at `.mean`, is the adjoint of its derivative. It holds in every order of the sums
+of `Op.hingeLoss`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.hingeLoss derivative 0]
 theorem hingeLoss_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
-    (δ : Tensor ℝ .scalar) (hx : ∀ c, x c * t c ≠ 1) :
+    (δ : Tensor ℝ .scalar) (hx : ∀ c, x c * t c ≠ 1)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.hingeLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1) x ∧
-    (((Op.hingeLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, ()) (δ, ())).1 =
+        (((Op.hingeLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1) x ∧
+    (((Op.hingeLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, ()) (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.hingeLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward (y, t, ())).1)
+        (((Op.hingeLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, ())).1)
         x).adjoint δ := by
+  have e : (Op.hingeLoss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.hingeLoss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.hingeLoss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   have h : ∀ c, HasDerivAt (fun m : ℝ => Max.max (1 - m) 0) (-(if (x * t) c < 1 then 1 else 0))
       ((x * t) c) :=
     fun c => hasDerivAt_max_one_sub (by rw [Tensor.mul_apply]; exact hx c)
@@ -1370,18 +1452,25 @@ theorem hingeLoss_backward_eq (reduction : Loss.Reduction) (x t : Tensor ℝ s)
 /-- Where the threshold is nonnegative or no entry of the prediction equals the target, the Huber
 loss is differentiable in the prediction at both reductions, and the stored backward, the Huber
 slope of `x - t` scaled by the cotangent and divided by `n` at `.mean`, is the adjoint of its
-derivative. -/
+derivative. It holds in every order of the sums of `Op.huberLoss`, since over `ℝ` each has the left
+fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.huberLoss derivative 0]
 theorem huberLoss_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
-    (d δ : Tensor ℝ .scalar) (hx : 0 ≤ Tensor.item d ∨ ∀ c, x c ≠ t c) :
+    (d δ : Tensor ℝ .scalar) (hx : 0 ≤ Tensor.item d ∨ ∀ c, x c ≠ t c)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.huberLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.huberLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (y, t, d, ())).1) x ∧
-    (((Op.huberLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, d, ())
+    (((Op.huberLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, d, ())
         (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.huberLoss (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.huberLoss (s := s) reduction (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (y, t, d, ())).1) x).adjoint δ := by
+  have e : (Op.huberLoss (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.huberLoss (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.huberLoss (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   have h : ∀ c, HasDerivAt (fun e : ℝ => if |e| < Tensor.item d then |e| / 2 * |e|
       else Tensor.item d * (|e| - Tensor.item d / 2))
       (if |(x - t) c| < Tensor.item d then (x - t) c
@@ -1434,30 +1523,42 @@ theorem crossEntropy_probabilities_backward_eq_adjoint (dim : Fin s.rank)
     fun c => hasDerivAt_mul_log_clamp (hx.imp_right fun h => h c)
   op_deriv [Tensor.scale, Op.rule?_crossEntropy_probabilities]
 
-/-- With `ε = item d`, where `1 / 2 ≤ ε` or no probability is a clamp kink `ε`, `1 - ε` or, for
-`ε ≤ 0`, zero, the probability cross-entropy is differentiable jointly in the probabilities and the
-target at both reductions, and the stored backward to the two, as one point of their L2 product,
-is the adjoint of its derivative. The target alone needs no premise
+/-- With `ε = item d`, where `1 / 2 ≤ ε` or no probability is a clamp kink `ε`, `1 - ε` or, for `ε ≤
+0`, zero, the probability cross-entropy is differentiable jointly in the probabilities and the
+target at both reductions, and the stored backward to the two, as one point of their L2 product, is
+the adjoint of its derivative. The target alone needs no premise
 (`crossEntropy_probabilities_target_backward_eq_adjoint`); jointly, a kink of a probability whose
-target is zero is excluded too, since the loss moves with the target there. -/
+target is zero is excluded too, since the loss moves with the target there. It holds in every order
+of the sums of `Op.crossEntropy`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.crossEntropy derivative 0 1]
 theorem crossEntropy_probabilities_prod_backward_eq_adjoint (dim : Fin s.rank)
     (reduction : Loss.Reduction) (x t : Tensor ℝ s) (d δ : Tensor ℝ .scalar)
     (hx : 1 / 2 ≤ Tensor.item d ∨ ∀ c,
-      x c ≠ Tensor.item d ∧ x c ≠ 1 - Tensor.item d ∧ (Tensor.item d ≤ 0 → x c ≠ 0)) :
+      x c ≠ Tensor.item d ∧ x c ≠ 1 - Tensor.item d ∧ (Tensor.item d ≤ 0 → x c ≠ 0))
+    (denominatorOrder order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.crossEntropy dim reduction .probabilities).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.crossEntropy dim reduction .probabilities (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, d, ())).1)
       (WithLp.toLp 2 (x, t)) ∧
     WithLp.toLp 2
-        ((((Op.crossEntropy dim reduction .probabilities).rule? (α := ℝ) |>.get rfl).backward
+        ((((Op.crossEntropy dim reduction .probabilities (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).backward
           (x, t, d, ()) (δ, ())).1,
-        (((Op.crossEntropy dim reduction .probabilities).rule? (α := ℝ) |>.get rfl).backward
+        (((Op.crossEntropy dim reduction .probabilities (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).backward
           (x, t, d, ()) (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ s) =>
-        (((Op.crossEntropy dim reduction .probabilities).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.crossEntropy dim reduction .probabilities (denominator := denominatorOrder)
+            (order := order)).rule? (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd, d, ())).1)
         (WithLp.toLp 2 (x, t))).adjoint δ := by
+  have e : (Op.crossEntropy dim reduction .probabilities (denominator := denominatorOrder)
+      (order := order)).rule? (α := ℝ) = (Op.crossEntropy dim reduction .probabilities).rule? (α :=
+          ℝ) :=
+    Op.rule?_real (op := Op.crossEntropy dim reduction .probabilities
+        (denominator := denominatorOrder) (order := order)) (.inl rfl)
+  simp only [e]
   have h : ∀ c, HasDerivAt
       (fun a => Real.log (Min.min (Max.max a (Tensor.item d)) (1 - Tensor.item d)))
       (if Tensor.item d < x c then (if x c < 1 - Tensor.item d then 1 / x c else 0) else 0)
@@ -1504,26 +1605,35 @@ theorem crossEntropy_probabilities_backward_eq (dim : Fin s.rank) (reduction : L
         Tensor.smul_apply, smul_eq_mul, Tensor.zipWith_apply] <;>
       split_ifs <;> ring
 
-/-- With `ε = item d`, where `1 / 2 ≤ ε` or every entry has `t = x` when `x` is a clamp kink `ε`
-or `1 - ε` and has `x` off `0` and `1` when `ε ≤ 0`, the binary cross-entropy is differentiable
-in the prediction, and the stored backward is the adjoint of its derivative. The set is exact: at
-an excluded entry the forward has no derivative, or `ε < 0` and `x = t` is `0` or `1`, where the
-entry term has slope `1` or `-1` but the stored slope `(x - t) / (x (1 - x))` is `0 / 0 = 0`. Both
-reductions are covered. -/
+/-- With `ε = item d`, where `1 / 2 ≤ ε` or every entry has `t = x` when `x` is a clamp kink `ε` or
+`1 - ε` and has `x` off `0` and `1` when `ε ≤ 0`, the binary cross-entropy is differentiable in the
+prediction, and the stored backward is the adjoint of its derivative. The set is exact: at an
+excluded entry the forward has no derivative, or `ε < 0` and `x = t` is `0` or `1`, where the entry
+term has slope `1` or `-1` but the stored slope `(x - t) / (x (1 - x))` is `0 / 0 = 0`. Both
+reductions are covered. It holds in every order of the sums of `Op.binaryCrossEntropy`, since over
+`ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.binaryCrossEntropy derivative 0]
 theorem binaryCrossEntropy_backward_eq_adjoint (reduction : Loss.Reduction) (x t : Tensor ℝ s)
     (d δ : Tensor ℝ .scalar)
     (hx : 1 / 2 ≤ Tensor.item d ∨ ∀ c, (x c = Tensor.item d → t c = Tensor.item d) ∧
       (x c = 1 - Tensor.item d → t c = 1 - Tensor.item d) ∧
-      (Tensor.item d ≤ 0 → x c ≠ 0 ∧ x c ≠ 1)) :
+      (Tensor.item d ≤ 0 → x c ≠ 0 ∧ x c ≠ 1))
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.binaryCrossEntropy (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.binaryCrossEntropy (s := s) reduction (order := order)).rule? (α := ℝ) |>.get
+            rfl).forward
           (y, t, d, ())).1) x ∧
-    (((Op.binaryCrossEntropy (s := s) reduction).rule? (α := ℝ) |>.get rfl).backward (x, t, d, ())
+    (((Op.binaryCrossEntropy (s := s) reduction (order := order)).rule? (α := ℝ) |>.get
+        rfl).backward (x, t, d, ())
         (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.binaryCrossEntropy (s := s) reduction).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.binaryCrossEntropy (s := s) reduction (order := order)).rule? (α := ℝ) |>.get
+            rfl).forward
           (y, t, d, ())).1) x).adjoint δ := by
+  have e : (Op.binaryCrossEntropy (s := s) reduction (order := order)).rule? (α := ℝ) =
+      (Op.binaryCrossEntropy (s := s) reduction).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.binaryCrossEntropy (s := s) reduction (order := order)) (.inl rfl)
+  simp only [e]
   have h : ∀ c, HasDerivAt
       (fun a => -(t c * Real.log (Min.min (Max.max a (Tensor.item d)) (1 - Tensor.item d)) +
         (1 - t c) * Real.log (1 - Min.min (Max.max a (Tensor.item d)) (1 - Tensor.item d))))
@@ -1575,10 +1685,11 @@ theorem binaryCrossEntropyWithLogits_backward_eq_adjoint (a b δ : Tensor ℝ s)
 /-! ## Cosine loss -/
 
 /-- With `ε = item d`, where for every output coordinate `o` the fibers `X` of `x` and `T` of `t`
-through `o` satisfy `0 < ε`, `X ≠ 0` or `T = 0`, and where `‖X‖ = ε` forces `⟪X, T⟫ = 0`, the
-cosine loss over `dims` is differentiable in the prediction, and the stored backward is the adjoint
-of its derivative. The set is exact: for `ε ≤ 0` and `T ≠ 0` the entry at `o` is not continuous
-at `X = 0`, and at `‖X‖ = ε > 0` with `⟪X, T⟫ ≠ 0` its one-sided radial slopes differ. -/
+through `o` satisfy `0 < ε`, `X ≠ 0` or `T = 0`, and where `‖X‖ = ε` forces `⟪X, T⟫ = 0`, the cosine
+loss over `dims` is differentiable in the prediction, and the stored backward is the adjoint of its
+derivative. The set is exact: for `ε ≤ 0` and `T ≠ 0` the entry at `o` is not continuous at `X = 0`,
+and at `‖X‖ = ε > 0` with `⟪X, T⟫ ≠ 0` its one-sided radial slopes differ. It holds in every order
+of the sums of `Op.cosineLoss`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.cosineLoss derivative 0]
 theorem cosineLoss_backward_eq_adjoint (dims : List (Fin s.rank)) (keepdim : Bool)
     (x t : Tensor ℝ s) (d : Tensor ℝ .scalar) (δ : Tensor ℝ (s.reduce dims keepdim))
@@ -1586,13 +1697,21 @@ theorem cosineLoss_backward_eq_adjoint (dims : List (Fin s.rank)) (keepdim : Boo
       Tensor.pull (s.reduceSource dims keepdim o) t = 0)
     (hx : ∀ o, ‖Tensor.pull (s.reduceSource dims keepdim o) x‖ = Tensor.item d →
       ⟪Tensor.pull (s.reduceSource dims keepdim o) x,
-        Tensor.pull (s.reduceSource dims keepdim o) t⟫ = 0) :
+        Tensor.pull (s.reduceSource dims keepdim o) t⟫ = 0)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun y =>
-        (((Op.cosineLoss dims keepdim).rule? (α := ℝ) |>.get rfl).forward (y, t, d, ())).1) x ∧
-    (((Op.cosineLoss dims keepdim).rule? (α := ℝ) |>.get rfl).backward (x, t, d, ()) (δ, ())).1 =
+        (((Op.cosineLoss dims keepdim (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, d, ())).1) x ∧
+    (((Op.cosineLoss dims keepdim (order := order)).rule? (α := ℝ) |>.get rfl).backward
+        (x, t, d, ()) (δ, ())).1 =
       (fderiv ℝ (fun y =>
-        (((Op.cosineLoss dims keepdim).rule? (α := ℝ) |>.get rfl).forward (y, t, d, ())).1)
+        (((Op.cosineLoss dims keepdim (order := order)).rule? (α := ℝ) |>.get rfl).forward
+            (y, t, d, ())).1)
         x).adjoint δ := by
+  have e : (Op.cosineLoss dims keepdim (order := order)).rule? (α := ℝ) =
+      (Op.cosineLoss dims keepdim).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.cosineLoss dims keepdim (order := order)) (.inl rfl)
+  simp only [e]
   op_deriv
 
 /-- At every input, with `ε = item d`, the stored backward of the cosine loss over `dims` is on

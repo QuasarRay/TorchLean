@@ -32,6 +32,9 @@ for every exported scalar encoding, including subnormals and configured NaN payl
 depend on the locale. The writer and the reader stream one tensor record at a time. Loading checks
 the format tag, the tensor count, every shape and element count, every scalar word, and the end of
 the file before it returns a state pack.
+
+Compiled code writes and reads each scalar by the byte forms of its encoding
+(`tensorBytes_eq_tensorBytesFast`, `tensorOfBytes_eq_tensorOfBytesFast`).
 -/
 
 @[expose] public section
@@ -132,6 +135,25 @@ theorem tensorBytes_eq {shape : Shape} (tensor : Tensor α shape) :
     ← Array.foldl_toList]
   rfl
 
+/-- `tensorBytes` with each scalar appended by `Encoding.push`. Every encoded word fits its width
+(`Encoding.encode_lt`), so none is checked. -/
+def tensorBytesFast {shape : Shape} (tensor : Tensor α shape) : Except String ByteArray :=
+  .ok (tensor.foldl Checkpoint.Encoding.push
+    (ByteArray.emptyWithCapacity
+      (Shape.size shape * ((Checkpoint.Encoding.width (α := α) + 7) / 8))))
+
+/-- Compiled code writes a tensor with `Encoding.push`. -/
+@[csimp] theorem tensorBytes_eq_tensorBytesFast : @tensorBytes = @tensorBytesFast := by
+  funext α _ _ shape tensor
+  have hfits : (Tensor.to tensor (Array α)).all (fun value =>
+      Checkpoint.Encoding.encode value < 2 ^ Checkpoint.Encoding.width (α := α)) = true :=
+    Array.all_eq_true.mpr fun _ _ => decide_eq_true (Checkpoint.Encoding.encode_lt _)
+  rw [tensorBytes_eq, ite_eq_left hfits, tensorBytesFast,
+    Tensor.foldl_eq_toArray_foldl, Bytes.pushWords, Tensor.to_array_eq_toArray]
+  congr 2
+  funext out value
+  exact (Checkpoint.Encoding.push_eq out value).symm
+
 /-- The tensor of shape `shape` whose row-major scalar words are `bytes`, as `tensorBytes` writes
 them. Another number of bytes and a malformed word are errors. -/
 def tensorOfBytes (shape : Shape) (bytes : ByteArray) : Except String (Tensor α shape) := do
@@ -141,6 +163,19 @@ def tensorOfBytes (shape : Shape) (bytes : ByteArray) : Except String (Tensor α
       found {bytes.size}"
   Tensor.generateFlatM shape fun index =>
     Checkpoint.Encoding.decode (Bytes.wordFromLE bytes (count * index.val) count)
+
+/-- `tensorOfBytes` with each scalar read by `Encoding.read`. -/
+def tensorOfBytesFast (shape : Shape) (bytes : ByteArray) : Except String (Tensor α shape) := do
+  let count := (Checkpoint.Encoding.width (α := α) + 7) / 8
+  unless bytes.size == Shape.size shape * count do
+    throw s!"StateIO: a tensor of shape {shape} takes {Shape.size shape * count} bytes, \
+      found {bytes.size}"
+  Tensor.generateFlatM shape fun index => Checkpoint.Encoding.read bytes (count * index.val)
+
+/-- Compiled code reads a tensor with `Encoding.read`. -/
+@[csimp] theorem tensorOfBytes_eq_tensorOfBytesFast : @tensorOfBytes = @tensorOfBytesFast := by
+  funext α _ _ shape bytes
+  simp only [tensorOfBytes, tensorOfBytesFast, Checkpoint.Encoding.read_eq]
 
 omit [Checkpoint.Encoding α] in
 /-- `generateFlatM` builds `tensor` from reads that return its elements in row-major order. -/

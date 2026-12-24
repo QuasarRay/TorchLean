@@ -1,4 +1,4 @@
 # Optional CPU interoperability checks: the ONNX bridge and safetensors files.
-numpy==2.2.6
-onnx==1.19.0
+numpy==2.5.0
+onnx==1.22.0
 safetensors==0.8.0

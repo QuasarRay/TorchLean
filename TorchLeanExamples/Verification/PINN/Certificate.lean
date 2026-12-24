@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLeanExamples.Verification.PINN
-public import TorchLean.Verify.Numeric.ApproxEq
+public import TorchLean.Tensor.Numeric.ApproxEq
 public import TorchLeanExamples.Verification.PINN.PDEParse
 public import TorchLeanExamples.Verification.PINN.PyTorch.Model
 

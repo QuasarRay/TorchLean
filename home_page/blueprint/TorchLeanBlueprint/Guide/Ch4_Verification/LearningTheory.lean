@@ -3,8 +3,8 @@ import FloatLib
 import TorchLean.NN.LearningTheory.DifferentialPrivacy
 import TorchLean.NN.Robustness.Empirical
 import TorchLeanExamples.DeepDives.Stability.RidgeRegression1D
-import TorchLean.Verify.Robustness.LipschitzCertified
-import TorchLean.Verify.Robustness.MLP
+import TorchLean.NN.Robustness.LipschitzCertified
+import TorchLean.NN.Robustness.MLP
 import TorchLean.Tensor.Einops.Elab.Einsum
 import TorchLean.Tensor.Einops.Elab.Pack
 import TorchLean.Tensor.Literal
@@ -69,8 +69,8 @@ The material is organized around five mathematical objects:
   replace-one stability.
 - *Dynamical stability*: Lyapunov and asymptotic stability of an equilibrium of a discrete-time
   system (`System.IsLyapunovStable` and `System.IsAsymptoticallyStable` in
-  {src "TorchLean/NN/Dynamics.lean"}[Dynamics]), and contraction (`Robustness.IsContractive`). The
-  two stability predicates are definitions; no theorem uses them.
+  {src "TorchLean/NN/StateSpace/Dynamics.lean"}[Dynamics]), and contraction
+  (`Robustness.IsContractive`). The two stability predicates are definitions; no theorem uses them.
 - *Ridge regression*: a replace-one stability theorem for the one-dimensional regularized ERM
   estimator over the reals, and a binary32 implementation with theorems relating it to the real
   fit.
@@ -420,7 +420,7 @@ $$`\underbrace{3}_{\text{sampled pair}}
 \underbrace{\sqrt{14}}_{\|W\|_F,\ \text{Frobenius bound}}.`
 
 A robustness argument would ideally use the middle number, but `Linear.dist_forward_le` in
-{src "TorchLean/Verify/Robustness/MLP.lean"}[Verify.Robustness.MLP] proves the one on the right,
+{src "TorchLean/NN/Robustness/MLP.lean"}[Robustness.MLP] proves the one on the right,
 bounding the operator norm by the Frobenius norm. For an arbitrary displacement $`v`, each output
 coordinate is a row dot product, Cauchy–Schwarz bounds its square, and summing over rows gives
 $`\|Wv\|_2^2\le\|W\|_F^2\|v\|_2^2`; the bias cancels when two outputs are subtracted. This covers
@@ -446,7 +446,7 @@ step, and in either case floating-point subtraction of nearby outputs can lose p
 
 ## From Lipschitz Bounds To Certified Robustness
 
-{src "TorchLean/Verify/Robustness/LipschitzCertified.lean"}[LipschitzCertified] proves the
+{src "TorchLean/NN/Robustness/LipschitzCertified.lean"}[LipschitzCertified] proves the
 implications that turn a Lipschitz bound into a robustness certificate. A Lipschitz bound first
 becomes an output-perturbation bound:
 
@@ -563,7 +563,7 @@ movement.
 
 ## Lipschitz Bounds For MLPs
 
-{src "TorchLean/Verify/Robustness/MLP.lean"}[Verify.Robustness.MLP] composes the layer bounds into
+{src "TorchLean/NN/Robustness/MLP.lean"}[Robustness.MLP] composes the layer bounds into
 a bound for a two-layer ReLU network:
 
 ```lean (name := mlpThm)
@@ -908,7 +908,7 @@ They separate a theorem from runtime evidence about the same object:
   `Dataset n Z`, whose constant has to be read at the actual sample size.
 - A dynamical system that stays bounded in simulation is evidence on the inputs tried. The formal
   predicates are Lyapunov and asymptotic stability of an equilibrium.
-- A theorem over the reals about code that runs in float32 needs a FloatLib bridge with its
+- A theorem over the reals about code that runs in binary32 needs a FloatLib bridge with its
   finiteness hypotheses spelled out.
 
 The outer quantifiers differ even when the proofs share a norm estimate. A robustness application

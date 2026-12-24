@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Arithmetic
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 
 /-!
 # Training Reports
@@ -33,8 +33,8 @@ structure Report (α : Type := Float) where
   steps : Nat
   /-- Scalar-valued loss measured before and after training. -/
   loss : Trainer.LossProgress α
-  /-- Runtime selector used by `open`. For a `.cpu α` session, `scalarFormat?` names the scalar
-  and takes precedence. -/
+  /-- Runtime selector used by `open`. For a session in a scalar type `α`, `scalarFormat?` names
+  the scalar and takes precedence. -/
   arithmetic : Arithmetic
   /-- Floating-point format used by `open` with `arithmetic`. -/
   precision : Precision := .binary32

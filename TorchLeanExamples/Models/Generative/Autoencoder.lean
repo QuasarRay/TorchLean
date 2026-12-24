@@ -29,6 +29,7 @@ summary and writes the selected `TrainLog` JSON. It writes no reconstructed imag
 
 namespace TorchLeanExamples.Models.Generative.Autoencoder
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
@@ -55,7 +56,7 @@ Trainable dense autoencoder over a minibatch of `batch` vectors: the public
 def model (batch : Nat) : nn.Builder (nn.Sequential (dataShape batch) (dataShape batch)) :=
   nn.Sequential![
     nn.Generative.autoencoder modelConfig [batch],
-    nn.op .sigmoid
+    nn.op Op.sigmoid
   ]
 
 /-- One-minibatch dataset of `batch` 16-value CIFAR vectors, each its own target. -/
@@ -75,7 +76,7 @@ def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .mse }
+          objective := mse }
   let trained ← trainer.train
     (dataset batch flags runtime.seed)
     (flags.training.toTrainOptions

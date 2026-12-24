@@ -95,7 +95,7 @@ theorem step_bitcast_scalar_integer {R : Machine} {q : Program} {P : Payload R}
         @Tensor.map _ (R.storage e) _ _ _ (fun y => (B.toBits y).cast hw) x⟩], {}) := by
   simp only [step]
   rw [hsc]
-  simp only [runOp, hctx]
+  simp only [runOp, invokeOp, hctx]
   subst hw
   have hc : (Op.bitcast (s := s) B.width .scalar (.integer signed)).check = .ok () := rfl
   simp [hr, Value.toErased, Op.invoke, Op.checkedRule, hc, rule?_bitcast_scalar_integer_of hB,
@@ -117,7 +117,7 @@ theorem step_bitcast_integer_scalar {R : Machine} {q : Program} {P : Payload R}
         {}) := by
   simp only [step]
   rw [hsc]
-  simp only [runOp, hctx]
+  simp only [runOp, invokeOp, hctx]
   subst hw
   have hc : (Op.bitcast (s := s) B.width (.integer signed) .scalar).check = .ok () := rfl
   simp [hr, Value.toErased, Op.invoke, Op.checkedRule, hc, rule?_bitcast_integer_scalar_of hB,
@@ -141,7 +141,7 @@ theorem step_decodeIndex {R : Machine} {q : Program} {P : Payload R}
     ite_eq_left hw
   have hf : (Op.decodeIndex (s := s) bounds signed width hb).storageForward? =
       some (fun _ _ xs => (Op.wordIndices signed xs.1).map fun y => (y, ())) := by
-    unfold Op.storageForward? Op.ruleAt?
+    unfold Op.storageForward?
     rw [Op.rule?_decodeIndex hb]
     refine (dite_eq_left ⟨rfl, rfl⟩).trans
       (congrArg some (funext fun _ => funext fun _ => funext fun xs => ?_))
@@ -171,7 +171,7 @@ theorem step_encodeIndex {R : Machine} {q : Program} {P : Payload R} {args : Arr
         ([⟨⟨.integer signed width (Port.irShape ⟨.index bounds, s⟩), none⟩, w⟩], {}) := by
   have hf : (Op.encodeIndex (s := s) bounds signed width).storageForward? =
       some (fun _ _ xs => (Op.checkedIndexWords signed width xs.1).map fun y => (y, ())) := by
-    unfold Op.storageForward? Op.ruleAt?
+    unfold Op.storageForward?
     rw [Op.rule?_encodeIndex]
     refine (dite_eq_left ⟨rfl, rfl⟩).trans
       (congrArg some (funext fun _ => funext fun _ => funext fun xs => ?_))
@@ -342,7 +342,7 @@ theorem step_op_arithmetic {R : Machine} {q : Program} {P : Payload R} {args : A
     exact Option.some_ne_none _ hcus
   simp only [step]
   rw [hsc, runOp.eq_2 _ _ _ _ _ _ _ _ _ hnc]
-  simp only [hctx]
+  simp only [hctx, invokeOp]
   let _ : Storage (R.Carrier e) := R.storage e
   let _ : Context (R.Carrier e) := ctx
   let _ : Op.Capabilities (R.Carrier e) := R.capabilities e

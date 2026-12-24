@@ -12,7 +12,7 @@ public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLeanExamples.Verification.BoundArithmetic
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 
 /-!
 # TorchLean CROWN Ops Workflow
@@ -60,7 +60,7 @@ def model : nn.Sequential [2] [3] :=
   nn.build 0 <|
     nn.Sequential![
       nn.linear 2 3,
-      nn.op (.softmax (s := [3]) ⟨0, by decide⟩)
+      nn.op (Op.softmax (s := [3]) ⟨0, by decide⟩)
     ]
 
 /-- Print the softmax probability bounds of `box` under `tag`, with the margin lower bound
@@ -148,7 +148,7 @@ def program {α : Type} [Storage α] [Context α] :
         let yhat ← functional.linear
           (m := m) (α := α)
           (leadingShape := []) (inDim := 2) (outDim := 2) x w (some b)
-        Ops.apply (m := m) (α := α) (.mseLoss (s := [2]) .mean)
+        Ops.apply (m := m) (α := α) (Op.mseLoss (s := [2]) Loss.Reduction.mean)
           (yhat, target, ())
         : m (Ops.Ref (m := m) (α := α) []))
 

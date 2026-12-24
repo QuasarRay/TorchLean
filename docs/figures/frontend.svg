@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="620" viewBox="0 0 1180 620" font-family="Helvetica, Arial, sans-serif" font-size="12">
+  <title>Producers in any language, the documents they write, one checker and the theorems behind it</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#444"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1180" height="620" fill="#ffffff"/>
+
+  <text x="590" y="30" text-anchor="middle" font-size="17" font-weight="bold" fill="#222">One document format, one checker, any language</text>
+  <text x="590" y="50" text-anchor="middle" font-size="11.5" fill="#555">Producers are never trusted: a wrong order, schedule or output fails the check. Nothing below runs unless a check is asked for.</text>
+
+  <g font-weight="bold" fill="#333" text-anchor="middle" font-size="13">
+    <text x="145" y="84">Producers (untrusted)</text>
+    <text x="445" y="84">What crosses the boundary (data)</text>
+    <text x="755" y="84">One checker</text>
+    <text x="1040" y="84">Statements proved in Lean</text>
+  </g>
+
+  <g fill="#eef3fb" stroke="#5b7fb9">
+    <rect x="20" y="96" width="250" height="56" rx="6"/>
+    <rect x="20" y="160" width="250" height="56" rx="6"/>
+    <rect x="20" y="224" width="250" height="56" rx="6"/>
+  </g>
+  <rect x="20" y="288" width="250" height="72" rx="6" fill="#f3eefb" stroke="#7a5bb9"/>
+  <g fill="#222">
+    <text x="32" y="114" font-weight="bold">PyTorch, JAX, StableHLO, ONNX</text>
+    <text x="32" y="130" fill="#444" font-size="11.5">languages/python: documents, with</text>
+    <text x="32" y="145" fill="#444" font-size="11.5">records generated from the op schema</text>
+
+    <text x="32" y="178" font-weight="bold">Kernels and compilers</text>
+    <text x="32" y="194" fill="#444" font-size="11.5">in any language, by a person or a model:</text>
+    <text x="32" y="209" fill="#444" font-size="11.5">outputs, and a witness of what ran</text>
+
+    <text x="32" y="242" font-weight="bold">Lean programs</text>
+    <text x="32" y="258" fill="#444" font-size="11.5">IR.Artifact.ofGraph writes torchlean.ir:</text>
+    <text x="32" y="273" fill="#444" font-size="11.5">a Lean model is one more producer</text>
+
+    <text x="32" y="306" font-weight="bold">Rust</text>
+    <text x="32" y="322" fill="#444" font-size="11.5">languages/rust/check: documents of runs;</text>
+    <text x="32" y="337" fill="#444" font-size="11.5">Charon and Aeneas: f.reads, a refinement</text>
+    <text x="32" y="352" fill="#444" font-size="11.5">for all inputs (Reading.rel_fn_iff)</text>
+  </g>
+
+  <g fill="#f4f8ee" stroke="#6f9a3f">
+    <rect x="300" y="96" width="290" height="112" rx="6"/>
+    <rect x="300" y="216" width="290" height="62" rx="6"/>
+    <rect x="300" y="286" width="290" height="58" rx="6"/>
+  </g>
+  <g fill="#222">
+    <text x="312" y="114" font-weight="bold">Capture document (torchlean.ir)</text>
+    <text x="312" y="132" fill="#444" font-size="11.5">artifact: the program in TorchLean's operators</text>
+    <text x="312" y="148" fill="#444" font-size="11.5">arguments, outputs: every word of each tensor</text>
+    <text x="312" y="164" fill="#444" font-size="11.5">witness: per step, the order, schedule,</text>
+    <text x="312" y="180" fill="#444" font-size="11.5">dot tree or outputs the implementation ran</text>
+    <text x="312" y="196" fill="#444" font-size="11.5">settings: recorded, read by no check</text>
+
+    <text x="312" y="234" font-weight="bold">Op schema and op table</text>
+    <text x="312" y="252" fill="#444" font-size="11.5">torchlean_check --op-schema, --op-table:</text>
+    <text x="312" y="268" fill="#444" font-size="11.5">every record's fields, kinds and defaults</text>
+
+    <text x="312" y="304" font-weight="bold">Choices (--choices)</text>
+    <text x="312" y="320" fill="#444" font-size="11.5">per step: orders, schedules, steps k, fma,</text>
+    <text x="312" y="336" fill="#444" font-size="11.5">accumulators; #spec_export S on p writes them</text>
+  </g>
+
+  <rect x="620" y="96" width="270" height="124" rx="6" fill="#fdf3e7" stroke="#c8862b"/>
+  <rect x="620" y="230" width="270" height="64" rx="6" fill="#fdf3e7" stroke="#c8862b" stroke-dasharray="5,4"/>
+  <g fill="#222">
+    <text x="632" y="114" font-weight="bold">torchlean_check, verify ir, Python</text>
+    <text x="632" y="132" fill="#444" font-size="11.5">types, execute, compare, certify;</text>
+    <text x="632" y="148" fill="#444" font-size="11.5">Witness.checkDocument: one run of the</text>
+    <text x="632" y="164" fill="#444" font-size="11.5">program, one comparison, linear in the run;</text>
+    <text x="632" y="180" fill="#444" font-size="11.5">compiled by default: trusts Lean's compiler,</text>
+    <text x="632" y="196" fill="#444" font-size="11.5">its runtime and the JSON reader</text>
+
+    <text x="632" y="248" font-weight="bold">In Lean's kernel, on request</text>
+    <text x="632" y="266" fill="#444" font-size="11.5">the same statement by decide +kernel,</text>
+    <text x="632" y="282" fill="#444" font-size="11.5">for small runs written as Lean terms</text>
+  </g>
+
+  <g fill="#f3eefb" stroke="#7a5bb9">
+    <rect x="920" y="96" width="240" height="60" rx="6"/>
+    <rect x="920" y="164" width="240" height="60" rx="6"/>
+    <rect x="920" y="232" width="240" height="76" rx="6"/>
+  </g>
+  <g fill="#222">
+    <text x="932" y="114" font-weight="bold">Witness.checkDocument_sound</text>
+    <text x="932" y="132" fill="#444" font-size="11.5">accepted ⇒ DocumentCertified: outputs</text>
+    <text x="932" y="147" fill="#444" font-size="11.5">the program allows under the choices</text>
+
+    <text x="932" y="182" font-weight="bold">Witness.certificate</text>
+    <text x="932" y="200" fill="#444" font-size="11.5">whatever produced them, accepted</text>
+    <text x="932" y="215" fill="#444" font-size="11.5">outputs refine the spec, to the bits</text>
+
+    <text x="932" y="250" font-weight="bold">Refines, for all inputs</text>
+    <text x="932" y="268" fill="#444" font-size="11.5">Rust readings: Reading.rel_fn_iff;</text>
+    <text x="932" y="284" fill="#444" font-size="11.5">generated CUDA kernels:</text>
+    <text x="932" y="299" fill="#444" font-size="11.5">Kernel.Elementwise.refines</text>
+  </g>
+
+  <g stroke="#444" stroke-width="1.3" fill="none" marker-end="url(#arrow)">
+    <line x1="270" y1="124" x2="298" y2="124"/>
+    <line x1="270" y1="188" x2="298" y2="168"/>
+    <line x1="270" y1="252" x2="298" y2="194"/>
+    <line x1="270" y1="310" x2="298" y2="190"/>
+    <line x1="590" y1="152" x2="618" y2="152"/>
+    <line x1="590" y1="247" x2="618" y2="200"/>
+    <line x1="590" y1="315" x2="618" y2="212"/>
+    <line x1="890" y1="126" x2="918" y2="126"/>
+    <path d="M 890 262 L 905 262 L 905 142 L 918 142"/>
+    <line x1="1040" y1="156" x2="1040" y2="162"/>
+    <path d="M 270 346 L 282 346 L 282 380 L 1040 380 L 1040 310"/>
+  </g>
+  <text x="660" y="376" text-anchor="middle" font-size="11.5" fill="#5a3f99">claims for all inputs: Lean's kernel checks the proof, against the same relation</text>
+
+  <rect x="20" y="400" width="1140" height="200" rx="8" fill="#f7f7f2" stroke="#999"/>
+  <text x="590" y="422" text-anchor="middle" font-weight="bold" font-size="13" fill="#222">The relations, composed once along every graph and program</text>
+  <text x="590" y="439" text-anchor="middle" font-size="11.5" fill="#555">One refinement core under all of them. The evaluator is the pinned member of each.</text>
+  <g fill="#ffffff" stroke="#888">
+    <rect x="40" y="452" width="250" height="132" rx="6"/>
+    <rect x="320" y="452" width="250" height="132" rx="6"/>
+    <rect x="600" y="452" width="260" height="132" rx="6"/>
+    <rect x="890" y="452" width="250" height="132" rx="6" stroke="#6f9a3f"/>
+  </g>
+  <g fill="#222">
+    <text x="52" y="470" font-weight="bold">Op.allowed C</text>
+    <text x="52" y="488" fill="#444" font-size="11.5">an operator's outputs at any choice</text>
+    <text x="52" y="504" fill="#444" font-size="11.5">C admits: an order, a schedule;</text>
+    <text x="52" y="520" fill="#444" font-size="11.5">order rules pinned, covering, anyStart</text>
+    <text x="52" y="536" fill="#444" font-size="11.5">Op.allowed_real: over ℝ, the left fold</text>
+
+    <text x="332" y="470" font-weight="bold">Graph.spec</text>
+    <text x="332" y="488" fill="#444" font-size="11.5">one relational run, IR.runSpec;</text>
+    <text x="332" y="504" fill="#444" font-size="11.5">IR.runSpec_refines: steps compose</text>
+    <text x="332" y="520" fill="#444" font-size="11.5">Graph.spec_invokeSpec: Graph.eval</text>
+    <text x="332" y="536" fill="#444" font-size="11.5">Graph.spec_real: over ℝ, any order</text>
+    <text x="332" y="552" fill="#444" font-size="11.5">is the left fold's evaluation</text>
+
+    <text x="612" y="470" font-weight="bold">Program.spec</text>
+    <text x="612" y="488" fill="#444" font-size="11.5">typed programs: casts, calls, steps</text>
+    <text x="612" y="504" fill="#444" font-size="11.5">Program.spec_table: Program.eval</text>
+    <text x="612" y="520" fill="#444" font-size="11.5">Witness.Certified: output words match</text>
+    <text x="612" y="536" fill="#444" font-size="11.5">an allowed result, NaNs alike or not</text>
+
+    <text x="902" y="470" font-weight="bold">A family bound, proved once</text>
+    <text x="902" y="488" fill="#444" font-size="11.5">IEEE754.family_within_sum:</text>
+    <text x="902" y="504" fill="#444" font-size="11.5">within ((1 + u)^n − 1)(|start| + A)</text>
+    <text x="902" y="520" fill="#444" font-size="11.5">for every covering order, every n</text>
+    <text x="902" y="536" fill="#444" font-size="11.5">and every IEEE format;</text>
+    <text x="902" y="552" fill="#444" font-size="11.5">family_within_sum_zero: from zero,</text>
+    <text x="902" y="568" fill="#444" font-size="11.5">every order</text>
+  </g>
+  <g stroke="#444" stroke-width="1.3" fill="none" marker-end="url(#arrow)">
+    <line x1="290" y1="518" x2="318" y2="518"/>
+    <line x1="570" y1="518" x2="598" y2="518"/>
+  </g>
+</svg>

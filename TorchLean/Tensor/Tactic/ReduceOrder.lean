@@ -51,8 +51,9 @@ example (n : Nat) : (split 256 pairwise leftFold).Covers n := by
 FloatLib's catalog (`p` the precision, the fraction width plus one). The factor is rounded up to
 three digits, so the printed value is an upper bound. With the configured addition of FloatLib's
 binary family at these formats, a finite sum in the order from a start value that reads as zero is
-within `((1 + u)^d - 1) · Σ |xᵢ|` of `Σ xᵢ` (`TorchLean.IEEE754.abs_fold_add_sub_sum_le`); the
-bound needs that start value.
+within `((1 + u)^d - 1) · Σ |xᵢ|` of `Σ xᵢ`, and within it at the smaller depth of the tree without
+its start leaves (`TorchLean.IEEE754.abs_fold_add_sub_sum_le`); the bound needs that start
+value.
 
 The report builds the order's tree only to display it. The depth and the number of start leaves
 are folds over the order (`depth_tree_eq_fold`, `count_none_tree_eq_fold`), which compiled code
@@ -153,6 +154,10 @@ partial def orderValue? (e : Expr) : MetaM (Option ReduceOrder) := do
     let some outer ← orderValue? outer | return none
     return some (.stride l inner outer)
   | (``ReduceOrder.reverse, #[order]) => return (← orderValue? order).map .reverse
+  | (``ReduceOrder.grid, #[w, c]) =>
+    let some w ← natValue? w | return none
+    let some c ← natValue? c | return none
+    return some (.grid w c)
   | _ => return none
 
 /-! ## The report -/
@@ -244,15 +249,15 @@ open Lean Elab Command
 open TorchLean.Tensor (ReduceOrder)
 open TorchLean.Tactic.ReduceOrder (natValue? orderValue? report)
 
-/-- `#reduce_order order n` reports the tree of the reduction order `order` over `n` entries when
-it has at most 33 leaves, its depth and `depthBound`, whether the order covers the entries, and the
+/-- `#reduce_order order n` reports the tree of the reduction order `order` over `n` entries when it
+has at most 33 leaves, its depth and `depthBound`, whether the order covers the entries, and the
 factor `(1 + u)^d - 1` of the error bound at the depth `d` for binary16, bfloat16, binary32 and
-binary64. It computes the depth and the coverage by folds of the order, which build no tree
-except the given trees of its `ofTree` orders, pruned to their counts, and the start-free
-schedules of those orders at the lengths of their blocks and lanes (a chain over the positions at a
-length where the given tree does not have each position once); `depthBound` at `ofTree t` builds
-the order's tree.
-Both arguments must reduce to values; `.split 32 .leftFold .pairwise` needs no `open`. -/
+binary64. It computes the depth and the coverage by folds of the order, which build no tree except
+the given trees of its `ofTree` orders, pruned to their counts, and the start-free schedules of
+those orders at the lengths of their blocks and lanes (a chain over the positions at a length where
+the given tree does not have each position once); `depthBound` at `ofTree t` builds the order's
+tree. Both arguments must reduce to values, as
+`Tensor.ReduceOrder.split 32 leftFold Tensor.ReduceOrder.pairwise` does. -/
 syntax (name := reduceOrderStx) "#reduce_order " term:max ppSpace term:max : command
 
 @[command_elab reduceOrderStx, inherit_doc reduceOrderStx]

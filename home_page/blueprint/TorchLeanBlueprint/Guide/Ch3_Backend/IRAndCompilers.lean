@@ -5,6 +5,7 @@ import TorchLean.NN.IR.Order
 import TorchLean.NN.IR.Pretty
 import TorchLean.NN.IR.Program.Graph
 import TorchLean.NN.JAX
+import TorchLean.Verify.Witness
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 
@@ -88,9 +89,11 @@ shape-indexed SSA nodes that carry executable forward, JVP and VJP functions, an
 has no gradient buffers and no saved values. Where an imported program needs derivatives, such as
 an ATen backward operator, it holds a `pullback` step, which computes the dense pullback of one
 registered operator's rule (`Op.pullback`) and is an ordinary forward step of the program. The
-derivative theorems of {ref "autograd-proofs"}[Autograd Proofs] concern `GraphData` and the tape,
-and the IR's own derivative statements are the local tangent rules listed under graph
-transformations below.
+derivative theorems of {ref "autograd-proofs"}[Autograd Proofs] concern `GraphData` and the tape.
+An IR graph reaches them through its typed view, `IR.Graph.typedWith`, the graph replayed into the
+typed graph builder: its forward is `Graph.eval`, and a graph of smooth operators keeps smoothness,
+so the reverse-mode theorems apply to it. The IR's own tangent graphs have the local rules listed
+under graph transformations below.
 
 # Typed Programs
 %%%
@@ -272,23 +275,33 @@ by a value that can be an index, and each loop test returns one scalar Boolean.
 `Flow.Follows` relates the runs of one flow in two languages that take the same branches and
 iterations, and `Flow.Reals` instantiates it for real arithmetic: `Flow.Reals.dual_follows` for
 tangents and `Flow.Reals.rounded_follows` for rounding with `|rnd z - z| ≤ err z`. These theorems
-are about flows written in the real-arithmetic language `Flow.Reals.lang`. Applying them to an
-imported flow needs a proof that relates its blocks to that language, and none exists in the tree.
+are about flows written in the real-arithmetic language `Flow.Reals.lang`. No instance covers flows
+of IR graph blocks yet. A single straight-line graph block does have derivatives: its typed view
+`IR.Graph.typedWith` replays it into the typed graph builder, its forward is `Graph.eval` wherever
+that succeeds (`Graph.typedWith_forward`), and over `ℝ`, for a graph of smooth operators that read
+their inputs with their tangents, its reverse pass is the adjoint of the derivative of its output
+(`Graph.typedWith_vjp_eq_fderiv`). Its tangent graph computes the forward mode of the typed view
+where the tangent rule of every operator agrees with its forward-mode rule (`Graph.tangent_jvp`),
+and over `ℝ` the derivative of its output (`Graph.tangent_eq_fderiv`); the agreement is proved for
+`add`, `sub`, `neg`, `mul`, `log`, `sin`, `cos`, `reciprocal` and `straightThrough`.
 
 # Importing Framework Computations
 %%%
 tag := "ir-import-routes"
 %%%
 
-Every importer lives in the Python package {srcDir "python/torchlean"}[`python/torchlean`]. The
+Every importer lives in the Python package
+{srcDir "languages/python/torchlean"}[`languages/python/torchlean`]. The
 PyTorch, JAX, StableHLO and ONNX importers write a capture document whose `"artifact"` is a typed
 artifact of format `torchlean.ir`, together with the arguments and reference outputs as complete
 binary words and the element type and shape the framework recorded for each value it typed. The ONNX
 importer's document also lists the inputs that hold the graph's initializers as its `"state"`, and
 `torchlean.state` writes a state document of named parameter tensors. The operator importers read
 the format name, the record version, the operator codes and the pointwise forms from the op table
-that Lean computes (`IR.opTable`, written by `verify ir --op-table`), so the Python side has no
-second copy of the operator vocabulary. The routes:
+that Lean computes (`IR.opTable`, written by `verify ir --op-table`), and write every operator
+record with the functions that `languages/python/torchlean/_ops.py` generates from Lean's op schema
+(`IR.opSchema`, written by `verify ir --op-schema`), so the Python side has no second copy of the
+operator vocabulary. The routes:
 
 :::table +header
 *
@@ -345,18 +358,20 @@ JAX Interoperability] covers the PyTorch and JAX captures and the export of a Le
 {ref "stablehlo"}[the StableHLO page] covers that importer with recorded modules.
 
 The structural guarantee is the same for every route that writes a capture document. `IR.load_ok`
-and `IR.loadFlow_ok` state that each loaded program passes `Program.check .reference` and its
-payload passes `Program.Payload.check`, and `IR.load_declared` that every value the framework
-declared has its recorded element type and shape in the program:
+and `IR.loadFlow_ok` state that each loaded program passes `Program.check` at the reference runtime
+(`IR.Program.Machine.reference`) and its payload passes `Program.Payload.check`, and
+`IR.load_declared` that every value the framework declared has its recorded element type and shape
+in the program:
 
 ```lean (name := irLoadFlowOk)
 #check @IR.loadFlow_ok
 ```
 ```leanOutput irLoadFlowOk (whitespace := lax)
 @loadFlow_ok : ∀ {document : Lean.Json} {device : Backend.Device}
+  {tensors : Tensors}
   {flow : Flow (Program × Program.Payload Program.Machine.reference)}
   {fuel : ℕ},
-  loadFlow document device = Except.ok (flow, fuel) →
+  loadFlow document device tensors = Except.ok (flow, fuel) →
     (∀ b ∈ flow.blocks, b.1.check Program.Machine.reference = Except.ok () ∧
         b.2.check b.1 = Except.ok ()) ∧
       ∃ declared,
@@ -382,8 +397,8 @@ themselves are tables in the repository:
   ATen and JAX operators, with the frontend lowering rules for conversions, reductions,
   normalization, complex values, runtime indexing, random draws, branches and loops, contractions,
   float8 arithmetic and accumulation precision.
-- {src "python/README.md"}[`python/README.md`], section "StableHLO", lists every operation of the
-  StableHLO specification with its IR operator or the reason it is refused.
+- {src "languages/python/README.md"}[`languages/python/README.md`], section "StableHLO", lists every
+  operation of the StableHLO specification with its IR operator or the reason it is refused.
 - {src "docs/PYTORCH.md"}[`docs/PYTORCH.md`] describes the captured PyTorch operators and their
   wire records.
 
@@ -444,6 +459,55 @@ The left-fold theorem has no hypothesis beyond a successful evaluation:
     g.withLeftFold.eval payload inputs = Except.ok outputs
 ```
 
+## Allowed Results and Certificates
+%%%
+tag := "ir-allowed-results"
+%%%
+
+A graph's spec is what it may return when each operator may return what an operator semantics
+allows, composed along the graph by one relational run (`IR.runSpec`). Under the operator table's
+semantics it is `Graph.eval` (`IR.Graph.spec_invokeSpec`). Under `Op.allowed C`, each operator
+may return its outputs at any choice `C` admits, another order for a sum among them. `pinned`
+keeps every operator's own orders, `covering` admits every order that reads each entry and the
+start value once, and `anyStart` also the orders that read an identity start value any number of
+times. Over `ℝ` every order family between `covering` and `anyStart` is the left fold, with no
+premise on the graph:
+
+```lean (name := irSpecReal)
+#check @IR.Graph.spec_real
+```
+```leanOutput irSpecReal (whitespace := lax)
+@Graph.spec_real : ∀ {C : Op.Choices},
+  Op.OrderRule.covering.orderChoices ≤ C →
+    C ≤ Op.OrderRule.anyStart.orderChoices →
+      ∀ (g : Graph) (payload : Payload ℝ)
+        (inputs outputs : List (ErasedValue ℝ)),
+        Graph.spec (Op.allowed C) g payload inputs outputs ↔
+          g.withLeftFold.eval payload inputs = Except.ok outputs
+```
+
+A run that some implementation produced, in any language, is checked against the same relation by
+`certify`. `Witness.checkDocument` recomputes the program once on the reference runtime, each step
+at the choice the document's witness names where the choices admit it, and compares the outputs.
+Its soundness theorem says what a pass means, whoever produced the run and the witness:
+
+```lean (name := irCertify)
+#check @Witness.checkDocument_sound
+```
+```leanOutput irCertify (whitespace := lax)
+@Witness.checkDocument_sound : ∀ {document : Lean.Json}
+  {A : Choices} {bitwise : Bool} {tensors : Tensors},
+  Witness.checkDocument document A bitwise tensors =
+      Except.ok () →
+    Witness.DocumentCertified document A bitwise tensors
+```
+
+`Witness.DocumentCertified` says that the document loads, with the tensors of its tensors file,
+and that its reference outputs are ones the program allows under the choices `A`, compared under
+the NaN policy `bitwise`. {ref "ch-writing-specs"}[Writing Specs] reads these relations
+through the spec language, and {src "docs/FRONTEND.md"}[`docs/FRONTEND.md`] says what a producer in
+another language writes.
+
 # Execution
 %%%
 tag := "ir-execution"
@@ -480,7 +544,9 @@ set. For a jaxpr document without control flow whose reference XLA's CPU backend
 failed comparison is rerun as XLA's compiled code computes it, and the documented XLA behaviours
 that reproduce every differing entry are listed in `consistent_with`; that list is advice, and the
 comparison still fails. The command line form is
-`verify ir [--bitwise] <document.json> [types|execute|compare]...`.
+`verify ir [--bitwise] <document.json> [types|execute|compare]...`, which also reads the
+safetensors file beside a document of version 2, the one the Python captures write, whose tensors
+are entries of that file.
 
 The repository's differential tests:
 
@@ -546,7 +612,7 @@ entries of a vector of any length leaves the graph's output unchanged. The runne
 and no theorem links the document to it. For work starting from Python,
 `torchlean.verify(..., export="M.lean")` writes a Lean module that embeds the capture and proves,
 by `decide +kernel`, that its artifact decodes and its program (each block's, for a flow) passes
-`Program.check .reference`. Further
+`Program.check` at the reference runtime (`IR.Program.Machine.reference`). Further
 theorems about the embedded program use the operator rules and the tensor semantics, and are
 separate proofs.
 
@@ -568,10 +634,10 @@ result passes the loader's checks. Concretely:
   needs a known range, and a capture holds at most `1 << 10` such branches.
 - *Control flow* is JAX's `cond`, `scan` and `while` and torch.export's `torch.cond`, `while_loop`,
   `map` and `invoke_subgraph`. A loop runs at most its recorded fuel per entry.
-- *Element types* that the reference runtime executes are the binary formats, Booleans and
-  integers of any fixed width. The other element types of `DType` are validated, and
-  `Program.check .reference` rejects them as scalars. The JAX importer holds a complex value of
-  shape `s` as a real tensor of shape `s ++ [2]`.
+- *Element types* that the reference runtime executes are the binary formats, Booleans and integers
+  of any fixed width. The other element types of `DType` are validated, and `Program.check` at the
+  reference runtime (`IR.Program.Machine.reference`) rejects them as scalars. The JAX importer holds
+  a complex value of shape `s` as a real tensor of shape `s ++ [2]`.
 - *Refused* are effects and mutation in jaxprs, tokens, infeed, outfeed, send and receive in
   StableHLO, custom calls that do more than annotate their operand, custom operations and calls
   in the loaders, and every operation without a lowering rule.

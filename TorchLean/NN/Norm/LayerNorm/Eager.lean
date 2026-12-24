@@ -71,7 +71,7 @@ theorem eager_value_eq_layerNorm (t : Tape (Tape.Value ℝ)) (xId gammaId betaId
   have hspec := Op.rule?_layerNorm_matrix (α := ℝ) (Shape.size_vector m).symm
     (Shape.size_vector n).symm rfl
   obtain ⟨t', o, h⟩ := Tape.exists_apply_eq_ok (name := "layer_norm")
-    (by simp only [Op.check]) hspec hxs rfl (Nat.le_of_eq rfl)
+    rfl hspec hxs rfl (Nat.le_of_eq rfl)
   rw [h, Tape.apply_value h hspec hxs]
   simp [Except.toOption, Tape.Outs.positions, Tape.getValue?,
     Tape.apply_node h hspec hxs rfl, Tape.recordedNode, Tensor.item_scalar]
@@ -109,7 +109,7 @@ theorem eager_backward_eq_fderiv (hn : 0 < n)
   have hspec := Op.rule?_layerNorm_matrix (α := ℝ) (Shape.size_vector m).symm
     (Shape.size_vector n).symm rfl
   obtain ⟨t', o, h⟩ := Tape.exists_apply_eq_ok (name := "layer_norm")
-    (by simp only [Op.check]) hspec hxs rfl (Nat.le_of_eq rfl)
+    rfl hspec hxs rfl (Nat.le_of_eq rfl)
   rw [adjoint_fderiv_eq_backward hn hε]
   dsimp only
   rw [inputX_pack, inputGamma_pack, inputBeta_pack, h, Tape.apply_value h hspec hxs]

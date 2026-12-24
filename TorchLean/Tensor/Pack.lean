@@ -108,6 +108,12 @@ theorem get_set_of_ne : {ss : List ι} →
   | [], .nil => .nil
   | _ :: ss, .cons x xs => .cons (f x) (map (f := f) (ss := ss) xs)
 
+/-- Mapping the identity over a pack gives the pack back. -/
+@[simp] theorem map_id {ss : List ι} (xs : Pack F ss) : xs.map (fun x => x) = xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => exact congrArg (Pack.cons x) ih
+
 /-- Apply an index-preserving effectful function to every entry, from left to right. -/
 def mapM {m : Type → Type} [Monad m] (f : ∀ {s : ι}, F s → m (G s)) :
     {ss : List ι} → Pack F ss → m (Pack G ss)
@@ -132,6 +138,68 @@ def mapM {m : Type → Type} [Monad m] (f : ∀ {s : ι}, F s → m (G s)) :
 def append : {ss₁ ss₂ : List ι} → Pack F ss₁ → Pack F ss₂ → Pack F (ss₁ ++ ss₂)
   | [], _, .nil, ys => ys
   | _ :: ss₁, ss₂, .cons x xs, ys => .cons x (append (ss₁ := ss₁) (ss₂ := ss₂) xs ys)
+
+/-- The pack over the index list `all` with the entry `x` before the entries `xs`. Its cell keeps
+the tail of `all`, so a recursion that builds a pack over one list takes every cell's index list
+from it and computes none. -/
+@[inline] def consOver {s : ι} {ss : List ι} (all : List ι) (h : all = s :: ss) (x : F s)
+    (xs : Pack F all.tail) : Pack F all :=
+  have whole : s :: all.tail = all := by rw [h]; rfl
+  whole ▸ .cons x xs
+
+/-- `append` over the index list `all` of the result. -/
+def appendOver {ss₁ ss₂ : List ι} (all : List ι) (h : all = ss₁ ++ ss₂) (xs : Pack F ss₁)
+    (ys : Pack F ss₂) : Pack F all :=
+  match ss₁, xs with
+  | [], .nil => h ▸ ys
+  | _ :: _, .cons x xs => consOver all h x (appendOver all.tail (by rw [h]; rfl) xs ys)
+
+/-- `append` with the index list of the result computed once: every cell keeps its suffix of that
+one list, where `append` computes the index list of each cell again. -/
+def appendKept {ss₁ ss₂ : List ι} (xs : Pack F ss₁) (ys : Pack F ss₂) : Pack F (ss₁ ++ ss₂) :=
+  appendOver (ss₁ ++ ss₂) rfl xs ys
+
+/-- Keeping the index list changes no entry: `appendKept` is `append`. -/
+theorem appendKept_eq {ss₁ ss₂ : List ι} (xs : Pack F ss₁) (ys : Pack F ss₂) :
+    appendKept xs ys = append xs ys := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => exact congrArg (Pack.cons x) ih
+
+/-- Compiled code runs `append` as `appendKept`. -/
+@[csimp] theorem append_eq_appendKept : @append = @appendKept := by
+  funext ι F ss₁ ss₂ xs ys
+  exact (appendKept_eq xs ys).symm
+
+/-- The entries of a pack over the family `fun a => F (f a)`, as a pack of `F` over the images of
+the indices under `f`. -/
+def reindex {κ : Type} (f : κ → ι) : {ks : List κ} → Pack (fun a => F (f a)) ks → Pack F (ks.map f)
+  | [], .nil => .nil
+  | _ :: _, .cons x xs => .cons x (reindex f xs)
+
+/-- `reindex` over the index list `all` of the result. -/
+def reindexOver {κ : Type} (f : κ → ι) {ks : List κ} (all : List ι) (h : all = ks.map f)
+    (xs : Pack (fun a => F (f a)) ks) : Pack F all :=
+  match ks, xs with
+  | [], .nil => h ▸ .nil
+  | _ :: _, .cons x xs => consOver all h x (reindexOver f all.tail (by rw [h]; rfl) xs)
+
+/-- `reindex` with the index list of the result computed once, as in `appendKept`. -/
+def reindexKept {κ : Type} (f : κ → ι) {ks : List κ} (xs : Pack (fun a => F (f a)) ks) :
+    Pack F (ks.map f) :=
+  reindexOver f (ks.map f) rfl xs
+
+/-- Keeping the index list changes no entry: `reindexKept` is `reindex`. -/
+theorem reindexKept_eq {κ : Type} (f : κ → ι) {ks : List κ} (xs : Pack (fun a => F (f a)) ks) :
+    reindexKept f xs = reindex f xs := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => exact congrArg (Pack.cons x) ih
+
+/-- Compiled code runs `reindex` as `reindexKept`. -/
+@[csimp] theorem reindex_eq_reindexKept : @reindex = @reindexKept := by
+  funext ι F κ f ks xs
+  exact (reindexKept_eq f xs).symm
 
 /-- Split a pack at a statically known boundary of its index list. -/
 def split : {ss₁ ss₂ : List ι} → Pack F (ss₁ ++ ss₂) → Pack F ss₁ × Pack F ss₂
@@ -186,6 +254,16 @@ theorem snoc_eq_append {τ : ι} {ss : List ι} (xs : Pack F ss) (x : F τ) :
   induction xs with
   | nil => rfl
   | cons y ys ih => simp only [snoc, append, ih]
+
+/-- `snoc` with the index list of the result computed once: `appendKept` of the one-entry pack. -/
+@[no_expose] def snocFast {τ : ι} {ss : List ι} (xs : Pack F ss) (last : F τ) :
+    Pack F (ss ++ [τ]) :=
+  appendKept xs (.cons last .nil)
+
+/-- Compiled code runs `snoc` as `snocFast`. -/
+@[csimp] theorem snoc_eq_snocFast : @snoc = @snocFast := by
+  funext ι F τ ss xs last
+  exact (snoc_eq_append xs last).trans (appendKept_eq xs _).symm
 
 /-- Transport a pack along an equality of index lists. -/
 def cast {ss₁ ss₂ : List ι} (h : ss₁ = ss₂) (xs : Pack F ss₁) : Pack F ss₂ :=
@@ -300,61 +378,34 @@ def toArray {β : Type} : {ss : List ι} → Pack (fun _ => β) ss → Array β
   | [], .nil => #[]
   | _ :: _, .cons x xs => #[x] ++ toArray xs
 
+/-- Push the image under `f` of every entry of a pack onto `acc`, from the head of the pack on. -/
+def pushOnto {β : Type} (f : ∀ {s : ι}, F s → β) : {ss : List ι} → Pack F ss → Array β → Array β
+  | [], .nil, acc => acc
+  | _ :: _, .cons x xs, acc => pushOnto f xs (acc.push (f x))
+
+/-- `toArray` in one pass of pushes, where `toArray` copies the entries after each one again. -/
+def toArrayFast {β : Type} {ss : List ι} (xs : Pack (fun _ => β) ss) : Array β :=
+  xs.pushOnto (fun x => x) #[]
+
+/-- Pushing the images of the entries of a pack onto `acc` appends their array to it. -/
+theorem pushOnto_eq {β : Type} (f : ∀ {s : ι}, F s → β) {ss : List ι} (xs : Pack F ss)
+    (acc : Array β) :
+    xs.pushOnto f acc = acc ++ (xs.map (G := fun _ => β) f).toArray := by
+  induction xs generalizing acc with
+  | nil => simp [pushOnto, toArray]
+  | cons x xs ih => simp [pushOnto, toArray, ih]
+
+/-- Compiled code runs `toArray` as `toArrayFast`. -/
+@[csimp] theorem toArray_eq_toArrayFast : @toArray = @toArrayFast := by
+  funext ι β ss xs
+  simp [toArrayFast, pushOnto_eq]
+
 /-- Listing the entries of a pack gives one array element per index. -/
 @[simp] theorem size_toArray {β : Type} {ss : List ι} (xs : Pack (fun _ => β) ss) :
     xs.toArray.size = ss.length := by
   induction xs with
   | nil => rfl
   | cons _ _ ih => simp [toArray, ih, Nat.add_comm]
-
-/--
-Build the extended index list together with the pack. Each constructor shares the index-list
-suffix returned by the recursive call instead of appending to the original suffix again.
--/
-private def snocWithIndices {τ : ι} : {ss : List ι} → Pack F ss → F τ →
-    (indices : List ι) × Pack F indices
-  | [], .nil, last => ⟨[τ], .cons last .nil⟩
-  | s :: ss, .cons first rest, last =>
-      let result := snocWithIndices (ss := ss) rest last
-      ⟨s :: result.1, .cons (ss := result.1) first result.2⟩
-
-private theorem snocWithIndices_eq {ss : List ι} {τ : ι} (xs : Pack F ss) (last : F τ) :
-    snocWithIndices xs last = ⟨ss ++ [τ], snoc xs last⟩ := by
-  induction ss with
-  | nil =>
-      cases xs
-      rfl
-  | cons s ss ih =>
-      cases xs with
-      | cons first rest =>
-          exact congrArg
-            (fun result : (indices : List ι) × Pack F indices =>
-              (⟨s :: result.1, .cons (ss := result.1) first result.2⟩ :
-                (indices : List ι) × Pack F indices)) (ih rest)
-
-private theorem transport_snd_of_eq {ss : List ι} (result : (indices : List ι) × Pack F indices)
-    (xs : Pack F ss) (h : result = ⟨ss, xs⟩) :
-    Eq.mp (congrArg (Pack F) (congrArg Sigma.fst h)) result.2 = xs := by
-  subst result
-  rfl
-
-/-- An implementation of `snoc` that shares index-list suffixes, with the same result type. -/
-@[no_expose] def snocFast {τ : ι} {ss : List ι} (xs : Pack F ss) (last : F τ) :
-    Pack F (ss ++ [τ]) :=
-  let result := snocWithIndices xs last
-  have indices_eq : result.1 = ss ++ [τ] :=
-    congrArg Sigma.fst (snocWithIndices_eq xs last)
-  Eq.mp (congrArg (Pack F) indices_eq) result.2
-
-private theorem snocFast_eq_snoc {ss : List ι} {τ : ι} (xs : Pack F ss) (last : F τ) :
-    snocFast xs last = snoc xs last := by
-  unfold snocFast
-  exact transport_snd_of_eq _ _ (snocWithIndices_eq xs last)
-
-/-- Compile `snoc` with shared index-list suffixes while keeping its logical definition. -/
-@[csimp] theorem snoc_eq_snocFast : @snoc = @snocFast := by
-  funext ι F τ ss xs last
-  exact (snocFast_eq_snoc xs last).symm
 
 end Pack
 

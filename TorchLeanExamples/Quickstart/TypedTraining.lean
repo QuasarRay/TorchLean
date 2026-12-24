@@ -9,7 +9,7 @@ module
 public import TorchLean.NN.Sequential.Training
 public import TorchLean.NN.Optimizer.Constructor
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 public import TorchLean.Tensor.Operations
 
 /-!

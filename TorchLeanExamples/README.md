@@ -23,13 +23,14 @@ After that, follow the question you care about rather than a fixed sequence:
 | --- | --- |
 | [`Quickstart/`](Quickstart/README.md) | Tensors, autograd, training, your own operators with `custom_op`, and a first proof. |
 | [`Models/`](Models/README.md) | Supervised, vision, sequence, generative, operator-learning, and RL workloads. |
+| [`Zoo/`](Zoo/README.md) | The models with no theorem and no library user, such as `nn.cnn`, `nn.resnet`, `nn.vit` and `nn.bert`, under their library names. |
 | [`Data/`](Data/README.md) | CSV/NPY loading and dataset boundaries. |
 | `Transcendentals.lean` | A custom differentiable scalar function and the theorem behind its gradient. |
 | [`Verification/`](Verification/README.md) | Runnable property checks, proofs, and small certificate artifacts. |
 | [`Interop/`](Interop/README.md) | JAX graphs and PyTorch state dictionaries crossing into TorchLean. |
 | `Profiler/` | `torchlean profile_train` profiles the quickstart MLP's training loop under a schedule (`Train.lean`), and `torchlean profile_overhead` measures the profiler's cost on its batch step (`Overhead.lean`). |
 | `Tree/` | Folds, hylomorphisms and unfolds over sample trees with their certificates, and the `tree_bench` benchmark. |
-| `Reveal/` | `torchlean reveal_order` (`Order.lean`) reveals, from a reduction's outputs, the tree in which it adds its entries, for a fold in Lean, a CUDA runtime kernel, or an outside program that follows its protocol, such as `kernel.py` for NumPy and PyTorch. `Sum.lean` proves which tree the reveal gives for the specification of the deterministic CUDA sum, and `orders.tsv` holds recorded results. |
+| `Reveal/` | `torchlean reveal_order` (`Order.lean`) reveals, from a reduction's outputs, the tree in which it adds its entries, for a fold in Lean, a LibTorch kernel on a CUDA device or the CPU, or an outside program that follows its protocol, such as `kernel.py` for NumPy and PyTorch. `Sum.lean` proves which tree the reveal gives for the specification of the deterministic CUDA sum, and `orders.tsv` holds recorded results. |
 | [`DeepDives/`](DeepDives/README.md) | Advanced autograd, floating-point semantics, graph IR, and runtime internals. |
 | `DeepDives/Muon.lean` | Proofs about one Muon step: direction, momentum buffer and updated parameters. |
 | [`BugZoo/`](BugZoo/README.md) | Small checked case studies of ML failure modes. |
@@ -39,8 +40,8 @@ two. A successful training run is evidence about that run. A theorem is checked 
 builds. The verification READMEs say exactly what each certificate checker accepts and what that
 acceptance does not establish.
 
-Reusable operations and runtimes are under `TorchLean/`; this directory holds the examples and their
-small fixtures.
+Reusable operations and runtimes are under `TorchLean/`; this directory holds the examples, their
+small fixtures and the model zoo.
 
 ## Building and running them
 
@@ -116,12 +117,14 @@ the seed, so a PyTorch twin that reads them sees the same minibatches.
 | `bench_frozenlake` | FrozenLake 4 x 4, value iteration | `--table data/bench/frozenlake/frozenlake_4x4.json --discount 0.99 --sweeps 2000` (CPU) |
 | `bench_logits` | a classifier's logits across minibatch sizes | `--help` |
 | `bench_gemm` | the reproducible matrix product against cuBLAS | `--dir DIR --dtype f32 --mode bits --out OUT` or `--mode time --warmup 5 --reps 30`; `bench_inputs.py gemm f32 2048 0 DIR` writes the operands |
-| `bench_step` | one training step of an MLP, CNN, Transformer, ViT and GRU | `--arch mlp` (and shape options, `--replay`) |
-| `bench_wide` | the seven models of the cross-framework step comparison | `--model gcn` (or `mlp`, `lenet5`, `resnet20`, `gru`, `encoder`, `gpt2`), `--replay` |
+| `bench_step` | one training step of an MLP, CNN, Transformer, ViT and GRU | `--arch mlp` (and shape options, `--no-replay`) |
+| `bench_wide` | the models of the cross-framework step comparison | `--model gcn` (or `mlp`, `lenet5`, `resnet20`, `resnet50`, `gru`, `encoder`, `gpt2`), `--no-replay` |
 | `bench_heldout` | twelve architectures written only on the public API | `--help` |
+| `bench_apps` | ten scientific and numerical programs (stencil, N-body, GEMM, scans, sorting, PageRank, filtering, Monte Carlo, FFT, a dense solve) on the CPU and CUDA | `--workload heat --size small --device cuda` (`--no-replay`); `scripts/bench/apps.py` runs them against PyTorch and NumPy |
+| `bench_ir_scale` | graph evaluation, prediction and import by depth (CPU) | `--model transformer --depth 32 --mode eval`, or `--mode import --document DOC.json` |
 
 Each module's docstring gives the model, the data and the recipe's source. Every command needs
-the CUDA build (`-Kcuda=true`) except `bench_frozenlake`.
+the CUDA build (`-Kcuda=true`) except `bench_frozenlake`, `bench_ir_scale` and `bench_apps --device cpu`.
 
 ## Documentation
 

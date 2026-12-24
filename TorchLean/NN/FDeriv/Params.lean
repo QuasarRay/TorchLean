@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.FDeriv
-public import TorchLean.NN.Gradients.Linear
+public import TorchLean.NN.FDeriv.Linear
 public import TorchLean.Tensor.LinearAlgebra.Matrix
 public import TorchLean.Tensor.Euclidean
 

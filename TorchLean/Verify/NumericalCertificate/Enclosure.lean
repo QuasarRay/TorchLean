@@ -37,7 +37,7 @@ The real, IEEE and decoded enclosures and the error relation are `Tensor.Forall`
 scalar check `withinRange`, read by `Tensor.all_eq_true_iff`.
 
 Main declarations: `TensorEnclosed`, `isTensorWithinRange_eq_true_iff`,
-`TensorErrorLe.of_check`, `sumLeftRange`.
+`TensorErrorLe.of_check`, `sumRange`.
 -/
 
 @[expose] public section
@@ -175,10 +175,12 @@ theorem mul_realMem {a b : Interval Value} {x y : Real}
 def zeroRange : Interval Value :=
   Binary.Interval.point (ExecFloat.Binary.zero false)
 
-/-- Outward-rounded enclosure of a left fold that adds `count` values from `range`, starting from
-`+0` as the tensor reduction does. -/
-def sumLeftRange (count : Nat) (range : Interval Value) : Interval Value :=
-  (List.range count).foldl (fun acc _ => Binary.Interval.add acc range) zeroRange
+/-- Outward-rounded enclosure of a sum of `count` values from `range` in the order `order`, starting
+from `+0` as the tensor reduction does: the order's fold of interval additions
+(`Tensor.ReduceOrder.fold`), so a grid of lanes that each start from `+0`, such as the CUDA sum
+`ReduceOrder.cudaTree`, adds the start's point wherever it does. -/
+def sumRange (order : ReduceOrder) (count : Nat) (range : Interval Value) : Interval Value :=
+  order.fold count Binary.Interval.add zeroRange fun _ => range
 
 /-- Enclose a scaled contraction without requiring its unscaled product to fit the format.
 
@@ -196,7 +198,7 @@ def scaledContractionRange? (count : Nat) (left right scale : Interval Value) :
   let sum : Interval Rat := ⟨count * product.lo, count * product.hi⟩
   let weighted ← Interval.mul? Interval.Internal.rationalOutwardRounding sum c
   let staged := Binary.Interval.mul
-    (sumLeftRange count (Binary.Interval.mul left right)) scale
+    (sumRange .leftFold count (Binary.Interval.mul left right)) scale
   let bounds := match staged.decode? Binary.toRat? with
     | none => weighted
     | some previous => ⟨min weighted.lo previous.lo, max weighted.hi previous.hi⟩
@@ -238,7 +240,7 @@ theorem scaledContractionRange?_sound {count : Nat}
         ((Interval.containsReal_iff_of_decode? hc' _).1 hc))
   apply Interval.containsReal_encloseInterval? Binary.intervalRounding hout
   cases hstaged : (Binary.Interval.mul
-      (sumLeftRange count (Binary.Interval.mul left right)) scale).decode? Binary.toRat? with
+      (sumRange .leftFold count (Binary.Interval.mul left right)) scale).decode? Binary.toRat? with
   | none => simpa [hstaged] using (Interval.containsReal_some_iff _ _).1 hweighted
   | some previous =>
       have hw := (Interval.containsReal_some_iff _ _).1 hweighted
@@ -446,7 +448,7 @@ theorem abs_tensorEnclosed {shape : Shape} {x : Tensor Real shape}
   change TensorEnclosed _ (Tensor.map (fun t => |t|) x)
   exact Tensor.forall_map hx fun _ hx' => abs_realMem ha hx'
 
-/-- Tensor-level soundness of directed interval square root for `Op.sqrt .unclamped`. -/
+/-- Tensor-level soundness of directed interval square root for `Op.sqrt unclamped`. -/
 @[op_cert Op.sqrt enclosure]
 theorem sqrt_tensorEnclosed {shape : Shape} {x : Tensor Real shape}
     {a : Interval Value} (ha : Binary.Interval.Valid a)

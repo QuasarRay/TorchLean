@@ -227,7 +227,8 @@ theorem Op.cumprod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
       (fderiv ℝ (fun x' =>
         (((Op.cumprod dim order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
-  simp only [Op.rule?_cumprod, Option.get_some, Tensor.cumprod_eq_leftFold_real _ dim hcov]
+  simp only [Op.rule?_cumprod, Option.get_some,
+    Tensor.cumprod_eq_leftFold (α := ℝ) mul_assoc mul_comm _ dim (.inl hcov)]
   op_deriv
 
 namespace StateSpace

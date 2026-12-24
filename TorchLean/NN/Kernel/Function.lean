@@ -12,8 +12,8 @@ public import TorchLean.NN.Autograd.Frontend
 /-!
 # Ordinary functions on tensors
 
-`f.run input (device := .cpu)` applies an ordinary Lean scalar function to a tensor.
-`f.run input (device := .cuda)` uses generated CUDA for supported scalar functions, and LibTorch
+`f.run input (device := cpu)` applies an ordinary Lean scalar function to a tensor.
+`f.run input (device := cuda)` uses generated CUDA for supported scalar functions, and LibTorch
 operations for supported whole-tensor functions. With `grad := true`, `run` records either kind
 with the autograd operations and returns the forward value and the input pullback. A function that
 the recorder cannot record (an unsupported operation, or an instance that computes something other
@@ -102,7 +102,7 @@ def prepareTensorFunction : TacticM Unit := withMainContext do
           throwError "could not identify the tensor function's reference; {diagnostic}"
         mkLambdaFVars locals (← instantiateMVars evidence)
       let compiled ← instantiateMVars (mkApp partialConstructor evidence)
-      mkAppOptM ``Except.ok #[some (mkConst ``String), some contract, some compiled]
+      mkAppM ``Kernel.Elementwise.forDevice #[compiled]
     catch error =>
       let message ← error.toMessageData.toString
       saved.restore
@@ -123,7 +123,6 @@ public section
 
 namespace TorchLean.Kernel
 
-open Backend.Device
 
 /-- Determine the result shape from the ordinary function's signature, before call-site recording,
 so indexing and other consumers can infer their types without waiting for source elaboration. A
@@ -162,12 +161,12 @@ trust boundaries. The `prepare_tensor_function` tactic supplies the compilation 
 -/
 def mapOnDevice {α : Type} [Storage α]
     {shape : Shape}
-    (f : α → α) (input : Tensor α shape) (device : Backend.Device := cpu)
+    (f : α → α) (input : Tensor α shape) (device : Backend.Device := .cpu)
     (gpuScalar? : Option (Kernel.Scalar α) := by
       first | exact some inferInstance | exact none)
     (compilation : Except String (Kernel.Elementwise 1 f) := by prepare_tensor_function) :
     IO (Tensor α shape) := do
-  if device == cpu then
+  if device == .cpu then
     return Tensor.map f input
   if !(gpuScalar?.any fun scalar => scalar.precision.isSupportedOnGPU) then
     IO.eprintln "custom computation: this scalar type is CPU-only; \
@@ -179,20 +178,20 @@ def mapOnDevice {α : Type} [Storage α]
 /-- Record on the autograd tape without narrowing a custom function's element carrier. On `.cuda`,
 a carrier that the GPU tape holds neither natively nor in encoded form is recorded on the CPU
 tape with a diagnostic (`Session.Config.tapeDevice`). -/
-def recordOnDevice {α : Type} [Storage α] [TensorTransfer α]
+def recordOnDevice {α : Type} [Storage α] [Context α] [TensorTransfer α]
     {input output : Shape} (recording : autograd.Recording α input output)
     (value : Tensor α input) (device : Backend.Device) :
     IO (autograd.TapedValue α input output) :=
   recording.run value device
 
 /-- Whole-tensor GPU execution shares the recorded runtime's precision policy. -/
-def applyOnDevice {α : Type} [Storage α] [TensorTransfer α]
+def applyOnDevice {α : Type} [Storage α] [Context α] [TensorTransfer α]
     {input output : Shape} (f : Tensor α input → Tensor α output)
     (recording : Except String (autograd.Recording α input output))
     (value : Tensor α input) (device : Backend.Device) : IO (Tensor α output) := do
-  if device == cpu then return f value
+  if device == .cpu then return f value
   if Session.Config.tapeDevice (α := α) { backend := .maintained device } (encoded := true) ==
-      cpu then
+      .cpu then
     IO.eprintln "autograd: this scalar uses the CPU tape; keeping its type and precision"
     return f value
   match recording with
@@ -256,14 +255,12 @@ def prepareFunctionExecution : TacticM Unit := withMainContext do
         let result ← try
           elabTermEnsuringType
             (← `(Except.ok {
-              context := inferInstance
               program := record_function% $source })) (some recordingType)
         catch error =>
           if !elementwise then throw error
           saved.restore
           elabTermEnsuringType (← `(Except.ok
             (autograd.Recording.elementwise {
-              context := inferInstance
               program := record_function% $source }))) (some recordingType)
         synthesizeSyntheticMVarsNoPostponing
         instantiateMVars result
@@ -310,7 +307,7 @@ public section
 
 namespace Function
 
-open TorchLean Backend.Device
+open TorchLean
 
 /-- Execute an ordinary scalar or tensor function with inferred shapes and element type.
 
@@ -330,7 +327,7 @@ reported fallback. Scalar branch decisions synchronize to Lean and record only t
 @[nolint unusedArguments]
 def run {α ι ο : Type} [Storage α] {input output : Shape}
     (f : ι → ο) (value : Tensor α input) [Kernel.ResultShape α ι ο input output]
-    (device : Backend.Device := cpu)
+    (device : Backend.Device := .cpu)
     (grad : Bool := false)
     (execution : Kernel.Execution f α input output grad := by prepare_function_execution) :
     IO (match (generalizing := false) grad with
@@ -347,12 +344,12 @@ source-equivalence and foreign-code boundaries as `Function.run`.
 -/
 def zipWith {α : Type} [Storage α]
     {shape : Shape}
-    (f : α → α → α) (left right : Tensor α shape) (device : Backend.Device := cpu)
+    (f : α → α → α) (left right : Tensor α shape) (device : Backend.Device := .cpu)
     (gpuScalar? : Option (Kernel.Scalar α) := by
       first | exact some inferInstance | exact none)
     (compilation : Except String (Kernel.Elementwise 2 f) := by prepare_tensor_function) :
     IO (Tensor α shape) := do
-  if device == cpu then
+  if device == .cpu then
     return Tensor.zipWith f left right
   if !(gpuScalar?.any fun scalar => scalar.precision.isSupportedOnGPU) then
     IO.eprintln "custom computation: this scalar type is CPU-only; \

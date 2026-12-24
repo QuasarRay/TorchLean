@@ -89,8 +89,9 @@ def load
     (path : System.FilePath) : IO Unit := do
   match objective.optimizerStateReader? with
   | some _ =>
-      let some found := Checkpoint.Blocks.decode (← IO.FS.readBinFile path)
-        | throw <| IO.userError s!"Checkpoint: {path} holds no optimizer state"
+      let bytes ← IO.FS.readBinFile path
+      let some found := Checkpoint.Blocks.decode bytes
+        | throw <| IO.userError s!"Checkpoint: {path}: {Checkpoint.Blocks.refusal bytes}"
       objective.installRunBlocks found
   | none =>
       throw <| IO.userError

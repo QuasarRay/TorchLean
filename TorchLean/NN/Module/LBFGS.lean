@@ -39,7 +39,8 @@ open TorchLean.Tensor
 namespace optim.LBFGS
 
 /-- The scalar of a one-entry buffer, read back to the host as `α`. -/
-def readScalar {α : Type} [Storage α] [TensorTransfer α] (buffer : LibTorch.Buffer) : IO α := do
+def readScalar {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    (buffer : LibTorch.Buffer) : IO α := do
   let values ← LibTorch.Buffer.toFloatArrayIO buffer
   let some value := values.data[0]?
     | throw <| IO.userError "L-BFGS: a device reduction returned no value"
@@ -56,7 +57,7 @@ summed magnitude the sum of the magnitudes, and the largest magnitude the row ma
 magnitudes, or the NaN of their sum when an entry is a NaN. The buffers of one operation must be on
 one device.
 -/
-def Space.buffer {α : Type} [Storage α] [TensorTransfer α] (toFloat : α → Float) :
+def Space.buffer {α : Type} [Storage α] [Context α] [TensorTransfer α] (toFloat : α → Float) :
     Space α LibTorch.Buffer where
   neg x := LibTorch.Buffer.scale x (-1)
   sub := LibTorch.Buffer.sub
@@ -106,7 +107,7 @@ another optimizer can run on the module before or after it, as Adam before L-BFG
 physics-informed networks of Raissi et al.
 
 ```lean
-let run ← module.lbfgs { lineSearch? := some .torch }
+let run ← module.lbfgs { lineSearch? := some torch }
 for _ in [0:50] do
   let loss ← run.step inputs .nil
 ```
@@ -125,7 +126,8 @@ def lbfgs {α β : Type} [Storage α] [Storage β] [Context α] [TensorTransfer 
       (objective : optim.LBFGS.Objective α V) : IO α := do
     let restore ← m.saveStep
     try
-      let (loss, next) ← optim.LBFGS.step space options objective (← stateRef.get)
+      let (loss, next) ← m.runtime.withRuntime do
+        optim.LBFGS.step space options objective (← stateRef.get)
       stateRef.set next
       pure loss
     catch error =>

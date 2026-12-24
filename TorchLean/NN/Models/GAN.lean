@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.Tensor.Layers.Loss
 
 /-!
@@ -40,7 +40,7 @@ Each objective is written once, over any interpreter: `discriminatorObjective` a
 `discriminatorLoss` and `generatorLoss` run them in the pure interpreter on the maps of a `GAN`
 record, and `discriminatorLoss_eq` and `generatorLoss_eq` give their closed forms.
 `nn.Generative.generator` and `nn.Generative.discriminator`
-(`TorchLean/NN/Models/Generative.lean`) are executable builders. `GAN.ofSequential`
+(`TorchLeanExamples/Zoo/Generative.lean`) are executable builders. `GAN.ofSequential`
 (`TorchLean/NN/Models/GAN/Sequential.lean`) reads two sequential models at their states as a
 `GAN` record, and `discriminatorProgram` and `generatorProgram` there run the two objectives over
 the models' states as tape programs, which `discriminatorProgram_eq` and `generatorProgram_eq`

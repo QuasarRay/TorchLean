@@ -160,8 +160,10 @@ struct Value {
   Owned format;
 };
 
-// An outside buffer the region reads. The graph reads `tensor`, into which each replay copies
-// `bound`, the region's own outside buffer.
+// An outside buffer the region reads, a part of the storage of its run: at byte `at` of that
+// storage when the region recorded, which a replay's own outside buffer must be at too. The graph
+// reads `tensor`, the part of the run's copy at that place; each replay binds `bound`, the region's
+// own outside buffer.
 struct Slot {
   std::optional<Tensor> tensor;
   int64_t numel = 0;
@@ -171,11 +173,31 @@ struct Slot {
   size_t width = 1;
   Owned format;
   std::optional<Tensor> bound;
+  uint32_t run = 0;
+  size_t at = 0;
+};
+
+// Outside buffers of one storage, all of one dtype, that lie within `kRunGap` bytes of each other:
+// the bytes `begin` to `end` of the storage, from the first byte any of them reads, rounded down to
+// a multiple of 512, to the last, so that the parts keep in the run's copy the alignment they have
+// in their storage. The graphs read the parts in `tensor`, the replay's copy of those bytes, into
+// which each replay copies them, in one copy, from the storage its outside buffers of the run are
+// parts of then, which starts at `base`. The runs of one storage form its `group`, whose outside
+// buffers a replay must find in one storage again.
+struct Run {
+  std::optional<Tensor> tensor;
+  uint32_t group = 0;
+  std::int32_t device = -1;
+  ScalarType dtype = kFloat;
+  size_t begin = 0;
+  size_t end = 0;
+  std::optional<Tensor> bound;
+  uintptr_t base = 0;
 };
 
 // A host array a call uploads: the graph copies `staging`, which each replay fills. The array is a
 // `FloatArray`, a Lean `Array` of small naturals or Booleans (index vectors and masks,
-// `upload_naturals`) or a Lean `Array` of boxed binary32 values (`upload_binary32`), as `kind`
+// `upload_naturals`) or a `Float32Array` (`upload_binary32`), as `kind`
 // says. `staged` is the array whose words `staging` holds, for a staging that copies words
 // (`exact_staging`): a replay given that same array again does not fill `staging` again. Lean
 // changes an array in place only while it has one reference, and `staged` is one, so the same
@@ -268,6 +290,7 @@ struct Recording {
   std::vector<Call> calls;
   std::vector<Value> values;
   std::vector<Slot> slots;
+  std::vector<Run> runs;
   std::vector<Upload> uploads;
   // Pinned staging for the host vectors calls stage themselves, filled when captured.
   std::vector<Upload> constants;
@@ -302,6 +325,8 @@ struct Recording {
   // Regions in a row that did not end in a capture or a launch; two turn the replay off.
   unsigned strikes = 0;
   uint64_t records = 0, captures = 0, replays = 0, divergences = 0, misses = 0, checked = 0;
+  // The copies into the runs' copies that the last replayed region made, one per run it bound.
+  uint64_t copies = 0;
   // The device and pinned host memory the captured replay holds, in bytes (`measure`), 0 while it
   // holds no graph.
   size_t deviceBytes = 0, hostBytes = 0;
@@ -320,10 +345,11 @@ struct Region {
   Mode mode = Mode::Record;
   uint64_t epoch = 0;
   // Recording: the outside buffers so far by their tensors, held so that their identities stay
-  // unique, with their storages, and why the region cannot be replayed, once it cannot.
+  // unique, the group of each of their storages, and why the region cannot be replayed, once it
+  // cannot.
   std::unordered_map<const void*, uint32_t> externals;
   std::vector<Tensor> held;
-  std::unordered_set<const void*> storages;
+  std::unordered_map<const void*, uint32_t> storages;
   std::string refusal;
   // Every export that is not replayable the recording met, for `TORCHLEAN_REPLAY_LOG`.
   std::set<std::string> unknown;
@@ -338,14 +364,15 @@ struct Region {
   bool recomputing = false;
   bool missed = false;
   bool checking = false;
-  // Replaying: the segment under way and its first call, the outside buffers copied in so far,
-  // the next call, each call's host arrays by upload, and the storages bound so far.
+  // Replaying: the segment under way and its first call, the runs copied in so far, the next call,
+  // each call's host arrays by upload, and the storages bound so far with their groups, both ways.
   size_t segment = 0;
   size_t from = 0;
   std::vector<bool> copied;
   size_t cursor = 0;
   std::vector<std::vector<std::pair<uint32_t, Owned>>> hosts;
-  std::unordered_set<const void*> bound;
+  std::unordered_map<const void*, uint32_t> bound;
+  std::unordered_map<uint32_t, const void*> groups;
   bool waited = false;
   // The handles the region gave out that are still alive, guarded by `lock`, which the region's
   // thread takes to give a handle out or to release one, and a release on another thread takes
@@ -370,9 +397,23 @@ std::pair<const uint8_t*, size_t> scalar_bytes(lean_object* object);
 // Whether two objects that hold no buffers have the same structure; closures compare by code and
 // captured values, other objects with identity by identity.
 bool same(lean_object* a, lean_object* b);
-// Whether the graph can read the outside tensor `t` of a buffer through a copy. If not, `why`
-// gives the reason.
+// The bytes of a storage that no outside buffer reads that a run may hold between two of its
+// buffers: copying 1 MiB more costs about as much as another copy. A buffer further from every run
+// of its storage starts a run of its own.
+inline constexpr size_t kRunGap = size_t{1} << 20;
+// Whether the graph can read the outside tensor `t` of a buffer through a copy of its run: a CUDA
+// buffer that is one contiguous part of its storage, without lazy negation or conjugation. If not,
+// `why` gives the reason.
 bool plain(const std::optional<Tensor>& t, std::string& why);
+// The byte of its storage at which the contiguous tensor `t` starts.
+inline size_t byte_offset(const Tensor& t) {
+  return static_cast<size_t>(t.storage_offset()) * t.element_size();
+}
+// Every slot and run of the log lets its binding go.
+inline void unbind(Recording& rec) {
+  for (auto& slot : rec.slots) slot.bound.reset();
+  for (auto& run : rec.runs) run.bound.reset();
+}
 // Collect into `computed` the tensors of the values that the result `object` holds. With `check`,
 // each must have the dtype, size and device that the log records.
 void harvest(const Recording& rec, const Form& form, lean_object* object,

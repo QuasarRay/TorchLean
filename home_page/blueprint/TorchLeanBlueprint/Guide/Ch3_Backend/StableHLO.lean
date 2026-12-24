@@ -70,7 +70,8 @@ inputs.
 
 # Importing a Module
 
-{src "python/torchlean/stablehlo.py"}[`torchlean.stablehlo`] parses a module with JAX's MLIR
+{src "languages/python/torchlean/stablehlo.py"}[`torchlean.stablehlo`] parses a module with JAX's
+MLIR
 bindings and reads each operation as the `jax.lax` calls whose semantics are the specification's,
 regions as Python functions and `func.call` by its body. It traces the result with
 `jax.make_jaxpr` and imports the trace with `torchlean.jaxpr`, so the StableHLO and Jaxpr importers
@@ -153,7 +154,7 @@ small helper compiled against the export:
 def printGraph (p : IR.Program) : IO Unit :=
   match p.graph? with
   | some (g, d) => do
-      IO.println s!"one scalar type, binary32: {d == some IR.DType.float32}"
+      IO.println s!"one scalar type, binary32: {d == some (IR.DType.binary .binary32)}"
       for h : i in [:g.nodes.size] do
         IO.println (IR.Node.prettyLine i g.nodes[i])
       IO.println s!"outputs: {g.outputs.toList.map IR.Ref.pretty}"
@@ -196,9 +197,10 @@ builds in Lean for the Jaxpr example:
 With `export="SumSquaresHLO.lean"`, `torchlean.verify` writes a Lean module that embeds the capture
 document. It defines `SumSquaresHLO.artifact` and `SumSquaresHLO.program` and proves, by
 `decide +kernel`, that the artifact is the decoding of this exact document (`artifact_decoded`) and
-that the program passes `Program.check .reference` (`program_checked`). A second file then proves
-that the imported graph is `sumSquaresGraph [4]`, again by kernel evaluation, and transfers the
-existing real-number theorem `sumSquaresGraph_permutation` to it:
+that the program passes `Program.check` at the reference runtime (`IR.Program.Machine.reference`)
+(`program_checked`). A second file then proves that the imported graph is `sumSquaresGraph [4]`,
+again by kernel evaluation, and transfers the existing real-number theorem
+`sumSquaresGraph_permutation` to it:
 
 ```
 import SumSquaresHLO
@@ -359,8 +361,8 @@ import TorchLean.NN.IR.Program.Graph
 open TorchLean
 
 /-- The imported torch_xla program is an operator graph at one scalar type, binary32. -/
-theorem affine_graph_float32 :
-    AffineHLO.program.graph?.map Prod.snd = some (some IR.DType.float32) := by
+theorem affine_graph_binary32 :
+    AffineHLO.program.graph?.map Prod.snd = some (some (IR.DType.binary .binary32)) := by
   decide +kernel
 ```
 
@@ -458,13 +460,13 @@ each time it is entered, 65,536 by default, and a run whose test still holds aft
 `fuel=4` passed to `capture`, the run at `n = 4` passes, and the run at `n = 5` reports
 `while: out of fuel` for `execute` and `compare`.
 
-The export of this document proves `programs_checked`: every block's program passes
-`Program.check .reference`. The checker's `types` request also checks that the blocks compose
-(`IR.Flow.types`) along every path through the branches and iterations. The general theorems about
-flows, such as `Flow.eval_whileLoop` (a loop whose test holds before each of the first `k`
-iterations and not after them, with `k ≤ fuel`, is its body unrolled `k` times), hold for every
-flow. Relating the loop of this flow to the closed form $`y_n = 2^n (x - 1) + 1` of its carried
-vector over ℝ would need a proof about its blocks that we have not written.
+The export of this document proves `programs_checked`: every block's program passes `Program.check`
+at the reference runtime (`IR.Program.Machine.reference`). The checker's `types` request also checks
+that the blocks compose (`IR.Flow.types`) along every path through the branches and iterations. The
+general theorems about flows, such as `Flow.eval_whileLoop` (a loop whose test holds before each of
+the first `k` iterations and not after them, with `k ≤ fuel`, is its body unrolled `k` times), hold
+for every flow. Relating the loop of this flow to the closed form $`y_n = 2^n (x - 1) + 1` of its
+carried vector over ℝ would need a proof about its blocks that we have not written.
 
 # Precision and Floating-Point Semantics
 
@@ -509,8 +511,8 @@ value once; a theorem about the imported program itself is about the left fold.
 
 # Operator Coverage
 
-The {src "python/README.md"}[package README] lists every operation of the specification with the
-IR operators it is imported as, or the reason it is refused. In outline:
+The {src "languages/python/README.md"}[package README] lists every operation of the specification
+with the IR operators it is imported as, or the reason it is refused. In outline:
 
 - elementwise arithmetic, comparisons, bitwise operations and conversions map to the `Op` of the
   same meaning, with the spec's Boolean `add` and `multiply` as `or` and `and`;
@@ -571,9 +573,9 @@ the capture declared:
 ```
 
 ```leanOutput shloLoadFlow (whitespace := lax)
-@IR.loadFlow_ok : ∀ {document : Lean.Json} {device : Backend.Device}
+@IR.loadFlow_ok : ∀ {document : Lean.Json} {device : Backend.Device} {tensors : IR.Tensors}
   {flow : IR.Flow (IR.Program × IR.Program.Payload IR.Program.Machine.reference)} {fuel : ℕ},
-  IR.loadFlow document device = Except.ok (flow, fuel) →
+  IR.loadFlow document device tensors = Except.ok (flow, fuel) →
     (∀ b ∈ flow.blocks, b.1.check IR.Program.Machine.reference = Except.ok () ∧
       b.2.check b.1 = Except.ok ()) ∧
       ∃ declared,
@@ -620,6 +622,25 @@ page proves that the import preserves the meaning of the StableHLO module, that 
 preserves the meaning of the framework program it was lowered from, or that XLA computes what the
 IR computes. Each of those links is tested, by the recorded modules and by checks like the ones
 above, not proved.
+
+# Emitting a Module
+
+The way back is one column of the op table, `Op.stablehlo`: each operator is one operation of the
+specification, a composite `torchlean.<tag>` that holds its step and decomposes into operations of
+the specification, or refused by name. `torchlean_check --stablehlo capture.json module.mlir`
+writes the module of a capture document, and the importer reads it back as the same graph.
+`scripts/checks/stablehlo/roundtrip.py` checks the round trip on the recorded modules of this page
+and on the JAX captures of the test suite, and runs each module on XLA's CPU backend, whose outputs
+are TorchLean's bit for bit.
+
+# Running on TPUs
+
+TPU runs go through XLA. `run p under S on xla x` emits the program, runs it with the XLA runtime
+that `TORCHLEAN_XLA` names, on a TPU when `TORCHLEAN_XLA_PLATFORM` is `tpu`, and checks the outputs
+against the settings `S`. Every
+`dot_general` and `convolution` is written at `HIGHEST` precision, so a TPU computes binary32
+products in binary32 rather than in one bfloat16 pass. Where XLA adds a sum in an order of its own,
+the check reveals that order from XLA's compiled code and checks the run with it.
 
 # Unsupported Operations and Semantic Differences
 

@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.LibTorch.Tape
 public import TorchLean.NN.Backend.Profile
+public import TorchLean.Tensor.Options.Words
 public import TorchLean.Tensor.SomeTensor
 
 /-!
@@ -15,6 +16,8 @@ public import TorchLean.Tensor.SomeTensor
 
 Public handles and options shared by the Torch runtime: the run's `Session.Config` (backend and
 its device, seed, and the mixed precision formats `Precision`), tensor references and parameters.
+A precision is written as FloatLib's name of its format, as `mixed := some bfloat16`, with the
+format opened by name (`plain_options`).
 This module is a front end that selects a backend: `Session.Config.planOp` selects an operator's
 backend capsule through the profile, so this module imports the backend registry, LibTorch CUDA
 table included, and a session on the GPU holds the CUDA tape's buffers (`LibTorch.SomeBuffer`).
@@ -27,6 +30,16 @@ namespace TorchLean
 
 open TorchLean.Tensor
 
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat) in
+/-- A precision is written as FloatLib's name of its format, `binary32`, `binary64`, `binary16`
+or `bfloat16` (`Precision.format`), which the configuration file opens by name, as
+`open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary32)`. -/
+plain_options Precision where
+  | FloatFormat.binary32 => .binary32
+  | FloatFormat.binary64 => .binary64
+  | FloatFormat.binary16 => .binary16
+  | FloatFormat.bfloat16 => .bfloat16
+
 /--
 Configuration of the Torch-style front-end for one run.
 
@@ -36,8 +49,8 @@ execution device and the run's seed.
 structure Session.Config where
   /--
   The backend the run executes on, and so its device (`Session.Config.device`). Ordinary callers
-  select a device, `.maintained .cuda` for example, and run its maintained profile. Advanced callers
-  supply a complete profile, `.supplied profile`, that chooses provider preference, assurance
+  name a device, `backend := cuda` for example, and run its maintained profile. Advanced callers
+  name a complete profile, `backend := profile`, that chooses provider preference, assurance
   policy, VJP ownership, target availability and implementation tables together, and the device
   of its policy.
   -/
@@ -88,30 +101,40 @@ structure Session.Config where
   /--
   Run the native calls of each CUDA training step's samples and their mean as CUDA graphs after
   the first step of a batch size (`LibTorch.Replay`): the same kernels on inputs with the same
-  bits, launched together rather than one by one. A step whose calls differ from the recorded
-  ones, or that reaches anything the replay does not know, runs as usual from there, and a replay
-  that fails twice in a row stops. The replay is trusted native code, compared with the calls run
-  one by one in the CUDA tests of a build and not proved.
+  bits, launched together rather than one by one. On by default: a step whose shapes repeat is
+  recorded once and replayed, and `replay := false` runs every step eagerly. A step whose calls
+  differ from the recorded ones, or that reaches anything the replay does not know, runs as usual
+  from there, and a replay that fails twice in a row stops, so whatever cannot be recorded stays
+  eager. Replayed results are the eager ones, bit for bit, provided each captured kernel computes
+  in its graph what it computes launched alone: the replay is trusted native code, not proved
+  (`docs/TRUST_BOUNDARIES.md`). The first replay of every capture runs its calls again one by one
+  and compares every value it keeps, on by default (`LibTorch.Replay.setCheck`,
+  `TORCHLEAN_REPLAY_CHECK=0` turns it off), so a capture that differs is dropped and the step runs
+  eagerly; `TorchLeanTest.CUDA.Steps` and `TorchLeanTest.CUDA.Replay` check on each build that
+  training with replays gives the parameter and loss bits of training with `replay := false`.
 
   Effects and resources (`ScalarTrainer.step`): a replayed step whose guards did not come out as
   recorded records its samples again, so the Lean code of the forward and the loss can run twice
-  in a step. A model whose forward updates buffers, such as BatchNorm's running statistics, trains
-  without replays, each update running once. A trainer keeps the graphs and device values of at
+  in a step. A model whose forward updates buffers, such as BatchNorm's running statistics, runs
+  its updates inside the replayed region, which notes each write and undoes them before a step
+  records again, so each update runs once a step (`Session.endRegionWrites`); an update handed to a
+  buffer sink (`Session.State.bufferSink`) stops the replay, and that step and the later ones run
+  without one (`Session.noteBufferUpdate`). A trainer keeps the graphs and device values of at
   most `ScalarTrainer.Replays.capacity` replays, one for each batch size, for whether the loss is
   read and for the form of the value inputs (`ScalarTrainer.Inputs`), and of fewer when
-  `replayBytes?` bounds their memory.
+  `replayBytes?` bounds their memory. On the CPU the option has no effect.
   -/
-  replay : Bool := false
+  replay : Bool := true
   /--
   A bound on the device memory that a trainer's replays hold together, in bytes
-  (`LibTorch.Replay.Stats.deviceBytes`): after each step the trainer drops the replays used
-  longest ago while those it keeps hold more, but never the replay of the step just run. With
-  `none` only their number is bounded (`ScalarTrainer.Replays.capacity`).
+  (`LibTorch.Replay.Stats.deviceBytes`), 1 GiB by default: after each step the trainer drops the
+  replays used longest ago while those it keeps hold more, but never the replay of the step just
+  run. With `none` only their number is bounded (`ScalarTrainer.Replays.capacity`).
   -/
-  replayBytes? : Option Nat := none
+  replayBytes? : Option Nat := some (2 ^ 30)
   /--
   Mixed precision on CUDA: the format every operation of the forward and backward passes computes
-  in, for example `mixed := some .bfloat16` over a binary32 run. The run's own format stays the
+  in, for example `mixed := some bfloat16` over a binary32 run. The run's own format stays the
   master format of the parameters, the optimizer state, the sum of the samples' gradients, and the
   update.
 
@@ -130,7 +153,7 @@ structure Session.Config where
   -/
   mixed : Option Precision := none
   /--
-  Static loss scaling on CUDA, typically with `mixed := some .binary16`: each sample's backward
+  Static loss scaling on CUDA, typically with `mixed := some binary16`: each sample's backward
   seed is multiplied by `lossScale`, and its gradients are divided by it after the conversion to
   the master format. With a power of two such as `1024`, the multiplication and the division are
   exact unless a result overflows or loses bits in the subnormal range. A static scale detects
@@ -162,9 +185,11 @@ end Backend.Profile
 
 namespace Session.Config
 
-/-- Whether the effective runtime device is CUDA. -/
-def isCUDA (config : Config) : Bool :=
-  config.device == .cuda
+/-- Whether the run's tensors are LibTorch's, on CUDA or, under `libTorch`, on the CPU. What the
+options and the session's functions say of CUDA holds for `libTorch` too, except where they name
+its replays or its device memory. -/
+def usesLibTorch (config : Config) : Bool :=
+  config.device != .cpu
 
 /-- Reject a backend profile with no implementation table for its device. -/
 def validateDevice (config : Config) : Except String Unit := do
@@ -181,28 +206,40 @@ supports binary32 and binary64, and its native entry ends the process on the oth
 def validateReproducibleMatmul (config : Config) (storage : Option LibTorch.DType) :
     Except String Unit := do
   let sixteenBit := fun (dtype : LibTorch.DType) => dtype == .float16 || dtype == .bfloat16
-  if config.isCUDA && config.reproducibleMatmul &&
+  if config.usesLibTorch && config.reproducibleMatmul &&
       (storage.any sixteenBit || config.computeDType?.any sixteenBit) then
     throw "the reproducible matrix product supports binary32 and binary64, not binary16 or \
-      bfloat16"
+      bfloat16: compute in binary32 or binary64, or set reproducibleMatmul := false"
 
-/-- Validate both the named device and the linked native runtime before executing user code. -/
+/-- Run `action`, work of a run with these options, with a device of its backend selected for the
+calling thread, where LibTorch makes buffers from host data (`LibTorch.withRuntime`): the CPU under
+`libTorch`, a CUDA device under `cuda`. On the CPU tape it is `action`. The functions of a session,
+of a trainer and of a module run their LibTorch work in it, so sessions of different backends can
+take turns in one process. -/
+def withRuntime {β : Type} (config : Config) (action : IO β) : IO β :=
+  if config.usesLibTorch then
+    LibTorch.withRuntime (host := config.device == .libTorch) action
+  else action
+
+/-- Validate both the named device and the linked native runtime before executing user code
+(`LibTorch.requireNativeRuntime`). -/
 def validateForExecution (config : Config) : IO Unit := do
   match config.validateDevice with
   | .ok () => pure ()
   | .error msg => throw <| IO.userError msg
-  if config.computeDType?.isSome && !config.isCUDA then
-    throw <| IO.userError "mixed precision needs CUDA"
+  if config.computeDType?.isSome && !config.usesLibTorch then
+    throw <| IO.userError "mixed precision needs CUDA: set backend := cuda, or mixed := none"
   unless config.lossScale.isFinite && 0 < config.lossScale do
     throw <| IO.userError "the loss scale must be finite and positive"
-  if config.lossScale != 1 && !config.isCUDA then
-    throw <| IO.userError "loss scaling applies to CUDA training only"
+  if config.lossScale != 1 && !config.usesLibTorch then
+    throw <| IO.userError "loss scaling applies to CUDA training only: set backend := cuda, or \
+      lossScale := 1"
   if config.reproducibleConv && !config.reproducibleMatmul then
     throw <| IO.userError "reproducibleConv computes convolutions with the reproducible matrix \
-      product: set reproducibleMatmul too"
+      product: set reproducibleMatmul := true too, or reproducibleConv := false"
   match config.device with
   | .cpu => pure ()
-  | .cuda => LibTorch.requireNativeRuntime
+  | device => LibTorch.requireNativeRuntime (host := device == .libTorch)
 
 /-- Validate `config` for a session whose scalar has the tape dtype `storage`
 (`TensorTransfer.dtype?`): `validateReproducibleMatmul`, then `validateForExecution`, each failure
@@ -229,8 +266,10 @@ def effectiveBackendProfile (config : Config) (gradEnabled : Bool := true) : Bac
     { profile with policy := { profile.policy with vjpMode := .none } }
 
 /-- Why `op` may have no selectable capsule: the recorded reason for each rejected capsule that
-the profile's tables offer for it, and on CUDA a note when no CUDA table offers one. Empty when
-neither applies. -/
+the profile's tables offer for it, and on CUDA a note when no CUDA table offers one. The note
+names the order site of an operator that adds in an order other than the left fold when a CUDA
+table offers the operator at the left fold (`Op.withLeftFold`), and otherwise says that no CUDA
+table has an entry for it. Empty when neither applies. -/
 def refusalNote (config : Config) {ins outs : List Port} (op : Op ins outs)
     (gradEnabled : Bool := true) : String :=
   let profile := config.effectiveBackendProfile gradEnabled
@@ -238,10 +277,20 @@ def refusalNote (config : Config) {ins outs : List Port} (op : Op ins outs)
   let refused := candidates.filterMap fun c => profile.availability.refusal? c.name
   let notes := refused.toList.map fun r => s!"; `{r.capsule}` is refused: {r.reason}"
   let missing :=
-    if profile.policy.device == .cuda && !candidates.any (·.device == .cuda) then
-      "; no CUDA table implements it: `LibTorch.OpKernel.ofOp` has no entry for it and " ++
-        "`LibTorch.OpKernel.generated` none either, since its rule needs more than the " ++
-        "kernel language's arithmetic, comparisons and selections"
+    let device := profile.policy.device
+    if device != .cpu && !candidates.any (·.device == device) then
+      let onCudaAtLeftFold :=
+        (Backend.Implementation.candidates profile.implementations op.withLeftFold).any
+          (·.device == device)
+      match (op.orders.find? (·.2 != .leftFold)).filter fun _ => onCudaAtLeftFold with
+      | some (site, _) =>
+        s!"; no CUDA table implements it: `{op.tag}` adds its {site} in an order other than " ++
+          "the left fold, and the LibTorch entries, which add in ATen's order, are offered at " ++
+          "the left fold only"
+      | none =>
+        "; no CUDA table implements it: `LibTorch.OpKernel.ofOp` has no entry for it and " ++
+          "`LibTorch.OpKernel.generated` none either, since its rule needs more than the " ++
+          "kernel language's arithmetic, comparisons and selections"
     else ""
   String.join notes ++ missing
 
@@ -328,6 +377,10 @@ structure TensorRef (α : Type) (s : Shape) where
 only indices, so printing needs no `Repr` of them. -/
 instance {α : Type} {s : Shape} : Repr (TensorRef α s) where
   reprPrec ref _ := "{ id := " ++ repr ref.id ++ ", identity? := " ++ repr ref.identity? ++ " }"
+
+/-- A handle with the shape that indexes its type, for a collection of handles of several shapes,
+such as a program's outputs or the leaves whose gradients a caller reads. -/
+abbrev SomeTensorRef (α : Type) := (s : Shape) × TensorRef α s
 
 /-- Where the current value of a parameter of shape `s` is (`Param.residency`). Every write of a
 parameter replaces its residency as a whole, so a value, its device copy and their currency cannot
@@ -468,11 +521,6 @@ def ofParam {s : Shape} (p : Param α s) : SomeParam α := ⟨s, p⟩
 
 /-- Whether the parameter receives optimizer updates. -/
 def requiresGrad (p : SomeParam α) : Bool := p.param.requiresGrad
-
-/-- The current host value with its runtime shape: a caller after a device update synchronizes
-the parameter first. -/
-def get (p : SomeParam α) : IO (SomeTensor α) :=
-  return SomeTensor.ofTensor (← Param.getHostValue p.param)
 
 end SomeParam
 end TorchLean

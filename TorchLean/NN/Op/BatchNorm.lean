@@ -19,6 +19,7 @@ public import TorchLean.Tensor.ConvLayout
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.Tensor.Movement.BroadcastAdjoint
 public import Mathlib.Analysis.InnerProductSpace.ProdL2
+public import TorchLean.NN.IR.Order
 import TorchLean.Tensor.Elementwise.Real
 
 /-!
@@ -101,7 +102,7 @@ private theorem Tensor.batchNorm_affine {s : Shape}
 /--
 Inference-time BatchNorm is affine in the input `x`, at every shape and channel axis `dim`.
 
-`Tensor.batchNorm x dim gamma beta (.running runningMean runningVar) epsilon`
+`Tensor.batchNorm x dim gamma beta (BatchNorm.Stats.running runningMean runningVar) epsilon`
 
 equals the pointwise affine map
 
@@ -599,9 +600,10 @@ end BatchNorm
 
 /-- With every extent positive, where every channel has a single entry or a nonzero sum of its batch
 variance and epsilon, the forward of `Op.batchNorm` is differentiable in its input, scale and bias
-on their L2 product, and its backward is the adjoint of that derivative. This set is exact, since
-at every other input the forward is not differentiable, even where the scale of the failing
-channel is zero. -/
+on their L2 product, and its backward is the adjoint of that derivative. This set is exact, since at
+every other input the forward is not differentiable, even where the scale of the failing channel is
+zero. It holds in every order of the sums of `Op.batchNorm`, since over `ℝ` each has the left fold's
+rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.batchNorm derivative 0 1 2]
 theorem Op.batchNorm_prod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
     (hWellFormed : s.Positive) (x : Tensor ℝ s) (gamma beta : Tensor ℝ [s.extent dim])
@@ -609,25 +611,36 @@ theorem Op.batchNorm_prod_backward_eq_adjoint {s : Shape} (dim : Fin s.rank)
     (hrows : Shape.size (s.eraseIdx dim) = 1 ∨ ∀ c : Fin (s.extent dim),
       TorchLean.var (Tensor.get2 (BatchNorm.flat (BatchNorm.toChannelFirst x dim)) c) +
         epsilon.item ≠ 0)
-    (δ : Tensor ℝ s) :
+    (δ : Tensor ℝ s)
+    (meanOrder varianceOrder : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s ×
           WithLp 2 (Tensor ℝ [s.extent dim] × Tensor ℝ [s.extent dim])) =>
-        (((Op.batchNorm dim).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ) |>.get
+            rfl).forward
           (p.fst, p.snd.fst, p.snd.snd, epsilon, ())).1)
       (WithLp.toLp 2 (x, WithLp.toLp 2 (gamma, beta))) ∧
     WithLp.toLp 2
-        ((((Op.batchNorm dim).rule? (α := ℝ) |>.get rfl).backward
+        ((((Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ) |>.get
+            rfl).backward
           (x, gamma, beta, epsilon, ()) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.batchNorm dim).rule? (α := ℝ) |>.get rfl).backward
+          ((((Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ)
+              |>.get rfl).backward
             (x, gamma, beta, epsilon, ()) (δ, ())).2.1,
-          (((Op.batchNorm dim).rule? (α := ℝ) |>.get rfl).backward
+          (((Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ)
+              |>.get rfl).backward
             (x, gamma, beta, epsilon, ()) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ s ×
           WithLp 2 (Tensor ℝ [s.extent dim] × Tensor ℝ [s.extent dim])) =>
-        (((Op.batchNorm dim).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ) |>.get
+            rfl).forward
           (p.fst, p.snd.fst, p.snd.snd, epsilon, ())).1)
         (WithLp.toLp 2 (x, WithLp.toLp 2 (gamma, beta)))).adjoint δ := by
+  have e : (Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)).rule? (α := ℝ) =
+      (Op.batchNorm dim).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.batchNorm dim (mean := meanOrder) (variance := varianceOrder)) (.inl
+        rfl)
+  simp only [e]
   have := BatchNorm.isPositive_channelFirst hWellFormed dim
   simp only [Op.rule?_batchNorm, Option.get_some]
   refine HasPullbackAt.derivCert

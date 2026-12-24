@@ -23,9 +23,8 @@ makes `Tensor ℝ s` a `NormedAddCommGroup` and an `InnerProductSpace ℝ` with
 All Mathlib facts about inner product spaces (Cauchy-Schwarz, the triangle inequality,
 `norm_smul`, `LipschitzWith`, finite dimensionality) then apply to real tensors directly. The
 metric topology this induces is the one every analytic statement about real tensors should use,
-and `continuous_vectorEquiv` and `continuous_vectorEquiv_symm` show the rank-one coordinate view
-and its inverse are continuous for it. A reshape to a shape with as many entries is a linear
-isometry equivalence (`reshapeₗᵢ`).
+and `continuous_vectorEquiv` shows that the rank-one coordinate view is continuous for it. A reshape
+to a shape with as many entries is a linear isometry equivalence (`reshapeₗᵢ`).
 
 For a matrix `W : Tensor ℝ [m, n]` the norm `‖W‖` is the Frobenius norm, and
 `norm_sq_eq_sum_unstack` writes `‖W‖ ^ 2` as the sum of the squared norms of its rows.
@@ -174,11 +173,6 @@ noncomputable def vectorLinearEquiv (n : Nat) : Tensor ℝ [n] ≃ₗ[ℝ] (Fin 
 /-- The rank-one coordinate view is continuous for the Euclidean topology. -/
 theorem continuous_vectorEquiv (n : Nat) : Continuous (vectorEquiv (α := ℝ) n) :=
   (vectorLinearEquiv n).toLinearMap.continuous_of_finiteDimensional
-
-/-- Rebuilding a rank-one tensor from its coordinates is continuous. -/
-theorem continuous_vectorEquiv_symm (n : Nat) :
-    Continuous (vectorEquiv (α := ℝ) n).symm :=
-  (vectorLinearEquiv n).symm.toLinearMap.continuous_of_finiteDimensional
 
 end TorchLean.Tensor
 

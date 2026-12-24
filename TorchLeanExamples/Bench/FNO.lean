@@ -34,6 +34,9 @@ the 200 test fields, is logged after every epoch of `train size / batch` updates
 
 namespace TorchLeanExamples.Bench.FNO
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The command's name. -/
 def exeName : String := "bench_fno"
@@ -44,20 +47,23 @@ abbrev grid : Nat := 1024
 /-- Li et al.'s one-dimensional FNO, with the field and the grid coordinate as input features. -/
 abbrev config : nn.FNO.Config 1 :=
   { spatial := [grid], modes := [16], inputFeatures := [2], width := 64, layerCount := 4,
-    activation := .geluTanh }
+    activation := Op.gelu GELUApproximation.tanh }
 
 /-- The summed relative `L²` loss of predictions against targets, `Σ_b ‖ŷ_b - y_b‖ / ‖y_b‖`. -/
-def relativeL2 {batch : Nat} : autograd.Model.Loss [batch, grid] (.value [batch, grid]) :=
-  .custom "relative L2 summed over the batch" fun {α} _ _ => fun {m} _ _ output target =>
+def relativeL2 {batch : Nat} : autograd.Model.Loss [batch, grid] (value [batch, grid]) :=
+  custom "relative L2 summed over the batch" fun {α} _ _ => fun {m} _ _ output target =>
     (show m (Ops.Ref (m := m) (α := α) []) from do
-      let diff ← Ops.apply (m := m) (α := α) (.sub (s := [batch, grid])) (output, target, ())
+      let diff ← Ops.apply (m := m) (α := α) (Op.sub (s := [batch, grid])) (output, target, ())
       let diffSquared ← nn.functional.square (m := m) (α := α) diff
       let targetSquared ← nn.functional.square (m := m) (α := α) target
       let num ← nn.functional.sum (m := m) (α := α) diffSquared (some [⟨1, by simp⟩])
       let den ← nn.functional.sum (m := m) (α := α) targetSquared (some [⟨1, by simp⟩])
-      let numRoot ← Ops.apply (m := m) (α := α) (.sqrt (s := [batch]) .unclamped) (num, ())
-      let denRoot ← Ops.apply (m := m) (α := α) (.sqrt (s := [batch]) .unclamped) (den, ())
-      let ratio ← Ops.apply (m := m) (α := α) (.div (s := [batch]) .none) (numRoot, denRoot, ())
+      let numRoot ← Ops.apply (m := m) (α := α) (Op.sqrt (s := [batch]) unclamped)
+        (num, ())
+      let denRoot ← Ops.apply (m := m) (α := α) (Op.sqrt (s := [batch]) unclamped)
+        (den, ())
+      let ratio ← Ops.apply (m := m) (α := α) (Op.div (s := [batch]) DivRounding.none)
+        (numRoot, denRoot, ())
       nn.functional.sum (m := m) (α := α) ratio)
 
 /-- The command's flags. -/
@@ -109,7 +115,8 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
           optim.adam { lr := flags.lr, coupledWeightDecay := some flags.weightDecay }
         else optim.adamW { lr := flags.lr, weightDecay := flags.weightDecay }
       objective := relativeL2 }
-  let session ← trainer.open (scheduler := some (.step flags.lr (flags.halveEvery * perEpoch) 0.5))
+  let session ← trainer.open
+    (scheduler := some (Trainer.Schedule.step flags.lr (flags.halveEvery * perEpoch) 0.5))
   if let some path := flags.protocol.saveInit? then session.save path
   let metrics ← flags.protocol.openLog "bench-out"
   -- Input feature 0 is `a(x)`, feature 1 the coordinate `x = i / 1023`, rounded to binary32

@@ -2,28 +2,28 @@ import VersoManual
 import TorchLeanExamples.Transcendentals
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.Image
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.Mamba
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.Mamba
 import TorchLean.NN.Models.PPO
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.MaskedPatchReconstructor
-import TorchLean.NN.Models.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.UNet
 import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
 import TorchLean.NN.Text.Vocabulary
@@ -40,6 +40,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 open FloatLib.Numerics (MathFunctions)
 
@@ -79,10 +80,10 @@ down toward the offset $`\tfrac1{10}`. Input and output are rank-zero tensors, t
 -- offset explicit.
 def sfmAttenuation : autograd.TensorFunction [] [] :=
   fun x => do
-    let u ← Ops.apply .scale
+    let u ← Ops.apply Op.scale
         (x, .data (Ops.dataConst
           (Tensor.scalar (-2))), ())
-    let e ← Ops.apply .exp (u, ())
+    let e ← Ops.apply Op.exp (u, ())
     nn.functional.affine e (1 / 2) (1 / 10)
 ```
 
@@ -217,7 +218,7 @@ A decimal literal needs an instance that `autograd.TensorFunction` doesn't assum
 -- A scalar-polymorphic function cannot assume
 -- decimal-literal support.
 example : autograd.TensorFunction [] [] :=
-  fun x => TorchLean.Ops.apply .scale
+  fun x => TorchLean.Ops.apply Op.scale
       (x, .data (TorchLean.Ops.dataConst
         (Tensor.scalar 0.8)), ())
 ```
@@ -297,7 +298,7 @@ def sfmMixed : autograd.TensorFunction [3] [] :=
   fun xs => do
     let sq ← nn.functional.square xs
     let up ← nn.functional.shift sq 1
-    let sc ← Ops.apply .scale
+    let sc ← Ops.apply Op.scale
         (up, .data (Ops.dataConst
           (Tensor.scalar (1 / 2))), ())
     nn.functional.mean sc
@@ -330,7 +331,7 @@ $`x^2`:
 -- through this product.
 def sfmDetached : autograd.TensorFunction [] [] :=
   fun x => do
-    let c ← Ops.apply .detach (x, ())
+    let c ← Ops.apply Op.detach (x, ())
     nn.functional.mul (s₁ := []) (s₂ := []) x c
 
 #eval do
@@ -460,7 +461,7 @@ At the positive input $`2`, the transform returns the expected value and derivat
 -- At a positive argument the value and the derivative
 -- are those of the real logarithm.
 def sfmLog : autograd.TensorFunction [] [] :=
-  fun x => Ops.apply .log (x, ())
+  fun x => Ops.apply Op.log (x, ())
 
 #eval do
   let x : Tensor Float [] := Tensor.full [] 2.0
@@ -547,7 +548,7 @@ inputs where raw `log` returns NaN and $`-\infty`:
 -- softplus-plus-epsilon specification.
 def sfmSafeLog : autograd.TensorFunction [] [] :=
   fun x =>
-    Ops.apply .safeLogSoftplus
+    Ops.apply Op.safeLogSoftplus
         (x, .data (Ops.dataConst
           (Tensor.scalar Algebraic.defaultEpsilon)), ())
 
@@ -632,17 +633,17 @@ the index bounded by the shape:
 def sfmDecay : autograd.TensorFunction [2] [] :=
   fun input => do
     let b ← Ops.apply
-        (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
+        (indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
         (input, ())
     let x ← Ops.apply
-        (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨1, by decide⟩)
+        (indexAt (s := [2]) ⟨0, by decide⟩ ⟨1, by decide⟩)
         (input, ())
     let bx ← nn.functional.mul (s₁ := [])
       (s₂ := []) b x
-    let u ← Ops.apply .scale
+    let u ← Ops.apply Op.scale
         (bx, .data (Ops.dataConst
           (Tensor.scalar (-1))), ())
-    Ops.apply .exp (u, ())
+    Ops.apply Op.exp (u, ())
 
 #eval do
   let v : Tensor Float [2] := [2.0, 0.5]
@@ -714,10 +715,10 @@ coordinate should get $`-e^{-2x_i}/3`:
 -- from a fitting objective.
 def sfmBatchMean : autograd.TensorFunction [3] [] :=
   fun xs => do
-    let u ← Ops.apply .scale
+    let u ← Ops.apply Op.scale
         (xs, .data (Ops.dataConst
           (Tensor.scalar (-2))), ())
-    let e ← Ops.apply .exp (u, ())
+    let e ← Ops.apply Op.exp (u, ())
     let a ←
       nn.functional.affine e (1 / 2) (1 / 10)
     nn.functional.mean a
@@ -842,17 +843,17 @@ $`u(x,t)=e^{x-2t}`, so its real input derivatives cancel exactly:
 def sfmField : autograd.TensorFunction [2] [] :=
   fun input => do
     let x ← Ops.apply
-        (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
+        (indexAt (s := [2]) ⟨0, by decide⟩ ⟨0, by decide⟩)
         (input, ())
     let t ← Ops.apply
-        (.indexAt (s := [2]) ⟨0, by decide⟩ ⟨1, by decide⟩)
+        (indexAt (s := [2]) ⟨0, by decide⟩ ⟨1, by decide⟩)
         (input, ())
-    let drift ← Ops.apply .scale
+    let drift ← Ops.apply Op.scale
         (t, .data (Ops.dataConst
           (Tensor.scalar (-2))), ())
     let arg ← nn.functional.add (s₁ := [])
       (s₂ := []) x drift
-    Ops.apply .exp (arg, ())
+    Ops.apply Op.exp (arg, ())
 
 #eval do
   let p : Tensor Float [2] := [0.3, 0.1]

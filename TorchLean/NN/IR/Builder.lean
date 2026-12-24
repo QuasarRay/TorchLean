@@ -16,7 +16,9 @@ its position. `input`, `const` and `op` append a graph input, a constant (whose 
 payload's constant at the node's id) and a registered operator on a list of references. Each
 returns the reference of every declared output of the appended node, so later nodes can read every
 output of an operator with several outputs. `constValue` appends a constant node and records its
-value in a payload, so a graph and its payload are built together.
+value at the node's id in an array of constants (`Payload.setConst`), so a graph and its constants
+are built together and the payload reads them by index (`Payload.withConsts`): looking up a
+constant takes constant time however many there are.
 
 Appending checks nothing. `build` returns the graph with its outputs only after the structural check
 `Graph.check` accepts it, and `check_build` states that a built graph passes the check. `Graph.mlp`
@@ -28,6 +30,52 @@ payload, the input numbering, or the runtime element types and buffer representa
 @[expose] public section
 
 namespace TorchLean.IR
+
+/-- `consts` with `some v` at index `n`, every index it adds before `n` holding `none`. -/
+def Payload.setConst {β : Type} (consts : Array (Option β)) (n : Nat) (v : β) :
+    Array (Option β) :=
+  if n < consts.size then consts.set! n (some v)
+  else (consts ++ Array.replicate (n - consts.size) none).push (some v)
+
+/-- Entry `m` of `setConst consts n v` is `v` at `m = n` and entry `m` of `consts` elsewhere. -/
+@[simp] theorem Payload.getElem?_setConst {β : Type} (consts : Array (Option β)) (n m : Nat)
+    (v : β) : ((setConst consts n v)[m]?).join = if m = n then some v else (consts[m]?).join := by
+  unfold setConst
+  split
+  · rename_i h
+    simp only [Array.set!, Array.getElem?_setIfInBounds, h, ↓reduceIte]
+    by_cases hm : m = n
+    · subst hm; simp
+    · simp [Ne.symm hm, hm]
+  · rename_i h
+    rw [Array.getElem?_push]
+    simp only [Array.size_append, Array.size_replicate]
+    by_cases hm : m = n
+    · subst hm
+      simp [show consts.size + (m - consts.size) = m by omega]
+    · have hmn : m ≠ consts.size + (n - consts.size) := by omega
+      simp only [hmn, hm, ↓reduceIte]
+      rw [Array.getElem?_append]
+      split
+      · rfl
+      · rw [Array.getElem?_replicate]
+        split <;> simp [Array.getElem?_eq_none (by omega : consts.size ≤ m)]
+
+/-- The payload `P` with the constants `consts`, by node id, in front: the constant of node `j` is
+entry `j` of `consts` where that entry holds one, and `P`'s otherwise. -/
+def Payload.withConsts {α : Type} [Storage α] (P : Payload α)
+    (consts : Array (Option (ErasedValue α))) : Payload α :=
+  { P with const? := fun j => (consts[j]?.join).or (P.const? j) }
+
+/-- The constant of node `j` in `P.withConsts consts`. -/
+@[simp] theorem Payload.const?_withConsts {α : Type} [Storage α] (P : Payload α)
+    (consts : Array (Option (ErasedValue α))) (j : Nat) :
+    (P.withConsts consts).const? j = (consts[j]?.join).or (P.const? j) := rfl
+
+/-- `withConsts` keeps the custom programs. -/
+@[simp] theorem Payload.custom?_withConsts {α : Type} [Storage α] (P : Payload α)
+    (consts : Array (Option (ErasedValue α))) :
+    (P.withConsts consts).custom? = P.custom? := rfl
 
 /-- The nodes of a graph of registered operators under construction, in evaluation order. -/
 structure Graph.Builder where
@@ -49,13 +97,11 @@ return its reference. -/
 def const (b : Builder) (p : Port) : Builder × Ref :=
   (⟨b.nodes.push (.const p)⟩, ⟨b.nodes.size, 0⟩)
 
-/-- Append a constant node holding `v` and return `P` extended by `v` at the node's id, with the
-node's reference. -/
-def constValue {α : Type} [Storage α] (b : Builder) (P : Payload α) (v : ErasedValue α) :
-    Builder × Payload α × Ref :=
-  (⟨b.nodes.push (.const v.1)⟩,
-    { P with const? := fun m => if m = b.nodes.size then some v else P.const? m },
-    ⟨b.nodes.size, 0⟩)
+/-- Append a constant node holding `v` and return the constants `consts` with `v` at the node's
+id (`Payload.setConst`), with the node's reference. -/
+def constValue {α : Type} [Storage α] (b : Builder) (consts : Array (Option (ErasedValue α)))
+    (v : ErasedValue α) : Builder × Array (Option (ErasedValue α)) × Ref :=
+  (⟨b.nodes.push (.const v.1)⟩, Payload.setConst consts b.nodes.size v, ⟨b.nodes.size, 0⟩)
 
 /-- Append operator `o` on the references `refs`, unchecked, and return the reference of each of its
 outputs, in order. -/
@@ -111,18 +157,18 @@ def Graph.mlp {α : Type} [Storage α] (activation : Nat → Operator)
   let some first := layers[0]?
     | throw "expected at least one layer"
   let (b, x) := ({} : Graph.Builder).input 0 (.value [first.inDim])
-  let (b, P, y) := layers.zipIdx.foldl (init := (b, ({} : Payload α), x))
-    fun (b, P, x) (l, i) =>
-      let (b, P, w) := b.constValue P ⟨.value [l.outDim, l.inDim], l.layer.weight⟩
-      let (b, P, c) := b.constValue P ⟨.value [l.outDim], l.layer.bias⟩
+  let (b, C, y) := layers.zipIdx.foldl (init := (b, (#[] : Array (Option (ErasedValue α))), x))
+    fun (b, C, x) (l, i) =>
+      let (b, C, w) := b.constValue C ⟨.value [l.outDim, l.inDim], l.layer.weight⟩
+      let (b, C, c) := b.constValue C ⟨.value [l.outDim], l.layer.bias⟩
       let (b, ys) := b.op
         (Op.linear (lead := []) (inDim := l.inDim) (outDim := l.outDim)) [w, c, x]
       let y := ys.headD x
       if i + 1 < layers.size then
         let (b, zs) := b.add (.op (activation l.outDim) #[y])
-        (b, P, zs.headD y)
-      else (b, P, y)
-  pure (← b.build #[y], P)
+        (b, C, zs.headD y)
+      else (b, C, y)
+  pure (← b.build #[y], ({} : Payload α).withConsts C)
 
 /-- A graph `Graph.mlp` returns passes the structural check. -/
 theorem Graph.check_mlp {α : Type} [Storage α] {activation : Nat → Operator}

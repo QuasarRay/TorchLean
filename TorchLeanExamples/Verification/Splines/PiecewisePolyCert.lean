@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 public import TorchLean.Tensor.Conversion
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured
 
@@ -18,8 +18,8 @@ A Lean checker for one-dimensional piecewise-polynomial certificates.
 An external tool fits a piecewise-polynomial surrogate and exports its knots and coefficients.
 The checker validates their algebraic consistency with exact `Rat` arithmetic and no tolerance.
 
-The optional *executable float32* cross-check `checkJson (binary32 := true)` requires every rational
-in the certificate to be exactly representable as a finite IEEE-754 binary32
+The optional *executable binary32* cross-check `checkJson (binary32 := true)` requires every
+rational in the certificate to be exactly representable as a finite IEEE-754 binary32
 (`Binary32`) and re-runs the endpoint equalities under `Binary32`
 arithmetic. The replay follows the Horner order of `evalPolyHorner`, so its verdict covers that
 order alone, and producer code with another order or a fused GPU evaluation can round
@@ -52,6 +52,7 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 namespace TorchLeanExamples.Verification.Splines.PiecewisePolyCert
 open TorchLean
+open TorchLean.Options.Words
 
 open Lean
 open TorchLean.Json Lean.Json
@@ -127,7 +128,7 @@ a_0+a_1t+a_2t^2+\cdots+a_dt^d.
 $$
 
 The helper needs only `Zero`, `Add` and `Mul`, so `Rat` (exact checking) and
-`Binary32` (executable float32 semantics) share it.
+`Binary32` (executable binary32 semantics) share it.
 -/
 def evalPolyHorner {α : Type} [Zero α] [Add α] [Mul α] (coeffs : Array α) (t : α) : α :=
   coeffs.foldr (fun a acc => acc * t + a) 0
@@ -144,6 +145,7 @@ def parseRatArray (ctx : String) (j : Json) : IO (Array Rat) := do
 
 /-- Parse one polynomial segment from the certificate JSON object. -/
 def PolynomialPiece.parse (ctx : String) (j : Json) : IO PolynomialPiece := do
+  IO.ofExcept <| Json.checkKeys ctx ["lo", "hi", "coeffs"] j
   let o ← IO.ofExcept <| Json.object ctx j
   let loJ ← IO.ofExcept <| Json.field ctx "lo" o
   let hiJ ← IO.ofExcept <| Json.field ctx "hi" o
@@ -161,12 +163,13 @@ def requireArrayEntry {α : Type} (ctx : String) (xs : Array α) (i : Nat) : IO 
   | none => throw <| IO.userError s!"{ctx}: missing entry at index {i} (size={xs.size})"
 
 /-- Parse a `piecewise_poly_v0` JSON payload into a structured certificate, requiring at least two
-knots, as many `ys` as `xs` and one piece per knot interval. -/
+knots, as many `ys` as `xs`, one piece per knot interval and no unknown field. -/
 def Certificate.parse (j : Json) : IO Certificate := do
   let top ← IO.ofExcept <| Json.object "top-level" j
   let format ← IO.ofExcept <|
     Json.field "top-level" "format" top >>= Json.string "top-level.format"
   IO.ofExcept <| expectFormat format "piecewise_poly_v0"
+  IO.ofExcept <| Json.checkKeys "top-level" ["format", "degree", "xs", "ys", "pieces"] j
   let degree ← IO.ofExcept <|
     Json.field "top-level" "degree" top >>=
       Json.nat "top-level.degree" (policy := { decimalPlaces := false, digitString := true })
@@ -276,7 +279,7 @@ def Certificate.checkRat (cert : Certificate) : IO Unit :=
 /--
 Convert a rational to an *exact* finite `Binary32` value, raising an error otherwise.
 
-The optional float32 check accepts only values on the binary32 grid, so its equality checks are
+The optional binary32 check accepts only values on the binary32 grid, so its equality checks are
 meaningful at the executable IEEE level.
 
 Implementation note: FloatLib rounds the rational down and up in its binary32 model, and packing
@@ -285,14 +288,16 @@ the result is finite.
 -/
 def ratToBinary32 (ctx : String) (q : Rat) : IO Binary32 := do
   let lo : Binary32 :=
-    ExecFloat.Binary.ofModel (Model.ofRat FloatFormat.binary32 q (mode := .down))
+    ExecFloat.Binary.ofModel
+      (Model.ofRat FloatFormat.binary32 q (mode := down))
   let hi : Binary32 :=
-    ExecFloat.Binary.ofModel (Model.ofRat FloatFormat.binary32 q (mode := .up))
+    ExecFloat.Binary.ofModel
+      (Model.ofRat FloatFormat.binary32 q (mode := up))
   unless lo == hi do
     throw <|
       IO.userError
         (s!"{ctx}: rational is not exactly representable as binary32 (lo={lo}, hi={hi}).\n" ++
-         "If you intend a float32-valued certificate, prefer dyadic rationals (n/2^k) " ++
+         "If you intend a binary32-valued certificate, prefer dyadic rationals (n/2^k) " ++
          "or emit raw bits.")
   unless ExecFloat.Binary.isFinite lo do
     throw <| IO.userError s!"{ctx}: value is not finite in binary32 semantics (NaN/Inf)."

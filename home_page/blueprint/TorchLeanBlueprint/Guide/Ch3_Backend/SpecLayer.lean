@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -151,8 +151,11 @@ and the three arithmetic operations the linear formula uses:
 
 ```leanOutput slLinearSig (whitespace := lax)
 @Linear.forward : {α : Type} → [inst : Storage α] → [Add α] → [Mul α] → [Zero α] →
-  {inDim outDim : ℕ} → Linear α inDim outDim → Tensor α [inDim] → Tensor α [outDim]
+  {inDim outDim : ℕ} → Linear α inDim outDim → Tensor α [inDim] →
+    optParam Tensor.ReduceOrder Tensor.ReduceOrder.leftFold → Tensor α [outDim]
 ```
+
+The optional order says how each output entry adds its products, left to right by default.
 
 `Tensor.relu` asks for zero, a maximum and Boolean equality:
 
@@ -752,10 +755,10 @@ reduction, attention masks, dropout and invalid convolution windows.
 
 ## Loss Reductions
 
-With `reduction := .mean`, the default, `Tensor.mseLoss` takes a global mean over all entries, and
-`Tensor.crossEntropy .logits` applies log-softmax along the selected class axis and divides by the
-number of remaining slices. Summing (`reduction := .sum`) scales the loss and every gradient by a
-constant factor.
+With `reduction := Loss.Reduction.mean`, the default, `Tensor.mseLoss` takes a global mean over all
+entries, and `Tensor.crossEntropy Loss.CrossEntropy.InputKind.logits` applies log-softmax along the
+selected class axis and divides by the number of remaining slices. Summing
+(`reduction := Loss.Reduction.sum`) scales the loss and every gradient by a constant factor.
 
 Between the output $`\tfrac{17}{25}` of the linear example and a target of $`\tfrac15`, the
 mean-squared error is $`\left(\tfrac{12}{25}\right)^2=\tfrac{144}{625}`:
@@ -925,8 +928,9 @@ read hidden global randomness.
 Ordinary inverted dropout scales the kept entries by $`1/(1-p)` {Informal.citet dropout2014}[].
 TorchLean divides each kept entry by $`1-p` once, so a kept entry is the correctly rounded quotient
 of $`x` by the rounded $`1-p`, and a dropped entry is $`x\cdot 0`. At $`p\ge 1` every entry is
-$`+0`. `Op.dropout` keeps an entry iff its uniform sample $`u` satisfies $`u\ge p`. At
-$`p=\tfrac12` the kept entries are doubled:
+$`+0`. `Op.dropout` keeps an entry iff its sample $`u` satisfies $`u\ge p`; `nn.functional.dropout`
+passes the zeros and ones of `Op.bernoulli` at $`1-p`, which compares each 32-bit draw with $`1-p`
+as exact numbers. At $`p=\tfrac12` the kept entries are doubled:
 
 ```lean (name := slDropout)
 -- A fixed mask selects the coordinates that are kept and
@@ -1096,9 +1100,9 @@ The specifications go well beyond the linear layer.
 {srcDir "TorchLean/Tensor/Layers"}[`TorchLean/Tensor/Layers`] contains typed definitions of
 linear algebra, rank-polymorphic convolution, transposed convolution and pooling, activations and
 losses, normalization, dropout, embeddings, recurrent cells, selective scan and scaled dot-product
-attention. Model definitions under {srcDir "TorchLean/NN/Models"}[`TorchLean/NN/Models`] compose
-these operations into families such as CNNs, transformers, recurrent networks and state-space
-models.
+attention. Model definitions under {srcDir "TorchLean/NN/Models"}[`TorchLean/NN/Models`] and
+{srcDir "TorchLeanExamples/Zoo"}[`TorchLeanExamples/Zoo`] compose these operations into families
+such as CNNs, transformers, recurrent networks and state-space models.
 
 An operation can have a pure definition before it has an eager tape rule, typed graph lowering, a
 CUDA kernel or an end-to-end correctness theorem. The runtime and lowering chapters list the

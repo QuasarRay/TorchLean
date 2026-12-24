@@ -11,6 +11,7 @@ public import TorchLean.Tensor.Reduce.Sum
 public import Mathlib.Analysis.Calculus.FDeriv.Linear
 public import Mathlib.Analysis.InnerProductSpace.Adjoint
 public import TorchLean.NN.FDeriv.DerivCert
+public import TorchLean.NN.Op.Adjoint
 
 /-!
 # Derivatives of tensor coordinate maps
@@ -18,10 +19,12 @@ public import TorchLean.NN.FDeriv.DerivCert
 Slicing, gathering, and broadcasting all read input coordinates through a fixed map. The map
 need not be injective, and repeated reads are why the reverse pass must sum contributions.
 
-These statements use `Tensor.pull`, the coordinate kernel underlying the tensor
-representation, and the Euclidean topology already defined on real tensors, so each derivative is
-stated on the tensor type itself. The coordinate formulas also apply to empty shapes, since they
-pick no first element and make no hidden positivity assumption.
+A pullback reads through the graph of its map and the fiber sum writes back through it, so the fiber
+sum is its transpose (`inner_pull_sumFibers`, an instance of `Tensor.inner_pull_eq_of_graph`, the
+pullback case of `Tensor.inner_eq_of_reads`). These statements use `Tensor.pull`, the coordinate
+kernel underlying the tensor representation, and the Euclidean topology already defined on real
+tensors, so each derivative is stated on the tensor type itself. The coordinate formulas also apply
+to empty shapes, since they pick no first element and make no hidden positivity assumption.
 -/
 
 @[expose] public section
@@ -64,20 +67,14 @@ def sumFibers {source target : Shape} (index : target.Coord → source.Coord)
     ∑ targetCoordinate, if index targetCoordinate = sourceCoordinate then
       gradient targetCoordinate else 0
 
-/-- Coordinate pullback and summation over its fibers are adjoint. -/
+/-- Coordinate pullback and summation over its fibers are adjoint: the pullback reads through the
+graph of `index`, and the fiber sum writes back through it (`Tensor.inner_pull_eq_of_graph`). -/
 theorem inner_pull_sumFibers {source target : Shape}
     (index : target.Coord → source.Coord)
     (x : Tensor ℝ source) (gradient : Tensor ℝ target) :
     inner ℝ (Tensor.pull index x) gradient =
-      inner ℝ x (sumFibers index gradient) := by
-  classical
-  simp only [Tensor.inner_eq_sum, Tensor.pull_apply, sumFibers,
-    Tensor.get_ofCoordFn, Finset.mul_sum]
-  rw [Finset.sum_comm]
-  apply Finset.sum_congr rfl
-  intro coordinate _
-  simp only [mul_ite, mul_zero]
-  simp [eq_comm]
+      inner ℝ x (sumFibers index gradient) :=
+  inner_pull_eq_of_graph index (fun _ _ => get_ofCoordFn _ _) (fun _ _ => Iff.rfl) x gradient
 
 /-- The analytic adjoint of `pullCLM index` is the concrete accumulation `sumFibers index`. -/
 theorem pullCLM_adjoint {source target : Shape}

@@ -6,6 +6,8 @@ Authors: TorchLean Team
 
 module
 
+import TorchLean.Tensor.Trust
+
 /-!
 # Replaying native calls as CUDA graphs
 
@@ -20,9 +22,12 @@ graphs instead of issuing the calls one by one.
 The first region runs as usual while the replay logs each call: the export, its scalar arguments
 bit for bit, for each buffer argument whether it is an earlier call's result or an outside buffer
 (one the region did not create), and the structure of the rest. The replay then captures the log
-into segments of a sixteenth of the log or 64 calls, whichever is more, one graph per segment. The
-graphs read every outside buffer, such as a parameter, from a copy that the replay owns, and every
-uploaded host array from a pinned host buffer that the replay owns.
+into segments of a sixteenth of the log or 64 calls, whichever is more, one graph per segment. An
+outside buffer, such as a parameter, may be a part of a larger storage, as the results of
+`Buffer.meanUpdates` are: the outside buffers that are parts of one storage form runs of buffers
+within 1 MiB of each other, and the graphs read each run from one copy that the replay owns of the
+bytes of that storage it reads. They read every uploaded host array from a pinned host buffer that
+the replay owns.
 
 Each call runs on one device: that of its buffers or, when it has none, the device selected when
 the call is made, which the replay logs. A segment also ends where that device changes, and its
@@ -32,8 +37,10 @@ graph runs on the device's current stream.
 
 Later regions run the same Lean code. A call that agrees with the log launches nothing and returns
 handles whose values the graphs compute. Each segment's graph is launched as soon as all its calls
-have been matched, after the outside buffers supplied so far are copied in, so the device runs one
-segment while the host matches the calls of the next. `Replay.finish` launches the last segment.
+have been matched, after the outside buffers supplied so far are copied in, one copy for each run,
+so the device runs one segment while the host matches the calls of the next. An outside buffer
+matches when it is at the place in its storage the recorded one was, and the outside buffers of one
+storage are parts of one storage again. `Replay.finish` launches the last segment.
 
 ## Synchronization
 
@@ -74,15 +81,19 @@ until the last reference to it is dropped; `Replay.Stats.deviceBytes` reports ho
 ## Configuration
 
 With the environment variable `TORCHLEAN_REPLAY=0`, read once when the native library starts, no
-region opens, so every region's calls run one by one. With `TORCHLEAN_REPLAY_LOG` set, the outcome
-of each region is printed on standard error.
+region opens, so every region's calls run one by one. The first replay of every capture is checked
+against the same calls run one by one (`Replay.setCheck`), on by default, so a capture whose
+values differ from its calls' is dropped and the region runs eagerly; `TORCHLEAN_REPLAY_CHECK=0`
+turns the check off. With `TORCHLEAN_REPLAY_LOG` set, the outcome of each region is printed on
+standard error.
 
 ## Trust
 
 A replay computes the values of the calls themselves provided each captured kernel computes, on
 inputs with the same bits, dtypes, sizes and storage, what it computes when launched alone. The
-CUDA tests compare the two on this build. Nothing here is proved, and the replay is part of the
-trusted native boundary.
+CUDA tests compare the two on this build, and the first replay of every capture compares them at
+run time, by default. Nothing here is proved, and the replay is part of the trusted native
+boundary (`docs/TRUST_BOUNDARIES.md`).
 -/
 
 @[expose] public section
@@ -100,50 +111,50 @@ def Replay : Type := ReplayPointed.val
 instance : Nonempty Replay := ReplayPointed.property
 
 /-- A replay that has recorded nothing. -/
-@[never_extract, extern "torchlean_replay_new"]
+@[never_extract, extern "torchlean_replay_new", trusted replay]
 opaque Replay.new : IO Replay
 
 /-- Opens a region on the calling thread. The first region records and later ones replay. No
 region opens when the replay has stopped or cannot run this time (another device or setting, or a
 buffer of the last replay still held), and the calls then run as usual. It is an error to call it
 while a region is open on the thread. -/
-@[never_extract, extern "torchlean_replay_begin"]
+@[never_extract, extern "torchlean_replay_begin", trusted replay]
 opaque Replay.begin (replay : @& Replay) : IO Unit
 
 /-- Closes the region: captures what it recorded, or launches the graphs of what it replayed.
 Returns whether the region's results are valid: `false` when a guard came out differently than
 recorded, so that the Lean code took a branch the calls would not have taken, and the caller must
 run the region again as usual. -/
-@[never_extract, extern "torchlean_replay_finish"]
+@[never_extract, extern "torchlean_replay_finish", trusted replay]
 opaque Replay.finish (replay : @& Replay) : IO Bool
 
 /-- Closes the region of a step that failed: the values of the handles already returned are
 computed, and the replay records again next time. Returns whether the failure is genuine: `false`
 when a guard came out differently than recorded, as for `Replay.finish`. -/
-@[never_extract, extern "torchlean_replay_cancel"]
+@[never_extract, extern "torchlean_replay_cancel", trusted replay]
 opaque Replay.cancel (replay : @& Replay) : IO Bool
 
 /-- Turns checking of the first replay of every capture on or off from now on. Once the graphs of
 that region have run, the log's calls run again one by one on the same inputs, and every value the
 graphs kept must have the same bytes (values whose memory the graphs reuse are not compared). A
 mismatch gives the region's handles the values just computed, stops the replay, and makes
-`Replay.finish` return `false`. A check that cannot run drops the region's handles and makes
-`Replay.finish` throw. The environment variable `TORCHLEAN_REPLAY_CHECK=1` turns checking on from
-the start. -/
-@[never_extract, extern "torchlean_replay_set_check"]
+`Replay.finish` return `false`, so the caller runs the region again eagerly. A check that cannot
+run drops the region's handles and makes `Replay.finish` throw. Checking is on from the start; the
+environment variable `TORCHLEAN_REPLAY_CHECK=0` turns it off from the start. -/
+@[never_extract, extern "torchlean_replay_set_check", trusted replay]
 opaque Replay.setCheck (on : Bool) : IO Unit
 
-@[never_extract, extern "torchlean_replay_stats"]
+@[never_extract, extern "torchlean_replay_stats", trusted replay]
 private opaque statsRaw (replay : @& Replay) : IO (Array Nat × String)
 
-@[never_extract, extern "torchlean_replay_launches"]
+@[never_extract, extern "torchlean_replay_launches", trusted replay]
 private opaque launchesRaw : IO UInt64
 
 /-- The graph launches of every replay in the process so far. -/
 @[no_expose] def Replay.launches : IO Nat :=
   return (← launchesRaw).toNat
 
-@[never_extract, extern "torchlean_replay_misses"]
+@[never_extract, extern "torchlean_replay_misses", trusted replay]
 private opaque missesRaw : IO UInt64
 
 /-- The replayed regions of every replay in the process so far whose guards did not come out as
@@ -201,6 +212,13 @@ structure Replay.Stats where
          replays := count 3, divergences := count 4, calls := count 5, values := count 6
          outside := count 7, uploads := count 8, misses := count 9, checked := count 10
          deviceBytes := count 11, hostBytes := count 12, reason }
+
+/-- The copies of outside buffers into the replay's own tensors that its last replayed region made:
+one for each run, the outside buffers of one storage within 1 MiB of each other, whatever the
+number of buffers. -/
+@[no_expose] def Replay.copies (replay : Replay) : IO Nat := do
+  let (counts, _) ← statsRaw replay
+  return counts.getD 13 0
 
 end LibTorch
 end TorchLean

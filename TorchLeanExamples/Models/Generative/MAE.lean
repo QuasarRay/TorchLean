@@ -11,8 +11,8 @@ Run:
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.MaskedPatchReconstructor
-public import TorchLean.NN.SelfSupervised
+public import TorchLeanExamples.Zoo.MaskedPatchReconstructor
+public import TorchLean.NN.Models.SelfSupervised
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -37,6 +37,7 @@ open TorchLean.Shape (size)
 
 namespace TorchLeanExamples.Models.Generative.MAE
 open TorchLean
+open autograd.Model.Loss (custom)
 open TorchLeanExamples.Models.TrainCommand
 
 /-- Command name used in error messages and CLI output. -/
@@ -187,7 +188,8 @@ def loss {α : Type}
     show m (Ops.Ref (m := m) (α := α) ([] : Shape)) from do
       let weights ← Ops.const
         (m := m) (α := α) (s := outputShape) (lossWeights (α := α))
-      Loss.mse (m := m) (α := α) (s := outputShape) prediction target (reduction := .sum)
+      Loss.mse (m := m) (α := α) (s := outputShape) prediction target
+        (reduction := Loss.Reduction.sum)
         (weight := some weights)
 
 /--
@@ -222,7 +224,7 @@ def train (runtime : Session.Config) (flags : Options.Training Options.NPY) :
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .custom "mae" loss }
+          objective := custom "mae" loss }
   trainer.train
     (dataset flags runtime.seed)
     (flags.training.toTrainOptions

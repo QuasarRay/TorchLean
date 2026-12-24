@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CNN
+public import TorchLeanExamples.Zoo.CNN
 public import TorchLean.NN.Data.Loader
 public import TorchLean.NN.Trainer.Train
 public import TorchLean.NN.Trainer.Constructor
@@ -38,6 +38,7 @@ warm-up updates, each timed from a clock reading before it to the loss it reads 
 
 namespace TorchLeanExamples.Bench.Classify
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- The command's flags. -/
 structure Flags where
@@ -110,7 +111,7 @@ def run (exeName : String) (model : Model) (runtime : Session.Config) (flags : F
   let trainer := Trainer.create (model batch)
     { runtime with
       optimizer := optim.sgd { lr := flags.lr, momentum := flags.momentum }
-      objective := .crossEntropy 1
+      objective := crossEntropy 1
       deterministic := runtime.deterministic || flags.deterministic }
   let session ← trainer.open
   if let some path := flags.protocol.saveInit? then session.save path
@@ -151,7 +152,7 @@ def run (exeName : String) (model : Model) (runtime : Session.Config) (flags : F
 /-- The 784-256-256-10 ReLU MLP: a `nn.cnn` with no convolution stage. -/
 abbrev mlpConfig : nn.CNN.Config 2 :=
   { inChannels := 1, spatial := [28, 28], classCount := 10, stages := []
-    head := { hiddenWidths := [256, 256], activation := .relu } }
+    head := { hiddenWidths := [256, 256], activation := Op.relu } }
 
 /-- LeNet-5 on 28 x 28 digits: `nn.CNN.Config.leNet5` with the usual padding of 2. -/
 abbrev leNet5Config : nn.CNN.Config 2 := nn.CNN.Config.leNet5 (padding := 2) (spatial := [28, 28])

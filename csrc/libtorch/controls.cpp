@@ -28,21 +28,34 @@ using namespace torchlean;
 
 std::once_flag initialization;
 // Where new buffers are made: on the device selected for the calling thread
-// (`torchlean_libtorch_set_thread_device`, negative when the thread selected none), else on the
-// process's device. Buffers keep the device they were made on.
+// (`torchlean_libtorch_set_thread_device`, `-1` when the thread selected none), else on the
+// process's CUDA device. Buffers keep the device they were made on.
 std::atomic<int> process_device{0};
 thread_local int thread_device = -1;
-// The device of the buffers the export running on this thread has read so far, negative before
+// The device of the buffers the export running on this thread has read so far, `-1` before
 // its first read (`torchlean::Operation`).
 thread_local int operation_device = -1;
 // How many exports are running on this thread, one inside another, and the device guard of the
-// innermost.
+// innermost, null until it works on a CUDA device.
 thread_local int operations = 0;
 thread_local CUDAGuardHandle operation_guard = nullptr;
 
 int selected_device() {
   const int device = thread_device;
-  return device >= 0 ? device : process_device.load();
+  return device != -1 ? device : process_device.load();
+}
+
+// Makes CUDA device `index` current until the innermost export ends; the CPU needs nothing, nor
+// does a process without a CUDA device. The first call makes an empty tensor on the device, which
+// initializes torch's CUDA state as `at::globalContext().lazyInitDevice(kCUDA)` does.
+void guard_device(int index) {
+  if (index == host_index || device_count() == 0) return;
+  static std::once_flag initialized;
+  std::call_once(initialized, [index] {
+    aten<"empty.memory_format">({0}, tensor_options{}.dtype(kByte).device(device(index)));
+  });
+  check(operation_guard ? aoti_torch_cuda_guard_set_index(operation_guard, index)
+                        : aoti_torch_create_cuda_guard(index, &operation_guard));
 }
 
 // Matrix products use `rgemm`, whose bits do not depend on the shape of the call.
@@ -441,9 +454,11 @@ thread_local uint64_t call_scope = 0;
 thread_local int32_t call_device = -1;
 thread_local uint64_t call_start = 0;
 
-// A mark on the current stream of device `device`, or 0 while that stream captures; with `anchor`
+// A mark on the current stream of device `device`, or 0 on the CPU, whose operations have run when
+// they return, and while the stream captures; with `anchor`
 // false, also 0 (dropped) when the device would have to be anchored.
 uint64_t mark_on(int32_t device, bool anchor) {
+  if (device == host_index) return 0;
   make_current(device);
   const auto queue = static_cast<gpu::stream>(current_stream(device));
   gpu::capture_status state = gpu::not_capturing;
@@ -512,16 +527,12 @@ constinit thread_local Counts counts{};
 }  // namespace profiler
 
 void initialize() {
-  std::call_once(initialization, [] {
-    unstable::initialize(deterministic_reductions_requested());
-    // An empty tensor on the device initializes torch's CUDA state, as
-    // `at::globalContext().lazyInitDevice(kCUDA)` does.
-    aten<"empty.memory_format">({0}, tensor_options{}.dtype(kByte).device(device()));
-  });
+  std::call_once(initialization,
+                 [] { unstable::initialize(deterministic_reductions_requested()); });
 }
 
 std::int32_t device_index() {
-  return operation_device >= 0 ? operation_device : selected_device();
+  return operation_device != -1 ? operation_device : selected_device();
 }
 
 WithDevice::WithDevice(std::int32_t index) : previous_(thread_device) { thread_device = index; }
@@ -529,9 +540,14 @@ WithDevice::WithDevice(std::int32_t index) : previous_(thread_device) { thread_d
 WithDevice::~WithDevice() { thread_device = previous_; }
 
 Operation::Operation() : outer_device_(operation_device), outer_guard_(operation_guard) {
-  check(aoti_torch_create_cuda_guard(selected_device(), &guard_));
+  operation_guard = nullptr;
+  try {
+    guard_device(selected_device());
+  } catch (...) {
+    operation_guard = outer_guard_;
+    throw;
+  }
   operation_device = -1;
-  operation_guard = guard_;
   if (operations == 0) ++profiler::counts.calls;
   ++operations;
 }
@@ -539,23 +555,23 @@ Operation::Operation() : outer_device_(operation_device), outer_guard_(operation
 Operation::~Operation() {
   if (operations == 1 && call_start != 0) end_call();
   --operations;
+  if (operation_guard) aoti_torch_delete_cuda_guard(operation_guard);
   operation_guard = outer_guard_;
   operation_device = outer_device_;
-  aoti_torch_delete_cuda_guard(guard_);
 }
 
 void on(std::int32_t index) {
   // Outside an export there is no operation whose device to keep.
   if (operations == 0) return;
-  if (operation_device < 0) {
-    check(aoti_torch_cuda_guard_set_index(operation_guard, index));
+  if (operation_device == -1) {
+    guard_device(index);
     operation_device = index;
     // The outermost export's device is fixed: with a profiler scope set, its call is timed from
     // here, unless a replay region would see the mark.
     if (scope_id != 0 && operations == 1 && call_start == 0 && !replay::region) begin_call(index);
   } else {
-    TORCHLEAN_CHECK(operation_device == index, "LibTorch: one operation was given buffers on CUDA "
-                    "devices ", operation_device, " and ", index,
+    TORCHLEAN_CHECK(operation_device == index, "LibTorch: one operation was given buffers on "
+                    "devices ", operation_device, " and ", index, " (", host_index, " is the CPU)",
                     "; copy one to the other's device first (Buffer.toDevice)");
   }
 }
@@ -653,15 +669,16 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_device(uint32_t index
 }
 
 // Select `index` for the calling thread, or with `index + 1 == 0` withdraw the thread's selection,
-// and return the selection it replaces in the same encoding (the device plus one, zero for none);
-// neutral to a replay region, as `torchlean_libtorch_set_device` is.
+// and return the selection it replaces in the same encoding (the device, `host_index` for the CPU,
+// plus one, zero for none); neutral to a replay region, as `torchlean_libtorch_set_device` is.
 // The thread's selection, which only the bridge's own state holds (`torchlean::state_io`).
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_thread_device(uint32_t selection) {
-  const int next = static_cast<int>(selection) - 1;
+  const int next = static_cast<int>(selection - 1);
   TORCHLEAN_REPLAY_NEUTRAL;
   return state_io([&] {
     initialize();
-    TORCHLEAN_CHECK(next < device_count(), "LibTorch: selected CUDA device does not exist");
+    TORCHLEAN_CHECK(next >= host_index && next < device_count(),
+                    "LibTorch: selected CUDA device does not exist");
     const uint32_t previous = static_cast<uint32_t>(thread_device + 1);
     thread_device = next;
     return lean_box_uint32(previous);
@@ -698,10 +715,17 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_setting(
   });
 }
 
+// The device whose allocator has a memory fraction: a CUDA device, not the CPU.
+static int allocator_device() {
+  const int index = torchlean::device_index();
+  TORCHLEAN_CHECK(index != host_index, "LibTorch: the CPU's allocator has no memory fraction");
+  return index;
+}
+
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_get_memory_fraction() {
   TORCHLEAN_REPLAY_NEUTRAL;
   return io([] {
-    return lean_box_float(unstable::memory_fraction(torchlean::device_index()));
+    return lean_box_float(unstable::memory_fraction(allocator_device()));
   });
 }
 
@@ -709,7 +733,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_set_memory_fraction(doubl
   return io([&] {
     TORCHLEAN_CHECK(std::isfinite(fraction) && fraction > 0.0 && fraction <= 1.0,
                     "LibTorch: memory fraction must be finite and in (0, 1]");
-    unstable::set_memory_fraction(fraction, torchlean::device_index());
+    unstable::set_memory_fraction(fraction, allocator_device());
     return lean_box(0);
   });
 }
@@ -725,7 +749,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_synchronize() {
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_empty_cache() {
   TORCHLEAN_REPLAY_NEUTRAL;
   return io([] {
-    unstable::empty_cache();
+    if (torchlean::device_index() != host_index) unstable::empty_cache();
     return lean_box(0);
   });
 }
@@ -790,7 +814,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_mark(uint32_t selection) 
     const int device = selection == 0 ? selected_device() : static_cast<int>(selection) - 1;
     TORCHLEAN_CHECK(selection <= static_cast<uint32_t>(count), "profiler: CUDA device ",
                     selection - 1, " does not exist");
-    if (count == 0) return lean_box_uint64(0);
+    if (count == 0 || device == host_index) return lean_box_uint64(0);
     initialize();
     return lean_box_uint64(mark_on(device, true));
   });
@@ -868,7 +892,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_scope(uint64_t id) {
 
 // Counter `which` of `TorchLean.LibTorch.NativeCounter`: the calling thread's counts
 // (`torchlean::profiler::Counts`) in their order, the marks outstanding over the process in place
-// 8, the thread's host reads after them, and the scalar operands it made (`detail::kept_operand`).
+// 8, the thread's host reads after them, the scalar operands it made (`detail::kept_operand`), and
+// the ATen calls it made while counting was on, and those of them that launch a kernel
+// (`dispatch::count`).
 extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_counter(uint32_t which) {
   const auto& counts = torchlean::profiler::counts;
   uint64_t value = 0;
@@ -884,7 +910,16 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_profiler_counter(uint32_t which) {
     case 8: value = live_marks.load(std::memory_order_relaxed); break;
     case 9: value = counts.host_reads; break;
     case 10: value = torchlean::detail::operands_made; break;
+    case 11: value = torchlean::dispatch::calls; break;
+    case 12: value = torchlean::dispatch::launching; break;
     default: break;
   }
   return lean_io_result_mk_ok(lean_box_uint64(value));
+}
+
+// Turn the counting of ATen calls on or off for every thread (`dispatch::counting`), and return
+// whether it was on.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_dispatch_counting(uint8_t on) {
+  return lean_io_result_mk_ok(lean_box(
+      torchlean::dispatch::counting.exchange(on != 0, std::memory_order_relaxed)));
 }

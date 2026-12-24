@@ -2,7 +2,7 @@
 
 We can import a PyTorch model in two ways. If we've already defined the architecture in Lean, we
 only need the weights. Otherwise, we can capture the computation itself. The Python package
-`python/torchlean` captures a PyTorch module or function as a typed IR program that Lean checks,
+`languages/python/torchlean` captures a PyTorch module or function as a typed IR program that Lean checks,
 and the Lean modules here read PyTorch `state_dict`s and write a TorchLean graph as PyTorch code.
 
 ## An example
@@ -36,13 +36,13 @@ class or a function captures and checks its graph when it is called, while PyTor
 
 ## Building and using it
 
-From the repository root, `python -m pip install -e python` installs the package and
+From the repository root, `python -m pip install -e languages/python` installs the package and
 `scripts/lake.sh build verify` builds the checker it calls. `scripts/lake.sh build TorchLean.NN`
 builds the Lean modules here.
 
 - `python3 -m torchlean.export model.py Net graph.json --example-shape 1,4` writes the capture
   document of the model class `Net` of `model.py`, and `TorchLean.IR.loadFlow` loads it in Lean.
-- `python/torchlean/state.py` writes a `state_dict` bit for bit, as the words of each tensor, and
+- `languages/python/torchlean/state.py` writes a `state_dict` bit for bit, as the words of each tensor, and
   `TorchLean.PyTorch.readState` and `TorchLean.PyTorch.loadStateDict` (`Import/State.lean`) read
   it.
   `TorchLean.Checkpoint.Safetensors` (`Import/Safetensors.lean`) reads and writes the same states

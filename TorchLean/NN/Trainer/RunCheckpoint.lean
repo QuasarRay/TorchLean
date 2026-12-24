@@ -25,21 +25,26 @@ The code is in two layers.
 * Pure: a `Snapshot` is the data of a checkpoint, and `Snapshot.encode` and `Snapshot.decode`
   turn it into one byte string and back (`Checkpoint.Blocks`). `Snapshot.decode_encode`: every
   snapshot decodes from its bytes.
-* Files: a `Store` is the eight actions a run directory is used through, and `save` and `load`
-  are written once, for any monad with exceptions, over a store. `Store.io` is the store of a
-  directory of the file system. Nothing else touches the files.
+* Files: a `Store` is the nine actions a run directory is used through, with the directory's name
+  and the step counts of its generations, and `save` and `load` are written once, for any monad with
+  exceptions, over a store. `Store.io` is the store of a directory of the file system. Nothing else
+  touches the files.
 
-A generation is one file, `run-STEPS-NANOS`, and the file `current` holds the name of the
-published one. `save` runs under the store's lock: it writes the new generation under a name that
-is not the published one, then publishes it by replacing `current`, then removes the other
-generations, sparing the previously published one and the one `current` names when it reads it
-again. A load reads the generation
-`current` names. So a save that stops anywhere leaves the old checkpoint or the new one, provided
-the store's actions do what their descriptions say and no more: a read returns what is there, a
-write or a removal touches the one generation it names, replacing `current` takes effect whole or
-not at all, and the lock keeps every other save of the directory out until it is released. These
-are properties of the store, which `save` assumes and does not check. Two sessions may save into
-one directory: a load then reads the generation of the save that published last.
+A generation is one file, `run-STEPS-NANOS`, and the file `current` holds the name of the published
+one. `save` runs under the store's lock. It refuses a directory whose published generation has more
+steps, or, where nothing is published, any generation of more steps. Then it writes the new
+generation under a name that is not the published one, publishes it by replacing `current`, and
+removes the generations it found there, but not the previously published one, the one `current`
+names when it reads it again, or one of more steps. The step count of a run only grows, so the save
+does not supersede a generation of more steps: it belongs to another run, or to a later point of
+this one that a stopped save left unpublished. A generation of no more steps is superseded, whatever
+run wrote it. A load reads the generation `current` names. So a save that stops anywhere leaves the
+old checkpoint or the new one, provided the store's actions do what their descriptions say and no
+more: a read returns what is there, a write or a removal touches the one generation it names,
+replacing `current` takes effect whole or not at all, and a save's lock keeps every other save and
+every load of the directory out until it is released. These are properties of the store, which
+`save` assumes and does not check. Two sessions may save into one directory, each at no fewer steps
+than the published generation: a load then reads the generation of the save that published last.
 -/
 
 @[expose] public section
@@ -187,9 +192,14 @@ def stateOfBlock {α : Type} [Storage α] [Checkpoint.Encoding α] (shapes : Lis
 /-- The actions a run directory is used through, in a monad `m`, with generations named by `ν`.
 `save` and `load` use a directory only through these. -/
 structure Store (m : Type → Type) (ν : Type) where
-  /-- Run the action with the directory's lock held, which no other save of the directory holds
-  meanwhile. -/
+  /-- The directory, as an error names it. -/
+  directory : String
+  /-- Run the action with the directory's lock held, which no other save and no load of the
+  directory holds meanwhile. -/
   exclusive : m Unit → m Unit
+  /-- Run an action that only reads with the directory's lock shared: other loads may hold it
+  meanwhile, and no save does. The action may run twice, and the last run is the one that counts. -/
+  shared {β : Type} : m β → m β
   /-- The name the file `current` holds, `none` when nothing is published. -/
   current : m (Option ν)
   /-- A name for the generation of a save after `steps` steps. -/
@@ -200,21 +210,30 @@ structure Store (m : Type → Type) (ν : Type) where
   read : ν → m ByteArray
   /-- Replace `current` by `name`. -/
   publish : ν → m Unit
-  /-- The names of the generations in the directory. -/
+  /-- The names of the generations in the directory, and of the files that a save which stopped left
+  unfinished. -/
   list : m (List ν)
+  /-- The number of steps after which the generation `name` was saved, `none` for an unfinished
+  file. -/
+  steps : ν → Option ℕ
   /-- Remove the generation `name`. -/
   remove : ν → m Unit
 
 section Protocol
 
 variable {m : Type → Type} {ν : Type} [Monad m] [MonadExcept IO.Error m] [DecidableEq ν]
+  [ToString ν]
 
 /-- Save `bytes` as the new generation of a run after `steps` steps and publish it, with the store's
-lock held (`Store.exclusive`): write it under a reserved name, which must not be the published one;
-replace `current`; then remove the other generations except two: the previous one, which a load
-that chose it may still be reading, and the one `current` names when it is read again before the
-removals, which another writer may have published. When `current` cannot be read again, nothing
-is removed.
+lock held (`Store.exclusive`). Before anything is written or removed, it refuses a directory whose
+published generation has more than `steps` steps and, where `current` names no generation of the
+directory, one that holds any generation of more steps. It writes the new generation under a
+reserved name, which must not be the published one, and replaces `current`. Then it removes the
+other generations it found before the write, except three kinds: the previous one, which a user can
+go back to; the one `current` names when it is read again before the removals, which another writer
+may have published; and those of more than `steps` steps, which a stopped save left unpublished and
+a later save removes once it has taken as many. When `current` cannot be read again, nothing is
+removed.
 
 A save whose write fails tries to remove its generation. One whose replacement of `current`
 fails tries to remove it only if `current` then reads as another name or as none: a replacement
@@ -223,6 +242,15 @@ can fail after taking effect, and when `current` cannot be read the generation s
 generation loses nothing. -/
 def save (store : Store m ν) (steps : ℕ) (bytes : ByteArray) : m Unit := store.exclusive do
   let previous ← store.current
+  let found ← store.list
+  let later (old : ν) : Bool := (store.steps old).any (steps < ·)
+  let unpublished := !found.any (some · = previous)
+  if let some old := found.find? fun old => later old && (unpublished || some old = previous) then
+    let publishing := if unpublished then
+      "write its name into the file `current` there and " else ""
+    throw <| IO.userError s!"run checkpoint: {store.directory} holds {old}, saved after \
+      {(store.steps old).getD 0} steps, and this save is after {steps}: {publishing}continue that \
+      run with loadRun, or save into a new directory"
   let name ← store.reserve steps
   if previous = some name then
     throw <| IO.userError "run checkpoint: the name of the new generation is the published one"
@@ -237,12 +265,14 @@ def save (store : Store m ν) (steps : ℕ) (bytes : ByteArray) : m Unit := stor
       throw error
     let some published ← tryCatch (some <$> store.current) fun _ => pure none
       | pure ()
-    (← store.list).forM fun old =>
-      if old = name ∨ some old = previous ∨ some old = published then pure ()
+    found.forM fun old =>
+      if old = name ∨ some old = previous ∨ some old = published ∨ later old then pure ()
       else tryCatch (store.remove old) fun _ => pure ()
 
-/-- The bytes of the published generation, `none` when nothing is published. -/
-def load (store : Store m ν) : m (Option ByteArray) := do
+/-- The bytes of the published generation, `none` when nothing is published. The store's lock is
+shared from the read of `current` to the end of the generation's (`Store.shared`), so no save
+removes the generation in between. -/
+def load (store : Store m ν) : m (Option ByteArray) := store.shared do
   match ← store.current with
   | none => pure none
   | some name => do
@@ -251,33 +281,70 @@ def load (store : Store m ν) : m (Option ByteArray) := do
 
 end Protocol
 
-/-- Whether `name` names a generation: `run-…`, in the directory itself, and not the temporary
-file of a write. -/
+/-- Whether `s` is a decimal number. -/
+def isNumber (s : String) : Bool :=
+  !s.isEmpty && s.all Char.isDigit
+
+/-- The step count in the name of a generation, `run-STEPS-NANOS` with two decimal numbers, and
+`none` for every other name. -/
+def generationSteps? (name : String) : Option ℕ :=
+  match name.splitOn "-" with
+  | ["run", steps, nanos] => if isNumber steps && isNumber nanos then steps.toNat? else none
+  | _ => none
+
+/-- Whether `name` names a generation (`generationSteps?`). -/
 def isGeneration (name : String) : Bool :=
-  name.startsWith "run-" && !name.contains '/' && (name.splitOn ".tmp-").length == 1
+  (generationSteps? name).isSome
+
+/-- Whether `name` is a file that a save makes and a later one removes: a generation, or the
+temporary file `TARGET.tmp-NANOS` of a write of a generation or of `current`
+(`Checkpoint.writeAtomically`). -/
+def isRemovable (name : String) : Bool :=
+  match name.splitOn ".tmp-" with
+  | [target] => isGeneration target
+  | [target, nanos] => (target == "current" || isGeneration target) && isNumber nanos
+  | _ => false
 
 /-- The store of the directory `path` of the file system. A generation is the file
 `run-STEPS-NANOS`, written through a temporary file that is synced to disk and renamed over it, the
 directory synced after (`Checkpoint.writeAtomically`), and so is `current`, whose replacement is one
 rename. The store creates the directory and the missing ones above it and, at every save, syncs the
 parent of each directory of its path, existing or created, and through a symbolic link on it the
-parents of the link's target, where it may read the parent (`Checkpoint.createDirAll`). The lock
-is an exclusive lock on the file `lock` (`IO.FS.Handle.lock`), which excludes the saves of other
-processes and of other stores of the directory in this one, and which the system releases when the
-process ends.
+parents of the link's target, where it may read the parent (`Checkpoint.createDirAll`). The lock is
+one on the file `lock` (`IO.FS.Handle.lock`), exclusive for a save and shared for a load, between
+processes and between stores of the directory in one process, and the system releases it when the
+process ends. A save creates the file before it does anything else and nothing removes it. A load
+opens it for reading only, so a directory that cannot be written loads too. Where the file does not
+exist, no save has run: the load reads without a lock, and reads again under the lock if a first
+save created the file meanwhile.
 
 What the directory holds, for the purposes of `save` and `load`, is the name in `current` and the
-bytes of each file with a generation name (`isGeneration`). `write`, `read` and `publish` reject
-every other name, so none of them touches `current` or a temporary file by a name given to it. A
-temporary file is not a generation: a killed write leaves one behind, `list` returns it with the
-generations, and `remove`, which takes those names and never `current`, deletes it. `current`
-returns `none` only when the file does not exist; every other failure to read it is an error. -/
+bytes of each regular file with a generation name (`isGeneration`). `write`, `read` and `publish`
+reject every other name, so none of them touches `current` or a temporary file by a name given to
+it. A temporary file is not a generation: a killed write leaves one behind, `list` returns it with
+the generations, without a step count (`generationSteps?`), so it refuses no save, and `remove`,
+which takes those names only (`isRemovable`), deletes it. Every other file of the directory,
+`current` and the user's own among them, is left alone. `current` returns `none` only when the file
+does not exist; every other failure to read it is an error. -/
 def Store.io (path : System.FilePath) : Store IO String where
+  directory := path.toString
   exclusive action := do
     Checkpoint.createDirAll path
     let handle ← IO.FS.Handle.mk (path / "lock") .append
     handle.lock
     try action finally handle.unlock
+  shared action := do
+    let locked? : IO (Option IO.FS.Handle) := do
+      try some <$> IO.FS.Handle.mk (path / "lock") .read catch
+        | .noFileOrDirectory .. => pure none
+        | error => throw error
+    let locked (handle : IO.FS.Handle) := do
+      handle.lock (exclusive := false)
+      try action finally handle.unlock
+    if let some handle ← locked? then return ← locked handle
+    let unlocked ← action.toBaseIO
+    if let some handle ← locked? then return ← locked handle
+    MonadExcept.ofExcept unlocked
   current := do
     let text? ← try some <$> IO.FS.readFile (path / "current") catch
       | .noFileOrDirectory .. => pure none
@@ -303,12 +370,14 @@ def Store.io (path : System.FilePath) : Store IO String where
       throw <| IO.userError s!"run checkpoint: {name} names no generation"
     Checkpoint.writeAtomically (path / "current") fun handle => handle.putStr s!"{name}\n"
   list := do
-    pure <| (← path.readDir).toList.filterMap fun entry =>
-      if entry.fileName.startsWith "run-" || entry.fileName.startsWith "current.tmp-" then
-        some entry.fileName
-      else none
+    let files ← (← path.readDir).filterM fun entry =>
+      if isRemovable entry.fileName then
+        try return (← entry.path.metadata).type == .file catch _ => return false
+      else return false
+    pure (files.toList.map (·.fileName))
+  steps := generationSteps?
   remove name := do
-    unless (name.startsWith "run-" || name.startsWith "current.tmp-") && !name.contains '/' do
+    unless isRemovable name do
       throw <| IO.userError s!"run checkpoint: {name} is no file of a save"
     IO.FS.removeFile (path / name)
 

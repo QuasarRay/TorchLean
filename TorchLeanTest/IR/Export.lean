@@ -14,10 +14,10 @@ public import TorchLeanTest.Harness.Process
 
 `torchlean.verify(..., export=path)` writes its capture document as a Lean `module` that embeds the
 document and proves by kernel reduction that its artifact decodes and that the program of the
-artifact, or of each block of a flow, passes `Program.check .reference`. The kernel unfolds the
-importer and the checker there, so every definition they reach must have its body in what the
-module imports. `run` exports three recorded capture documents with the package's `_export` and
-compiles each module with `lean`:
+artifact, or of each block of a flow, passes `Program.check` at the reference runtime
+(`IR.Program.Machine.reference`). The kernel unfolds the importer and the checker there, so every
+definition they reach must have its body in what the module imports. `run` exports three recorded
+capture documents with the package's `_export` and compiles each module with `lean`:
 
 * `tuple_ops.json`, a `torch.export` program;
 * `platform.json`, a JAX flow;
@@ -38,8 +38,8 @@ def run.documents : List (System.FilePath × String) :=
 /-- The Python program that exports the capture document at its first argument as the module at
 its second, with the package of the repository's `python` directory. -/
 def run.exportProgram : String :=
-  "import sys; from pathlib import Path; sys.path.insert(0, 'python'); import torchlean; \
-  torchlean._export(Path(sys.argv[1]).read_text(), Path(sys.argv[2]))"
+  "import json, sys; from pathlib import Path; sys.path.insert(0, 'languages/python'); \
+  import torchlean; torchlean._export(json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]))"
 
 /-- Export each of `run.documents` into `Subprocess.directory "export"` and compile the module with
 `$LEAN` against the built library on `LEAN_PATH`, both of which `lake test` sets. Skipped, saying

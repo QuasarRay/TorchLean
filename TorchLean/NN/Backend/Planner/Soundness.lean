@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Backend.Profile
-import Batteries.Lean.Except
+import Batteries.Data.Except
 
 /-!
 # Backend selection soundness

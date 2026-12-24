@@ -43,11 +43,11 @@ SGD and Adam take torch's coupled weight decay (`weightDecay` of `optim.SGD.Opti
 decay is its own optimizer. ATen forms `g + p * λ` as one fused multiply-add and TorchLean rounds
 the product and the sum apart, so the words can differ from torch's in the last places (a relative
 `8.5 · 2⁻⁵²` at most over twenty steps of SGD, momentum SGD and Adam, measured against PyTorch 2.13
-by `TorchLeanTest/Interop/Recipe.lean`).
+by `TorchLeanTest.Interop.Recipe`).
 
 L-BFGS (`LBFGS.lean`) is `torch.optim.LBFGS`: the same options and defaults (`optim.LBFGS.Config`,
 `lr = 1`, `maxIter = 20`, `historySize = 100`, `toleranceGrad = 1e-7`, `toleranceChange = 1e-9`),
-the same two-loop recursion and stopping tests, and with `lineSearch? := some .torch` the same
+the same two-loop recursion and stopping tests, and with `lineSearch? := some torch` the same
 strong Wolfe line search. `optim.LBFGS.step` is one call of torch's `step(closure)` for any scalar
 and any carrier of flat parameter vectors (`optim.LBFGS.Space`), with the objective as a closure
 (`optim.LBFGS.Objective`). `nn.ObjectiveModule.lbfgs` (`TorchLean/NN/Module/LBFGS.lean`) runs it on
@@ -58,11 +58,11 @@ losses and parameters over eight steps are the words of torch's, with and withou
 On a small MLP, where the forward and backward passes round differently, the steps make torch's
 evaluation and iteration counts, and their distance from torch's iterates is within 16 times that
 of torch's own runs from a start one ulp away (4.4 times at most, measured on the CPU), for as long
-as those stay within a relative `1e-5` of torch's run (`TorchLeanTest/Interop/LBFGS.lean`).
+as those stay within a relative `1e-5` of torch's run (`TorchLeanTest.Interop.LBFGS`).
 
 ```lean
 -- L-BFGS with torch's strong Wolfe line search on an objective module's parameters.
-let run ← module.lbfgs { lineSearch? := some .torch }
+let run ← module.lbfgs { lineSearch? := some torch }
 for _ in [0:100] do
   let loss ← run.step inputs .nil
 ```

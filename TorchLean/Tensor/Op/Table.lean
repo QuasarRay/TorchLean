@@ -35,6 +35,8 @@ public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Reduce
 public import TorchLean.Tensor.Reduce.Order
 public import TorchLean.Tensor.Op.Pointwise
+public import TorchLean.Tensor.Options.Words
+public meta import TorchLean.Tensor.Patterns
 
 /-!
 # Registered operators
@@ -93,13 +95,24 @@ and a Boolean sort puts `false` before `true`.
 
 Elementwise operators take equal shapes and leave broadcasting to the separate operator `broadcast`.
 
-The reductions `reduce` and `mean`, the contractions `contract`, `matmul` and `scaledMatmul`,
-`pool`, the scans `cumsum` and `cumprod` and the running selections `cummax` and `cummin` take a
-`Tensor.ReduceOrder` last, the left fold by default. The forward of the rule is the operator's
-`Tensor` function at that order (`Tensor.reduce`, ...), which takes the order last too. At every
-order the pullbacks are those of the left fold, and so are the tangents of the nonlinear ones and of
+Every operator that adds terms takes a `Tensor.ReduceOrder` for each of its reductions, its order
+sites (`TorchLean.Tensor.Op.Schedule`), after its other binders and the left fold by default: one
+site `order` for the reductions `reduce` and `mean`, the contractions `contract`, `matmul`,
+`scaledMatmul` and `linear`, `pool`, `conv`, `convTranspose`, the scans `cumsum` and `cumprod`, the
+running selections `cummax` and `cummin` and the losses that reduce their terms; `denominator` for
+`softmax`, `logSoftmax` and `maskedSoftmax`; `mean` and `variance` for `layerNorm` and
+`batchNorm`; `scores`, `denominator` and `values` for `scaledDotProductAttention`, the last two for
+`attentionFromScores`, and `projections` with those three for `multiheadAttention`; `denominator`
+and `order` for `crossEntropy` and `distillLoss`. The forward of the rule is the operator's `Tensor`
+function at those orders (`Tensor.reduce`, ...), which takes them last too. At every order the
+pullbacks are those of the left fold, and so are the tangents of the nonlinear ones and of
 `scaledMatmul`, whose tangent evaluates both product-rule terms in one contraction. `Op.check`
 rejects an order that does not cover a count it reduces (`Tensor.ReduceOrder.Covers`).
+
+A pattern on an operator writes each of these fields, and every other field with a default: Lean
+fills a field that a pattern leaves out with its default, so `| .linear => ...` would match the
+left fold only. `linter.patternDefaults` (`TorchLean.Tensor.Patterns`, imported here, so it runs
+in every module that imports this table) makes such a pattern an error.
 
 `Op.rule?` in `TorchLean.Tensor.Op.Table.Rule` gives each operator its rule. The equation lemmas of
 its arms are in one module per operator family: `TorchLean.Tensor.Op.Table.Elementwise`,
@@ -448,11 +461,11 @@ inductive Op : List Port → List Port → Type where
   /-- `log (softplus x + ε)`, with `ε` a frozen scalar input. -/
   | safeLogSoftplus {s : Shape} : Op [.value s, .frozen []] [.value s]
   /-- Clamp to `bounds`, a lower bound, an upper bound or both (lower, then upper), each a frozen
-  scalar or, at `bound = .tensor`, a value of the input's shape. The value is `Context.clamp`, that
-  is `minimum (maximum x lo) hi` with the IEEE `maximum` and `minimum`, or one of the two, the
-  formula `torch.clamp` documents. So a NaN input or bound gives a NaN, `lo > hi` gives `hi`, and
-  `x = -0` against a lower bound `+0` gives `+0`, where eager PyTorch keeps `-0` for a scalar
-  bound.
+  scalar or, at `bound = Op.ClampBound.tensor`, a value of the input's shape. The value is
+  `Context.clamp`, that is `minimum (maximum x lo) hi` with the IEEE `maximum` and `minimum`, or one
+  of the two, the formula `torch.clamp` documents. So a NaN input or bound gives a NaN, `lo > hi`
+  gives `hi`, and `x = -0` against a lower bound `+0` gives `+0`, where eager PyTorch keeps `-0` for
+  a scalar bound.
 
   The pullback sends `mask * g` to the input, with the mask of `ties` (`Tensor.clampDerivative`,
   `clampBelowDerivative`, `clampAboveDerivative`). At `.interior` the mask is one strictly between
@@ -511,28 +524,34 @@ inductive Op : List Port → List Port → Type where
   /-- Softmax along `dim`. The Jacobian `diag y - y yᵀ` is symmetric, so one map is both the
   pullback and the forward-mode rule. `Tensor.softmaxBackward` recomputes `y` from the logits and
   centers `g` at a maximal logit first (`Softmax.pivot`), where torch's `_softmax_backward_data`
-  reads the saved output. -/
-  | softmax {s : Shape} (dim : Fin s.rank) : Op [.value s] [.value s]
+  reads the saved output. The forward adds each fiber's exponentials in the order `denominator`. -/
+  | softmax {s : Shape} (dim : Fin s.rank) (denominator : Tensor.ReduceOrder := .leftFold) :
+      Op [.value s] [.value s]
   /-- Log-softmax along `dim`. The pullback and the tangent read the output `y`, as torch's
   `_log_softmax_backward_data` reads its saved result, and the prepared node computes `y` once for
-  its value and its pullback. -/
-  | logSoftmax {s : Shape} (dim : Fin s.rank) : Op [.value s] [.value s]
+  its value and its pullback. The forward adds each fiber's exponentials in the order
+  `denominator`. -/
+  | logSoftmax {s : Shape} (dim : Fin s.rank) (denominator : Tensor.ReduceOrder := .leftFold) :
+      Op [.value s] [.value s]
   /-- The affine map `W x + b` at every index of the leading shape `lead`, with the weight, bias
   and input as ports, in that order, with one rule at every leading shape (`Linear.batchForward`
   and its gradients). At `lead = []` it is the rule of one sample: the weight gradient is the outer
   product `g ⊗ x` and the bias gradient is `g`. At a leading shape of positive rank (possibly with
   zero extents) the weight and bias gradients sum over the flattened leading indices from zero, so
-  an empty leading axis gives zero parameter gradients. -/
-  | linear {lead : Shape} {inDim outDim : Nat} :
+  an empty leading axis gives zero parameter gradients. The forward and the tangent add each inner
+  product in the order `order`, and the bias after it. -/
+  | linear {lead : Shape} {inDim outDim : Nat} (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value [outDim, inDim], .value [outDim], .value (lead ++ [inDim])]
         [.value (lead ++ [outDim])]
   /-- `matmul (softmax scores * multiplier) value` over the last two axes. The inputs are the
   scores, the value and, when `weighting` is `.weighted`, the multiplier (`Op.weightPorts`; with
   `.unweighted` the multiplier is one and the probabilities enter the product themselves), then,
   when `masking` is `.masked`, the mask of allowed score entries at a Boolean port
-  (`Op.maskPorts`). -/
+  (`Op.maskPorts`). The forward adds each row's exponentials in the order `denominator` and each
+  value product in the order `values`. -/
   | attentionFromScores {batch : Shape} {rows keys width : Nat}
-      (masking : Op.Masking := .unmasked) (weighting : Op.Weighting := .weighted) :
+      (masking : Op.Masking := .unmasked) (weighting : Op.Weighting := .weighted)
+      (denominator values : Tensor.ReduceOrder := .leftFold) :
       Op (.value (batch ++ [rows, keys]) :: .value (batch ++ [keys, width]) ::
         Op.weightPorts weighting (batch ++ [rows, keys]) (Op.maskPorts masking [rows, keys]))
         [.value (batch ++ [rows, width])]
@@ -708,7 +727,7 @@ inductive Op : List Port → List Port → Type where
   `TorchLeanTest.Interop.IRPyTorch` compares both forms, as `TorchLean.PyTorch.emit` writes them,
   with ours at `±∞`, `±0`, a NaN and four finite points. The operator has no default, so every node
   states its formula; the PyTorch capture reads a missing `approximate` as torch's default `'none'`
-  (PyTorch 2.13 docs, `python/torchlean/_pointwise.py`). -/
+  (PyTorch 2.13 docs, `languages/python/torchlean/_pointwise.py`). -/
   | gelu {s : Shape} (approximate : GELUApproximation) : Op [.value s] [.value s]
   /-- The hyperbolic sine, whose pullback multiplies by `cosh`. -/
   | sinh {s : Shape} : Op [.value s] [.value s]
@@ -777,30 +796,36 @@ inductive Op : List Port → List Port → Type where
   assumptions a finite loss can come with another pullback. With `emax = 0`, as in
   `ExecFloat.Binary 2 1 (bias := 2)`, `d = 1` doubles to `+∞` while the loss is `1`. The
   saturating `ExecFloat.Binary 2 1 (encoding := .finite) (bias := 1)` takes `d = 4` and `g = 0.5`
-  to the loss `6` and the pullback `3`, where `2 d g` is `4`. -/
-  | mseLoss {s : Shape} (reduction : Loss.Reduction) :
+  to the loss `6` and the pullback `3`, where `2 d g` is `4`. The forward adds the squares in the
+  order `order`. -/
+  | mseLoss {s : Shape} (reduction : Loss.Reduction) (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .value s] [.value .scalar]
   /-- The absolute error against a frozen target, averaged at `.mean` and summed at `.sum`. Its
   gradient, `Tensor.l1LossBackward`, is `+0` at a zero or a NaN difference, so a NaN target gives
-  `+0` where the loss is NaN. -/
-  | l1Loss {s : Shape} (reduction : Loss.Reduction) : Op [.value s, .frozen s] [.value .scalar]
+  `+0` where the loss is NaN. The forward adds the terms in the order `order`. -/
+  | l1Loss {s : Shape} (reduction : Loss.Reduction) (order : Tensor.ReduceOrder := .leftFold) :
+      Op [.value s, .frozen s] [.value .scalar]
   /-- The Huber loss against a frozen target, with its threshold a frozen scalar input: the mean of
-  the elementwise losses at `.mean`, their sum at `.sum`. -/
-  | huberLoss {s : Shape} (reduction : Loss.Reduction) :
+  the elementwise losses at `.mean`, their sum at `.sum`, added in the order `order`. -/
+  | huberLoss {s : Shape} (reduction : Loss.Reduction) (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .frozen s, .frozen []] [.value .scalar]
-  /-- The hinge loss against a frozen target of signs, averaged at `.mean` and summed at `.sum`. -/
-  | hingeLoss {s : Shape} (reduction : Loss.Reduction) : Op [.value s, .frozen s] [.value .scalar]
+  /-- The hinge loss against a frozen target of signs, averaged at `.mean` and summed at `.sum`,
+  the terms added in the order `order`. -/
+  | hingeLoss {s : Shape} (reduction : Loss.Reduction) (order : Tensor.ReduceOrder := .leftFold) :
+      Op [.value s, .frozen s] [.value .scalar]
   /-- The Poisson negative log-likelihood of log-rates against a frozen target, averaged at `.mean`
-  and summed at `.sum`. -/
-  | poissonNLLLoss {s : Shape} (reduction : Loss.Reduction) :
+  and summed at `.sum`, the terms added in the order `order`. -/
+  | poissonNLLLoss {s : Shape} (reduction : Loss.Reduction)
+      (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .frozen s] [.value .scalar]
   /-- The `log cosh` of the difference from a frozen target, averaged at `.mean` and summed at
-  `.sum`. -/
-  | logCoshLoss {s : Shape} (reduction : Loss.Reduction) :
+  `.sum`, the terms added in the order `order`. -/
+  | logCoshLoss {s : Shape} (reduction : Loss.Reduction) (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .frozen s] [.value .scalar]
   /-- The binary cross-entropy of probabilities against a frozen target, clamped by a frozen scalar
-  epsilon, averaged at `.mean` and summed at `.sum`. -/
-  | binaryCrossEntropy {s : Shape} (reduction : Loss.Reduction) :
+  epsilon, averaged at `.mean` and summed at `.sum`, the terms added in the order `order`. -/
+  | binaryCrossEntropy {s : Shape} (reduction : Loss.Reduction)
+      (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .frozen s, .frozen []] [.value .scalar]
   /-- The binary cross-entropy of logits against a target, entry by entry and unreduced
   (`Tensor.binaryCrossEntropyWithLogits`): `y softplus (-x) + (1 - y) softplus x`, with a term of
@@ -811,21 +836,28 @@ inductive Op : List Port → List Port → Type where
   frozen target, with a frozen scalar epsilon guarding the norms (`Tensor.cosineLoss`); the output
   drops the axes `dims`, or keeps them with extent one when `keepdim`, and `Op.check` rejects a
   repeated axis. Each fiber of the prediction receives its cotangent times
-  `Loss.Cosine.fiberLossDeriv` of the fiber (`Tensor.cosineLossBackward`). -/
-  | cosineLoss {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool) :
+  `Loss.Cosine.fiberLossDeriv` of the fiber (`Tensor.cosineLossBackward`). The forward adds each
+  fiber's squares and products in the order `order`. -/
+  | cosineLoss {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+      (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .frozen s, .frozen []] [.value (s.reduce dims keepdim)]
   /-- The cross-entropy of `input` against a target along `dim`, averaged over the other axes
   (divided by the number of fibers along `dim`) at `.mean` and summed at `.sum`. Of logits, each
   fiber receives `softmax x * sum target - target` (`softmax x - target` for a distribution),
   divided by the fiber count at `.mean`, and the target its own gradient. Of probabilities, clamped
   by the frozen scalar epsilon, the probabilities receive `-target / x` inside the clamp window and
-  the target minus the logarithm of the clamped probabilities. -/
+  the target minus the logarithm of the clamped probabilities. The forward adds the weighted
+  log-probabilities in the order `order`, and of logits each fiber's exponentials in the order
+  `denominator`, which probabilities do not read. -/
   | crossEntropy {s : Shape} (dim : Fin s.rank) (reduction : Loss.Reduction)
-      (input : Op.CrossEntropyInput) : Op (input.ports s) [.value .scalar]
+      (input : Op.CrossEntropyInput) (denominator order : Tensor.ReduceOrder := .leftFold) :
+      Op (input.ports s) [.value .scalar]
   /-- The cross-entropy of a student's logits against a teacher's along `dim`
   (`Tensor.distillLoss`), averaged over the other axes at `.mean` and summed at `.sum`. The teacher
-  is a detached input, a recorded parent read without a gradient. -/
-  | distillLoss {s : Shape} (dim : Fin s.rank) (reduction : Loss.Reduction) :
+  is a detached input, a recorded parent read without a gradient. The forward adds the two
+  softmaxes' exponentials in the order `denominator` and the terms in the order `order`. -/
+  | distillLoss {s : Shape} (dim : Fin s.rank) (reduction : Loss.Reduction)
+      (denominator order : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .detached s] [.value .scalar]
   /-- The same entries at another shape of equal size, with a pullback that reshapes the gradient
   back. -/
@@ -845,13 +877,13 @@ inductive Op : List Port → List Port → Type where
   /-- A tensor of the input's shape filled with a frozen scalar input, so the input receives a zero
   gradient. -/
   | fullLike {s : Shape} : Op [.value s, .frozen []] [.value s]
-  /-- Inverted dropout with a detached uniform sample `u` on `[0, 1]` (rounding in binary32 can
-  produce the endpoint `1`) and a frozen drop probability `p`. An entry is kept iff `u ≥ p`
-  (`Op.ge`'s function), with probability `1 - p` for a uniform `u`. Every entry is kept at `p = 0`
-  and none at a NaN `p`. A kept entry is `x / (1 - p)` with one division, a dropped one is `x * 0`
-  (NaN at `±∞` and NaN, `-0` at a negative `x`), and every entry is `+0` when `p ≥ 1`. The pullback
-  and the forward-mode rule are the same map. The layers reject a NaN `p` and one outside
-  `[0, 1]`. -/
+  /-- Inverted dropout with a detached sample `u` and a frozen drop probability `p`. An entry is
+  kept iff `u ≥ p` (`Op.ge`'s function), with probability `1 - p` for a uniform `u` on `[0, 1]`;
+  `nn.functional.dropout` passes the zeros and ones of `Op.bernoulli` at `1 - p`. Every entry is
+  kept at `p = 0` and none at a NaN `p`. A kept entry is `x / (1 - p)` with one division, a dropped
+  one is `x * 0` (NaN at `±∞` and NaN, `-0` at a negative `x`), and every entry is `+0` when
+  `p ≥ 1`. The pullback and the forward-mode rule are the same map. The layers reject a NaN `p` and
+  one outside `[0, 1]`. -/
   | dropout {s : Shape} : Op [.value s, .detached s, .frozen []] [.value s]
   /-- The rows of a table at an index input, with the row width appended to the index shape. The
   pullback adds each upstream row into its table row, in row-major index order. -/
@@ -892,14 +924,16 @@ inductive Op : List Port → List Port → Type where
   `lead`, and the result `y` the output with its batch axis replaced likewise (`Shape.expandAxis`).
   With `lead` the batch extent alone, `x` is `s`. The rule is the one-batch rule on the folded
   tensors. Its bias gradient sums the folded output gradient over every axis but the feature axis,
-  in that rule's order, cast to the bias shape by `Shape.reduce_conv_otherAxes`. -/
+  in that rule's order, cast to the bias shape by `Shape.reduce_conv_otherAxes`. The forward and
+  the tangent add each output entry's products in the order `order`, and the bias after them. -/
   | conv {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
       (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) {lead x y : Shape}
       (hlead : s.extent (dims.input ⟨0, by omega⟩) = lead.size)
       (hx : x = s.expandAxis (dims.input ⟨0, by omega⟩) lead)
       (hy : y = (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1).expandAxis
         (dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨0, by omega⟩) lead)
-      (valid : dims.Valid stride (fun _ => 1) dilation groups 1) :
+      (valid : dims.Valid stride (fun _ => 1) dilation groups 1)
+      (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value k, .value [k.extent (dims.kernel ⟨0, by omega⟩)], .value x] [.value y]
   /-- Pooling with the reduction `op` (sum, maximum, minimum or average) and the window `window`,
   which gives every axis its kernel, stride, padding before and after and dilation, and ceil mode.
@@ -923,9 +957,12 @@ inductive Op : List Port → List Port → Type where
   the scale and bias and of the output gradient (`rule?_layerNorm`). With `lead` the rows alone
   and `normalized` the columns, `x` is that matrix and the rule is the matrix rule itself
   (`rule?_layerNorm_matrix`). Every extent is allowed: an empty input has an empty output, and
-  with no rows the scale and bias gradients are zero. -/
+  with no rows the scale and bias gradients are zero. The forward adds each row's mean in the order
+  `mean` and its variance in the order `variance`; the pullback and the tangent are those of the
+  left fold. -/
   | layerNorm {seqLen embedDim : Nat} {lead normalized x : Shape} (hlead : seqLen = lead.size)
-      (hnormalized : embedDim = normalized.size) (hx : x = lead ++ normalized) :
+      (hnormalized : embedDim = normalized.size) (hx : x = lead ++ normalized)
+      (mean variance : Tensor.ReduceOrder := .leftFold) :
       Op [.value x, .value normalized, .value normalized, .frozen []] [.value x]
   /-- Batch normalization along `dim` with batch statistics, scale and bias inputs and a frozen
   scalar epsilon (PyTorch's `F.batch_norm(x, None, None, weight, bias, training=True)` with the
@@ -934,12 +971,14 @@ inductive Op : List Port → List Port → Type where
   (`BatchNorm.toChannelFirst`), applies the channel-first forward `Tensor.batchNorm x 0`,
   `BatchNorm.backward` and `BatchNorm.jvp`, and moves the axis back (`BatchNorm.ofChannelFirst`).
   Every extent is allowed: an empty input has an empty output, and with no entries per channel the
-  scale and bias gradients are zero. -/
-  | batchNorm {s : Shape} (dim : Fin s.rank) :
+  scale and bias gradients are zero. The forward adds each channel's mean in the order `mean` and
+  its variance in the order `variance`; the pullback and the tangent are those of the left fold. -/
+  | batchNorm {s : Shape} (dim : Fin s.rank) (mean variance : Tensor.ReduceOrder := .leftFold) :
       Op [.value s, .value [s.extent dim], .value [s.extent dim], .frozen []] [.value s]
   /-- Batch normalization along `dim` with scale and bias inputs and frozen running mean, running
-  variance and scalar epsilon, `Tensor.batchNorm x dim gamma beta (.running mean var) epsilon`. The
-  statistics and epsilon receive no gradient (`BatchNorm.runningBackward`) and no tangent. -/
+  variance and scalar epsilon,
+  `Tensor.batchNorm x dim gamma beta (BatchNorm.Stats.running mean var) epsilon`. The statistics and
+  epsilon receive no gradient (`BatchNorm.runningBackward`) and no tangent. -/
   | batchNormRunning {s : Shape} (dim : Fin s.rank) :
       Op [.value s, .value [s.extent dim], .value [s.extent dim], .frozen [s.extent dim],
           .frozen [s.extent dim], .frozen []] [.value s]
@@ -950,9 +989,13 @@ inductive Op : List Port → List Port → Type where
   and input gradient are those of the sequence alone, and the projection gradients of the sequences
   are added in row-major order of `batch` (`rule?_multiheadAttention_single`,
   `multiheadAttention_forward_dim`, `multiheadAttention_backward_dim`). It emits the input's
-  gradient before the four projections', as the tape node does (`order`). -/
+  gradient before the four projections', as the tape node does (`order`). The forward adds the four
+  projections' products in the order `projections`, and each head's score products, softmax
+  denominators and value products in the orders `scores`, `denominator` and `values`; the pullbacks
+  and the tangent are those of the left fold. -/
   | multiheadAttention {batch : Shape} {n numHeads dModel headDim : Nat} (h1 : n ≠ 0)
-      (masking : Op.Masking := .unmasked) :
+      (masking : Op.Masking := .unmasked)
+      (projections scores denominator values : Tensor.ReduceOrder := .leftFold) :
       Op (.value [numHeads * headDim, dModel] :: .value [numHeads * headDim, dModel] ::
         .value [numHeads * headDim, dModel] :: .value [dModel, numHeads * headDim] ::
         .value (batch ++ [n, dModel]) :: Op.maskPorts masking [n, n])
@@ -962,9 +1005,11 @@ inductive Op : List Port → List Port → Type where
   output padding, kernel dilation and groups. `Op.check` requires positive kernel extents, strides
   and dilations (`Shape.ConvDims.window`), and positive groups dividing the input's feature extent
   `inC = s.extent (dims.input 1)`, with `k.extent (dims.kernel 1) = inC`. The bias gradient is cast
-  to the bias shape by `Shape.reduce_convTranspose_otherAxes`. -/
+  to the bias shape by `Shape.reduce_convTranspose_otherAxes`. The forward and the tangent add each
+  output entry's products in the order `order`, and the bias after them. -/
   | convTranspose {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
-      (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat) :
+      (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat)
+      (order : Tensor.ReduceOrder := .leftFold) :
       Op [.value k, .value [groups * k.extent (dims.kernel ⟨0, by omega⟩)],
           .value s] [.value
           (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)]
@@ -1076,8 +1121,9 @@ inductive Op : List Port → List Port → Type where
   the correctly rounded `Configured.Spec.fma` (`ConfiguredBinary.toReal_fma`), and at `Float` and
   `Float32` it is core's `Float.fma` and `Float32.fma`, C's `fma` and `fmaf`. It is meant for
   TorchLean programs and fused kernels, as the CUDA kernel of `Buffer.axpy` calls `fmaf` in
-  binary32, and it has no LibTorch entry. No frontend maps a framework operator to it, `addcmul` or
-  `a * b + c` included. -/
+  binary32, and it has no LibTorch entry. The Jaxpr importer maps `lax.fma` to it and the StableHLO
+  importer `stablehlo.fma`. The other frontends map no operator to it: `addcmul` and `a * b + c`
+  map to their own operators, which round each step. -/
   | fma {s : Shape} : Op [.value s, .value s, .value s] [.value s]
   /-- The complex function `f` (`ComplexFn`, a `jax.lax` primitive on complex arrays) of each pair
   of a complex tensor of shape `s`, stored with the real part at index `0` of the last axis and the
@@ -1139,9 +1185,11 @@ inductive Op : List Port → List Port → Type where
   schedule, a frozen scalar scale and, when `masking` is `.masked`, a mask of allowed score entries
   at a Boolean port after it (`Op.maskPorts`). The pullbacks to the query, key and value are those
   of `Tensor.scaledDotProductAttentionBackward`. The weighted form with a multiplier is
-  `attentionFromScores` after the score product. -/
+  `attentionFromScores` after the score product. The forward adds the score products in the order
+  `scores`, each row's exponentials in the order `denominator` and each value product in the order
+  `values`, block by block under the online schedule; the pullbacks are those of the left fold. -/
   | scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat} (masking : Op.Masking)
-      (schedule : Softmax.Schedule) :
+      (schedule : Softmax.Schedule) (scores denominator values : Tensor.ReduceOrder := .leftFold) :
       Op (.value (batch ++ [rows, depth]) :: .value (batch ++ [keys, depth]) ::
         .value (batch ++ [keys, width]) :: .frozen [] :: Op.maskPorts masking [rows, keys])
         [.value (batch ++ [rows, width])]
@@ -1176,8 +1224,9 @@ inductive Op : List Port → List Port → Type where
   mask): a blocked entry has a zero numerator, so weight zero where the fiber's allowed scores are
   finite, and a fiber without an allowed entry is zero. The pullback is the hard-masked vector
   pullback of each fiber, zero on a fiber without an allowed entry, and the mask receives no
-  gradient. -/
-  | maskedSoftmax {s : Shape} (dim : Fin s.rank) : Op [.value s, .bool s] [.value s]
+  gradient. The forward adds each fiber's allowed exponentials in the order `denominator`. -/
+  | maskedSoftmax {s : Shape} (dim : Fin s.rank) (denominator : Tensor.ReduceOrder := .leftFold) :
+      Op [.value s, .bool s] [.value s]
   /-- Along `dims[k]` the indices `starts[k], starts[k] + steps[k], ...` below `stops[k]`
   (`x[a:b:c]`), the other axes whole. The pullback writes the upstream gradient back where the
   slice read it and zero elsewhere. -/
@@ -1231,8 +1280,9 @@ inductive Op : List Port → List Port → Type where
   largest, ties to the lower index. The input is detached, a recorded parent that receives no
   contribution, and the mask has no gradient. -/
   | topkMask {s : Shape} (dim : Fin s.rank) (k : Nat) : Op [.detached s] [.value s]
-  /-- A keep mask of `s` drawn from `key`: one with the frozen scalar keep probability and zero
-  otherwise (`Random.bernoulli`). The mask has no gradient. -/
+  /-- A keep mask of `s` drawn from `key`: one where the 32-bit draw's fraction `u / 2^32` is below
+  the frozen scalar keep probability as exact numbers, and zero otherwise (`Random.bernoulli`). The
+  mask has no gradient. -/
   | bernoulli {s : Shape} (key : UInt64) : Op [.frozen []] [.value s]
   /-- The real Fourier transform of the input along `dim` at length `n` (`Tensor.rfft`,
   unnormalized), the axis first trimmed at its end or padded there with zeros to `n`: the
@@ -1393,8 +1443,8 @@ end Op
 /-- Checks that the order `order` of a reduction covers the `count` entries it reduces
 (`Tensor.ReduceOrder.Covers`), with the test `Tensor.ReduceOrder.isCover` (`Op.checkOrder_eq_ok`).
 Every order built from the left fold, the pairwise and halving orders, the blocked orders, `split`,
-`stride` and `reverse` passes at every count, so only given trees (`ofTree`) are actually
-checked. -/
+`stride` and `reverse` passes at every count, a grid (`grid`) only at the count `0`, so only given
+trees (`ofTree`) and grids are actually checked. -/
 def Op.checkOrder (label : String) : Tensor.ReduceOrder → Nat → Except String Unit
   | order, count =>
       if order.isCover count then .ok ()
@@ -1406,45 +1456,102 @@ theorem Op.checkOrder_eq_ok (label : String) (order : Tensor.ReduceOrder) (count
   by_cases h : order.isCover count = true
   · exact iff_of_true (by simp [Op.checkOrder, h]) h
   · exact iff_of_false (by simp [Op.checkOrder, h, throw, throwThe, MonadExceptOf.throw]) h
-/-- Checks the attributes of an operator that its type does not enforce. It checks the window of a
-pooling (and an axis without the unit window for the smooth max pool) and of the spatial axes of a
-transposed convolution (`Op.checkWindow`), with positive groups dividing the input's feature extent
-and a kernel with that input-feature extent. A convolution's geometry is valid by its type
-(`Op.conv`). It also checks distinct axes for a reduction or a mean, a positive word width for
-`encodeIndex` and `decodeIndex`, a rounding for an integer division and the replacement rule for a
-Boolean scatter. The order of `reduce`, `mean`, `contract`, `matmul`, `scaledMatmul`, `pool`,
-`cumsum`, `cumprod`, `cummax` and `cummin` must cover the entries each output entry folds
-(`Op.checkOrder`): the reduced fiber, the contracted coordinates, the window, or the axis of a scan
-or a running selection, whose prefixes are smaller counts (`Tensor.ReduceOrder.Covers.mono`). A
-recorder runs it before reading any input, and decoding a wire record does not. -/
-def Op.check : {ins outs : List Port} → Op ins outs → Except String Unit
-  | _, _, .pool (s := s) op window _ order => do
+
+/-- A check that starts with the coverage of an order passes only where the order covers its
+count. -/
+theorem Op.covers_of_checkOrder_bind {label : String} {order : Tensor.ReduceOrder} {count : Nat}
+    {rest : Unit → Except String Unit} (h : (Op.checkOrder label order count >>= rest) = .ok ()) :
+    order.Covers count := by
+  rw [← Op.checkOrder_eq_ok label]
+  revert h
+  cases Op.checkOrder label order count with
+  | error e => intro h; cases h
+  | ok u => intro _; rfl
+/-- Checks the attributes of an operator that its type does not enforce, and that every order site
+covers the entries it folds. It checks the window of a pooling (and an axis without the unit window
+for the smooth max pool) and of the spatial axes of a transposed convolution (`Op.checkWindow`),
+with positive groups dividing the input's feature extent and a kernel with that input-feature
+extent. A convolution's geometry is valid by its type (`Op.conv`). It also checks distinct axes for
+a reduction or a mean, a positive word width for `encodeIndex` and `decodeIndex`, a rounding for an
+integer division and the replacement rule for a Boolean scatter. Every order site must cover the
+entries it folds (`Op.checkOrder`): the reduced fiber, the contracted coordinates or inner extent,
+the window, the axis of a scan or a running selection, whose prefixes are smaller counts
+(`Tensor.ReduceOrder.Covers.mono`), the fiber of a softmax or a norm statistic, attention's depth
+and keys (a block of the online schedule reads at most the keys), both widths of the multi-head
+projections, and every term of a loss. `Op.check`, the check a recorder runs before reading any
+input, is this check without the coverage where the operator's reductions start from an identity of
+their step. -/
+def Op.checkCovers : {ins outs : List Port} → Op ins outs → Except String Unit
+  | _, _, .pool (s := s) op window _ order =>
       let label := match op with
         | .sum => "sum_pool"
         | .max => "max_pool"
         | .min => "min_pool"
         | .avg _ => "avg_pool"
-      Op.checkWindow label window
-      Op.checkOrder label order (Shape.size (s.poolWindow window))
+      Op.checkWindow label window >>= fun _ =>
+        Op.checkOrder label order (Shape.size (s.poolWindow window))
   | _, _, .smoothMaxPool (s := s) window _ => do
       if (List.finRange s.rank).all window.isUnitAt then
         throw "autograd: smooth_max_pool requires an axis without the unit window"
       Op.checkWindow "smooth_max_pool" window
-  | _, _, .convTranspose (s := s) (k := k) dims stride padLow padHigh _ dilation groups => do
-      Op.checkWindow "conv_transpose" (dims.window stride padLow padHigh dilation)
-      unless 0 < groups do throw "conv_transpose: groups must be positive"
-      unless groups ∣ s.extent (dims.input ⟨1, by omega⟩) do
-        throw "conv_transpose: groups must divide the input's features"
-      unless k.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩) do
-        throw "conv_transpose: the kernel's input features must equal the input's features"
-  | _, _, .reduce (s := s) _ dims _ _ order => do
-      unless dims.Nodup do throw "reduce requires distinct axes"
-      Op.checkOrder "reduce" order (Shape.size (s.selectAxes dims))
-  | _, _, .mean (s := s) dims _ order => do
-      unless dims.Nodup do throw "mean requires distinct axes"
-      Op.checkOrder "mean" order (Shape.size (s.selectAxes dims))
-  | _, _, .cosineLoss dims _ =>
-      unless dims.Nodup do throw "cosine_loss requires distinct axes"
+  | _, _, .convTranspose (s := s) (k := k) dims stride padLow padHigh _ dilation groups order =>
+      (do
+        Op.checkWindow "conv_transpose" (dims.window stride padLow padHigh dilation)
+        unless 0 < groups do throw "conv_transpose: groups must be positive"
+        unless groups ∣ s.extent (dims.input ⟨1, by omega⟩) do
+          throw "conv_transpose: groups must divide the input's features"
+        unless k.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩) do
+          throw "conv_transpose: the kernel's input features must equal the input's features")
+        >>= fun _ =>
+          Op.checkOrder "conv_transpose" order (Shape.size (s.convTransposeWindow k dims groups))
+  | _, _, .conv (k := k) (dims := dims) (order := order) .. =>
+      Op.checkOrder "conv" order (Shape.size (k.convWindow dims))
+  | _, _, .linear (inDim := n) order => Op.checkOrder "linear" order n
+  | _, _, .layerNorm (embedDim := n) _ _ _ m v => do
+      Op.checkOrder "layer_norm mean" m n
+      Op.checkOrder "layer_norm variance" v n
+  | _, _, .batchNorm (s := s) dim m v => do
+      Op.checkOrder "batch_norm mean" m (Shape.size (s.eraseIdx dim))
+      Op.checkOrder "batch_norm variance" v (Shape.size (s.eraseIdx dim))
+  | _, _, .softmax (s := s) dim d => Op.checkOrder "softmax" d (s.extent dim)
+  | _, _, .logSoftmax (s := s) dim d => Op.checkOrder "log_softmax" d (s.extent dim)
+  | _, _, .maskedSoftmax (s := s) dim d => Op.checkOrder "masked_softmax" d (s.extent dim)
+  | _, _, .scaledDotProductAttention (keys := k) (depth := d) _ _ scores denominator values => do
+      Op.checkOrder "scaled_dot_product_attention scores" scores d
+      Op.checkOrder "scaled_dot_product_attention denominator" denominator k
+      Op.checkOrder "scaled_dot_product_attention values" values k
+  | _, _, .attentionFromScores (keys := k) _ _ denominator values => do
+      Op.checkOrder "attention_from_scores denominator" denominator k
+      Op.checkOrder "attention_from_scores values" values k
+  | _, _, .multiheadAttention (n := n) (numHeads := h) (dModel := d) (headDim := e) _ _ projections
+      scores denominator values => do
+      Op.checkOrder "multihead_attention projections" projections d
+      Op.checkOrder "multihead_attention projections" projections (h * e)
+      Op.checkOrder "multihead_attention scores" scores e
+      Op.checkOrder "multihead_attention denominator" denominator n
+      Op.checkOrder "multihead_attention values" values n
+  | _, _, .mseLoss (s := s) _ order => Op.checkOrder "mse_loss" order s.size
+  | _, _, .l1Loss (s := s) _ order => Op.checkOrder "l1_loss" order s.size
+  | _, _, .huberLoss (s := s) _ order => Op.checkOrder "huber_loss" order s.size
+  | _, _, .hingeLoss (s := s) _ order => Op.checkOrder "hinge_loss" order s.size
+  | _, _, .poissonNLLLoss (s := s) _ order => Op.checkOrder "poisson_nll_loss" order s.size
+  | _, _, .logCoshLoss (s := s) _ order => Op.checkOrder "log_cosh_loss" order s.size
+  | _, _, .binaryCrossEntropy (s := s) _ order => Op.checkOrder "binary_cross_entropy" order s.size
+  | _, _, .crossEntropy (s := s) dim _ _ denominator order => do
+      Op.checkOrder "cross_entropy denominator" denominator (s.extent dim)
+      Op.checkOrder "cross_entropy" order s.size
+  | _, _, .distillLoss (s := s) dim _ denominator order => do
+      Op.checkOrder "distill_loss denominator" denominator (s.extent dim)
+      Op.checkOrder "distill_loss" order s.size
+  | _, _, .reduce (s := s) _ dims _ _ order =>
+      (unless dims.Nodup do throw "reduce requires distinct axes") >>= fun _ =>
+        Op.checkOrder "reduce" order (Shape.size (s.selectAxes dims))
+  | _, _, .mean (s := s) dims _ order =>
+      (unless dims.Nodup do throw "mean requires distinct axes") >>= fun _ =>
+        Op.checkOrder "mean" order (Shape.size (s.selectAxes dims))
+  | _, _, .cosineLoss (s := s) dims _ order =>
+      (unless dims.Nodup do throw "cosine_loss requires distinct axes") >>= fun _ =>
+        Op.checkOrder "cosine_loss" order (Shape.size (s.selectAxes dims))
   | _, _, .contract (s := s) dims _ _ order =>
       Op.checkOrder "contract" order (Shape.size ((dims.map Prod.fst).map s.extent))
   | _, _, .matmul (n := n) _ _ _ _ _ _ order => Op.checkOrder "matmul" order n
@@ -1464,10 +1571,16 @@ def Op.check : {ins outs : List Port} → Op ins outs → Except String Unit
   | _, _, .scatter _ _ _ (.integer _ _) => .ok ()
   | _, _, _ => .ok ()
 
-/-- The sum over every axis passes the attribute check of `Op.reduce`. -/
-theorem Op.check_reduce_sum_finRange (shape : Shape) :
-    (Op.reduce (s := shape) .sum (List.finRange shape.rank) false
-      (fun h => absurd h (by decide))).check = .ok () := by
-  simp [Op.check, Op.checkOrder, List.nodup_finRange]
-
 end TorchLean
+
+plain_options TorchLean.Op
+plain_options TorchLean.Op.ClampBound
+plain_options TorchLean.Op.ClampBounds
+plain_options TorchLean.Op.Element
+plain_options TorchLean.Op.Masking
+plain_options TorchLean.Op.NumericElement
+plain_options TorchLean.Op.PowExponent
+plain_options TorchLean.Op.SoftplusTail
+plain_options TorchLean.Op.Weighting
+plain_options TorchLean.DivRounding
+plain_options TorchLean.GELUApproximation

@@ -8,18 +8,18 @@ module
 
 public import TorchLeanExamples.Bench.Step.Harness
 public import TorchLeanExamples.Bench.Step.Synthetic
-public import TorchLean.NN.Models.CNN
-public import TorchLean.NN.Models.Recurrent
-public import TorchLean.NN.Models.ViT
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CNN
+public import TorchLeanExamples.Zoo.Recurrent
+public import TorchLeanExamples.Zoo.ViT
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 public import TorchLean.NN.Models.GCN.Sequential
 public import TorchLean.NN.Data.CausalLM
 public import TorchLeanExamples.Bench.Classify
-public import TorchLeanExamples.Bench.ResNet20
+public import TorchLeanExamples.Bench.ResNet50
 public import TorchLeanExamples.Bench.GAT
 
 /-!
-# The seven models of the cross-framework comparison (`bench_wide`)
+# The models of the cross-framework comparison (`bench_wide`)
 
 Each is built with TorchLean's public model API, trained with `Trainer.create` in binary32 on the
 maintained CUDA profile, on one fixed minibatch (`Step.Synthetic`, the same SplitMix64
@@ -32,6 +32,8 @@ values every framework of the comparison builds; Cora's features for the GCN).
 * `resnet20`: He et al.'s ResNet-20 of `bench_resnet20` (`Bench.ResNet20.model`, batch
   normalization, option-A shortcuts) on 128 images of `3 × 32 × 32`, SGD at `0.1` with momentum
   0.9.
+* `resnet50`: ResNet-50 of `Bench.ResNet50` on `--batch` (64) images of `3 × 224 × 224`, 1,000
+  classes, SGD at `0.1` with momentum 0.9.
 * `gru`: `nn.Recurrent.gru`, one GRU layer of width 128 over 32 steps of 64 features and a linear
   head of 16 logits at every step, cross-entropy against class indices at every step, batch 32,
   Adam at `1e-3`.
@@ -40,10 +42,11 @@ values every framework of the comparison builds; Cora's features for the GCN).
   width 256), learned positions, 4 pre-norm blocks of 4 heads of width 64 with tanh-GELU
   feed-forward layers of width 1024, final LayerNorm, the mean over the positions and a linear head
   of 10 logits, batch 32, Adam at `1e-3`.
-* `gpt2`: GPT-2 small, `nn.CausalTransformer.indexed` with tied embeddings: vocabulary 50,257,
-  12 blocks of 12 heads of width 64, feed-forward width 3,072, tanh GELU, query, key and value
-  biases, context 256 (learned positions of that length), next-token cross-entropy, batch 8,
-  AdamW at `3e-4` with weight decay 0.01 (torch's defaults).
+* `gpt2`: GPT-2, `nn.CausalTransformer.indexed` with tied embeddings: vocabulary 50,257, `--depth`
+  (12) blocks of `--heads` (12) heads of width 64, a feed-forward layer four times as wide as the
+  model, tanh GELU, query, key and value biases, `--seq` (256) learned positions, next-token
+  cross-entropy, batch `--batch` (8), AdamW at `3e-4` with weight decay 0.01 (torch's defaults).
+  The defaults are GPT-2 small at context 256; `--depth 36 --heads 20` is GPT-2 large.
 * `gcn`: Kipf and Welling's two-layer GCN of width 16 on Cora (2,708 nodes, 1,433 row-normalized
   features, 7 classes), `GCN.messagePassing` over the edge list with self-loops and the weights
   `1 / √(d̃ᵢ d̃ⱼ)` (`nn.Graph.gcn`), ReLU between the layers, the mean cross-entropy over the 140
@@ -57,6 +60,9 @@ least five. The other flags of `Step.Protocol` override it.
 @[expose] public section
 
 open TorchLean TorchLeanExamples
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 namespace TorchLeanExamples.Bench.Step.Wide
 
@@ -71,6 +77,14 @@ def protocol : Protocol :=
 structure Options where
   model : String := "mlp"
   dataDir : System.FilePath := "data"
+  /-- The batch of `resnet50` and `gpt2`; the other models have their own. -/
+  batch? : Option Nat := none
+  /-- The context of `gpt2`. -/
+  seq : Nat := 256
+  /-- The heads of `gpt2`, each of width 64. -/
+  heads : Nat := 12
+  /-- The blocks of `gpt2`. -/
+  depth : Nat := 12
   protocol : Protocol := Wide.protocol
   /-- The runtime flags (`--seed`, `--show-backend`); the device is CUDA. -/
   runtime : Session.Config := {}
@@ -79,10 +93,11 @@ structure Options where
 def exeName : String := "bench_wide"
 
 /-- The models of the comparison. -/
-def models : List String := ["mlp", "lenet5", "resnet20", "gru", "encoder", "gpt2", "gcn"]
+def models : List String :=
+  ["mlp", "lenet5", "resnet20", "resnet50", "gru", "encoder", "gpt2", "gcn"]
 
-/-- Parse `--model`, `--data-dir` (the GCN's only), `--steps N` (the timed steps, `--min-steps` and
-`--max-steps` both) and the protocol flags. -/
+/-- Parse `--model`, `--data-dir` (the GCN's only), the sizes of `resnet50` and `gpt2`, `--steps N`
+(the timed steps, `--min-steps` and `--max-steps` both) and the protocol flags. -/
 def parse (args : List String) : Except String (Options × List String) := do
   let (model?, args) ← CLI.takeFlagValue? args "model"
   let model := model?.getD "mlp"
@@ -92,10 +107,22 @@ def parse (args : List String) : Except String (Options × List String) := do
   let (dataDir, args) ←
     if model == "gcn" then CLI.takePathFlag args "data-dir" (default := "data")
     else pure ("data", args)
+  -- The sizes that `resnet50` and `gpt2` take; another model rejects the flags.
+  let (batch?, args) ← if model == "resnet50" || model == "gpt2" then
+      (fun (b, args) => (some b, args)) <$>
+        CLI.takePositiveNatFlag args exeName "batch" (default := if model == "gpt2" then 8 else 64)
+    else pure (none, args)
+  let d : Options := {}
+  let (seq, heads, depth, args) ← if model == "gpt2" then do
+      let (seq, args) ← CLI.takePositiveNatFlag args exeName "seq" (default := d.seq)
+      let (heads, args) ← CLI.takePositiveNatFlag args exeName "heads" (default := d.heads)
+      let (depth, args) ← CLI.takePositiveNatFlag args exeName "depth" (default := d.depth)
+      pure (seq, heads, depth, args)
+    else pure (d.seq, d.heads, d.depth, args)
   let (steps, args) ← CLI.takeNatFlag args "steps" (default := Wide.protocol.maxSteps)
   let (protocol, args) ← Protocol.parse exeName
     { Wide.protocol with minSteps := steps, maxSteps := steps } args
-  pure ({ model, dataDir, protocol }, args)
+  pure ({ model, dataDir, batch?, seq, heads, depth, protocol }, args)
 
 /-- `Step.runWorkload` under the options' protocol, with the model's name as the record's first
 member after the framework. -/
@@ -105,7 +132,7 @@ def time {σ τ : Shape} {target : autograd.Model.Target} {indices : Option Nat}
   runWorkload o.protocol o.model (field "model" (Trainer.jsonString o.model) :: fields) trainer data
 
 /-- The backend shared by every model: binary32 on the maintained CUDA profile. -/
-def backend : Backend.Selection := .maintained .cuda
+def backend : Backend.Selection := cuda
 
 /-! ## MLP, LeNet-5, ResNet-20: image classifiers -/
 
@@ -119,7 +146,7 @@ def classifier (o : Options) (batch classes : Nat) (h : 0 < classes)
       field "optimizer" (Trainer.jsonString (reprStr optimizer))]
     (Trainer.create model
       { o.runtime with
-        target := .labels [batch] [] classes, objective := .crossEntropy 1,
+        target := Target.labels [batch] [] classes, objective := crossEntropy 1,
         optimizer, backend, replay := o.protocol.replay })
     (single (classes := some classes) (indices := none)
       { input, target := labelTensor (s := [batch]) classes h classLabel })
@@ -139,6 +166,12 @@ def resnet20 (o : Options) : IO Unit :=
   classifier o 128 10 (by decide) (imageShape := [3, 32, 32])
     (Bench.ResNet20.model 128) (optim.sgd { lr := 0.1, momentum := some 0.9 })
 
+/-- ResNet-50. -/
+def resnet50 (o : Options) : IO Unit :=
+  let batch := o.batch?.getD 64
+  classifier o batch 1000 (by decide) (imageShape := [3, 224, 224])
+    (Bench.ResNet50.model batch) (optim.sgd { lr := 0.1, momentum := some 0.9 })
+
 /-! ## GRU -/
 
 /-- One GRU layer of width 128 over 32 steps of 64 features, 16 logits at every step. -/
@@ -153,7 +186,7 @@ def gru (o : Options) : IO Unit := do
       field "classes" "16"]
     (Trainer.create (nn.Recurrent.gru config [32])
       { o.runtime with
-        target := .labels [32, 32] [] 16, objective := .crossEntropy 2,
+        target := Target.labels [32, 32] [] 16, objective := crossEntropy 2,
         optimizer := optim.adam { lr := 1e-3 }, backend,
         replay := o.protocol.replay })
     (single (classes := some 16) (indices := none)
@@ -180,37 +213,40 @@ def encoder (o : Options) : IO Unit := do
       field "width" "256", field "heads" "4", field "depth" "4", field "classes" "10"]
     (Trainer.create (nn.vit config [32])
       { o.runtime with
-        target := .labels [32] [] 10, objective := .crossEntropy 1,
+        target := Target.labels [32] [] 10, objective := crossEntropy 1,
         optimizer := optim.adam { lr := 1e-3 }, backend,
         replay := o.protocol.replay })
     (single (classes := some 10) (indices := none)
       { input, target := labelTensor (s := [32]) 10 (by decide) classLabel })
 
-/-! ## GPT-2 small -/
+/-! ## GPT-2 -/
 
-/-- GPT-2 small at context 256. -/
-def gpt2Config : nn.CausalTransformer.Config :=
-  { sequenceLength := 256
+/-- GPT-2 with `depth` blocks of `heads` heads of width 64 at context `seq`. -/
+def gpt2Config (seq heads depth : Nat) : nn.CausalTransformer.Config :=
+  { sequenceLength := seq
     vocabularySize := 50257
-    headCount := 12
+    headCount := heads
     headWidth := 64
-    feedForwardWidth := 3072
-    layerCount := 12
+    feedForwardWidth := 4 * (heads * 64)
+    layerCount := depth
     attentionInputBias := true }
 
-/-- GPT-2 small at batch 8: the window of 257 tokens of row `b` is entries `257 b, ..., 257 b +
-256` of stream 3, modulo the vocabulary; the model reads the first 256 and predicts the last 256. -/
+/-- GPT-2 on one minibatch: the window of `seq + 1` tokens of row `b` is entries
+`(seq + 1) b, ..., (seq + 1) b + seq` of stream 3, modulo the vocabulary; the model reads the first
+`seq` and predicts the last `seq`. -/
 def gpt2 (o : Options) : IO Unit := do
-  let config := gpt2Config
-  let window : Tensor (Fin 50257) [8, 257] :=
+  let config := gpt2Config o.seq o.heads o.depth
+  let batch := o.batch?.getD 8
+  let window : Tensor (Fin 50257) [batch, o.seq + 1] :=
     Tensor.ofFlatFn fun i => ⟨draw 3 i.val % 50257, Nat.mod_lt _ (by decide)⟩
-  let sample := Data.CausalLM.tokenSample [8] 256 window
-  time o [field "batch" "8", field "seq" "256", field "vocab" "50257", field "width" "768",
-      field "heads" "12", field "depth" "12"]
-    (Trainer.create (nn.CausalTransformer.indexed config [8] (tieWordEmbeddings := true))
+  let sample := Data.CausalLM.tokenSample [batch] o.seq window
+  time o [field "batch" (toString batch), field "seq" (toString o.seq), field "vocab" "50257",
+      field "width" (toString (o.heads * 64)), field "heads" (toString o.heads),
+      field "depth" (toString o.depth)]
+    (Trainer.create (nn.CausalTransformer.indexed config [batch] (tieWordEmbeddings := true))
       { o.runtime with
-        target := .labels (config.tokenShape [8]) [] config.vocabularySize,
-        objective := .crossEntropy 2, optimizer := optim.adamW { lr := 3e-4 },
+        target := Target.labels (config.tokenShape [batch]) [] config.vocabularySize,
+        objective := crossEntropy 2, optimizer := optim.adamW { lr := 3e-4 },
         backend, replay := o.protocol.replay })
     (.float (pure (Data.SampleStream.mk 1 fun _ => sample)))
 
@@ -236,7 +272,7 @@ def gcnNodes {n : Nat} (graph : nn.WeightedGraph n) (inDim hidDim outDim : Nat) 
         outputLayer.validateConfig
       forward := fun _ {α} _ _ => fun {m} _ _ => fun a₁ w₁ b₁ a₂ w₂ b₂ x =>
         (show m (Ops.Ref (m := m) (α := α) [n, outDim]) from do
-          let hidden ← Ops.apply (m := m) (α := α) (.relu (s := [n, hidDim]))
+          let hidden ← Ops.apply (m := m) (α := α) (Op.relu (s := [n, hidDim]))
             (← GCN.messagePassing graph.graph a₁ w₁ b₁ x, ())
           GCN.messagePassing graph.graph a₂ w₂ b₂ hidden) }
 
@@ -263,6 +299,7 @@ def run (runtime : Session.Config) (o : Options) : IO Unit :=
   | "mlp" => mlp o
   | "lenet5" => lenet5 o
   | "resnet20" => resnet20 o
+  | "resnet50" => resnet50 o
   | "gru" => gru o
   | "encoder" => encoder o
   | "gpt2" => gpt2 o
@@ -271,6 +308,6 @@ def run (runtime : Session.Config) (o : Options) : IO Unit :=
 /-- `bench_wide`. It runs on CUDA: `--device` defaults to `cuda` and accepts nothing else. -/
 def main (args : List String) : IO UInt32 :=
   CLI.Training.runWithParser exeName args parse
-    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some .cuda })
+    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some cuda })
 
 end TorchLeanExamples.Bench.Step.Wide

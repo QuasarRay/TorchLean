@@ -14,8 +14,8 @@ public import TorchLean.Verify.Reveal.Basic
 A revealed tree is a fact about one kernel on one build and device, so it is kept with what was
 run. A `Record` holds the implementation, the library and its version, the device, the dtype, the
 settings, the count of entries, the revealed tree over `0, …, count - 1` and the nodes of more than
-two children. It is one line of text with tab-separated fields (`Record.render`, `Record.parse?`),
-in the column order of `Record.header`, with no framework or file format assumed.
+two children. It is one line of text with tab-separated fields (`Record.render`), in the column
+order of `Record.header`, with no framework or file format assumed.
 
 ## Example
 
@@ -31,9 +31,8 @@ def r : Record :=
     tree := some (.node (.node (.leaf 0) (.leaf 1)) (.node (.leaf 2) (.leaf 3))) }
 
 #eval IO.println Record.header
--- The line names the order `blocked 2`, whose tree this is.
+-- The line names the order `pairwise`, the first order of `Record.named` whose tree this is.
 #eval IO.println r.render
-#eval Record.parse? r.render == .ok r
 ```
 
 ## Contents
@@ -51,8 +50,9 @@ def r : Record :=
   applies, and for a node of more than two children it is the depth of the binary chain written
   for that node, not a count of the kernel's steps.
 - `Record.treeDepth`: the depth of the revealed tree, without the start value.
-- `Record.pairwiseDepth`: `⌈log₂ (count + 1)⌉`, at least the depth of the pairwise order with its
-  start value (`ReduceOrder.depth_pairwise_le`).
+- `Record.leastDepth`: `⌈log₂ (count + 1)⌉`, the least depth of a tree over the start value and
+  `count` entries (`ReductionTree.clog_le_depth`), the column `least`. The pairwise order, which
+  adds the start value at the root, has depth `⌈log₂ count⌉ + 1` (`ReduceOrder.depth_pairwise`).
 - `Record.isTreeOf o`: whether the tree is that of the order `o` at the record's count and the
   record has no node of more than two children, as `reveal_fold` gives it for a fold in the order
   `o` (`isTreeOf_of_reveal`).
@@ -60,10 +60,10 @@ def r : Record :=
 The tree is written by `Record.renderTree`: pairs `(a b)` and chains `[a b c …]`, which stand for
 `((a b) c) …`, with runs of leaves such as `0-31` for `0, 1, …, 31` and `0-120:8` for
 `0, 8, …, 120`. The left fold over `n` entries is `[0-(n-1)]`. The column `order` names an order
-of `Record.named` whose tree it is, such as `pairwise`, or is `-`; `parse?` checks the name and
-every computed column against the tree. A node of more than two children is in the tree as the
-chain of binary nodes that `reveal` writes for it, which is only a way to print it: the record lists
-the node in `wide` as its first entry, its number of entries and its number of children.
+of `Record.named` whose tree it is, such as `pairwise`, or is `-`. A node of more than two children
+is in the tree as the chain of binary nodes that `reveal` writes for it, which is only a way to
+print it: the record lists the node in `wide` as its first entry, its number of entries and its
+number of children.
 
 ## Trust
 
@@ -195,9 +195,9 @@ def depth (r : Record) : Nat :=
 def treeDepth (r : Record) : Nat :=
   r.tree.elim 0 (·.depth)
 
-/-- `⌈log₂ (count + 1)⌉`, at least the depth of the pairwise order over `count` entries
-(`ReduceOrder.depth_pairwise_le`). -/
-def pairwiseDepth (r : Record) : Nat :=
+/-- `⌈log₂ (count + 1)⌉`, the least depth of a tree over the start value and `count` entries
+(`ReductionTree.clog_le_depth`). -/
+def leastDepth (r : Record) : Nat :=
   Nat.clog 2 (r.count + 1)
 
 /-- Whether the record has no node of more than two children and its tree is the canonical tree of
@@ -211,7 +211,7 @@ def name? (r : Record) : Option String :=
 
 /-- The column names, tab-separated. -/
 def header : String :=
-  "implementation\tlibrary\tversion\tdevice\tdtype\tsettings\tcount\tdepth\ttreeDepth\tpairwise\t\
+  "implementation\tlibrary\tversion\tdevice\tdtype\tsettings\tcount\tdepth\ttreeDepth\tleast\t\
     covers\torder\ttree\twide"
 
 /-- The left spine of a tree: `t₁, …, tₖ` with `t = (…((t₁ t₂) t₃) … tₖ)` and `t₁` a leaf. -/
@@ -281,146 +281,8 @@ def render (r : Record) : String :=
     ",".intercalate <| r.wide.map fun w => s!"{w.first}:{w.size}:{w.arity}"
   "\t".intercalate [clean r.implementation, clean r.library, clean r.version, clean r.device,
     clean r.dtype, render.settings r.settings, toString r.count, toString r.depth,
-    toString r.treeDepth, toString r.pairwiseDepth, toString r.covers, r.name?.getD "-",
+    toString r.treeDepth, toString r.leastDepth, toString r.covers, r.name?.getD "-",
     (r.tree.map renderTree).getD "-", wide]
-
-private def skipSpaces : List Char → List Char
-  | ' ' :: cs => skipSpaces cs
-  | cs => cs
-
-private def number : Nat → List Char → Nat × List Char
-  | k, c :: cs => if c.isDigit then number (10 * k + (c.toNat - '0'.toNat)) cs else (k, c :: cs)
-  | k, [] => (k, [])
-
-/-- The leaves `i, i + s, …` up to `j`. -/
-private def parseItems.runLeaves (i j s : Nat) : List (ReductionTree Nat) :=
-  ((List.range ((j - i) / s + 1)).map fun k => .leaf (i + k * s))
-
-mutual
-
-/-- The tree at the start of `cs` and what follows it. -/
-private partial def parseTree (cs : List Char) : Option (ReductionTree Nat × List Char) :=
-  match skipSpaces cs with
-  | '(' :: cs => do
-    let (a, cs) ← parseTree cs
-    let (b, cs) ← parseTree cs
-    match skipSpaces cs with
-    | ')' :: cs => some (.node a b, cs)
-    | _ => none
-  | '[' :: cs => do
-    let (ts, cs) ← parseItems cs
-    match ts with
-    | t :: ts => some (ts.foldl .node t, cs)
-    | [] => none
-  | c :: cs => if c.isDigit then
-      let (k, cs) := number (c.toNat - '0'.toNat) cs
-      some (.leaf k, cs)
-    else none
-  | [] => none
-
-/-- The items of a chain up to its `]`, and what follows the `]`. -/
-private partial def parseItems (cs : List Char) :
-    Option (List (ReductionTree Nat) × List Char) :=
-  match skipSpaces cs with
-  | ']' :: cs => some ([], cs)
-  | c :: cs =>
-    if c.isDigit then
-      let (i, cs) := number (c.toNat - '0'.toNat) cs
-      match cs with
-      | '-' :: d :: cs => do
-        guard d.isDigit
-        let (j, cs) := number (d.toNat - '0'.toNat) cs
-        let (step, cs) ← match cs with
-          | ':' :: e :: cs => if e.isDigit then some (number (e.toNat - '0'.toNat) cs) else none
-          | cs => some (1, cs)
-        guard (i < j ∧ 0 < step ∧ (j - i) % step = 0)
-        let (ts, cs) ← parseItems cs
-        some (parseItems.runLeaves i j step ++ ts, cs)
-      | cs => do
-        let (ts, cs) ← parseItems cs
-        some (.leaf i :: ts, cs)
-    else do
-      let (t, cs) ← parseTree (c :: cs)
-      let (ts, cs) ← parseItems cs
-      some (t :: ts, cs)
-  | [] => none
-
-end
-
-/-- A tree written by `renderTree`. -/
-def parseTree? (s : String) : Option (ReductionTree Nat) :=
-  match parseTree s.toList with
-  | some (t, rest) => if (skipSpaces rest).isEmpty then some t else none
-  | none => none
-
-private def parseNat (field s : String) : Except String Nat :=
-  match s.toNat? with
-  | some k => pure k
-  | none => throw s!"the {field} is not a number: {s}"
-
-private def parse?.setting (s : String) : Except String (String × String) :=
-  match s.splitOn "=" with
-  | k :: v => pure (k, "=".intercalate v)
-  | [] => throw "a setting is empty"
-
-private def parse?.wide (w : String) : Except String (WideNode Nat) :=
-  match w.splitOn ":" with
-  | [first, size, arity] => do
-    pure ⟨← parseNat "first entry" first, ← parseNat "size" size, ← parseNat "arity" arity⟩
-  | _ => throw s!"a wide node is not first:size:arity: {w}"
-
-/-- The subtrees of a tree, itself first. -/
-private def parse?.isWideNode.subtrees : ReductionTree Nat → List (ReductionTree Nat)
-  | .leaf i => [.leaf i]
-  | .node a b => .node a b :: (subtrees a ++ subtrees b)
-
-/-- Whether the tree has the wide node `w` as `reveal` writes it: a subtree whose smallest leaf is
-`w.first`, with `w.size` leaves, whose left spine has at least `w.arity` items. -/
-private def parse?.isWideNode (t : ReductionTree Nat) (w : WideNode Nat) : Bool :=
-  2 < w.arity && w.arity ≤ w.size && (isWideNode.subtrees t).any fun s =>
-    minLeaf s == w.first && s.leaves.length == w.size && w.arity ≤ (spine s).length
-
-/-- A record from a line written by `render`. It fails unless the tree, in canonical form, has the
-entries `0, …, count - 1` as its leaves, each once, or there is no tree and no entry; each wide node
-is a node of the tree; the columns `depth`, `treeDepth`, `pairwise` and `covers` are those of the
-tree; and the order the column `order` names, if any, has the tree. -/
-def parse? (line : String) : Except String Record := do
-  let fields := line.splitOn "\t"
-  let [implementation, library, version, device, dtype, settings, count, depth, treeDepth,
-      pairwise, covers, order, tree, wide] :=
-    fields | throw s!"a record has 14 fields, this line {fields.length}"
-  let settings ← if settings = "-" then pure [] else (settings.splitOn ",").mapM parse?.setting
-  let count ← parseNat "count" count
-  let tree ← if tree = "-" then pure none
-    else match parseTree? tree with
-      | some t => pure (some t)
-      | none => throw s!"the tree is not nested pairs of leaves: {tree}"
-  let wide ← if wide = "-" then pure [] else (wide.splitOn ",").mapM parse?.wide
-  match tree with
-  | some t =>
-    unless t.leaves.mergeSort (· ≤ ·) == List.range count do
-      throw s!"the leaves of the tree are not the entries 0 to {count - 1}, each once"
-    unless canon t == t do throw "the tree is not in canonical form"
-    for w in wide do
-      unless parse?.isWideNode t w do
-        throw s!"the tree has no wide node {w.first}:{w.size}:{w.arity}"
-  | none =>
-    unless count = 0 do throw s!"a record of {count} entries has no tree"
-    unless wide.isEmpty do throw "a record with no tree has a wide node"
-  let r : Record := { implementation, library, version, device, dtype, settings, count, tree, wide }
-  let check (field written : String) (value : String) : Except String Unit :=
-    unless written = value do
-      throw s!"the {field} is written {written}, and the tree gives {value}"
-  check "depth" depth (toString r.depth)
-  check "tree depth" treeDepth (toString r.treeDepth)
-  check "pairwise depth" pairwise (toString r.pairwiseDepth)
-  check "cover" covers (toString r.covers)
-  unless order = "-" do
-    match (named count).find? (·.1 = order) with
-    | some (_, o) =>
-      unless r.isTreeOf o do throw s!"the tree is not that of the order {order}"
-    | none => throw s!"no order is named {order}"
-  return r
 
 end TorchLean.Reveal.Record
 

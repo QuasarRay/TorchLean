@@ -51,8 +51,8 @@ one output, so it has no second one.
 
 `runTemplates` checks the op table's templates (`IR.Pointwise.Template`) in the form the captures
 use. For each entry at six element types, and with the operand shape set to `[]`, `[0]`, `[2, 3]`
-and `[1, 0, 4]` (as `_shaped` in `python/torchlean/_artifact.py` sets it), the table's steps must
-be the records of the entry's form at that shape.
+and `[1, 0, 4]` (as `_shaped` in `languages/python/torchlean/_artifact.py` sets it), the table's
+steps must be the records of the entry's form at that shape.
 -/
 
 @[expose] public section
@@ -70,7 +70,7 @@ structure Step where
   /-- The program step. -/
   node : IR.Program.Step
   /-- The scalar of its value, frozen and detached ports, where it has one. -/
-  dtype : IR.DType := .float32
+  dtype : IR.DType := .binary .binary32
   /-- The bit patterns of a constant. -/
   words : Option (List Nat) := none
 
@@ -186,7 +186,7 @@ def deviations : List Deviation :=
 the bit patterns are equal, both are binary32 NaNs when `floating`, or `deviations` lists `word`
 there. -/
 def isAccepted (name : String) (floating : Bool) (position word wanted : Nat) : Bool :=
-  Capture.isWordMatch (!floating) .float32 word wanted ||
+  Capture.isWordMatch (!floating) (.binary .binary32) word wanted ||
     deviations.any fun d => d.name == name && d.position == position && d.word == word
 
 /-- Require the document to load, type check and execute, and each entry of its first result to
@@ -237,16 +237,16 @@ def divisionCases : List (String × String × List Nat) :=
 /-- Run the binary32 cases. -/
 def runBinary32 : IO Unit := do
   for (name, op, expected) in divisionCases do
-    expectWords name (formDocument op .float32 [dividends, divisors]) expected
-  expectWords "neg" (formDocument "neg" .float32
+    expectWords name (formDocument op (.binary .binary32) [dividends, divisors]) expected
+  expectWords "neg" (formDocument "neg" (.binary .binary32)
       [[2143289344, 2147483648, 0, 1065353216, 4286578688, 1080033280]])
     [4290772992, 0, 2147483648, 3212836864, 2139095040, 3227516928]
-  expectWords "rsqrt" (formDocument "rsqrt" .float32
+  expectWords "rsqrt" (formDocument "rsqrt" (.binary .binary32)
       [[0, 2147483648, 3212836864, 2139095040, 1082130432, 1048576000, 2143289344]])
     [2139095040, 4286578688, 4290772992, 0, 1056964608, 1073741824, 2143289344]
   -- Bases `nan, 1, -8, 0, -0, -1, 2, -2, 0, -0, ∞, -∞, 3` and exponents
   -- `0, nan, 1/3, -1, -1, ∞, 10, 3, 0, 3, -2, 3, 2`.
-  expectWords "pow" (formDocument "pow" .float32
+  expectWords "pow" (formDocument "pow" (.binary .binary32)
       [[2143289344, 1065353216, 3238002688, 0, 2147483648, 3212836864, 1073741824, 3221225472,
           0, 2147483648, 2139095040, 4286578688, 1077936128],
         [0, 2143289344, 1051372203, 3212836864, 3212836864, 2139095040, 1092616192, 1077936128,
@@ -259,7 +259,8 @@ def runBinary32 : IO Unit := do
   -- `√(2 / π)` rounded once, and the C library's `tanhf` the same order returns PyTorch's words. At
   -- these inputs `x * sigmoid (2 u)` rounds differently from `x / 2 * (1 + tanh u)` in all but two
   -- places.
-  expectWords "gelu tanh in PyTorch's order" (formDocument "gelu(approximate=tanh)" .float32
+  expectWords "gelu tanh in PyTorch's order" (formDocument "gelu(approximate=tanh)"
+      (.binary .binary32)
       [[3205634036, 1075102217, 3221921991, 1071658933, 1067053738, 3207754005, 3219949296,
           1061655685, 3224078953]])
     [3190164966, 1075005690, 3171251813, 1071071604, 1065896304, 3190647840, 3178540319,
@@ -267,45 +268,48 @@ def runBinary32 : IO Unit := do
   -- Inputs where the result depends on rounding `κ x³` and `x + κ x³` separately, as PyTorch's
   -- loops do at the DEFAULT capability level. At the AVX2 and AVX-512 levels they fuse the sum,
   -- which gives other words at every one of these inputs.
-  expectWords "gelu tanh with the unfused inner sum" (formDocument "gelu(approximate=tanh)" .float32
+  expectWords "gelu tanh with the unfused inner sum" (formDocument "gelu(approximate=tanh)"
+      (.binary .binary32)
       [[3213029748, 1073400980, 3218028668, 3217515369, 1070121126, 3222688349]])
     [3189807640, 1072990025, 3182375635, 3183391933, 1069351183, 3165793976]
   -- `clamp_min` and `clamp_max` with the bounds `0`, `-0` and NaN at `-0, 0, NaN, -∞, -1, 1, ∞`:
   -- eager PyTorch keeps the operand at a tie of zeros and returns a NaN for a NaN bound.
   let clampInputs := [2147483648, 0, 2143289344, 4286578688, 3212836864, 1065353216, 2139095040]
-  expectWords "clamp_min at 0" (formDocument "clamp_min" .float32 [clampInputs, List.replicate 7 0])
+  expectWords "clamp_min at 0"
+    (formDocument "clamp_min" (.binary .binary32) [clampInputs, List.replicate 7 0])
     [2147483648, 0, 2143289344, 0, 0, 1065353216, 2139095040]
   expectWords "clamp_min at -0"
-    (formDocument "clamp_min" .float32 [clampInputs, List.replicate 7 2147483648])
+    (formDocument "clamp_min" (.binary .binary32) [clampInputs, List.replicate 7 2147483648])
     [2147483648, 0, 2143289344, 2147483648, 2147483648, 1065353216, 2139095040]
   expectWords "clamp_min at NaN"
-    (formDocument "clamp_min" .float32 [clampInputs, List.replicate 7 2143289344])
+    (formDocument "clamp_min" (.binary .binary32) [clampInputs, List.replicate 7 2143289344])
     (List.replicate 7 2143289344)
-  expectWords "clamp_max at 0" (formDocument "clamp_max" .float32 [clampInputs, List.replicate 7 0])
+  expectWords "clamp_max at 0"
+    (formDocument "clamp_max" (.binary .binary32) [clampInputs, List.replicate 7 0])
     [2147483648, 0, 2143289344, 4286578688, 3212836864, 0, 0]
   expectWords "clamp_max at -0"
-    (formDocument "clamp_max" .float32 [clampInputs, List.replicate 7 2147483648])
+    (formDocument "clamp_max" (.binary .binary32) [clampInputs, List.replicate 7 2147483648])
     [2147483648, 0, 2143289344, 4286578688, 3212836864, 2147483648, 2147483648]
   expectWords "clamp_max at NaN"
-    (formDocument "clamp_max" .float32 [clampInputs, List.replicate 7 2143289344])
+    (formDocument "clamp_max" (.binary .binary32) [clampInputs, List.replicate 7 2143289344])
     (List.replicate 7 2143289344)
   -- Python's `%` on `dividends` and `divisors`, as `numpy.remainder` computes it in binary32:
   -- `fmod`, then the divisor added where the remainder is nonzero with the other sign, so
   -- `-5 % ∞` is `∞`, and a zero result with the divisor's sign, so `-0 % 5` is `+0`.
-  expectWords "remainder" (formDocument "remainder" .float32 [dividends, divisors])
+  expectWords "remainder" (formDocument "remainder" (.binary .binary32) [dividends, divisors])
     [4290772992, 4290772992, 4290772992, 0, 1084227584, 2139095040, 4286578688,
       1065353216, 1065353216, 1056964608, 1056964608, 4290772992, 797290482, 1036831947]
   -- `erf` is FloatLib's `Model.erf` to nearest even, here the correctly rounded words of 200-digit
   -- mpmath, which PyTorch 2.13 also returns at these inputs: `erf` at `0, -0, 0.5, 1, -1, 3, 1e-30,
   -- 0.1, -2.5, 4, 10, ∞, -∞`.
-  expectWords "erf" (formDocument "erf" .float32
+  expectWords "erf" (formDocument "erf" (.binary .binary32)
       [[0, 2147483648, 1056964608, 1065353216, 3212836864, 1077936128, 228737632, 1036831949,
           3223322624, 1082130432, 1092616192, 2139095040, 4286578688]])
     [0, 2147483648, 1057308539, 1062714173, 3210197821, 1065352845, 230102793, 1038504693,
       3212830036, 1065353216, 1065353216, 1065353216, 3212836864]
   -- The inverse trigonometric functions are rounded correctly, and PyTorch returns the same words
   -- at these inputs. `atan` at `0, -0, 1, -1, ∞, -∞, NaN, 0.5, -0.5, 1e-30, 3e38, 7`:
-  expectWords "atan" (formDocument "atan" .float32
+  expectWords "atan" (formDocument "atan" (.binary .binary32)
       [[0, 2147483648, 1065353216, 3212836864, 2139095040, 4286578688, 2143289344, 1056964608,
           3204448256, 228737632, 2137108966, 1088421888]])
     [0, 2147483648, 1061752795, 3209236443, 1070141403, 3217625051, 2143289344, 1055744824,
@@ -313,17 +317,17 @@ def runBinary32 : IO Unit := do
   -- `asin` and `acos` at `0, -0, 1, -1, 0.5, -0.5, 2, -∞, NaN, 1e-30, 0.9999999, 0.3`:
   let unitInputs := [0, 2147483648, 1065353216, 3212836864, 1056964608, 3204448256, 1073741824,
     4286578688, 2143289344, 228737632, 1065353214, 1050253722]
-  expectWords "asin" (formDocument "asin" .float32 [unitInputs])
+  expectWords "asin" (formDocument "asin" (.binary .binary32) [unitInputs])
     [0, 2147483648, 1070141403, 3217625051, 1057360530, 3204844178, 2143289344, 2143289344,
       2143289344, 228737632, 1070137307, 1050411181]
-  expectWords "acos" (formDocument "acos" .float32 [unitInputs])
+  expectWords "acos" (formDocument "acos" (.binary .binary32) [unitInputs])
     [1070141403, 1070141403, 0, 1078530011, 1065749138, 1074137746, 2143289344, 2143289344,
       2143289344, 1070141403, 973078528, 1067585455]
   -- `atan2 y x` at `(0, 0), (-0, -0), (0, -0), (-0, -1), (1, -1), (-1, 1), (∞, ∞), (-∞, -∞),
   -- (∞, 2), (1, ∞), (1, -∞), (NaN, 1), (0, -5), (3, 4), (-0, 0), (∞, -∞), (-∞, ∞), (1, NaN),
   -- (-1, -∞), (-0, 1), (-∞, -2), (5, -0)`: the Annex F values at signed zeros, infinities and
   -- NaN.
-  expectWords "atan2" (formDocument "atan2" .float32
+  expectWords "atan2" (formDocument "atan2" (.binary .binary32)
       [[0, 2147483648, 0, 2147483648, 1065353216, 3212836864, 2139095040, 4286578688, 2139095040,
           1065353216, 1065353216, 2143289344, 0, 1077936128, 2147483648, 2139095040, 4286578688,
           1065353216, 3212836864, 2147483648, 4286578688, 1084227584],
@@ -422,7 +426,7 @@ structure ConversionCase where
   /-- Words of two casts through binary32, eager PyTorch's `Tensor.to` results. -/
   bfloat16 : List Nat
   /-- Binary16 words of two casts through binary32. -/
-  float16 : List Nat
+  binary16 : List Nat
 
 /--
 The sources are int32 `16842753, -16842753, 3, 65519, 65520`, int64
@@ -438,41 +442,42 @@ def conversionCases : List ConversionCase :=
   [ { name := "int32", source := .integer true (some 32),
       words := [16842753, 4278124543, 3, 65519, 65520],
       bfloat16 := [19328, 52096, 16448, 18304, 18304],
-      float16 := [31744, 64512, 16896, 31743, 31744] }
+      binary16 := [31744, 64512, 16896, 31743, 31744] }
   , { name := "int64", source := .integer true (some 64),
       words := [16842753, 1103806595073, 18446742969902956543, 4629700416936869889],
       bfloat16 := [19328, 21376, 54144, 24192],
-      float16 := [31744, 31744, 64512, 31744] }
-  , { name := "float64", source := .float64,
+      binary16 := [31744, 31744, 64512, 31744] }
+  , { name := "float64", source := .binary .binary64,
       words := [4607200010990256128, 13830572047845031936, 4607184617823277056,
         4591870180066957722],
       bfloat16 := [16256, 49024, 16256, 15821],
-      float16 := [15364, 48132, 15360, 11878] } ]
+      binary16 := [15364, 48132, 15360, 11878] } ]
 
 /-- Check conversions to bfloat16 and binary16 through binary32. -/
 def runConversions : IO Unit := do
   for case in conversionCases do
-    for (target, twice) in [(IR.DType.bfloat16, case.bfloat16), (.float16, case.float16)] do
-      expectWords s!"{case.name} to {target} through float32"
-        (castChain case.source [.float32, target] case.words) twice (floating := false)
+    for (target, twice) in
+        [(IR.DType.binary .bfloat16, case.bfloat16), (.binary .binary16, case.binary16)] do
+      expectWords s!"{case.name} to {target} through binary32"
+        (castChain case.source [.binary .binary32, target] case.words) twice (floating := false)
 
 /-! ## Sample comparisons -/
 
 /-- Argument `k` of a JAX program, a rank-one tensor of `n` entries of element type `d`. -/
-def inputStep (k n : Nat) (d : IR.DType := .float32) : Step :=
+def inputStep (k n : Nat) (d : IR.DType := .binary .binary32) : Step :=
   { node := .node (.input k (.value [n])), dtype := d }
 
 /-- A constant of element type `d` at the shape `s` with the words `words`. -/
-def const (s : Shape) (words : List Nat) (d : IR.DType := .float32) : Step :=
+def const (s : Shape) (words : List Nat) (d : IR.DType := .binary .binary32) : Step :=
   { node := .node (.const (.value s)), dtype := d, words := some words }
 
 /-- The registered operator `o` on the first outputs of the steps `refs`, at the scalar `d`. -/
-def operation (o : IR.Operator) (refs : List Nat) (d : IR.DType := .float32) : Step :=
+def operation (o : IR.Operator) (refs : List Nat) (d : IR.DType := .binary .binary32) : Step :=
   { node := .node (.op o (refs.map fun j => (⟨j, 0⟩ : IR.Ref)).toArray), dtype := d }
 
 /-- The scalar of step `j` broadcast to the shape `[n]`, as the JAX importer writes a scalar
 operand of an elementwise primitive. -/
-def broadcast (j n : Nat) (d : IR.DType := .float32) : Step :=
+def broadcast (j n : Nat) (d : IR.DType := .binary .binary32) : Step :=
   operation ⟨_, _, Op.broadcast (s := []) (t := [n]) _
     (Shape.BroadcastDims.scalar [n])⟩ [j] d
 
@@ -537,7 +542,7 @@ def division3 : IR.Operator := ⟨_, _, Op.div (s := [3]) .none⟩
 def constantDivision : Json :=
   jaxProgram [(inputStep 0 3, none), (const [] [1077936128], some 0), (broadcast 1 3, some 0),
       (operation division3 [0, 2], some 0)]
-    [tensorJson .float32 jaxDividends]
+    [tensorJson (.binary .binary32) jaxDividends]
 
 /-- XLA's products for `constantDivision`, one ulp above each quotient: eager JAX multiplies by
 `0.333333343`, the binary32 reciprocal of `3`. -/
@@ -550,7 +555,7 @@ def swappedDivision : Json :=
       (operation ⟨_, _, Op.sub (s := [3])⟩ [1, 0], some 0),
       (const [] [1077936128], some 1), (broadcast 3 3, some 1),
       (operation division3 [2, 4], some 1)]
-    [tensorJson .float32 jaxDividends, tensorJson .float32 subtrahends3]
+    [tensorJson (.binary .binary32) jaxDividends, tensorJson (.binary .binary32) subtrahends3]
 
 /-- XLA's `(x - y) / 3.0` for `swappedDivision`'s arguments. -/
 def swappedReference : List Nat := [1064290660, 1072399648, 1083647372]
@@ -561,14 +566,14 @@ by the reciprocal. -/
 def closedDivision : Json :=
   jaxProgram [(inputStep 0 3, none), (const [3] [1077936128, 1077936128, 1077936128], none),
       (operation division3 [0, 1], some 0)]
-    [tensorJson .float32 jaxDividends]
+    [tensorJson (.binary .binary32) jaxDividends]
 
 /-- `(x / y) / z` as two divisions, which `jax.jit` computes as `x / (y * z)`. -/
 def quotientOfQuotient : Json :=
   jaxProgram [(inputStep 0 3, none), (inputStep 1 3, none), (inputStep 2 3, none),
       (operation division3 [0, 1], some 0), (operation division3 [3, 2], some 1)]
-    [tensorJson .float32 jaxDividends, tensorJson .float32 subtrahends3,
-      tensorJson .float32 divisors3]
+    [tensorJson (.binary .binary32) jaxDividends, tensorJson (.binary .binary32) subtrahends3,
+      tensorJson (.binary .binary32) divisors3]
 
 /-- `jax.jit`'s words for `quotientOfQuotient`, `x / (y * z)`: the last differs from the IEEE
 `(x / y) / z` by one ulp. -/
@@ -579,8 +584,8 @@ def jitQuotients : List Nat := [1083213577, 1065052550, 1091371392]
 def swappedQuotients : Json :=
   jaxProgram [(inputStep 0 3, none), (inputStep 1 3, none), (inputStep 2 3, none),
       (operation division3 [0, 2], some 0), (operation division3 [3, 1], some 1)]
-    [tensorJson .float32 jaxDividends, tensorJson .float32 subtrahends3,
-      tensorJson .float32 divisors3]
+    [tensorJson (.binary .binary32) jaxDividends, tensorJson (.binary .binary32) subtrahends3,
+      tensorJson (.binary .binary32) divisors3]
 
 /-- `quotientOfQuotient`'s IEEE `(x / y) / z`, which eager JAX computes primitive by primitive. -/
 def ieeeQuotients : List Nat := [1083213577, 1065052550, 1091371391]
@@ -588,24 +593,27 @@ def ieeeQuotients : List Nat := [1083213577, 1065052550, 1091371391]
 /-- Binary16 `x ** 3.0` under `jax.jit`, as the JAX importer writes it: the power in binary32 of
 the widened operands, rounded once to binary16. -/
 def halfCube : Json :=
-  jaxProgram [(inputStep 0 4 .float16, none), (const [] [16896] .float16, none),
-      (broadcast 1 4 .float16, none), (convert 0 4 .float32, none), (convert 2 4 .float32, none),
+  jaxProgram [(inputStep 0 4 (.binary .binary16), none),
+      (const [] [16896] (.binary .binary16), none),
+      (broadcast 1 4 (.binary .binary16), none), (convert 0 4 (.binary .binary32), none),
+      (convert 2 4 (.binary .binary32), none),
       (operation ⟨_, _, Op.pow (s := [4]) .scalar .live⟩ [3, 4], none),
-      (convert 5 4 .float16, none)]
-    [tensorJson .float16 [50601, 16932, 16553, 48916]]
+      (convert 5 4 (.binary .binary16), none)]
+    [tensorJson (.binary .binary16) [50601, 16932, 16553, 48916]]
 
 /-- Binary32 `1e-20` and `3e-20` squared: the IR's results are the subnormals `1e-40` and
 `9e-40`, which XLA's CPU code flushes to zero. -/
 def subnormalSquare : Json :=
   jaxProgram [(inputStep 0 2, none), (operation ⟨_, _, Op.mul (s := [2])⟩ [0, 0], some 0)]
-    [tensorJson .float32 [507307272, 520989638]]
+    [tensorJson (.binary .binary32) [507307272, 520989638]]
 
 /-- `x - y` for `x = [1e-40, 1.5]` and `y = [2, 0.25]`, with the operands swapped. XLA flushes the
 subnormal `1e-40` and returns `[-2, 1.25]`. Flushing does not account for the swap. -/
 def swappedSubnormal : Json :=
   jaxProgram [(inputStep 0 2, none), (inputStep 1 2, none),
       (operation ⟨_, _, Op.sub (s := [2])⟩ [1, 0], some 0)]
-    [tensorJson .float32 [71362, 1069547520], tensorJson .float32 [1073741824, 1048576000]]
+    [tensorJson (.binary .binary32) [71362, 1069547520],
+      tensorJson (.binary .binary32) [1073741824, 1048576000]]
 
 /-- Run the comparison and return the report and its finding. -/
 def finding (document : Json) : Json × Json :=
@@ -659,40 +667,44 @@ structure ComparisonCase where
 /-- Comparisons with recorded XLA output and the emulation of XLA's documented CPU behaviour. Every
 mismatch fails, and `consistent_with` lists the behaviours whose emulation reproduces it. -/
 def comparisonCases : List ComparisonCase :=
-  let xla := tensorJson .float32 products
+  let xla := tensorJson (.binary .binary32) products
   [ { name := "x / 3.0, XLA reference", document := withReference constantDivision [xla]
       advice := ["divisor_reciprocal"] }
   , { name := "swapped operands next to a constant divisor"
-      document := withReference swappedDivision [tensorJson .float32 swappedReference]
+      document := withReference swappedDivision [tensorJson (.binary .binary32) swappedReference]
       emulated := ["divisor_reciprocal"] }
   , { name := "closed-over divisor array, jax.jit reference"
       document := jitted (withReference closedDivision [xla])
       advice := ["divisor_reciprocal"] }
   , { name := "quotient of a quotient, jax.jit reference"
-      document := jitted (withReference quotientOfQuotient [tensorJson .float32 jitQuotients])
+      document := jitted
+        (withReference quotientOfQuotient [tensorJson (.binary .binary32) jitQuotients])
       advice := ["rewritten_division"] }
   -- The primitive-by-primitive reference: the IR's own quotients, or `x / (y * z)` written as
   -- `(x / z) / y`, which `jax.jit` computes as the reference does.
   , { name := "quotient of a quotient, jax.jit and primitive-by-primitive references"
-      document := withEagerReference (jitted (withReference quotientOfQuotient
-        [tensorJson .float32 jitQuotients])) [tensorJson .float32 ieeeQuotients]
+      document := withEagerReference
+        (jitted (withReference quotientOfQuotient [tensorJson (.binary .binary32) jitQuotients]))
+        [tensorJson (.binary .binary32) ieeeQuotients]
       advice := ["rewritten_division"] }
   , { name := "swapped divisors, jax.jit and primitive-by-primitive references"
-      document := withEagerReference (jitted (withReference swappedQuotients
-        [tensorJson .float32 jitQuotients])) [tensorJson .float32 ieeeQuotients]
+      document := withEagerReference
+        (jitted (withReference swappedQuotients [tensorJson (.binary .binary32) jitQuotients]))
+        [tensorJson (.binary .binary32) ieeeQuotients]
       emulated := ["rewritten_division"] }
   , { name := "flushed subnormals"
-      document := withReference subnormalSquare [tensorJson .float32 [0, 0]]
+      document := withReference subnormalSquare [tensorJson (.binary .binary32) [0, 0]]
       advice := ["subnormal"] }
   , { name := "one subnormal operand and swapped operands"
-      document := withReference swappedSubnormal [tensorJson .float32 [3221225472, 1067450368]]
+      document := withReference swappedSubnormal
+        [tensorJson (.binary .binary32) [3221225472, 1067450368]]
       emulated := ["subnormal"] }
   -- `jax.jit`'s binary16 cube rounds each product to binary16. Primitive by primitive, XLA's
   -- power returns the IR's words.
   , { name := "binary16 cube, jax.jit reference"
       document := withEagerReference (jitted (withReference halfCube
-        [tensorJson .float16 [55722, 20285, 19027, 50570]]))
-        [tensorJson .float16 [55723, 20284, 19027, 50570]]
+        [tensorJson (.binary .binary16) [55722, 20285, 19027, 50570]]))
+        [tensorJson (.binary .binary16) [55723, 20284, 19027, 50570]]
       advice := ["pow_products"] } ]
 
 /-- Run the comparison cases, after checking the IR's words that some of them rely on. -/
@@ -710,7 +722,7 @@ def square : List Step := [inputStep 0 2, operation ⟨_, _, Op.mul (s := [2])�
 without the field when `types` is none. -/
 def declaredDocument (types : Option Json) : Json :=
   Json.mkObj ([("artifact", (artifact square).toJson), ("frontend", toJson "pytorch"),
-    ("arguments", Json.arr #[tensorJson .float32 [1065353216, 1073741824]])] ++
+    ("arguments", Json.arr #[tensorJson (.binary .binary32) [1065353216, 1073741824]])] ++
     (types.map fun t => [("declared_types", t)]).getD [])
 
 /-- The status and message of the check `name` of a report. -/
@@ -738,13 +750,15 @@ def runDeclared : IO Unit := do
     throw <| IO.userError s!"report declared types: checks failed: {summary ok}"
   IO.println "  report declared types: every value has its declared type"
   let mismatches : List (String × Json × String) := [
-    ("a shape the IR does not compute", Json.arr #[declaredJson 1 ⟨1, 0⟩ .float32 [2, 1]],
+    ("a shape the IR does not compute",
+      Json.arr #[declaredJson 1 ⟨1, 0⟩ (.binary .binary32) [2, 1]],
       "IR types: node 1 (step 1, step 1 output 0): the IR computes float32 [2], the capture \
         declares float32 [2, 1]"),
-    ("an element type the IR does not compute", Json.arr #[declaredJson 1 ⟨1, 0⟩ .float64 [2]],
+    ("an element type the IR does not compute",
+      Json.arr #[declaredJson 1 ⟨1, 0⟩ (.binary .binary64) [2]],
       "IR types: node 1 (step 1, step 1 output 0): the IR computes float32 [2], the capture \
         declares float64 [2]"),
-    ("a value the IR does not hold", Json.arr #[declaredJson 1 ⟨5, 0⟩ .float32 [2]],
+    ("a value the IR does not hold", Json.arr #[declaredJson 1 ⟨5, 0⟩ (.binary .binary32) [2]],
       "IR types: node 1 (step 1): no step output 0 of step 5")]
   for (case, types, message) in mismatches do
     let r := checkDocument (declaredDocument (some types))
@@ -764,7 +778,7 @@ def runFlags : IO Unit := do
   let cases : List (String × Except String Json × List Nat × List String) := [
     ("int16 to uint8", castChain (.integer true (some 16)) [.integer false (some 8)]
       [256, 65535, 7], [0, 255, 7], ["wrapped"]),
-    ("float32 to float16", castChain .float32 [.float16] [1199566848], [31744],
+    ("float32 to float16", castChain (.binary .binary32) [.binary .binary16] [1199566848], [31744],
       ["inexact", "overflow"])]
   for (name, document, words, raised) in cases do
     expectWords s!"flags {name}" document words (floating := false)
@@ -781,7 +795,7 @@ def argmaxDocument : Json :=
   let steps : List Step := [{ node := .node (.input 0 (.value [2, 3])) },
     operation ⟨_, _, Op.argmax (s := [2, 3]) ⟨1, by decide⟩ false (by decide)⟩ [0]]
   Json.mkObj [("artifact", (artifact steps).toJson), ("arguments", Json.arr #[Json.mkObj [
-    ("dtype", toJson IR.DType.float32), ("shape", toJson [2, 3]),
+    ("dtype", toJson (IR.DType.binary .binary32)), ("shape", toJson [2, 3]),
     ("bits", toJson [0, 1077936128, 1065353216, 1084227584, 1073741824, 1082130432])]])]
 
 /-- A result of index tuples is reported, with its port and components, and comparing index tuples
@@ -803,7 +817,7 @@ def runIndexResults : IO Unit := do
 
 /-- `square` at a NaN of payload 1 and at `1`, a raw IR document. -/
 def nanDocument : Json :=
-  document square .float32 [[2143289345, 1065353216]]
+  document square (.binary .binary32) [[2143289345, 1065353216]]
 
 /-- The NaN policy of `compare`: against the reference NaN of the other sign than the IR's result,
 the comparison passes, and fails with `bitwise`; against the IR's own bit pattern it passes with
@@ -817,7 +831,7 @@ def runNaNPolicy : IO Unit := do
     throw <| IO.userError s!"report NaN policy: the square of a NaN is the word {w}"
   let against (first : Nat) : Json :=
     nanDocument.setObjVal! "reference_outputs"
-      (Json.arr #[tensorJson .float32 [first, 1065353216]])
+      (Json.arr #[tensorJson (.binary .binary32) [first, 1065353216]])
   let other := against (w ^^^ 2147483648)
   expectCheck "another NaN" (Capture.check other #["compare"]) "compare" "compared"
     "Two NaN results agree whatever their sign and payload (1 such elements)"
@@ -837,20 +851,27 @@ def runReports : IO Unit := do
 stand-in executable, with `scripts/checks/test_python_boundary.py`: a verdict or an exit status
 that contradicts the statuses of the checks is rejected. With PyTorch 2.13.0 or JAX 0.12.1, or a
 later release, and the built `verify` the script also checks a few live captures of that framework.
-It skips them otherwise, or fails them under `TORCHLEAN_REQUIRE_INTEROP=1`. -/
+It skips them otherwise, naming what each skipped case needs, or fails them under
+`TORCHLEAN_REQUIRE_INTEROP=1`. -/
 def runReportReading : IO Unit := do
   let out ← IO.Process.output
-    { cmd := "python3", args := #["-B", "scripts/checks/test_python_boundary.py"], cwd := some "." }
+    { cmd := "python3", args := #["-B", "scripts/checks/test_python_boundary.py", "-v"],
+      cwd := some "." }
   unless out.exitCode == 0 do
     throw <| IO.userError s!"the Python reading of checker reports failed:\n{out.stderr}"
-  let summary := (out.stderr.splitOn "\n").filter (fun line => line.startsWith "Ran " ||
-    line.startsWith "OK")
-  IO.println s!"  Python reading of checker reports: {" ".intercalate summary}"
+  let lines := out.stderr.splitOn "\n"
+  let summary := lines.filter (fun line => line.startsWith "Ran " || line.startsWith "OK")
+  let skipped := lines.filterMap fun line => match line.splitOn " ... skipped '" with
+    | [_, reason] => some (String.ofList reason.toList.dropLast)
+    | _ => none
+  let reasons := skipped.eraseDups.map fun r => s!"{r} ({skipped.count r})"
+  let why := if reasons.isEmpty then "" else s!"; skipped: {"; ".intercalate reasons}"
+  IO.println s!"  Python reading of checker reports: {" ".intercalate summary}{why}"
 
 /-! ## The templates of the op table -/
 
 /-- The record of a step of the op table with its operand shape set to `s`, as the Python captures
-set it (`_shaped` in `python/torchlean/_artifact.py`). -/
+set it (`_shaped` in `languages/python/torchlean/_artifact.py`). -/
 def shapedRecord (record : Json) (s : Shape) : Json :=
   let fields := ((record.getObjValD "fields").getArr?.toOption.getD #[]).map fun field =>
     if field == Json.mkObj [("operand_shape", Json.null)] then Json.mkObj [("shape", toJson s)]
@@ -863,7 +884,8 @@ form at that shape (`IR.Pointwise.Entry.form?`, `Json.ofOpRecord`), and that the
 exactly where the entry has one. `IR.Pointwise.Entry.form?_records` proves it at every shape for
 the templates; this checks their JSON. -/
 def runTemplates : IO Unit := do
-  let dtypes := [IR.DType.float32, .float64, IR.DType.bfloat16, .bool, .integer true (some 32),
+  let dtypes := [IR.DType.binary .binary32, .binary .binary64, IR.DType.binary .bfloat16,
+    .bool, .integer true (some 32),
     .integer false (some 8)]
   let table := IR.opTable dtypes
   let mut count := 0

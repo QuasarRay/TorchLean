@@ -12,7 +12,7 @@ public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLeanExamples.Verification.BoundArithmetic
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 
 /-!
 # TorchLean IBP Workflow
@@ -52,7 +52,7 @@ def yShape : Shape := [outDim]
 def mlp : nn.Builder (nn.Sequential xShape yShape) :=
   nn.Sequential![
     nn.linear inDim hidDim,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear hidDim outDim
   ]
 

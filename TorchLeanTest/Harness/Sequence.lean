@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.NN.ScalarTrainer.EagerOps
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
@@ -14,6 +14,7 @@ public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Rational
 public import TorchLeanTest.Harness
 public import TorchLeanTest.Harness.Model
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Comparison against binary128 reference computations
@@ -170,12 +171,6 @@ def seededPack (scale : Float) (seed : Nat) : (ss : List Shape) → TensorPack F
 
 /-! ## Forward and gradients -/
 
-/-- The meaning of `model` on `x` from `state` in evaluation mode: `forwardState` under the pure
-interpreter in `β`. -/
-def evaluate [Context β] {σ τ : Shape} (model : nn.Sequential σ τ)
-    (state : TensorPack β model.stateShapes) (x : Tensor β σ) : Tensor β τ :=
-  model.forwardState (m := Id) .eval state x
-
 /-- The output of `forward` on `x` from `state` (each an input leaf that requires a gradient)
 recorded on a new eager session of `device`, and the gradients of `⟪cotangent, output⟫` with respect
 to every state tensor and to `x`, by the session's reverse sweep. -/
@@ -287,9 +282,9 @@ def checkModel [Context β] [TensorTransfer β]
     castPack (← exactPack s!"{label}: the state" state)
   let referenceInput : Tensor β σ := cast (← exactTensor s!"{label}: the input" x)
   let referenceCotangent : Tensor β τ := cast (← exactTensor s!"{label}: the cotangent" cotangent)
-  let expected := values (evaluate model referenceState referenceInput)
+  let expected := values (model.forwardState (m := Id) .eval referenceState referenceInput)
   let forward ← assertClose s!"{label}: Float forward against {Exact.name (β := β)}"
-    (values (evaluate model state x)) expected forwardTolerance
+    (values (model.forwardState (m := Id) .eval state x)) expected forwardTolerance
   let (taped, stateGrads, inputGrad) ← tapeGradients model state x cotangent
   discard <| assertClose s!"{label}: Float tape forward against {Exact.name (β := β)}"
     (values taped) expected forwardTolerance
@@ -304,7 +299,7 @@ def checkModel [Context β] [TensorTransfer β]
     if gap > gradient then gradient := gap
   let weights := values referenceCotangent
   let objective (state : TensorPack β model.stateShapes) (x : Tensor β σ) : IO Rat :=
-    match pairing weights (values (evaluate model state x)) with
+    match pairing weights (values (model.forwardState (m := Id) .eval state x)) with
     | some value => pure value
     | none => throw <| IO.userError s!"{label}: a {Exact.name (β := β)} output is not finite"
   let tensorCount := model.stateShapes.length
@@ -443,7 +438,7 @@ def compareOnCUDA {M : Type 1} {σ τ : Shape} {indices : Option Nat}
     (parameters : Bool := true) (tolerance : Float := cudaTolerance) : IO (IO Unit) := do
   let cpu ← outcome (← fit model objective samples cudaSteps) samples
   pure do
-    let cuda ← outcome (← fit model objective samples cudaSteps .cuda) samples
+    let cuda ← outcome (← fit model objective samples cudaSteps (← Harness.Runtime.device)) samples
     let (gap, stateGap) ←
       assertSameTraining s!"{label} training on CUDA" cuda cpu tolerance parameters
     IO.println <| s!"  {label} training on CUDA: passed (largest gap {scientific gap}" ++

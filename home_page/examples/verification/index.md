@@ -171,8 +171,7 @@ def crownOutput (imported : IR.LoweredGraph α) : IO (FlatBox α) :=
 
 The result is another `FlatBox` for the output node, and it need not improve on IBP. The forward
 α-CROWN pass `TorchLean.CROWN.Op.outputBoxAlphaCROWN?` on `imported.graph` runs at an ordered field
-whose context is exact (`LawfulContext α`). The verification API does not ask for one, so it
-rejects a request for `alphaCROWN` with an error. When the intermediate objects
+whose context is exact (`LawfulContext α`). When the intermediate objects
 are needed, `TorchLean.CROWN.Op.crownBoxes` on `imported.graph` returns the box of every node from
 full CROWN, and `TorchLean.CROWN.Op.runCROWN` on `imported.graph` returns nodewise affine bounds,
 not only the output box.
@@ -187,7 +186,7 @@ def margin (imported : IR.LoweredGraph α) : IO α := do
   let objV : Tensor α [3] := Tensor.map ofFloat ([1.0, -1.0, 0.0] : Tensor Float [3])
   let obj : CROWN.FlatTensor α := ⟨3, objV⟩
   let objectiveBox ← IO.ofExcept (CROWN.Op.backwardObjectiveBox? ibp obj)
-  pure (Tensor.getAtOrZero objectiveBox.lo [0])
+  pure (Tensor.getAtOrZero objectiveBox.box.lo [0])
 ```
 
 `margin` is the reported candidate lower bound on $f\_\theta(x)\_0 - f\_\theta(x)\_1$ over the input
@@ -311,6 +310,41 @@ The fast non-interactive checker suite:
 ```bash
 scripts/lake.sh exe verify -- all
 ```
+
+## Proofs of complete verifiers
+
+IBP and CROWN give one bound, and when it's too loose we learn nothing. Complete verifiers such as
+[α,β-CROWN](https://github.com/Verified-Intelligence/alpha-beta-CROWN) keep going: they split the
+region until every piece is settled. They're very good at it, and they're also large GPU programs
+computing in floating point. So how do we get a theorem out of that search?
+
+We let them search and check what they found. `verify -- certificate` reads an ONNX network, a
+VNN-LIB property and a proof (the splits, with the slopes and multipliers of each piece). It checks
+that the pieces cover the region and recomputes every bound in exact integer arithmetic, so nothing in
+the proof is taken on faith.
+
+```bash
+scripts/lake.sh exe verify -- certificate
+```
+
+Without arguments it checks a small bundled network. [The
+docs](https://github.com/lean-dojo/TorchLean/blob/main/docs/VERIFY.md#vnn-lib-properties-from-branch-and-bound-proofs)
+have the commands for a network of your own. An accepted certificate comes with two theorems.
+`Branch.verify_sound_real` is about the network over the reals, and
+`Branch.Network.verify_sound` is about every run of the same graph in binary32, rounding included.
+The second one is much closer to what actually runs.
+
+<figure class="media-slab">
+  <img src="{{ '/assets/media/figures/certificate-times.svg' | relative_url }}" alt="Seconds to check a certificate against the unknowns of the network's system, for 15 networks over the reals and in binary32, next to the time in which α,β-CROWN proved the property on an A100. Most checks take under a minute, binary32 costs about 1.4 times as much, and α,β-CROWN takes between 1.5 and 14 seconds." loading="lazy"/>
+  <figcaption>Figure 2. Time to check a certificate on 8 CPU threads, one instance from each of 15 VNN-COMP
+  benchmark families, and the time in which α,β-CROWN proved it on an A100.</figcaption>
+</figure>
+
+We tried one instance from each of 17 VNN-COMP families, and 15 are accepted in both arithmetics. The
+other two: a U-Net that converts between element types, which the reader refuses by name, and a VGG-16
+whose file we didn't have. We also trained a small CNN on MNIST in TorchLean and certified 99 of the
+first 100 test images at ε = 0.1. Networks with tanh, sigmoid or GELU are refused for the time being, and
+runs over whole benchmark families are coming.
 
 ## External artifacts
 

@@ -42,11 +42,20 @@ running maximum `m`, the normalizer `l = ∑ exp (s - m)` and the weighted sum
 when every allowed score is `-∞`. A block raises the maximum to `m'`, multiplies `l` and `o` by
 `exp (m - m')` and adds its own terms, and the output is `o / l`. Over the reals this is the softmax
 average for every partition of the keys into blocks (`Softmax.onlineAverage_eq_div`,
-`Tensor.scaledDotProductAttention_online_eq`), and `TorchLean.Verify.RuntimeApprox.OnlineSoftmax`
+`Tensor.scaledDotProductAttention_online_eq`), and `TorchLean.Verify.Roundoff.OnlineSoftmax`
 bounds its rounding error in every IEEE format. With a multiplier, an entry whose online average
 is not finite takes the softmax weight times the multiplier before the value, as the two-pass
 schedule does (`Attention.online`). No memory-traffic model is defined. The backward and JVP
 recompute the two-pass weights for both schedules.
+
+The exact replays of the backward pass skip the exact arithmetic that cannot change their result.
+A replayed row of the score cotangent forms each column's coefficients once
+(`replayVecBackwardCoefficientsRow?_eq_fast`). A term whose pointwise factor has the zero tree
+contributes the zero tree (`Numeric.CoefficientTree.mul_ofScalar_zero`), so a weighted product with
+such a factor checks only that its operands encode (`isSome_productCoefficients?`,
+`weightedProductCoefficients?_eq_fast`), and a weighted value sum leaves such terms out
+(`weightedValueCoefficients?_eq_fast`). These are `@[csimp]` theorems: the replays and the words
+they give are those of the definitions, for every scalar.
 
 The CUDA runtime composes attention in Lean over LibTorch numerical primitives
 (`TorchLean/NN/LibTorch/Attention.lean`). It materializes full score
@@ -545,6 +554,24 @@ def replayVecBackwardCoefficientsRow? {α : Type} [Storage α] [Context α] {p :
       let pivot : Fin (p + 1) := Softmax.pivot weights
       Softmax.replayVecBackward? weights ordinary flags coefficients (coefficients pivot)
 
+/-- `replayVecBackwardCoefficientsRow?` forming each column's coefficients once: the replay reads
+them in the weighted mean and again in each entry. -/
+def replayVecBackwardCoefficientsRowFast? {α : Type} [Storage α] [Context α] {p : Nat}
+    (weights ordinary : Tensor α [p]) (flags : Nat)
+    (coefficients : Fin p → Option
+      (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α))) :
+    Option (Tensor α [p]) :=
+  let table := Array.ofFn coefficients
+  replayVecBackwardCoefficientsRow? weights ordinary flags fun column =>
+    table[column.val]'(by simp [table])
+
+/-- Compiled code replays a row of the score cotangent by `replayVecBackwardCoefficientsRowFast?`,
+which gives the same row for every scalar. -/
+@[csimp] theorem replayVecBackwardCoefficientsRow?_eq_fast :
+    @replayVecBackwardCoefficientsRow? = @replayVecBackwardCoefficientsRowFast? := by
+  funext α _ _ p weights ordinary flags coefficients
+  simp only [replayVecBackwardCoefficientsRowFast?, Array.getElem_ofFn, Fin.eta]
+
 /-- The exact coefficients of entry `(row, column)` of `left * right` times the same entry of
 `factor`, or `none` when an operand has no finite encoding. -/
 def weightedProductCoefficients? {α : Type} [Storage α] [Context α] {m n p : Nat}
@@ -571,6 +598,147 @@ def weightedValueCoefficients? {α : Type} [Storage α] [Context α] {rows keys 
     let g ← ops.encode (get2 gradient row column)
     pure (Numeric.CoefficientTree.add total
       (Numeric.CoefficientTree.mul (Numeric.CoefficientTree.mul p m) g))) (some zero)
+
+/-- Whether every operand of `productCoefficients?` has a finite encoding, the scale and zero
+included: where `productCoefficients?` has a value (`isSome_productCoefficients?`). -/
+def productDefined {α : Type} [Storage α] [Context α] {m n p groups : Nat}
+    (left : Fin groups → Tensor α [m, n]) (right : Fin groups → Tensor α [n, p]) (scale : α)
+    (row : Fin m) (column : Fin p) : Bool :=
+  let ops := (inferInstance : Numeric.QuotientArithmetic α)
+  (ops.encode scale).isSome && (ops.encode (0 : α)).isSome &&
+    (List.finRange groups).all fun group => (List.finRange n).all fun index =>
+      (ops.encode (get2 (left group) row index)).isSome &&
+        (ops.encode (get2 (right group) index column)).isSome
+
+/-- A fold that binds each step on an `Option` accumulator has a value exactly where it starts
+from one and every element's step has one, when that does not depend on the accumulated value. -/
+private theorem isSome_foldl_bind {β γ : Type} (step : γ → β → Option β) (defined : γ → Bool)
+    (h : ∀ x t, (step x t).isSome = defined x) (l : List γ) (acc : Option β) :
+    (l.foldl (fun accumulated x => accumulated.bind (step x)) acc).isSome =
+      (acc.isSome && l.all defined) := by
+  induction l generalizing acc with
+  | nil => simp
+  | cons x l ih =>
+    rw [List.foldl_cons, ih]
+    cases acc with
+    | none => simp
+    | some t =>
+      simp only [Option.bind_some, Option.isSome_some, Bool.true_and, List.all_cons, h x t]
+
+/-- The exact coefficients of a scaled contraction exist exactly where its operands have finite
+encodings. -/
+theorem isSome_productCoefficients? {α : Type} [Storage α] [Context α] {m n p groups : Nat}
+    (left : Fin groups → Tensor α [m, n]) (right : Fin groups → Tensor α [n, p]) (scale : α)
+    (row : Fin m) (column : Fin p) :
+    (productCoefficients? left right scale row column).isSome =
+      productDefined left right scale row column := by
+  unfold productCoefficients? productDefined
+  simp only [bind, pure]
+  cases Numeric.QuotientArithmetic.encode scale with
+  | none => simp
+  | some s =>
+    cases Numeric.QuotientArithmetic.encode (0 : α) with
+    | none => simp
+    | some z =>
+      simp only [Option.bind_some, Option.isSome_some, Bool.true_and]
+      have hmap : ∀ (o : Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α))),
+          (o.bind fun a => some (a.mul s)).isSome = o.isSome := fun o => by cases o <;> rfl
+      rw [hmap]
+      have inner : ∀ (group : Fin groups) (t : Numeric.CoefficientTree
+          (Numeric.QuotientArithmetic.depth α)),
+          (List.foldl (fun accumulated index => accumulated.bind fun a =>
+            (Numeric.QuotientArithmetic.encode ((left group).get2 row index)).bind fun a_1 =>
+              (Numeric.QuotientArithmetic.encode ((right group).get2 index column)).bind
+                fun a_2 => some (a.add (a_1.mul a_2))) (some t) (List.finRange n)).isSome =
+            (List.finRange n).all fun index =>
+              (Numeric.QuotientArithmetic.encode ((left group).get2 row index)).isSome &&
+                (Numeric.QuotientArithmetic.encode ((right group).get2 index column)).isSome := by
+        intro group t
+        rw [isSome_foldl_bind _ (fun index =>
+            (Numeric.QuotientArithmetic.encode ((left group).get2 row index)).isSome &&
+              (Numeric.QuotientArithmetic.encode ((right group).get2 index column)).isSome)]
+        · rfl
+        · intro index t
+          cases Numeric.QuotientArithmetic.encode ((left group).get2 row index) <;>
+            cases Numeric.QuotientArithmetic.encode ((right group).get2 index column) <;> rfl
+      rw [isSome_foldl_bind _ _ inner]
+      rfl
+
+/-- `weightedProductCoefficients?` with its factor encoded first: where the factor's tree is the
+zero tree the result is the zero tree, so the contraction's coefficients are not formed, only
+checked to exist (`productDefined`). -/
+def weightedProductCoefficientsFast? {α : Type} [Storage α] [Context α] {m n p : Nat}
+    (left : Tensor α [m, n]) (right : Tensor α [n, p])
+    (factor : Tensor α [m, p]) (row : Fin m) (column : Fin p) :
+    Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α)) :=
+  let ops := (inferInstance : Numeric.QuotientArithmetic α)
+  match ops.encode (get2 factor row column) with
+  | none => none
+  | some coefficient =>
+      if coefficient == Numeric.CoefficientTree.ofScalar _ 0 then
+        if productDefined (fun _ : Fin 1 => left) (fun _ => right) 1 row column then
+          some coefficient
+        else none
+      else (productCoefficients? (fun _ : Fin 1 => left) (fun _ => right) 1 row column).map
+        fun product => Numeric.CoefficientTree.mul product coefficient
+
+/-- Compiled code forms weighted products by `weightedProductCoefficientsFast?`, which gives the
+same coefficients for every scalar. -/
+@[csimp] theorem weightedProductCoefficients?_eq_fast :
+    @weightedProductCoefficients? = @weightedProductCoefficientsFast? := by
+  funext α _ _ m n p left right factor row column
+  unfold weightedProductCoefficients? weightedProductCoefficientsFast?
+  simp only [bind, pure]
+  cases he : Numeric.QuotientArithmetic.encode (get2 factor row column) with
+  | none =>
+      cases productCoefficients? (fun _ : Fin 1 => left) (fun _ => right) 1 row column <;> simp
+  | some c =>
+      by_cases hc : (c == Numeric.CoefficientTree.ofScalar _ 0) = true
+      · have hc' := LawfulBEq.eq_of_beq hc
+        subst hc'
+        simp only [hc, ↓reduceIte, ← isSome_productCoefficients?]
+        cases productCoefficients? (fun _ : Fin 1 => left) (fun _ => right) 1 row column <;>
+          simp [(Numeric.CoefficientTree.mul_ofScalar_zero _).1]
+      · simp only [hc, Bool.false_eq_true, ↓reduceIte]
+        cases productCoefficients? (fun _ : Fin 1 => left) (fun _ => right) 1 row column <;> rfl
+
+/-- `weightedValueCoefficients?` without the products of the terms whose weight has the zero tree,
+which add the zero tree. -/
+def weightedValueCoefficientsFast? {α : Type} [Storage α] [Context α] {rows keys width : Nat}
+    (weights multiplier : Tensor α [rows, keys]) (gradient : Tensor α [rows, width])
+    (key : Fin keys) (column : Fin width) :
+    Option (Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α)) := do
+  let ops := (inferInstance : Numeric.QuotientArithmetic α)
+  let zero ← ops.encode (0 : α)
+  (List.finRange rows).foldl (fun accumulated row => do
+    let total ← accumulated
+    let p ← ops.encode (get2 weights row key)
+    let m ← ops.encode (get2 multiplier row key)
+    let g ← ops.encode (get2 gradient row column)
+    pure (if p == Numeric.CoefficientTree.ofScalar _ 0 then total else
+      Numeric.CoefficientTree.add total
+        (Numeric.CoefficientTree.mul (Numeric.CoefficientTree.mul p m) g))) (some zero)
+
+/-- Compiled code sums weighted values by `weightedValueCoefficientsFast?`, which gives the same
+coefficients for every scalar. -/
+@[csimp] theorem weightedValueCoefficients?_eq_fast :
+    @weightedValueCoefficients? = @weightedValueCoefficientsFast? := by
+  funext α _ _ rows keys width weights multiplier gradient key column
+  have step : ∀ (total p m g : Numeric.CoefficientTree (Numeric.QuotientArithmetic.depth α)),
+      (if p == Numeric.CoefficientTree.ofScalar _ 0 then total else
+        Numeric.CoefficientTree.add total
+          (Numeric.CoefficientTree.mul (Numeric.CoefficientTree.mul p m) g)) =
+      Numeric.CoefficientTree.add total
+        (Numeric.CoefficientTree.mul (Numeric.CoefficientTree.mul p m) g) := by
+    intro total p m g
+    split
+    · next hp =>
+      rw [LawfulBEq.eq_of_beq hp, (Numeric.CoefficientTree.mul_ofScalar_zero _).2,
+        (Numeric.CoefficientTree.mul_ofScalar_zero _).2,
+        Numeric.CoefficientTree.add_ofScalar_zero]
+    · rfl
+  unfold weightedValueCoefficients? weightedValueCoefficientsFast?
+  simp only [step]
 
 /-- Entry `(row, column)` of `left * right` times `factor`, rounded once from the coefficients of
 `weightedProductCoefficients?`. An exact zero takes the sign of `ordinary` when that is zero too. -/
@@ -608,87 +776,91 @@ end Attention
 
 /-- Row weights of score matrices with any leading batch axes, as `Tensor.scaledDotProductAttention`
 uses them: the last-axis softmax `Softmax.innermost` of each matrix, sharing one optional mask, so
-a row with no allowed key has zero weights. -/
+a row with no allowed key has zero weights. Each row's denominator adds in the order `order`. -/
 @[irreducible] def Attention.weights {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys : Nat} (scores : Tensor α (batch ++ [rows, keys]))
-    (mask : Option (Tensor Bool [rows, keys]) := none) :
+    (mask : Option (Tensor Bool [rows, keys]) := none) (order : ReduceOrder := .leftFold) :
     Tensor α (batch ++ [rows, keys]) :=
   Tensor.ofCoordFn fun c =>
     let split := Shape.Coord.appendEquiv batch [rows, keys]
       c
-    Softmax.innermost (scores.batchSlice split.1) mask split.2
+    Softmax.innermost (scores.batchSlice split.1) mask order split.2
 
 /-- An entry of `Attention.weights` is the entry of the last-axis softmax of the score matrix at its
-batch coordinate. -/
+batch coordinate, in every order. -/
 theorem Attention.weights_apply {α : Type} [Storage α] [Context α] {batch : Shape}
     {rows keys : Nat} (scores : Tensor α (batch ++ [rows, keys]))
-    (mask : Option (Tensor Bool [rows, keys])) (c : (batch ++ [rows, keys]).Coord) :
-    Attention.weights scores mask c =
+    (mask : Option (Tensor Bool [rows, keys])) (c : (batch ++ [rows, keys]).Coord)
+    (order : ReduceOrder := .leftFold) :
+    Attention.weights scores mask order c =
       let split := Shape.Coord.appendEquiv batch [rows, keys]
         c
-      Softmax.innermost (scores.batchSlice split.1) mask split.2 := by
+      Softmax.innermost (scores.batchSlice split.1) mask order split.2 := by
   unfold Attention.weights
   exact Tensor.get_ofCoordFn _ c
 
-/-- A batch slice of `Attention.weights` is the last-axis softmax of the scores' slice. -/
+/-- A batch slice of `Attention.weights` is the last-axis softmax of the scores' slice, in every
+order. -/
 theorem Attention.batchSlice_weights {α : Type} [Storage α] [Context α] {batch : Shape}
     {rows keys : Nat} (scores : Tensor α (batch ++ [rows, keys]))
-    (mask : Option (Tensor Bool [rows, keys])) (p : batch.Coord) :
-    (Attention.weights scores mask).batchSlice p =
-      Softmax.innermost (scores.batchSlice p) mask :=
+    (mask : Option (Tensor Bool [rows, keys])) (p : batch.Coord)
+    (order : ReduceOrder := .leftFold) :
+    (Attention.weights scores mask order).batchSlice p =
+      Softmax.innermost (scores.batchSlice p) mask order :=
   Tensor.ext fun q => by
-    rw [Tensor.batchSlice_apply, Attention.weights_apply]
+    rw [Tensor.batchSlice_apply, Attention.weights_apply (order := order)]
     simp only [Equiv.apply_symm_apply]
 
 /-- `Attention.weights` computed one outer batch index at a time. -/
 def Attention.weightsFast {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys : Nat} (scores : Tensor α (batch ++ [rows, keys]))
-    (mask : Option (Tensor Bool [rows, keys]) := none) :
+    (mask : Option (Tensor Bool [rows, keys]) := none) (order : ReduceOrder := .leftFold) :
     Tensor α (batch ++ [rows, keys]) :=
   match batch, scores with
-  | .scalar, scores => Softmax.innermost scores mask
+  | .scalar, scores => Softmax.innermost scores mask order
   | .dim _ _, scores => Tensor.stackLeading fun i =>
-      weightsFast (scores.unstack i) mask
+      weightsFast (scores.unstack i) mask order
 
-/-- `Attention.weightsFast` computes `Attention.weights`. -/
+/-- `Attention.weightsFast` computes `Attention.weights`, in every order. -/
 @[csimp] theorem Attention.weights_eq_weightsFast :
     @Attention.weights = @Attention.weightsFast := by
-  funext α _ _ batch rows keys scores mask
+  funext α _ _ batch rows keys scores mask order
   refine Tensor.ext fun c => ?_
-  rw [Attention.weights_apply]
+  rw [Attention.weights_apply (order := order)]
   exact Tensor.batchwise_apply (shapes := fun _ : Unit => [rows, keys])
-    (fun inputs => Attention.weightsFast (inputs ()) mask) (fun _ => rfl)
+    (fun inputs => Attention.weightsFast (inputs ()) mask order) (fun _ => rfl)
     (fun _ => scores) c |>.symm
 
 /-- Mix value rows from saved weights over any leading batch axes: each matrix of weights, times the
 matching matrix of `multiplier` when one is given, is multiplied by the value matrix, keeping the
-pointwise product before the contraction. -/
+pointwise product before the contraction, each entry's products added in the order `order`. -/
 @[irreducible] def Attention.weightedValues {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys width : Nat}
     (weights : Tensor α (batch ++ [rows, keys]))
     (value : Tensor α (batch ++ [keys, width]))
-    (multiplier : Option (Tensor α (batch ++ [rows, keys]))) :
+    (multiplier : Option (Tensor α (batch ++ [rows, keys])))
+    (order : ReduceOrder := .leftFold) :
     Tensor α (batch ++ [rows, width]) :=
   Tensor.ofCoordFn fun c =>
     let split := Shape.Coord.appendEquiv batch [rows, width]
       c
     (Tensor.matmul (multiplier.elim (weights.batchSlice split.1) fun multiplier =>
         weights.batchSlice split.1 * multiplier.batchSlice split.1)
-      (value.batchSlice split.1)) split.2
+      (value.batchSlice split.1) order) split.2
 
-/-- The weighted value product at a coordinate: the product of the matrices at its batch
-coordinate. -/
+/-- The weighted value product at a coordinate, in every order: the product of the matrices at its
+batch coordinate. -/
 theorem Attention.weightedValues_apply {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys width : Nat} (weights : Tensor α (batch ++ [rows, keys]))
     (value : Tensor α (batch ++ [keys, width]))
     (multiplier : Option (Tensor α (batch ++ [rows, keys])))
-    (c : (batch ++ [rows, width]).Coord) :
-    Attention.weightedValues weights value multiplier c =
+    (c : (batch ++ [rows, width]).Coord) (order : ReduceOrder := .leftFold) :
+    Attention.weightedValues weights value multiplier order c =
       let split := Shape.Coord.appendEquiv batch [rows, width]
         c
       (Tensor.matmul (multiplier.elim (weights.batchSlice split.1) fun multiplier =>
           weights.batchSlice split.1 * multiplier.batchSlice split.1)
-        (value.batchSlice split.1)) split.2 := by
+        (value.batchSlice split.1) order) split.2 := by
   unfold Attention.weightedValues
   exact Tensor.get_ofCoordFn _ c
 
@@ -697,32 +869,34 @@ def Attention.weightedValuesFast {α : Type} [Storage α] [Context α]
     {batch : Shape} {rows keys width : Nat}
     (weights : Tensor α (batch ++ [rows, keys]))
     (value : Tensor α (batch ++ [keys, width]))
-    (multiplier : Option (Tensor α (batch ++ [rows, keys]))) :
+    (multiplier : Option (Tensor α (batch ++ [rows, keys])))
+    (order : ReduceOrder := .leftFold) :
     Tensor α (batch ++ [rows, width]) :=
   match batch, weights, value, multiplier with
-  | .scalar, weights, value, none => Tensor.matmul weights value
-  | .scalar, weights, value, some multiplier => Tensor.matmul (weights * multiplier) value
+  | .scalar, weights, value, none => Tensor.matmul weights value order
+  | .scalar, weights, value, some multiplier => Tensor.matmul (weights * multiplier) value order
   | .dim _ _, weights, value, multiplier => Tensor.stackLeading fun i =>
       weightedValuesFast (weights.unstack i) (value.unstack i)
-        (multiplier.map (·.unstack i))
+        (multiplier.map (·.unstack i)) order
 
-/-- `Attention.weightedValuesFast` computes `Attention.weightedValues`. -/
+/-- `Attention.weightedValuesFast` computes `Attention.weightedValues`, in every order. -/
 @[csimp] theorem Attention.weightedValues_eq_weightedValuesFast :
     @Attention.weightedValues = @Attention.weightedValuesFast := by
-  funext α _ _ batch rows keys width weights value multiplier
+  funext α _ _ batch rows keys width weights value multiplier order
   refine Tensor.ext fun c => ?_
-  rw [Attention.weightedValues_apply]
+  rw [Attention.weightedValues_apply (order := order)]
   cases multiplier with
   | none =>
     exact Tensor.batchwise_apply
       (shapes := Sum.elim (fun _ : Unit => [rows, keys]) fun _ : Unit => [keys, width])
-      (fun inputs => Attention.weightedValuesFast (inputs (.inl ())) (inputs (.inr ())) none)
+      (fun inputs => Attention.weightedValuesFast (inputs (.inl ())) (inputs (.inr ())) none
+        order)
       (fun _ => rfl) (fun | .inl () => weights | .inr () => value) c |>.symm
   | some multiplier =>
     exact Tensor.batchwise_apply
       (shapes := Sum.elim (fun _ : Bool => [rows, keys]) fun _ : Unit => [keys, width])
       (fun inputs => Attention.weightedValuesFast (inputs (.inl true)) (inputs (.inr ()))
-        (some (inputs (.inl false))))
+        (some (inputs (.inl false))) order)
       (fun _ => rfl) (fun | .inl true => weights | .inl false => multiplier | .inr () => value) c
       |>.symm
 
@@ -1086,12 +1260,15 @@ of equal score, multipliers `4` and values `40000`, `40000`, `-40000` and `-4000
 and the two-pass entry `+∞`, where the output is `0`. A weight below the least subnormal is zero
 in both sums, so the term of its key is lost where that term is representable: in binary16 at
 scores `0` and `-20`, multipliers `0` and `2` and values `0` and `40000`, the entry is `0`, where
-the output is about `1.649e-4`. -/
+the output is about `1.649e-4`. Each block, the softmax row and the sum over the allowed keys add
+their weights in the order `denominatorOrder` and their weighted values in the order `valueOrder`,
+in key order by default (`Tensor.ReduceOrder.sumList`). -/
 def Attention.online {α : Type} [Storage α] [Context α] {batch : Shape}
     {rows keys width : Nat} (blocks : Softmax.BlockPartition)
     (scores : Tensor α (batch ++ [rows, keys])) (value : Tensor α (batch ++ [keys, width]))
     (multiplier : Option (Tensor α (batch ++ [rows, keys])))
-    (mask : Option (Tensor Bool [rows, keys])) : Tensor α (batch ++ [rows, width]) :=
+    (mask : Option (Tensor Bool [rows, keys]))
+    (denominatorOrder valueOrder : ReduceOrder := .leftFold) : Tensor α (batch ++ [rows, width]) :=
   Tensor.ofCoordFn fun c =>
     let split := Shape.Coord.appendEquiv batch [rows, width]
       c
@@ -1101,24 +1278,25 @@ def Attention.online {α : Type} [Storage α] [Context α] {batch : Shape}
       (fun j => multiplier.elim (value.batchSlice split.1 (j, split.2.2.1, ())) fun multiplier =>
         multiplier.batchSlice split.1 (split.2.1, j, ()) *
           value.batchSlice split.1 (j, split.2.2.1, ()))
-      allowed
+      allowed denominatorOrder valueOrder
     Context.orFinite online fun _ => multiplier.elim online fun multiplier =>
       let weights := Softmax.vec ((scores.batchSlice split.1).unstack split.2.1)
-        (mask.map (·.unstack split.2.1))
-      ((List.finRange keys).filter allowed).foldl (fun sum j =>
-        sum + weights.getScalar j * multiplier.batchSlice split.1 (split.2.1, j, ()) *
-          value.batchSlice split.1 (j, split.2.2.1, ())) 0
+        (mask.map (·.unstack split.2.1)) denominatorOrder
+      valueOrder.sumList (fun j =>
+        weights.getScalar j * multiplier.batchSlice split.1 (split.2.1, j, ()) *
+          value.batchSlice split.1 (j, split.2.2.1, ())) ((List.finRange keys).filter allowed)
 
-/-- An entry of `Attention.online`: `Softmax.onlineAttend` of the score row and the value column
-through it where that is finite. Otherwise, with a multiplier, it is the sum over the allowed keys
-of the softmax weight times the multiplier times the value where that sum is finite, and the
-online average elsewhere. -/
+/-- An entry of `Attention.online` in every pair of orders: `Softmax.onlineAttend` of the score row
+and the value column through it where that is finite. Otherwise, with a multiplier, it is the sum
+over the allowed keys of the softmax weight times the multiplier times the value where that sum is
+finite, and the online average elsewhere. -/
 theorem Attention.online_apply {α : Type} [Storage α] [Context α] {batch : Shape}
     {rows keys width : Nat} (blocks : Softmax.BlockPartition)
     (scores : Tensor α (batch ++ [rows, keys])) (value : Tensor α (batch ++ [keys, width]))
     (multiplier : Option (Tensor α (batch ++ [rows, keys])))
-    (mask : Option (Tensor Bool [rows, keys])) (c : (batch ++ [rows, width]).Coord) :
-    Attention.online blocks scores value multiplier mask c =
+    (mask : Option (Tensor Bool [rows, keys])) (c : (batch ++ [rows, width]).Coord)
+    (denominatorOrder valueOrder : ReduceOrder := .leftFold) :
+    Attention.online blocks scores value multiplier mask denominatorOrder valueOrder c =
       let split := Shape.Coord.appendEquiv batch [rows, width]
         c
       let allowed j := mask.elim true fun mask => mask (split.2.1, j, ())
@@ -1127,13 +1305,13 @@ theorem Attention.online_apply {α : Type} [Storage α] [Context α] {batch : Sh
         (fun j => multiplier.elim (value.batchSlice split.1 (j, split.2.2.1, ())) fun multiplier =>
           multiplier.batchSlice split.1 (split.2.1, j, ()) *
             value.batchSlice split.1 (j, split.2.2.1, ()))
-        allowed
+        allowed denominatorOrder valueOrder
       Context.orFinite online fun _ => multiplier.elim online fun multiplier =>
         let weights := Softmax.vec ((scores.batchSlice split.1).unstack split.2.1)
-          (mask.map (·.unstack split.2.1))
-        ((List.finRange keys).filter allowed).foldl (fun sum j =>
-          sum + weights.getScalar j * multiplier.batchSlice split.1 (split.2.1, j, ()) *
-            value.batchSlice split.1 (j, split.2.2.1, ())) 0 :=
+          (mask.map (·.unstack split.2.1)) denominatorOrder
+        valueOrder.sumList (fun j =>
+          weights.getScalar j * multiplier.batchSlice split.1 (split.2.1, j, ()) *
+            value.batchSlice split.1 (j, split.2.2.1, ())) ((List.finRange keys).filter allowed) :=
   Tensor.get_ofCoordFn _ c
 
 end TorchLean
@@ -1147,23 +1325,29 @@ variable {α : Type} [Storage α] [Context α]
 /-- Scaled dot-product attention over any leading batch axes, PyTorch's
 `scaled_dot_product_attention`: the softmax over the keys of the scores `scale * query keyᵀ`, with
 the entries where `mask` is false blocked, times `weights` when it is given, times `value`. The
-scores are `Attention.scaledMatmul`. From there `twoPass` applies
-`Attention.weights` and `Attention.weightedValues`, and `online blocks` applies
-`Attention.online`. -/
+scores are `Attention.scaledMatmul`, its products added in the order `scoreOrder`. From there
+`twoPass` applies `Attention.weights`, its denominators in the order `denominatorOrder`, and
+`Attention.weightedValues`, its products in the order `valueOrder`, and `online blocks` applies
+`Attention.online` with the same two orders in each block. Every order is the left fold by
+default. -/
 def scaledDotProductAttention {batch : Shape} {rows keys depth width : Nat}
     (query : Tensor α (batch ++ [rows, depth])) (key : Tensor α (batch ++ [keys, depth]))
     (value : Tensor α (batch ++ [keys, width])) (scale : α)
     (mask : Option (Tensor Bool [rows, keys]) := none)
     (weights : Option (Tensor α (batch ++ [rows, keys])) := none)
-    (schedule : Softmax.Schedule := .twoPass) : Tensor α (batch ++ [rows, width]) :=
+    (schedule : Softmax.Schedule := .twoPass)
+    (scoreOrder denominatorOrder valueOrder : ReduceOrder := .leftFold) :
+    Tensor α (batch ++ [rows, width]) :=
   let scores := Attention.scaledMatmul (Shape.CanBroadcastTo.refl batch)
     (Shape.CanBroadcastTo.refl batch) query
     (Tensor.permute key (Shape.adjacentSwap (batch ++ [keys, depth]) batch.rank)
-      (batch ++ [depth, keys])) scale
+      (batch ++ [depth, keys])) scale scoreOrder
   match schedule with
   | .twoPass =>
-    Attention.weightedValues (Attention.weights scores mask) value weights
-  | .online blocks => Attention.online blocks scores value weights mask
+    Attention.weightedValues (Attention.weights scores mask denominatorOrder) value weights
+      valueOrder
+  | .online blocks =>
+    Attention.online blocks scores value weights mask denominatorOrder valueOrder
 
 /-- The cotangents of the query, key, value and multiplier of `scaledDotProductAttention` for both
 schedules (the last zero when `weights` is absent): `Attention.weightedValuesBackward` on the
@@ -1278,19 +1462,22 @@ forward and derivative maps show the whole parameterization.
     outputWeight : Tensor α [dModel, (numHeads * headDim)]
 
 /-- The projection of the rows of `x` by `weight`: `Linear.batchForward` along the rows at the zero
-bias, so row `i` is `weight (x i) + 0`, the value `Op.linear` gives without a bias. Its
-gradients are `Linear.batchBackwardInput` and `Linear.batchBackwardWeight`. -/
+bias, so row `i` is `weight (x i) + 0`, the value `Op.linear` gives without a bias, each inner
+product in the order `order`. Its gradients are `Linear.batchBackwardInput` and
+`Linear.batchBackwardWeight`. -/
 def MultiheadAttention.project {α : Type} [Storage α] [Context α] {n inDim outDim : Nat}
-    (weight : Tensor α [outDim, inDim]) (x : Tensor α [n, inDim]) : Tensor α [n, outDim] :=
-  Linear.batchForward [n] { weight, bias := Tensor.zeros [outDim] } x
+    (weight : Tensor α [outDim, inDim]) (x : Tensor α [n, inDim])
+    (order : Tensor.ReduceOrder := .leftFold) : Tensor α [n, outDim] :=
+  Linear.batchForward [n] { weight, bias := Tensor.zeros [outDim] } x order
 
 /-- Entry `c` of a projection is entry `c.2` of the zero-bias affine map on row `c.1` of `x`, read
 as a tensor of `x`'s own shape, so a row of a reshaped or permuted input reads through the
-producer's law. -/
+producer's law, in every order. -/
 theorem MultiheadAttention.project_apply {α : Type} [Storage α] [Context α] {n inDim outDim : Nat}
-    (weight : Tensor α [outDim, inDim]) (x : Tensor α [n, inDim]) (c : Shape.Coord [n, outDim]) :
-    MultiheadAttention.project weight x c =
-      Linear.forward { weight, bias := Tensor.zeros [outDim] } (x.unstack c.1) c.2 :=
+    (weight : Tensor α [outDim, inDim]) (x : Tensor α [n, inDim]) (c : Shape.Coord [n, outDim])
+    (order : Tensor.ReduceOrder := .leftFold) :
+    MultiheadAttention.project weight x order c =
+      Linear.forward { weight, bias := Tensor.zeros [outDim] } (x.unstack c.1) order c.2 :=
   Tensor.stackLeading_apply _ c
 
 /-
@@ -1349,20 +1536,24 @@ the optional `mask`:
    `1 / Attention.scaleDenominator headDim`, `1 / √headDim`
 4. combine heads back and project with `Wo`
 
-Self-attention of `x` is `MultiheadAttention.forward mha x x mask`.
+The four projections add their products in the order `projectionOrder`, and each head's attention
+its score products, denominators and value products in the orders `scoreOrder`,
+`denominatorOrder` and `valueOrder` (`Tensor.scaledDotProductAttention`), every one the left fold by
+default. Self-attention of `x` is `MultiheadAttention.forward mha x x mask`.
 -/
   def MultiheadAttention.forward
     {α : Type} [Storage α] [Context α]
     {numHeads dModel headDim nQ nK : Nat}
   (mha : MultiheadAttention α numHeads dModel headDim)
   (query : Tensor α [nQ, dModel]) (keyValue : Tensor α [nK, dModel])
-  (mask : Option (Tensor Bool [nQ, nK])) (scale : α := 1 / Attention.scaleDenominator headDim) :
+  (mask : Option (Tensor Bool [nQ, nK])) (scale : α := 1 / Attention.scaleDenominator headDim)
+  (projectionOrder scoreOrder denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) :
   Tensor α [nQ, dModel] :=
 
   -- Project the inputs to the full-width Q, K and V of all heads.
-  let Q := project mha.queryWeight query
-  let K := project mha.keyWeight keyValue
-  let V := project mha.valueWeight keyValue
+  let Q := project mha.queryWeight query projectionOrder
+  let K := project mha.keyWeight keyValue projectionOrder
+  let V := project mha.valueWeight keyValue projectionOrder
 
   -- Split heads: we represent heads as the outer axis, `(numHeads, nQ, headDim)` for `Q` and
   -- `(numHeads, nK, headDim)` for `K` and `V`.
@@ -1374,14 +1565,16 @@ Self-attention of `x` is `MultiheadAttention.forward mha x x mask`.
   let attentionHeads : Tensor α [numHeads, nQ, headDim] :=
     Tensor.stackLeading (fun headIdx =>
       Tensor.scaledDotProductAttention (batch := []) (Tensor.unstack QHeads headIdx)
-        (Tensor.unstack KHeads headIdx) (Tensor.unstack VHeads headIdx) scale mask)
+        (Tensor.unstack KHeads headIdx) (Tensor.unstack VHeads headIdx) scale mask
+        (scoreOrder := scoreOrder) (denominatorOrder := denominatorOrder)
+        (valueOrder := valueOrder))
 
   -- Combine heads back to `(nQ, numHeads * headDim)`.
   let concatenated := combineHeads (α := α) (n := nQ) (numHeads := numHeads)
     (headDim := headDim) attentionHeads
 
   -- Project the concatenated heads back to the model dimension.
-  project mha.outputWeight concatenated
+  project mha.outputWeight concatenated projectionOrder
 
 /-- Everything `backward` sends backwards: the gradients of the four projection
 matrices, as a `MultiheadAttention`, and the gradient with respect to the attended sequence.

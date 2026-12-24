@@ -49,12 +49,13 @@ import TorchLean.NN.Data.Dataset
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 open TorchLean
+open TorchLean.Options.Words
 
 /-- A two-layer regression model. The dimensions are checked when the layers are composed. -/
 def model :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -72,7 +73,7 @@ def data : Data.Dataset [2] [1] := Data.fromTensors xs ys
 def trainOnce : IO Unit := do
   let trainer :=
     Trainer.create model
-      { objective := .mse
+      { objective := mse
         optimizer := optim.sgd { lr := 0.05 } }
   -- Inspect the initialized model before any parameter updates.
   let initialPrediction ← trainer.predict ([0.5, -0.25] : Tensor Float [2])
@@ -123,7 +124,7 @@ To keep such a scalar through training:
   [tensor chapter]({{ '/blueprint/Tensor-Programming/Tensors/' | relative_url }})
   works through an affine model with exact output and derivative checks.
 - **Typed trainer sessions.** The supervised trainer above uses `Float` datasets and reports.
-  `trainer.open (.cpu Binary128)` opens a session whose samples, predictions, losses, reports and
+  `trainer.open Binary128` opens a session whose samples, predictions, losses, reports and
   model-state checkpoints have that type. Typed sessions run on the CPU, reject custom backend
   profiles and have no attached verifier, so `Result.verify` returns an error. Seeded
   initialization and optimizer and scheduler settings still start from `Float` values, so supply
@@ -159,7 +160,7 @@ arguments that the tape can record, a layer for `nn.Sequential!` and the gradien
 also gives an IR operator for graphs written by hand or loaded from saved artifacts and, with one
 more import, the formula's roundoff bound. A formula that uses only `+`, `-`, `*`, `/`, negation, `fma`, comparisons and `if`
 also gets a GPU kernel with a proof that the kernel computes the formula. Softsign uses `abs`, so
-it has no kernel: `softsign.run` with `device := .cuda` fails unless `grad := true` records it on
+it has no kernel: `softsign.run` with `device := cuda` fails unless `grad := true` records it on
 the tape, and on the GPU it runs as `softsign.layer` through the tape.
 
 `scripts/lake.sh exe torchlean quickstart_custom_ops` trains a small model with softsign and a

@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.Word2Vec
+public import TorchLeanExamples.Zoo.Word2Vec
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -132,7 +132,7 @@ all training pairs, and return the loss before the first step and after the last
 of the `grid` pairs. Fails unless `runtime` selects native binary32 arithmetic. -/
 def fit (runtime : Trainer.RunConfig) (steps : Nat) :
     IO (Float × Float × Tensor Float32 [vocabulary * vocabulary]) := do
-  unless runtime.arithmetic == .native && (runtime.precision matches .binary32) &&
+  unless runtime.arithmetic == Arithmetic.native && (runtime.precision matches .binary32) &&
       runtime.mixed.isNone do
     throw <| IO.userError "word2vec: trains in native binary32 only"
   let module ← nn.ObjectiveModule.instantiate (objective runtime.seed) runtime.toConfig

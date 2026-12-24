@@ -30,7 +30,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 public import TorchLean.NN.Text.Generation
 public import TorchLeanExamples.Models.Training
 
@@ -58,6 +58,8 @@ scripts/lake.sh -Kcuda=true exe torchlean gpt2 --device cuda \
 
 namespace TorchLeanExamples.Models.Sequence.GPT2
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "gpt2"
@@ -324,8 +326,8 @@ def trainAndDecode (runtime : Session.Config) (corpus : String)
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
-        target := .labels tokenShape [] vocabularySize
-        objective := .crossEntropy 2 }
+        target := Target.labels tokenShape [] vocabularySize
+        objective := crossEntropy 2 }
   trainer.printSummary
 
   /-
@@ -384,7 +386,7 @@ def main (args : List String) : IO UInt32 := do
     exeName args
     (fun runtime rest => do
       let (corpus, rest) ← takeInputText rest
-      let defaultSteps : Nat := if runtime.isCUDA then 1 else 0
+      let defaultSteps : Nat := if runtime.usesLibTorch then 1 else 0
       let (train, rest) ← CLI.orThrow exeName <|
         Options.parse rest defaultSteps
       CLI.requireNoArgs exeName rest

@@ -68,13 +68,13 @@ fails when it reaches an operator that ends it, a missing box or a missing const
 sweeps of a direction fail at a row, `affineBounds?` reports none and the box wrappers keep the
 interval box of the queried node.
 
-The forward pass (`alphaStep?`, `runAlphaCROWN`) gives a node affine lower and upper forms from
-those of its references. It has rules for the input (the identity), constants, detach, a linear map
-with constant weight and bias, a left-fold sum over any axes with or without keepdim (the linear map
-of its fiber matrix `sumMatrix`), reshape and ReLU. ReLU uses α slopes and phases, with the α-CROWN
-lower relaxation and the triangle upper relaxation or the relaxations the phases fix. Another input,
-a matrix product and a custom operator have no forms, and every other operator gets the constant
-forms of its box.
+The forward pass (`alphaStep?`, `runAlphaCROWN`, `runForward`) gives a node affine lower and upper
+forms from those of its references. It has rules for the input (the identity), constants, detach, a
+linear map with constant weight and bias, a left-fold sum over any axes with or without keepdim (the
+linear map of its fiber matrix `sumMatrix`), reshape and ReLU. ReLU uses α slopes and phases, with
+the α-CROWN lower relaxation and the triangle upper relaxation or the relaxations the phases fix.
+Another input, a matrix product and a custom operator have no forms, and every other operator gets
+the constant forms of its box.
 
 We wrote both passes by hand from Xu et al. (2020), Sec. 3.1. The backward pass is their backward
 mode. A sweep starts with one objective row at its node, nothing elsewhere and the constant zero,
@@ -114,8 +114,12 @@ integral of the gap over the box (Shi et al., App. C), and like Shi et al. we ta
 meets `x·y` along the edge `x = lx`.
 
 The forward pass is the forward mode of Xu et al. (Algorithm 1, Eq. (2)) over the nodes in index
-order, with the ReLU lines of α-CROWN (Xu et al. 2021, Eq. (5)). A ReLU reads `l` and `u` from
-`ibp` and never evaluates the forms of its input to get them. α-CROWN optimizes the slopes in
+order, with the ReLU lines of α-CROWN (Xu et al. 2021, Eq. (5)). In `runAlphaCROWN` a ReLU reads
+`l` and `u` from `ibp` and never evaluates the forms of its input to get them. `runForward` reads
+them from `concretize`: the forms of the earlier nodes evaluated on the input box and met with the
+box of `ibp`, as their forward mode bounds a ReLU's input. The upper line is CROWN's chord, or,
+under a map `chord` of its slope, the line through the mapped slope with its bias rounded up
+(`ReLU.upperVector`, `ReLU.chordUpper`). α-CROWN optimizes the slopes in
 `[0, 1]` by projected gradient descent (Eq. (9)), and we don't. A certificate supplies them
 (`TorchLean.Verify.Certificate.CROWNNode` replays `alphaStep?` with its slopes), and a ReLU whose
 slopes are not a vector of its width in `[0, 1]` has no forms (`ReLU.slopes?`). `runAlphaCROWN`
@@ -323,7 +327,7 @@ def meetWith (ibp : Array (Option (FlatBox α))) (id : Nat) (B : FlatBox α) :
           throw s!"interval box of node {id} has {n} entries, the CROWN box {B.dim}"
       | .error .unordered =>
           throw s!"the CROWN and interval boxes of node {id} are disjoint or NaN at an entry"
-  | none => throw s!"no interval box at node {id}"
+  | none => throw s!"CROWN: no interval box at node {id}"
 
 /-! ## Backward pass -/
 
@@ -500,22 +504,23 @@ def affineRule [Op.Capabilities α] (G : IR.Graph) (P : IR.Payload α)
     (ibp : Array (Option (FlatBox α))) (st : State α) (id : Nat) (aY : FlatBox α) :
     IR.Operator → List IR.Ref → State α
   | ⟨_, _, .detach⟩, [r] => State.addCoefficient st r.node aY
-  | ⟨_, _, .reshape _⟩, [r] => State.addCoefficient st r.node aY
-  | ⟨_, _, .add⟩, [r₁, r₂] => State.addCoefficient (State.addCoefficient st r₁.node aY) r₂.node aY
-  | ⟨_, _, .sub⟩, [r₁, r₂] =>
+  | ⟨_, _, .reshape _ .scalar⟩, [r] => State.addCoefficient st r.node aY
+  | ⟨_, _, .add .scalar⟩, [r₁, r₂] =>
+      State.addCoefficient (State.addCoefficient st r₁.node aY) r₂.node aY
+  | ⟨_, _, .sub .scalar⟩, [r₁, r₂] =>
       State.addCoefficient (State.addCoefficient st r₁.node aY) r₂.node (FlatBox.neg aY)
-  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m)⟩, [rW, rb, rx] =>
+  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m) .leftFold⟩, [rW, rb, rx] =>
       match constAt? G P rW (.value [m, n]), constAt? G P rb (.value [m]) with
       | some W, some b =>
           match Directed.linearBackward? L.size aY W b with
           | some (aX, c) => addConstant (State.addCoefficient st rx.node aX) c.lo c.hi
           | none => st.fail
       | _, _ => st.fail
-  | ⟨_, _, .reduce .sum dims keepdim _⟩, [r] =>
+  | ⟨_, _, .reduce .sum dims keepdim _ .leftFold⟩, [r] =>
       match sumBackward? dims keepdim aY with
       | some aX => State.addCoefficient st r.node aX
       | none => st.fail
-  | ⟨_, _, .cat (s := s) dim sizes⟩, refs =>
+  | ⟨_, _, .cat (s := s) dim sizes .scalar⟩, refs =>
       let layout := catLayout s dim.val sizes
       let contributions : Option (List (Nat × FlatBox α)) := do
         unless refs.length == layout.lengths.length do failure
@@ -527,16 +532,16 @@ def affineRule [Op.Capabilities α] (G : IR.Graph) (P : IR.Payload α)
       match contributions with
       | some parts => parts.foldl (fun state (p, c) => State.addCoefficient state p c) st
       | none => st.fail
-  | ⟨_, _, .slice dims starts stops steps _⟩, [r] =>
+  | ⟨_, _, .slice dims starts stops steps _ .scalar⟩, [r] =>
       match sliceBackward? dims starts stops steps aY with
       | some aX => State.addCoefficient st r.node aX
       | none => st.fail
-  | ⟨_, _, .permute σ _ hout⟩, [r] =>
+  | ⟨_, _, .permute σ _ hout .scalar⟩, [r] =>
       match Op.permuteBox? (Shape.unpermute _ σ hout) _ (Shape.permute_unpermute _ σ hout).symm aY
           with
       | some aX => State.addCoefficient st r.node aX
       | none => st.fail
-  | ⟨_, _, .conv (k := k) dims stride padLow padHigh dilation groups _ _ _ _⟩,
+  | ⟨_, _, .conv (k := k) dims stride padLow padHigh dilation groups _ _ _ _ .leftFold⟩,
       [rK, rb, rx] =>
       let back : Option (Option (FlatBox α) × Interval α) := do
         let K ← constAt? G P rK (.value k)
@@ -658,7 +663,7 @@ against the ReLU's own box. -/
 def backwardRule [Op.Capabilities α] (dir : BoundDirection) (G : IR.Graph)
     (P : IR.Payload α) (ibp : Array (Option (FlatBox α))) (st : State α)
     (id : Nat) (aY : FlatBox α) : IR.Operator → List IR.Ref → State α
-  | ⟨_, _, .mul (s := s)⟩, [r₁, r₂] =>
+  | ⟨_, _, .mul (s := s) .scalar⟩, [r₁, r₂] =>
       match box? ibp r₁, box? ibp r₂ with
       | some X, some Y =>
           if h : aY.dim = s.size ∧ X.dim = s.size ∧ Y.dim = s.size then
@@ -673,7 +678,7 @@ def backwardRule [Op.Capabilities α] (dir : BoundDirection) (G : IR.Graph)
           else st.fail
       | _, _ => st.fail
   | ⟨_, _, .matmul (batchA := bA) (batchB := bB) (batch := b) (m := m) (n := n) (p := p) lv rv
-      hl hr hA hB⟩, [r₁, r₂] =>
+      hl hr hA hB .leftFold⟩, [r₁, r₂] =>
       let dims := matmulLayout lv rv bA bB b m n p
       match box? ibp r₁, box? ibp r₂ with
       | some L, some R =>
@@ -688,7 +693,7 @@ def backwardRule [Op.Capabilities α] (dir : BoundDirection) (G : IR.Graph)
           else st.fail
       | _, _ => st.fail
   | ⟨_, _, .scaledMatmul (batchA := bA) (batchB := bB) (batch := b) (m := m) (n := n) (p := p) lv
-      rv hl hr hA hB⟩, [r₁, r₂, r₃] =>
+      rv hl hr hA hB .leftFold⟩, [r₁, r₂, r₃] =>
       let dims := matmulLayout lv rv bA bB b m n p
       match box? ibp r₁, box? ibp r₂, box? ibp r₃ with
       | some L, some R, some S =>
@@ -926,7 +931,7 @@ def objectiveBox? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatB
         AffineBounds.evalObjective ⟨ctx.inputDim, 1, lower, upper⟩ xB
           ctx.inputDim
     | _, _ => throw "CROWN backward objective failed"
-  let some I := (ibp[out]?).join | throw s!"no interval box at node {out}"
+  let some I := (ibp[out]?).join | throw s!"CROWN: no interval box at node {out}"
   match consumeBox .lower obj I, consumeBox .upper obj I with
   | some l, some u =>
       match B.combine .meet ⟨1, Tensor.full [1] l, Tensor.full [1] u⟩ with
@@ -1078,8 +1083,9 @@ omit [Op.Capabilities α] [NonlinearBoundOps α] in
 `alpha` and the phases `phases` of node `id`: the relaxations of the node's phases (`ReLU.phases?`,
 every neuron `unstable` when it has none) with its slopes (`ReLU.slopes?`) propagated through
 `xin`, and `none` when the slopes are not a vector of the box's width in `[0, 1]` or the phases are
-not one per neuron, each consistent with its interval. -/
-def reluBounds? (alpha : Array (Option (FlatTensor α)))
+not one per neuron, each consistent with its interval. The upper lines are CROWN's when `chord` is
+none and the chords of slope `ρ s` at `some ρ` (`ReLU.upperVector`). -/
+def reluBounds? (chord : Option (α → α)) (alpha : Array (Option (FlatTensor α)))
     (phases : Array (Option (Array ReLU.Phase))) (id : Nat) (xin : FlatAffineBounds α)
     (preB : FlatBox α) : Option (FlatAffineBounds α) :=
   if hout : xin.outDim = preB.dim then do
@@ -1088,22 +1094,22 @@ def reluBounds? (alpha : Array (Option (FlatTensor α)))
     some ⟨xin.inDim, preB.dim,
       ReLU.propagateAffine (ReLU.phaseRelaxLowerVector preB.box.lo preB.box.hi αt ph)
         (Linear.castOutput hout xin.affine.lo),
-      ReLU.propagateAffine (ReLU.phaseRelaxUpperVector preB.box.lo preB.box.hi ph)
+      ReLU.propagateAffine (ReLU.upperVector chord preB.box.lo preB.box.hi ph)
         (Linear.castOutput hout xin.affine.hi)⟩
   else none
 
 omit [Op.Capabilities α] [NonlinearBoundOps α] in
 /-- The forward affine bounds of operator `o` at node `id` on references `refs`, from their bounds
-in `cert`, the interval table `ibp`, the slopes `alpha` and the phases `phases`. Parent bounds
-whose output count is not the size the operator reads (its input size at a linear layer, a reshape
-or a sum, the width of the parent's box at a ReLU) give `none`, except at a sum, which takes the
-constant forms of the node's box. -/
+in `cert`, the interval table `ibp`, the slopes `alpha`, the phases `phases` and the upper lines of
+`chord` (`reluBounds?`). Parent bounds whose output count is not the size the operator reads (its
+input size at a linear layer, a reshape or a sum, the width of the parent's box at a ReLU) give
+`none`, except at a sum, which takes the constant forms of the node's box. -/
 def alphaRule? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox α)))
     (alpha : Array (Option (FlatTensor α))) (phases : Array (Option (Array ReLU.Phase)))
-    (cert : Array (Option (FlatAffineBounds α))) (ctx : AffineContext) (id : Nat) :
-    IR.Operator → List IR.Ref → Option (FlatAffineBounds α)
+    (chord : Option (α → α)) (cert : Array (Option (FlatAffineBounds α))) (ctx : AffineContext)
+    (id : Nat) : IR.Operator → List IR.Ref → Option (FlatAffineBounds α)
   | ⟨_, _, .detach⟩, [r] => (cert[r.node]?).join
-  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m)⟩, [rW, rb, rx] => do
+  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m) .leftFold⟩, [rW, rb, rx] => do
       let W ← constAt? G P rW (.value [m, n])
       let b ← constAt? G P rb (.value [m])
       let xin ← (cert[rx.node]?).join
@@ -1113,14 +1119,14 @@ def alphaRule? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox 
   | ⟨_, _, .relu⟩, [r] => do
       let xin ← (cert[r.node]?).join
       let preB ← box? ibp r
-      reluBounds? alpha phases id xin preB
-  | ⟨_, _, .reduce (s := s) .sum dims keepdim _⟩, [r] => do
+      reluBounds? chord alpha phases id xin preB
+  | ⟨_, _, .reduce (s := s) .sum dims keepdim _ .leftFold⟩, [r] => do
       let xin ← (cert[r.node]?).join
       if hn : xin.outDim = s.size then
         some (FlatAffineBounds.linear (n := s.size) (m := (s.reduce dims keepdim).size)
           (sumMatrix dims keepdim) (Tensor.full (.dim _ .scalar) 0) xin hn)
       else boxBounds? ibp ctx id
-  | ⟨_, _, .reshape (t := t) _⟩, [r] => do
+  | ⟨_, _, .reshape (t := t) _ .scalar⟩, [r] => do
       let xin ← (cert[r.node]?).join
       if hout : xin.outDim = t.size then
         some { inDim := xin.inDim, outDim := t.size
@@ -1134,11 +1140,12 @@ def alphaRule? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox 
 
 omit [Op.Capabilities α] [NonlinearBoundOps α] in
 /-- The forward affine bounds of node `id`: the identity at the designated input, the constant forms
-of a constant, and the operator's rule at an operator node whose references all name output `0`. -/
+of a constant, and the operator's rule (`alphaRule?`) at an operator node whose references all name
+output `0`. -/
 def alphaStep? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox α)))
     (alpha : Array (Option (FlatTensor α))) (phases : Array (Option (Array ReLU.Phase)))
-    (cert : Array (Option (FlatAffineBounds α))) (ctx : AffineContext) (id : Nat) :
-    Option (FlatAffineBounds α) :=
+    (chord : Option (α → α)) (cert : Array (Option (FlatAffineBounds α))) (ctx : AffineContext)
+    (id : Nat) : Option (FlatAffineBounds α) :=
   match G.nodes[id]? with
   | some (.input _ _) => if id = ctx.inputId then
       some (FlatAffineBounds.identity ctx.inputDim) else none
@@ -1146,9 +1153,27 @@ def alphaStep? (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox 
       (constValue? G P id >>= flatOf).map fun v =>
           FlatAffineBounds.const ctx.inputDim v.shape v.tensor v.tensor
   | some (.op o refs) =>
-      if refs.all (·.out == 0) then alphaRule? G P ibp alpha phases cert ctx id o refs.toList
+      -- `List.all`: the kernel reduces it from other modules, so `decide +kernel` runs the pass.
+      if refs.toList.all (·.out == 0) then
+        alphaRule? G P ibp alpha phases chord cert ctx id o refs.toList
       else none
   | none => none
+
+omit [Op.Capabilities α] [NonlinearBoundOps α] in
+/-- The boxes the forward pass reads before node `prev.size`, with intermediate bounds from its own
+forms: at a node `j` where `prev` has bounds of the input width of `xB`, those bounds evaluated on
+`xB` (`FlatAffineBounds.evalOnFlatBox`) and met with the box of `ibp` (`meetOption`), and at every
+other node the box of `ibp`. This is how the forward mode of auto_LiRPA bounds a ReLU's input
+(Xu et al. 2020, Algorithm 1). -/
+def concretize (ibp : Array (Option (FlatBox α))) (prev : Array (Option (FlatAffineBounds α)))
+    (xB : FlatBox α) : Array (Option (FlatBox α)) :=
+  Array.ofFn (n := max ibp.size prev.size) fun j =>
+    match (prev[j.val]?).join with
+    | some b =>
+        if h : xB.dim = b.inDim then
+          some (meetOption (ibp[j.val]?).join ⟨b.outDim, b.evalOnFlatBox xB h⟩)
+        else (ibp[j.val]?).join
+    | none => (ibp[j.val]?).join
 
 omit [BoundOps α] [Op.Capabilities α] [NonlinearBoundOps α] in
 /-- The ReLU phases the interval table justifies, per node. -/
@@ -1175,18 +1200,34 @@ open Graph
 variable {α : Type} [Storage α] [Field α] [LinearOrder α] [IsStrictOrderedRing α]
   {context : Context α} [@LawfulContext α context.toAlgebraic _ _ _] [BoundOps α]
 
+omit [BoundOps α] in
 /-- The forward pass with the phases `ibp` justifies and the default slopes. The forward rules
 reassociate the scalar's own arithmetic, so the pass asks for the evidence `LawfulContext α` that
 `Context α` computes in an ordered field, division included. In binary32, for instance,
 `FlatAffineBounds.linear` rounds to nearest, and on `[-M, M]`, with `M` the largest finite value,
 `u - l` overflows and the ReLU's upper line is `0`, below `relu M = M`; a rounded scalar runs the
-backward pass `outputBoxCROWN?` instead. -/
+backward pass `outputBoxCROWN?` instead. Without a chord map the step reads no endpoint
+arithmetic, so `BoundOps.exact α` fills the instance it takes. -/
 def runAlphaCROWN (G : IR.Graph) (P : IR.Payload α) (ctx : AffineContext)
     (ibp : Array (Option (FlatBox α))) :
     Array (Option (FlatAffineBounds α)) :=
+  letI : BoundOps α := .exact α
   let alpha := Array.replicate G.nodes.size none
   let phases := inferredPhases G ibp
-  tabulate (fun cert id => alphaStep? G P ibp alpha phases cert ctx id) G.nodes.size
+  tabulate (fun cert id => alphaStep? G P ibp alpha phases none cert ctx id) G.nodes.size
+
+/-- The forward pass with intermediate bounds from its own forms, the forward mode of auto_LiRPA:
+node by node in order, the step `alphaStep?` on the entries before the node, reading at each
+earlier node the box `concretize` gives, its bounds evaluated on the input box `xB` and met with
+the box of `ibp`. `alpha` supplies the slopes, `phases` the phases and `chord` the upper lines of
+the ReLUs (`reluBounds?`). With `ibp` empty a ReLU reads only the box of its input's forms on `xB`.
+It asks for the evidence `LawfulContext α` of `runAlphaCROWN`. -/
+def runForward (G : IR.Graph) (P : IR.Payload α) (ibp : Array (Option (FlatBox α)))
+    (alpha : Array (Option (FlatTensor α))) (phases : Array (Option (Array ReLU.Phase)))
+    (chord : Option (α → α)) (ctx : AffineContext) (xB : FlatBox α) :
+    Array (Option (FlatAffineBounds α)) :=
+  tabulate (fun prev id => alphaStep? G P (concretize ibp prev xB) alpha phases chord prev ctx id)
+    G.nodes.size
 
 /-- The phased α-CROWN box of graph output `i` with the box `xB` at graph input `0`: the forward
 pass evaluated on `xB`, met with the output's interval box (`meetWith`). It asks for the evidence

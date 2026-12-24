@@ -1,0 +1,20 @@
+name = "OptionsDownstream"
+packagesDir = "../../../.lake/packages"
+defaultTargets = ["Downstream"]
+
+# A library that builds on TorchLean, with its own root namespace: it declares words and a table,
+# writes examples with them, and runs the options check on itself.
+[[require]]
+name = "TorchLean"
+path = "../../.."
+options = { cuda = "false", torchleanBuildDir = ".lake/build-cpu" }
+
+[[lean_lib]]
+name = "Downstream"
+roots = []
+globs = ["Downstream.+"]
+leanOptions = [
+  { name = "autoImplicit", value = false },
+  { name = "relaxedAutoImplicit", value = false },
+  { name = "warningAsError", value = true }
+]

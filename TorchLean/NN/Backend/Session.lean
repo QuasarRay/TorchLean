@@ -22,12 +22,15 @@ and which program `Session.apply` and `Session.applyRandom` run with them. `IO.R
 and writes are opaque, so the statements are equations between `IO` programs and facts about the
 values a program can return (`MonadAttach.CanReturn`).
 
-Three theorems tie a reference capsule to `Op.rule?`, the rule `Tape.apply` runs. With the
-maintained CPU profile, every capsule the session selects is the capsule of
-`TorchLean.Backend.Reference.contract? op` (`Session.selectedCapsule_of_cpu`),
-`Session.apply` records `op` with `Session.recordApply` (`Session.apply_of_cpu`), and
-`Session.recordApply` runs `Tape.apply` on the CPU tape `t`, stores the tape it returns and
-returns its outputs, with `t.size`, the id of the appended node, at a value output
+Three theorems tie a CPU capsule to `Op.rule?`, the rule `Tape.apply` runs. With the maintained
+CPU profile, every capsule the session selects is the capsule of
+`TorchLean.Backend.Reference.contract? op` or, for the operators with a host route (the real
+Fourier transforms), of `TorchLean.Backend.Host.contract? op` (`Session.selectedCapsule_of_cpu`);
+`Session.apply` records `op` with `Session.recordApply` and the capsule's rule
+(`Session.apply_of_cpu`), the operator's under a reference capsule (`Backend.Host.rule?_of_ne`) and
+its host route under a host capsule (`Backend.Host.rule?_eq`); and `Session.recordApply` with the
+operator's rule runs `Tape.apply` on the CPU tape `t`, stores the tape it returns and returns its
+outputs, with `t.size`, the id of the appended node, at a value output
 (`Session.recordApply_eq_recordCPU`).
 `TorchLean.Tape.apply_node` states that the node at `t.size` is the recorded node of the rule
 `op.rule?` returns.
@@ -40,8 +43,9 @@ Main declarations:
   maintained profiles.
 - `Session.runsOnCUDA_eq_ok_false_iff` and `Session.runsOnCUDA_eq_ok_true_iff`: the two
   kinds of capsule `runsOnCUDA` accepts.
-- `Session.recordSelected_of_reference_cpu`, `Session.recordSelected_of_cuda` and
-  `Session.recordSelected_of_runsOnCUDA_eq_error`: the program for each kind of capsule.
+- `Session.recordSelected_of_cpu`, `Session.recordSelected_of_reference_cpu`,
+  `Session.recordSelected_of_cuda` and `Session.recordSelected_of_runsOnCUDA_eq_error`: the program
+  for each kind of capsule.
 - `Session.recordApply_eq_recordCPU`: the CPU tape step.
 - `Session.apply_of_cpu`, `Session.apply_of_cuda`, `Session.applyRandom_of_cpu` and
   `Session.applyRandom_of_cuda`: the programs of `apply` and `applyRandom` on the maintained
@@ -159,95 +163,101 @@ theorem selectedCapsule_sound {s : Session α} {ins outs : List Port} {op : Op i
     · simp only [EIO.throw_bind] at h
       exact absurd h EIO.not_canReturn_throw
 
-/-- On the maintained CPU profile, a capsule `c` that `s.selectedCapsule op` can return is
-offered for `op` by `Backend.Reference.implementation`: it is the capsule of
-`Backend.Reference.contract? op`, of provider `reference` on device `cpu`. -/
+/-- On the maintained CPU profile, a capsule `c` that `s.selectedCapsule op` can return is on the
+CPU and offered for `op` either by `Backend.Reference.implementation`, as the capsule of
+`Backend.Reference.contract? op` of provider `reference`, or by `Backend.Host.implementation`, as
+the capsule of `Backend.Host.contract? op` of provider `torchLean`. -/
 theorem selectedCapsule_of_cpu {s : Session α} {ins outs : List Port} {op : Op ins outs}
     {c : Backend.KernelCapsule} (hbackend : s.options.backend = .maintained .cpu)
     (h : MonadAttach.CanReturn (s.selectedCapsule op) c) :
-    Backend.Reference.implementation.capsule? op = some c ∧ c.provider = .reference ∧
-      c.device = .cpu ∧
-      ∃ contract, Backend.Reference.contract? op = some contract ∧
-        c = contract.capsule .reference .cpu op := by
+    ((Backend.Reference.implementation.capsule? op = some c ∧ c.provider = .reference ∧
+        ∃ contract, Backend.Reference.contract? op = some contract ∧
+          c = contract.capsule .reference .cpu op) ∨
+      (Backend.Host.implementation.capsule? op = some c ∧ c.provider = .torchLean ∧
+        ∃ contract, Backend.Host.contract? op = some contract ∧
+          c = contract.capsule .torchLean .cpu op)) ∧ c.device = .cpu := by
   obtain ⟨k, hplan, rfl, -, hcdevice⟩ := selectedCapsule_sound h
   obtain ⟨-, -, ⟨impl, himpl, hoffer⟩, -, -⟩ := Config.planOp_sound rfl hplan
   rw [Config.implementations_of_maintained hbackend] at himpl
   simp only [Backend.Registry.maintained, List.mem_toArray, List.mem_cons, List.not_mem_nil,
     or_false] at himpl
-  rcases himpl with rfl | rfl | rfl
-  · rw [LibTorch.implementation.capsule_device op _ hoffer,
-      LibTorch.implementation_name.2.2, Config.device_of_maintained hbackend]
-      at hcdevice
-    cases hcdevice
-  · rw [LibTorch.generatedImplementation.capsule_device op _ hoffer,
-      LibTorch.generatedImplementation_name.2.2, Config.device_of_maintained hbackend]
-      at hcdevice
-    cases hcdevice
+  rcases himpl with rfl | rfl | rfl | rfl | rfl | rfl
+  iterate 2
+    · rw [(LibTorch.implementation _).capsule_device op _ hoffer,
+        (LibTorch.implementation_name _).2.2, Config.device_of_maintained hbackend] at hcdevice
+      cases hcdevice
+    · rw [(LibTorch.generatedImplementation _).capsule_device op _ hoffer,
+        (LibTorch.generatedImplementation_name _).2.2, Config.device_of_maintained hbackend]
+        at hcdevice
+      cases hcdevice
   · obtain ⟨contract, hcontract, hcapsule⟩ := Option.map_eq_some_iff.mp hoffer
-    exact ⟨hoffer, Backend.Reference.implementation.capsule_provider op _ hoffer,
-      Backend.Reference.implementation.capsule_device op _ hoffer, contract, hcontract,
-      hcapsule.symm⟩
+    exact ⟨.inr ⟨hoffer, Backend.Host.implementation.capsule_provider op _ hoffer, contract,
+      hcontract, hcapsule.symm⟩, Backend.Host.implementation.capsule_device op _ hoffer⟩
+  · obtain ⟨contract, hcontract, hcapsule⟩ := Option.map_eq_some_iff.mp hoffer
+    exact ⟨.inl ⟨hoffer, Backend.Reference.implementation.capsule_provider op _ hoffer, contract,
+      hcontract, hcapsule.symm⟩, Backend.Reference.implementation.capsule_device op _ hoffer⟩
 
-/-- On the maintained CUDA profile, a capsule `c` that `s.selectedCapsule op` can return is
-offered for `op` by `LibTorch.implementation`, of provider `libTorch`, or by
-`LibTorch.generatedImplementation`, of provider `torchLean`, on device `cuda`. -/
+/-- On the maintained profile of a device of LibTorch, CUDA or `libTorch`, a capsule `c` that
+`s.selectedCapsule op` can return is offered for `op` by the device's `LibTorch.implementation`, of
+provider `libTorch`, or its `LibTorch.generatedImplementation`, of provider `torchLean`. -/
 theorem selectedCapsule_of_cuda {s : Session α} {ins outs : List Port} {op : Op ins outs}
-    {c : Backend.KernelCapsule} (hbackend : s.options.backend = .maintained .cuda)
+    {c : Backend.KernelCapsule} {device : Backend.Device}
+    (hbackend : s.options.backend = .maintained device) (hdevice : device ≠ .cpu)
     (h : MonadAttach.CanReturn (s.selectedCapsule op) c) :
-    (LibTorch.implementation.capsule? op = some c ∨
-        LibTorch.generatedImplementation.capsule? op = some c) ∧
-      (c.provider = .libTorch ∨ c.provider = .torchLean) ∧ c.device = .cuda := by
+    ((LibTorch.implementation device).capsule? op = some c ∨
+        (LibTorch.generatedImplementation device).capsule? op = some c) ∧
+      (c.provider = .libTorch ∨ c.provider = .torchLean) ∧ c.device = device := by
   obtain ⟨k, hplan, rfl, -, hcdevice⟩ := selectedCapsule_sound h
   obtain ⟨-, -, ⟨impl, himpl, hoffer⟩, -, -⟩ := Config.planOp_sound rfl hplan
   rw [Config.implementations_of_maintained hbackend] at himpl
+  rw [Config.device_of_maintained hbackend] at hcdevice
   simp only [Backend.Registry.maintained, List.mem_toArray, List.mem_cons, List.not_mem_nil,
     or_false] at himpl
-  rcases himpl with rfl | rfl | rfl
-  · refine ⟨.inl hoffer, .inl ?_, ?_⟩
-    · rw [LibTorch.implementation.capsule_provider op _ hoffer]
-      exact LibTorch.implementation_name.2.1
-    · rw [LibTorch.implementation.capsule_device op _ hoffer]
-      exact LibTorch.implementation_name.2.2
-  · refine ⟨.inr hoffer, .inr ?_, ?_⟩
-    · rw [LibTorch.generatedImplementation.capsule_provider op _ hoffer]
-      exact LibTorch.generatedImplementation_name.2.1
-    · rw [LibTorch.generatedImplementation.capsule_device op _ hoffer]
-      exact LibTorch.generatedImplementation_name.2.2
-  · rw [Backend.Reference.implementation.capsule_device op _ hoffer,
-      Config.device_of_maintained hbackend] at hcdevice
-    cases hcdevice
+  have himpldevice := (impl.capsule_device op _ hoffer).symm.trans hcdevice
+  rcases himpl with rfl | rfl | rfl | rfl | rfl | rfl
+  iterate 2
+    · obtain rfl := (LibTorch.implementation_name _).2.2.symm.trans himpldevice
+      exact ⟨.inl hoffer, .inl (((LibTorch.implementation _).capsule_provider op _ hoffer).trans
+        (LibTorch.implementation_name _).2.1), hcdevice⟩
+    · obtain rfl := (LibTorch.generatedImplementation_name _).2.2.symm.trans himpldevice
+      exact ⟨.inr hoffer, .inr (((LibTorch.generatedImplementation _).capsule_provider op _
+        hoffer).trans (LibTorch.generatedImplementation_name _).2.1), hcdevice⟩
+  · exact absurd himpldevice.symm hdevice
+  · exact absurd himpldevice.symm hdevice
 
-/-- `runsOnCUDA tag c = .ok false` exactly when `c` has provider `reference` and device `cpu`. -/
+/-- `runsOnCUDA tag c = .ok false` exactly when `c` has provider `reference` or `torchLean` and
+device `cpu`. -/
 theorem runsOnCUDA_eq_ok_false_iff {tag : String} {c : Backend.KernelCapsule} :
-    runsOnCUDA tag c = .ok false ↔ c.provider = .reference ∧ c.device = .cpu := by
+    runsOnCUDA tag c = .ok false ↔
+      (c.provider = .reference ∨ c.provider = .torchLean) ∧ c.device = .cpu := by
   unfold runsOnCUDA
   split
   · next h =>
-    simp only [Bool.and_eq_true, beq_iff_eq] at h
-    simp [h, pure, Except.pure]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+    exact iff_of_true rfl h
   · next h₁ =>
-    simp only [Bool.and_eq_true, beq_iff_eq] at h₁
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h₁
     split
     · exact iff_of_false (by simp [pure, Except.pure]) h₁
     · exact iff_of_false (fun h => nomatch h) h₁
 
 /-- `runsOnCUDA tag c = .ok true` exactly when `c` has provider `libTorch` or `torchLean` and
-device `cuda`. -/
+a device of LibTorch, any but `cpu`. -/
 theorem runsOnCUDA_eq_ok_true_iff {tag : String} {c : Backend.KernelCapsule} :
     runsOnCUDA tag c = .ok true ↔
-      (c.provider = .libTorch ∨ c.provider = .torchLean) ∧ c.device = .cuda := by
+      (c.provider = .libTorch ∨ c.provider = .torchLean) ∧ c.device ≠ .cpu := by
   unfold runsOnCUDA
   split
   · next h =>
-    simp only [Bool.and_eq_true, beq_iff_eq] at h
-    simp [h, pure, Except.pure]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
+    simp [h.2, pure, Except.pure]
   · next h₁ =>
     split
     · next h₂ =>
-      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h₂
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at h₂
       exact iff_of_true rfl h₂
     · next h₂ =>
-      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h₂
+      simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, bne_iff_ne] at h₂
       exact iff_of_false (fun h => nomatch h) h₂
 
 variable [Context α] [Op.Capabilities α]
@@ -290,6 +300,22 @@ theorem recordApply_eq_recordCPU {s : Session α} {sh : Shape} {ins rest : List 
 
 variable [TensorTransfer α]
 
+/-- On a capsule of provider `reference` or `torchLean` and device `cpu`,
+`s.recordSelected name c op args checks` runs `checks`, records `op` on the CPU tape with
+`s.recordApply` and the rule of `c` (`Backend.Host.rule?`) and returns its outputs as outputs of
+the session (`Session.outputs`). -/
+theorem recordSelected_of_cpu {s : Session α} {ins outs : List Port} {name : String}
+    {c : Backend.KernelCapsule} {op : Op ins outs}
+    {args : Session.Args α ins} {checks : IO Unit}
+    (hprovider : c.provider = .reference ∨ c.provider = .torchLean) (hdevice : c.device = .cpu) :
+    s.recordSelected name c op args checks = (do
+      checks
+      let ids ← s.recordApply name op (Args.cpu ins args) (Backend.Host.rule? c op)
+      s.outputs outs ids : IO (Session.Outs α outs)) := by
+  unfold recordSelected
+  rw [runsOnCUDA_eq_ok_false_iff.mpr ⟨hprovider, hdevice⟩, IO.ofExcept_ok, pure_bind]
+  rfl
+
 /-- On a capsule of provider `reference` and device `cpu`, `s.recordSelected name c op args checks`
 runs `checks`, records `op` on the CPU tape with `s.recordApply` and returns its outputs as outputs
 of the session (`Session.outputs`). -/
@@ -301,18 +327,17 @@ theorem recordSelected_of_reference_cpu {s : Session α} {ins outs : List Port} 
       checks
       let ids ← s.recordApply name op (Args.cpu ins args)
       s.outputs outs ids : IO (Session.Outs α outs)) := by
-  unfold recordSelected
-  rw [runsOnCUDA_eq_ok_false_iff.mpr ⟨hprovider, hdevice⟩, IO.ofExcept_ok, pure_bind]
-  rfl
+  rw [recordSelected_of_cpu (.inl hprovider) hdevice]
+  rw [Backend.Host.rule?_of_ne (by simp [hprovider])]
 
-/-- On a capsule of provider `libTorch` or `torchLean` and device `cuda`,
+/-- On a capsule of provider `libTorch` or `torchLean` and a device of LibTorch, any but `cpu`,
 `s.recordSelected name c op args checks` takes the CUDA entry `s.cudaEntry c op`, runs `checks`,
 records the entry on the CUDA tape and returns its outputs as outputs of the session
 (`Session.outputs`). -/
 theorem recordSelected_of_cuda {s : Session α} {ins outs : List Port} {name : String}
     {c : Backend.KernelCapsule} {op : Op ins outs}
     {args : Session.Args α ins} {checks : IO Unit}
-    (hprovider : c.provider = .libTorch ∨ c.provider = .torchLean) (hdevice : c.device = .cuda) :
+    (hprovider : c.provider = .libTorch ∨ c.provider = .torchLean) (hdevice : c.device ≠ .cpu) :
     s.recordSelected name c op args checks = (do
       let kernel ← s.cudaEntry c op
       checks
@@ -336,16 +361,29 @@ theorem recordSelected_of_runsOnCUDA_eq_error {s : Session α} {ins outs : List 
   rw [h, IO.ofExcept_error, EIO.throw_bind]
   rfl
 
+omit [Context α] [Op.Capabilities α] [TensorTransfer α] in
+/-- The provider of a capsule the maintained CPU profile selects is `reference` or `torchLean`. -/
+private theorem provider_of_cpu {s : Session α} {ins outs : List Port} {op : Op ins outs}
+    {c : Backend.KernelCapsule} (hbackend : s.options.backend = .maintained .cpu)
+    (h : MonadAttach.CanReturn (s.selectedCapsule op) c) :
+    (c.provider = .reference ∨ c.provider = .torchLean) ∧ c.device = .cpu := by
+  obtain ⟨hc, hdevice⟩ := selectedCapsule_of_cpu hbackend h
+  rcases hc with ⟨-, hp, -⟩ | ⟨-, hp, -⟩
+  · exact ⟨.inl hp, hdevice⟩
+  · exact ⟨.inr hp, hdevice⟩
+
 /-- On the maintained CPU profile, with no operators of the session's owner,
-`s.apply name op args` validates the references, selects the capsule of `op`, records `op` on the
-CPU tape with `s.recordApply` and returns its outputs as outputs of the session. -/
+`s.apply name op args` validates the references, selects the capsule `c` of `op`, records `op` on
+the CPU tape with `s.recordApply` and the rule of `c` (`Backend.Host.rule?`: the operator's rule
+under a reference capsule, its host route under a host capsule) and returns its outputs as outputs
+of the session. -/
 theorem apply_of_cpu {s : Session α} {ins outs : List Port} {name : String} {op : Op ins outs}
     {args : Session.Args α ins}
     (hbackend : s.options.backend = .maintained .cpu) (hoperators : s.operators? = none) :
     s.apply name op args = (do
       s.validateRefIdentities (Args.identities ins args)
-      let _ ← s.selectedCapsule op
-      let ids ← s.recordApply name op (Args.cpu ins args)
+      let c ← s.selectedCapsule op
+      let ids ← s.recordApply name op (Args.cpu ins args) (Backend.Host.rule? c op)
       s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold apply
   simp only [hoperators]
@@ -353,15 +391,16 @@ theorem apply_of_cpu {s : Session α} {ins outs : List Port} {name : String} {op
   funext u
   apply WeaklyLawfulMonadAttach.bind_congr_of_canReturn
   intro c hc
-  obtain ⟨-, hprovider, hcdevice, -⟩ := selectedCapsule_of_cpu hbackend hc
-  rw [recordSelected_of_reference_cpu hprovider hcdevice, pure_bind]
+  obtain ⟨hprovider, hcdevice⟩ := provider_of_cpu hbackend hc
+  rw [recordSelected_of_cpu hprovider hcdevice, pure_bind]
 
-/-- On the maintained CUDA profile, with no operators of the session's owner,
+/-- On the maintained profile of a device of LibTorch, with no operators of the session's owner,
 `s.apply name op args` validates the references, selects the capsule of `op`, takes its CUDA
 entry, records the entry on the CUDA tape and returns its outputs as outputs of the session. -/
 theorem apply_of_cuda {s : Session α} {ins outs : List Port} {name : String} {op : Op ins outs}
     {args : Session.Args α ins}
-    (hbackend : s.options.backend = .maintained .cuda) (hoperators : s.operators? = none) :
+    {device : Backend.Device} (hbackend : s.options.backend = .maintained device)
+    (hdevice : device ≠ .cpu) (hoperators : s.operators? = none) :
     s.apply name op args = (do
       s.validateRefIdentities (Args.identities ins args)
       let capsule ← s.selectedCapsule op
@@ -376,14 +415,15 @@ theorem apply_of_cuda {s : Session α} {ins outs : List Port} {name : String} {o
   funext u
   apply WeaklyLawfulMonadAttach.bind_congr_of_canReturn
   intro c hc
-  obtain ⟨-, hprovider, hcdevice⟩ := selectedCapsule_of_cuda hbackend hc
-  rw [recordSelected_of_cuda hprovider hcdevice]
+  obtain ⟨-, hprovider, hcdevice⟩ := selectedCapsule_of_cuda hbackend hdevice hc
+  rw [recordSelected_of_cuda hprovider (hcdevice ▸ hdevice)]
   simp only [pure_bind]
 
 /-- On the maintained CPU profile, `s.applyRandom name operator seed args` validates the
 references, reads the key `key` of the next draw for `seed` (`peekRandomKey`), selects the capsule
-of `op := operator key`, takes the draw (`advanceRandomKey`), records `op` on the CPU tape with
-`s.recordApply` and returns its outputs as outputs of the session. -/
+`c` of `op := operator key`, takes the draw (`advanceRandomKey`), records `op` on the CPU tape with
+`s.recordApply` and the rule of `c` (`Backend.Host.rule?`) and returns its outputs as outputs of
+the session. -/
 theorem applyRandom_of_cpu {s : Session α} {ins outs : List Port} {name : String}
     {operator : UInt64 → Op ins outs} {seed : Nat}
     {args : Session.Args α ins}
@@ -392,13 +432,13 @@ theorem applyRandom_of_cpu {s : Session α} {ins outs : List Port} {name : Strin
       s.validateRefIdentities (Args.identities ins args)
       let key ← s.peekRandomKey seed
       let op := operator key
-      let _ ← s.selectedCapsule op
+      let c ← s.selectedCapsule op
       s.advanceRandomKey
-      let ids ← s.recordApply name op (Args.cpu ins args)
+      let ids ← s.recordApply name op (Args.cpu ins args) (Backend.Host.rule? c op)
       s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold applyRandom
-  have hne : s.options.isCUDA = false := by
-    show (s.options.device == .cuda) = false
+  have hne : s.options.usesLibTorch = false := by
+    show (s.options.device != .cpu) = false
     rw [Config.device_of_maintained hbackend]; rfl
   simp only [hne, Bool.false_eq_true, ↓reduceIte]
   congr 1
@@ -407,18 +447,19 @@ theorem applyRandom_of_cpu {s : Session α} {ins outs : List Port} {name : Strin
   funext key
   apply WeaklyLawfulMonadAttach.bind_congr_of_canReturn
   intro c hc
-  obtain ⟨-, hprovider, hcdevice, -⟩ := selectedCapsule_of_cpu hbackend hc
-  rw [recordSelected_of_reference_cpu hprovider hcdevice]
+  obtain ⟨hprovider, hcdevice⟩ := provider_of_cpu hbackend hc
+  rw [recordSelected_of_cpu hprovider hcdevice]
 
-/-- On the maintained CUDA profile, `s.applyRandom name operator seed args` validates the
-references, reads the key `key` of the next draw for `seed` (`peekRandomKey`), reads the CUDA
-tape, selects the capsule of `op := operator key`, takes its CUDA entry, takes the draw
+/-- On the maintained profile of a device of LibTorch, `s.applyRandom name operator seed args`
+validates the references, reads the key `key` of the next draw for `seed` (`peekRandomKey`), reads
+the CUDA tape, selects the capsule of `op := operator key`, takes its CUDA entry, takes the draw
 (`advanceRandomKey`), records the entry on the CUDA tape and returns its outputs as outputs of the
 session. -/
 theorem applyRandom_of_cuda {s : Session α} {ins outs : List Port} {name : String}
     {operator : UInt64 → Op ins outs} {seed : Nat}
     {args : Session.Args α ins}
-    (hbackend : s.options.backend = .maintained .cuda) :
+    {device : Backend.Device} (hbackend : s.options.backend = .maintained device)
+    (hdevice : device ≠ .cpu) :
     s.applyRandom name operator seed args = (do
       s.validateRefIdentities (Args.identities ins args)
       let key ← s.peekRandomKey seed
@@ -432,9 +473,8 @@ theorem applyRandom_of_cuda {s : Session α} {ins outs : List Port} {name : Stri
         kernel.record tape name (TensorTransfer.dtype (α := α)) parents
       s.outputs outs ids : IO (Session.Outs α outs)) := by
   unfold applyRandom
-  have hcuda : s.options.isCUDA = true := by
-    show (s.options.device == .cuda) = true
-    rw [Config.device_of_maintained hbackend]; rfl
+  have hcuda : s.options.usesLibTorch = true := by
+    simpa [Config.usesLibTorch, Config.device_of_maintained hbackend] using hdevice
   simp only [hcuda, ↓reduceIte]
   congr 1
   funext u
@@ -444,7 +484,7 @@ theorem applyRandom_of_cuda {s : Session α} {ins outs : List Port} {name : Stri
   funext tape
   apply WeaklyLawfulMonadAttach.bind_congr_of_canReturn
   intro c hc
-  obtain ⟨-, hprovider, hcdevice⟩ := selectedCapsule_of_cuda hbackend hc
-  rw [recordSelected_of_cuda hprovider hcdevice]
+  obtain ⟨-, hprovider, hcdevice⟩ := selectedCapsule_of_cuda hbackend hdevice hc
+  rw [recordSelected_of_cuda hprovider (hcdevice ▸ hdevice)]
 
 end TorchLean.Session

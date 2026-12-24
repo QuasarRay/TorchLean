@@ -3,7 +3,7 @@
 #
 # Usage: scripts/docs/build_site.sh [STEP...]
 # The steps run in the order given, and without arguments all of them run in this order:
-#   lean     build the four Lean libraries
+#   lean     build the Lean libraries (the default targets)
 #   api      render the DocGen API reference into home_page/docs
 #   guide    build and check the Verso guide in _out/blueprint/html-multi
 #   graphs   write the dependency audit JSON and the import graph page
@@ -73,13 +73,14 @@ step_api() {
     # Compile the modules first. DocGen's own processes (the core documentation alone takes several
     # GB) would otherwise run beside compiles of the same modules, which runs a 16 GB machine out
     # of memory.
-    "$LAKE" build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify TorchLeanExamples \
-      +FloatLib
+    "$LAKE" build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
+      TorchLean.Verify.Roundoff.Coverage TorchLeanExamples +FloatLib
     # The TorchLean libraries have no root modules, so their `:docs` facets render nothing. Build
-    # the docInfo of every module of the four libraries, of the examples and of FloatLib, then
+    # the docInfo of every module of the five libraries, of the examples and of FloatLib, then
     # render every module in the database.
     DISABLE_EQUATIONS=1 "$LAKE" build TorchLean.Tensor:docInfo TorchLean.CUDA:docInfo \
-      TorchLean.NN:docInfo TorchLean.Verify:docInfo TorchLeanExamples:docInfo +FloatLib:docInfo
+      TorchLean.NN:docInfo TorchLean.Verify:docInfo TorchLean.Verify.Roundoff.Coverage:docInfo \
+      TorchLeanExamples:docInfo +FloatLib:docInfo
     DISABLE_EQUATIONS=1 "$LAKE" exe doc-gen4 fromDb \
       --build "$build_dir" --manifest "$build_dir/doc-manifest.json" "$build_dir/api-docs.db"
   fi
@@ -158,8 +159,8 @@ step_graphs() {
   # checkout.
   mkdir -p home_page/importgraph
   # A library sink is a library module that no library module imports. Every library module is
-  # in the import closure of a sink, so the graph of the sinks shows all of Tensor, CUDA, NN and
-  # Verify.
+  # in the import closure of a sink, so the graph of the sinks shows all of Tensor, CUDA, NN,
+  # Verify and Verify.Roundoff.Coverage.
   local sinks
   sinks="$(python3 -B scripts/checks/dependency_audit.py --sinks)"
   "$LAKE" exe graph --to "${sinks//$'\n'/,}" home_page/importgraph/index.html

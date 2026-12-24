@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Models.GAN
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.NN.Sequential
 
 /-!

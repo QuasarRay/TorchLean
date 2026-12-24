@@ -93,7 +93,7 @@ storage, which differs from every leaf snapshot if the parameter changed after i
 storage's current device value is shared here (`Param.getCUDAValue`), uploaded only when the
 device holds none.
 -/
-def ParameterStorage.cudaValue {α : Type} [Storage α] [TensorTransfer α]
+def ParameterStorage.cudaValue {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (group : ParameterStorage α) : IO LibTorch.SomeBuffer :=
   Param.getCUDAValue group.parameter.param
 

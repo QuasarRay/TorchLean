@@ -162,7 +162,7 @@ Validate a sequential model and print its summary, failing in `IO` when the mode
 Example:
 ```lean
 def model : nn.Sequential [2] [1] :=
-  nn.build 0 nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
+  nn.build 0 nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 1]
 
 -- Prints the totals, then one row per layer with its kind, shapes, and parameter count. The
 -- counterpart of `print(model)` plus `torchinfo.summary`.

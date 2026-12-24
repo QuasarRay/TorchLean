@@ -89,6 +89,7 @@ void clear(Recording& rec) {
   rec.calls.clear();
   rec.values.clear();
   rec.slots.clear();
+  rec.runs.clear();
   rec.uploads.clear();
   rec.constants.clear();
   rec.baseline.clear();
@@ -510,7 +511,21 @@ bool capture(Region& r) {
   rec.pool = unstable::new_graph_pool();
   std::optional<Take> take;
   try {
-    for (auto& slot : rec.slots) slot.tensor = device_tensor(slot.numel, slot.dtype, slot.device);
+    // One copy per run, and each of its outside buffers the part of it at its own place.
+    for (auto& run : rec.runs) {
+      const auto element = static_cast<size_t>(element_size(run.dtype));
+      run.tensor = device_tensor(static_cast<int64_t>((run.end - run.begin) / element), run.dtype,
+                                 run.device);
+    }
+    for (auto& slot : rec.slots) {
+      const auto& run = rec.runs[slot.run];
+      const int64_t stride = 1;
+      AtenTensorHandle part = nullptr;
+      check(aoti_torch__reinterpret_tensor(
+          run.tensor->get(), 1, &slot.numel, &stride,
+          static_cast<int64_t>((slot.at - run.begin) / element_size(run.dtype)), &part));
+      slot.tensor = Tensor(part);
+    }
     for (auto& upload : rec.uploads) {
       upload.staging = pinned_tensor(upload.count, upload.dtype);
       upload.staged = Owned();
@@ -620,6 +635,7 @@ bool capture(Region& r) {
     const auto last = gpu::take_runtime_error();
     computed.clear();
     for (auto& slot : rec.slots) slot.tensor.reset();
+    for (auto& run : rec.runs) run.tensor.reset();
     for (auto& upload : rec.uploads) {
       upload.staging.reset();
       upload.staged = Owned();

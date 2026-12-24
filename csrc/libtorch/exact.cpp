@@ -1082,17 +1082,19 @@ extern "C" __global__ void torchlean_kernel(
 
 // The halved quotient of batch normalization with running statistics (`halved`), one thread per
 // entry: an entry of `xHat` that is not finite becomes `(x / 2 - mean / 2) / (denominator / 2)`,
-// each halving the exact quotient rounded once, where that is finite.
+// each halving the exact quotient rounded once, where that is finite. Entry `i` lies in channel
+// `(i / inner) % channels`, whose mean and denominator it reads.
 constexpr char halved_kernel[] = R"CUDA(
 extern "C" __global__ void torchlean_kernel(
     const Word* xHat, const Word* x, const Word* mean, const Word* denominator, Word* out,
-    unsigned long long n) {
+    unsigned long long n, unsigned long long channels, unsigned long long inner) {
   const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const Word ordinary = xHat[i];
   if (isfinite(valueOf(ordinary))) { out[i] = ordinary; return; }
-  const double difference = minus(divNat(valueOf(x[i]), 2), divNat(valueOf(mean[i]), 2));
-  out[i] = orFinite(ordinary, over(difference, divNat(valueOf(denominator[i]), 2)));
+  const unsigned long long c = i / inner % channels;
+  const double difference = minus(divNat(valueOf(x[i]), 2), divNat(valueOf(mean[c]), 2));
+  out[i] = orFinite(ordinary, over(difference, divNat(valueOf(denominator[c]), 2)));
 }
 )CUDA";
 
@@ -1146,16 +1148,6 @@ extern "C" __global__ void torchlean_kernel(
 constexpr char word_prelude[] = R"CUDA(
 #define TL_CHUNK 256
 
-__device__ inline float floatOf(Word w) {
-#if TL_OPMATH == 0
-  return __uint_as_float((unsigned int)w);
-#elif TL_F == 7
-  return __uint_as_float((unsigned int)w << 16);
-#else
-  return (float)valueOf(w);
-#endif
-}
-
 #if TL_OPMATH == 1
 __device__ inline double doubleOf(Word w) { return __longlong_as_double((long long)w); }
 __device__ inline Word wordOf64(double r) { return (Word)__double_as_longlong(r); }
@@ -1163,6 +1155,25 @@ __device__ inline Word wordPlus(Word x, Word y) { return wordOf64(__dadd_rn(doub
 __device__ inline Word wordMinus(Word x, Word y) { return wordOf64(__dsub_rn(doubleOf(x), doubleOf(y))); }
 __device__ inline Word wordTimes(Word x, Word y) { return wordOf64(__dmul_rn(doubleOf(x), doubleOf(y))); }
 #else
+// The binary32 value of a word of a format no wider than binary32, exact, as ATen's conversions
+// widen it.
+__device__ inline float floatOf(Word w) {
+#if TL_OPMATH == 0
+  return __uint_as_float((unsigned int)w);
+#elif TL_F == 7
+  return __uint_as_float((unsigned int)w << 16);
+#elif defined(__CUDA_ARCH__)
+  float r;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(r) : "h"((unsigned short)w));
+  return r;
+#else
+  // The word's exponent and fraction at binary32's places, where the bias is 112 more.
+  const unsigned int sign = (w & 0x8000U) << 16, magnitude = w & 0x7fffU;
+  if (magnitude >= 0x7c00U)
+    return __uint_as_float(sign | 0x7f800000U | ((magnitude & 0x3ffU) << 13));
+  return __uint_as_float(sign | __float_as_uint(__uint_as_float(magnitude << 13) * 0x1.0p+112f));
+#endif
+}
 __device__ inline Word wordOf32(float r) {
   return TL_OPMATH == 0 ? (Word)__float_as_uint(r) : (Word)sixteenOf(r);
 }
@@ -1600,25 +1611,201 @@ extern "C" __global__ void torchlean_kernel(
 }
 )CUDA";
 
-// One pass of the deterministic flat sum (`exact::tree_pass`): lane `j` of block `b` folds from
-// `+0` the entries `256 b + j`, `256 b + j + stride`, ... below `count`, `stride` being the pass's
-// lanes, and the block adds its lanes in pairs `(i, i + w)` for `w` = 128, 64, ..., 1 and writes lane
-// 0's sum to `out[b]`.
+// The sums of the fibers of an `[outer, m, inner]` view along its middle axis in the order
+// `ReduceOrder.grid` (`exact::grid`; `gridEval` in TorchLean/Tensor/Reduce/Grid.lean), all its
+// passes as one tree. The first pass has the lanes `g < S`, `S = W * blocks` for `W = 2^levels`, and
+// lane `g` folds from `+0` the entries `g, g + S, g + 2S, ...` below `m` in increasing order; every
+// later pass has at least as many lanes as values, so each of its lanes adds one value to `+0`. The
+// halving of `2^k` lanes, lane `i` with lane `i + 2^(k - 1)` first, is the tree of adjacent pairs
+// over the lanes taken in the order of their indices with the bits reversed. So all the passes are
+// one tree of adjacent pairs over `2^bits` slots, slot `p` the lane whose digits in base `W`, the
+// index in a block, the block's index in the next pass's block and so on, are those of `p` with the
+// bits of each reversed (`entryOf`). A lane past the entries holds `+0`, and so does a slot past the
+// lanes. A lane's fold is never `-0`, since it starts from `+0` and a sum rounded to nearest is
+// `-0` only when both operands are; so adding `+0` to it gives its word (a NaN is the canonical one
+// already), and the first digit needs only the bits that lanes with entries use. The words are those
+// of the passes run one by one.
+//
+// A launch evaluates aligned runs of `2^(shared + alone)` slots, `perFiber` of them a fiber: each of
+// the run's `2^shared` threads takes `2^alone` slots alone, eight at a time with a stack of the
+// partial sums as a binary counter, and the threads' values are paired in shared memory. The runs'
+// values are the slots of the next launch in their order (`first == 0`). `TL_LOW` is the logarithm
+// of the slots read at a time and `TL_STACK` whether a thread takes more.
+constexpr char grid_kernel[] = R"CUDA(
+// The entry of slot `p`: the digits of `p` in base `2^levels`, the first of `first` bits, each with
+// its bits reversed. Slot `p` itself when `first == 0`.
+__device__ inline unsigned long long entryOf(unsigned long long p, unsigned int first,
+                                             unsigned int levels, unsigned int bits) {
+  if (first == 0) return p;
+  unsigned long long g = 0;
+  for (unsigned int at = 0, digit = first; at < bits;) {
+    const unsigned long long d = (p >> at) & ((1ULL << digit) - 1);
+    g |= (__brevll(d) >> (64 - digit)) << at;
+    at += digit;
+    digit = bits - at < levels ? bits - at : levels;
+  }
+  return g;
+}
+
+extern "C" __global__ void torchlean_kernel(
+    const Word* x, Word* out, unsigned long long m, unsigned long long inner,
+    unsigned long long runs, unsigned long long perFiber, unsigned long long stride,
+    unsigned int first, unsigned int levels, unsigned int bits, unsigned int shared,
+    unsigned int alone) {
+  __shared__ Word lanes[256];
+  const unsigned int span = 1u << TL_SHARED, u = threadIdx.x & (span - 1);
+  const unsigned long long run =
+      ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> TL_SHARED;
+  if (run < runs) {
+    // No 64-bit division, a call of its own on the device, where the divisor is 1.
+    const unsigned long long f = perFiber == 1 ? run : run / perFiber, r = run - f * perFiber;
+    const unsigned long long o = inner == 1 ? f : f / inner;
+    const Word* const base = x + o * m * inner + (f - o * inner);
+    const unsigned long long from = ((r << shared) + u) << alone;
+    const unsigned int low = TL_LOW, wide = 1u << low;
+    unsigned long long near[1 << TL_LOW];
+#pragma unroll
+    for (unsigned int k = 0; k < 1u << TL_LOW; ++k)
+      near[k] = k == 0 ? 0
+              : (k & (k - 1)) == 0 ? entryOf(k, first, levels, bits)
+                                   : near[k & (k - 1)] + near[k & (0u - k)];
+    // A slot past the last block's lanes has no entry.
+    const unsigned long long lanesHeld = stride < m ? stride : m;
+    Word value = positiveZero();
+#if TL_STACK
+    Word held[40];
+    for (unsigned long long c = 0; c < 1ULL << (alone - low); ++c) {
+#else
+    {
+      const unsigned long long c = 0;
+#endif
+      const unsigned long long far = entryOf(from + (c << low), first, levels, bits);
+      Word v[1 << TL_LOW];
+#pragma unroll
+      for (unsigned int k = 0; k < 1u << TL_LOW; ++k) {
+        const unsigned long long g = far + near[k];
+        v[k] = g < lanesHeld ? base[g * inner] : positiveZero();
+      }
+#pragma unroll
+      for (unsigned int k = 0; k < 1u << TL_LOW; ++k) v[k] = wordPlus(positiveZero(), v[k]);
+      if (stride < m)
+        for (unsigned int k = 0; k < wide; ++k)
+          if (far + near[k] < stride)
+            for (unsigned long long g = far + near[k] + stride; g < m; g += stride)
+              v[k] = wordPlus(v[k], base[g * inner]);
+#pragma unroll
+      for (unsigned int h = 1; h < 1u << TL_LOW; h <<= 1)
+#pragma unroll
+        for (unsigned int k = 0; k < 1u << TL_LOW; k += 2 * h) v[k] = wordPlus(v[k], v[k + h]);
+      value = v[0];
+#if TL_STACK
+      unsigned int top = 0;
+      for (; (c >> top) & 1; ++top) value = wordPlus(held[top], value);
+      if (c + 1 < 1ULL << (alone - low)) held[top] = value;
+#endif
+    }
+    lanes[threadIdx.x] = value;
+  }
+  for (unsigned int h = 1; h < span; h <<= 1) {
+    __syncthreads();
+    if (run < runs && (u & (2 * h - 1)) == 0)
+      lanes[threadIdx.x] = wordPlus(lanes[threadIdx.x], lanes[threadIdx.x + h]);
+  }
+  if (run < runs && u == 0) out[run] = lanes[threadIdx.x];
+}
+)CUDA";
+
+// One round of the pairwise sums of the fibers of a `[outer, n, inner]` view along its middle axis
+// (`exact::pairwise`), the tree of `ReduceOrder.pairwise`: the start value `+0` and the balanced
+// tree over the fiber's positions, whose node over `m >= 2` positions has the first `m / 2` on its
+// left, as `ReduceOrder.span` splits them. Node `t` of level `l` is the node the bits of `t` reach
+// from the root, most significant first, 0 to the left (`nodeAt`); a leaf reached before level `l`
+// continues as itself along 0 and as no node along 1, so at level `D = ⌈log₂ n⌉` every node is a
+// leaf or none, and the value of a node at a level above is its left child's where the right child
+// is none, else the sum of the two. Block `b` computes node `b % 2^top` of level `top` of fiber `b
+// / 2^top` from its descendants at level `from` (`from - top <= 8`), the leaves read from `x` when
+// `from == D` and else the values of the last round in `in`, through `log₂ 256` levels of its
+// lanes' shared values; the last round (`top == 0`) adds the root to `+0`. An empty fiber's sum is
+// `+0`.
+constexpr char pairwise_kernel[] = R"CUDA(
+// Whether node `t` of level `l` over `n` positions exists, and its first position and count.
+__device__ inline bool nodeAt(unsigned long long n, unsigned int l, unsigned long long t,
+                              unsigned long long* lo, unsigned long long* m) {
+  *lo = 0; *m = n;
+  for (unsigned int i = l; i-- > 0;) {
+    const unsigned long long bit = (t >> i) & 1ULL;
+    if (*m <= 1) { if (bit) return false; continue; }
+    const unsigned long long h = *m / 2;
+    if (bit) { *lo += h; *m -= h; } else *m = h;
+  }
+  return *m != 0;
+}
+
+extern "C" __global__ void torchlean_kernel(
+    const Word* x, const Word* in, Word* out, unsigned long long n, unsigned long long inner,
+    unsigned long long blocks, unsigned int depth, unsigned int from, unsigned int top) {
+  __shared__ Word value[2][256];
+  const unsigned long long b = blockIdx.x;
+  if (b >= blocks) return;
+  const unsigned long long nodes = 1ULL << top, f = b / nodes, node = b % nodes;
+  const unsigned int span = from - top, j = threadIdx.x;
+  const unsigned long long width = 1ULL << span;
+  if (j < width) {
+    const unsigned long long t = (node << span) + j;
+    unsigned long long lo, m;
+    Word w = positiveZero();
+    if (from == depth) {
+      if (nodeAt(n, from, t, &lo, &m)) w = x[(f / inner) * n * inner + lo * inner + f % inner];
+    } else if (nodeAt(n, from, t, &lo, &m)) {
+      w = in[f * (1ULL << from) + t];
+    }
+    value[0][j] = w;
+  }
+  __syncthreads();
+  unsigned int side = 0;
+  for (unsigned int level = from; level-- > top;) {
+    const unsigned long long count = 1ULL << (level - top);
+    if (j < count) {
+      const unsigned long long right = (((node << (level - top)) + j) << 1) + 1;
+      unsigned long long lo, m;
+      const Word left = value[side][2 * j];
+      value[side ^ 1][j] = nodeAt(n, level + 1, right, &lo, &m)
+                               ? wordPlus(left, value[side][2 * j + 1]) : left;
+    }
+    __syncthreads();
+    side ^= 1;
+  }
+  if (j == 0) out[b] = top == 0 ? wordPlus(positiveZero(), value[side][0]) : value[side][0];
+}
+)CUDA";
+
+// The sums of the fibers of an `[outer, n, inner]` view along its middle axis by a reduction
+// tree given as its post-order program (`exact::tree`, `OpKernel.treeCode`): thread `f` runs the
+// program over fiber `f`, code `1` pushing the start value `+0`, code `i + 2` the fiber's entry
+// `i`, and code `0` replacing the last two values `a`, `b` by `a + b`; the one value left is the
+// sum. The values are held in `stack`, `depth` of them a fiber, value `k` of fiber `f` at
+// `k * fibers + f`.
 constexpr char tree_kernel[] = R"CUDA(
 extern "C" __global__ void torchlean_kernel(
-    const Word* x, Word* out, unsigned long long count, unsigned long long stride) {
-  __shared__ Word lanes[256];
-  Word acc = positiveZero();
-  for (unsigned long long i = (unsigned long long)blockIdx.x * 256 + threadIdx.x; i < count;
-       i += stride)
-    acc = wordPlus(acc, x[i]);
-  lanes[threadIdx.x] = acc;
-  __syncthreads();
-  for (unsigned int w = 128; w != 0; w >>= 1) {
-    if (threadIdx.x < w) lanes[threadIdx.x] = wordPlus(lanes[threadIdx.x], lanes[threadIdx.x + w]);
-    __syncthreads();
+    const Word* x, const long long* code, Word* stack, Word* out, unsigned long long n,
+    unsigned long long inner, unsigned long long fibers, unsigned long long length) {
+  const unsigned long long f = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (f >= fibers) return;
+  const unsigned long long base = (f / inner) * n * inner + f % inner;
+  unsigned long long top = 0;
+  for (unsigned long long k = 0; k < length; ++k) {
+    const long long c = code[k];
+    if (c == 0) {
+      --top;
+      stack[(top - 1) * fibers + f] =
+          wordPlus(stack[(top - 1) * fibers + f], stack[top * fibers + f]);
+    } else {
+      stack[top * fibers + f] =
+          c == 1 ? positiveZero() : x[base + (unsigned long long)(c - 2) * inner];
+      ++top;
+    }
   }
-  if (threadIdx.x == 0) out[blockIdx.x] = lanes[0];
+  out[f] = stack[f];
 }
 )CUDA";
 
@@ -1765,6 +1952,9 @@ int span(ScalarType dtype) {
   return top - (1 - p.bias - p.f);
 }
 
+// The first of the five kinds of `grid_kernel`, the last ones.
+constexpr int grid_kinds = 24;
+
 // The kernel source of `kind` for `dtype`.
 std::string kernel_source(ScalarType dtype, int kind) {
   const int s = span(dtype);
@@ -1802,8 +1992,17 @@ std::string kernel_source(ScalarType dtype, int kind) {
     const char* body = kind == 13 ? active_kernel : kind == 14 ? values_kernel
                        : kind == 15 ? asks_kernel : kind == 16 ? masked_kernel
                        : kind == 17 ? ordered_kernel : kind == 18 ? tree_kernel
-                       : kind == 19 ? segments_kernel : extremum_kernel;
-    text = source(dtype, "", std::string(flag_prelude) + word_prelude + body);
+                       : kind == 19 ? segments_kernel : kind == 23 ? pairwise_kernel
+                       : kind >= grid_kinds ? grid_kernel : extremum_kernel;
+    // The grid kernels: `2^low` slots read at a time for `low` up to 3, and the last with a stack.
+    // On the CPU a run is one thread's, so none waits and the blocks may have any width.
+    const int alone = kind - grid_kinds;
+    text = source(dtype, alone < 0 ? "" : "#define TL_LOW " + std::to_string(std::min(alone, 3)) +
+                                              "\n#define TL_STACK " + (alone > 3 ? "1\n" : "0\n") +
+                                              (device_index() == host_index
+                                                   ? "#define TL_SHARED 0\n#define TL_ANY_WIDTH 1\n"
+                                                   : "#define TL_SHARED shared\n"),
+                  std::string(flag_prelude) + word_prelude + body);
   } else {
     text = source(dtype, "", std::string(flag_prelude) + word_prelude +
                                  (kind == 6 ? range_operands_kernel
@@ -1814,13 +2013,38 @@ std::string kernel_source(ScalarType dtype, int kind) {
 
 // The kernel source of each kind for `dtype`, made and hashed once (`kernel_text_of`).
 const KernelText& kernel(ScalarType dtype, int kind) {
-  constexpr size_t kinds = 23, dtypes = 32;
+  constexpr size_t kinds = grid_kinds + 5, dtypes = 32;
   const auto code = static_cast<size_t>(dtype);
+  const size_t host = device_index() == host_index;
   TORCHLEAN_CHECK(code < dtypes && kind >= 0 && static_cast<size_t>(kind) < kinds,
                   "exact recovery: no kernel of kind ", kind, " for this dtype");
-  return kernel_text_of<kinds * dtypes>(code * kinds + static_cast<size_t>(kind),
-                                        [&] { return kernel_source(dtype, kind); });
+  return kernel_text_of<2 * kinds * dtypes>((2 * code + host) * kinds + static_cast<size_t>(kind),
+                                            [&] { return kernel_source(dtype, kind); });
 }
+
+}  // namespace
+
+std::string word_source(ScalarType dtype, const std::string& body) {
+  return source(dtype, "", std::string(flag_prelude) + word_prelude + body);
+}
+
+std::string sixteen_source(ScalarType dtype, const std::string& text) {
+  TORCHLEAN_CHECK(sixteen_bit(dtype), "kernel: binary16 or bfloat16 expected");
+  return source(dtype, "", std::string(flag_prelude) + word_prelude + R"CUDA(
+struct Sixteen {
+  Word word;
+  Sixteen() = default;
+  __device__ Sixteen(float r) : word(sixteenOf(r)) {}
+  __device__ operator float() const { return floatOf(word); }
+};
+#define TL_ROUNDED(OP) \
+  __device__ inline Sixteen operator OP(Sixteen x, Sixteen y) { return (float)x OP (float)y; }
+TL_ROUNDED(+) TL_ROUNDED(-) TL_ROUNDED(*) TL_ROUNDED(/)
+#define float Sixteen
+)CUDA" + text);
+}
+
+namespace {
 
 using torchlean::address;
 
@@ -2202,22 +2426,108 @@ Tensor ordered(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner)
   return out;
 }
 
-Tensor tree_pass(const Tensor& x) {
-  // The kernel's tree is the block's lanes.
+Tensor grid(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner, unsigned int levels,
+            uint64_t blocks) {
+  // The kernel's CUDA blocks are 256 threads.
   static_assert(thread_lanes == 256);
-  constexpr uint64_t max_blocks = 65535;
   const auto dtype = x.scalar_type();
   TORCHLEAN_CHECK(native_real(dtype),
-                  "tree sum: binary32, binary64, binary16 or bfloat16 expected");
+                  "grid sums: binary32, binary64, binary16 or bfloat16 expected");
+  TORCHLEAN_CHECK(levels >= 1 && levels <= 63,
+                  "grid sums: between 2 and 2^63 lanes a block expected");
+  Tensor current = operand(x, dtype, "input");
+  TORCHLEAN_CHECK(static_cast<uint64_t>(current.numel()) == outer * extent * inner,
+                  "grid sums: the input's size is not the view's");
+  const uint64_t fibers = outer * inner;
+  if (fibers == 0) return aten<"empty.memory_format">({0}, options(current));
+  if (extent == 0) return aten<"zeros">({static_cast<int64_t>(fibers)}, options(current));
+  const auto log2 = [](uint64_t count) {
+    unsigned int l = 0;
+    while (l < 63 && (uint64_t{1} << l) < count) ++l;
+    return l;
+  };
+  const uint64_t W = uint64_t{1} << levels;
+  const uint64_t count = std::min(extent / W + (extent % W != 0), std::max<uint64_t>(blocks, 1));
+  // The slots of the tree: the digit of a lane in its block, then those of the block.
+  unsigned int first = std::min(levels, log2(extent)), bits = first + log2(count);
+  uint64_t stride = W * count;
+  for (uint64_t m = extent, view = inner;;) {
+    // Fibers with two entries or more in a cache line take up to 64 threads each, whose reads are of
+    // one part of the fiber, and fibers with a longer stride one, whose neighbours read the next
+    // fibers; few fibers take up to 256. A thread takes at least eight slots of a fiber that has
+    // them, and on the CPU, where each is a run of its own, up to 2^14.
+    const bool host = device_index() == host_index;
+    const bool dense = view * current.element_size() < 128;
+    unsigned int shared = 0;
+    while (!host && shared < 8 && bits - shared > 3 &&
+           ((fibers << shared) < (uint64_t{1} << 14) || (dense && shared < 6)))
+      ++shared;
+    const unsigned int alone = std::min(bits - shared, host ? 14u : dense ? 5u : 8u);
+    const uint64_t perFiber = uint64_t{1} << (bits - shared - alone), runs = fibers * perFiber;
+    auto out = aten<"empty.memory_format">({static_cast<int64_t>(runs)}, options(current));
+    std::vector<launch> launches{{runs << shared,
+        {address(current), reinterpret_cast<uint64_t>(out.mutable_data_ptr()), m, view, runs,
+         perFiber, stride, first, levels, bits, shared, alone}}};
+    enqueue_rows(kernel(dtype, grid_kinds + static_cast<int>(std::min(alone, 4u))), launches,
+                 {current, out});
+    if (perFiber == 1) return out;
+    current = out;
+    m = stride = perFiber;
+    view = 1;
+    first = 0;
+    bits -= shared + alone;
+  }
+}
+
+Tensor pairwise(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner) {
+  static_assert(thread_lanes == 256);
+  const auto dtype = x.scalar_type();
+  TORCHLEAN_CHECK(native_real(dtype),
+                  "pairwise sums: binary32, binary64, binary16 or bfloat16 expected");
   const auto input = operand(x, dtype, "input");
-  const auto n = static_cast<uint64_t>(input.numel());
-  const uint64_t blocks = std::min((n + thread_lanes - 1) / thread_lanes, max_blocks);
-  auto out = aten<"empty.memory_format">({static_cast<int64_t>(blocks)}, options(input));
-  if (blocks == 0) return out;
+  TORCHLEAN_CHECK(static_cast<uint64_t>(input.numel()) == outer * extent * inner,
+                  "pairwise sums: the input's size is not the view's");
+  const uint64_t fibers = outer * inner;
+  if (fibers == 0) return aten<"empty.memory_format">({0}, options(input));
+  if (extent == 0) return aten<"zeros">({static_cast<int64_t>(fibers)}, options(input));
+  // D = ⌈log₂ extent⌉, the level of the leaves.
+  unsigned int depth = 0;
+  while ((uint64_t{1} << depth) < extent) ++depth;
+  Tensor current = input;
+  for (unsigned int from = depth;;) {
+    const unsigned int top = from > 8 ? from - 8 : 0;
+    const uint64_t blocks = fibers << top;
+    auto out = aten<"empty.memory_format">({static_cast<int64_t>(blocks)}, options(input));
+    std::vector<launch> launches{{blocks * thread_lanes,
+        {address(input), address(current), reinterpret_cast<uint64_t>(out.mutable_data_ptr()),
+         extent, inner, blocks, depth, from, top}}};
+    enqueue_rows(kernel(dtype, 23), launches, {input, current, out});
+    if (top == 0) return out;
+    current = out;
+    from = top;
+  }
+}
+
+Tensor tree(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner, const Tensor& code,
+           uint64_t depth) {
+  const auto dtype = x.scalar_type();
+  TORCHLEAN_CHECK(native_real(dtype),
+                  "tree sums: binary32, binary64, binary16 or bfloat16 expected");
+  const auto input = operand(x, dtype, "input");
+  TORCHLEAN_CHECK(static_cast<uint64_t>(input.numel()) == outer * extent * inner,
+                  "tree sums: the input's size is not the view's");
+  TORCHLEAN_CHECK(code.scalar_type() == kLong && depth >= 1, "tree sums: a program expected");
+  const uint64_t fibers = outer * inner;
+  auto out = aten<"empty.memory_format">({static_cast<int64_t>(fibers)}, options(input));
+  if (fibers == 0) return out;
+  auto stack = aten<"empty.memory_format">({static_cast<int64_t>(depth * fibers)},
+                                           options(input));
+  const uint64_t blocks = (fibers + thread_lanes - 1) / thread_lanes;
   std::vector<launch> launches{{blocks * thread_lanes,
-      {address(input), reinterpret_cast<uint64_t>(out.mutable_data_ptr()), n,
-       blocks * thread_lanes}}};
-  enqueue_rows(kernel(dtype, 18), launches, {input, out});
+      {address(input), address(code), reinterpret_cast<uint64_t>(stack.mutable_data_ptr()),
+       reinterpret_cast<uint64_t>(out.mutable_data_ptr()), extent, inner, fibers,
+       static_cast<uint64_t>(code.numel())}}};
+  enqueue_rows(kernel(dtype, 18), launches, {input, code, stack, out});
   return out;
 }
 
@@ -2366,8 +2676,29 @@ std::pair<Tensor, Tensor> rescaled(const Tensor& x, const Tensor& flag, const Te
   return {std::move(xHatOut), std::move(invStdOut)};
 }
 
-Tensor halved(const Tensor& xHat, const Tensor& x, const Tensor& mean, const Tensor& denominator) {
-  return pointwise(11, {xHat, x, mean, denominator}, "batch_norm with running statistics");
+Tensor halved(const Tensor& xHat, const Tensor& x, const Tensor& mean, const Tensor& denominator,
+              uint64_t inner) {
+  const auto dtype = xHat.scalar_type();
+  TORCHLEAN_CHECK(native_real(dtype),
+                  "batch_norm: binary32, binary64, binary16 or bfloat16 expected");
+  const auto ordinary = operand(xHat, dtype, "normalized input");
+  const auto input = operand(x, dtype, "input");
+  const auto means = operand(mean, dtype, "mean");
+  const auto denominators = operand(denominator, dtype, "denominator");
+  const auto n = static_cast<uint64_t>(ordinary.numel());
+  const auto channels = static_cast<uint64_t>(means.numel());
+  TORCHLEAN_CHECK(static_cast<uint64_t>(input.numel()) == n &&
+                      static_cast<uint64_t>(denominators.numel()) == channels,
+                  "batch_norm with running statistics: size mismatch");
+  const auto out = aten<"empty_like">(ordinary);
+  if (n == 0) return out;
+  TORCHLEAN_CHECK(channels != 0 && inner != 0 && n % (channels * inner) == 0,
+                  "batch_norm with running statistics: the input is not whole channels");
+  std::vector<launch> launches{{n,
+      {address(ordinary), address(input), address(means), address(denominators),
+       reinterpret_cast<uint64_t>(out.mutable_data_ptr()), n, channels, inner}}};
+  enqueue_rows(kernel(dtype, 11), launches, {ordinary, input, means, denominators, out});
+  return out;
 }
 
 std::pair<Tensor, Tensor> moments(const Tensor& x, const Tensor& mean, const Tensor& variance,
@@ -2574,15 +2905,15 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_rescaled_moments(
 
 // Batch normalization's halved quotient with running statistics (`exact::halved`): each entry of
 // `xHat` that is not finite becomes `(x / 2 - mean / 2) / (denominator / 2)` where that is finite,
-// for operands of one size; on the device.
+// with the mean and denominator of the entry's channel, `inner` entries apart; on the device.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_batch_norm_halved(
     b_lean_obj_arg xHatObj, b_lean_obj_arg xObj, b_lean_obj_arg meanObj,
-    b_lean_obj_arg denominatorObj) {
+    b_lean_obj_arg denominatorObj, uint32_t inner) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_batch_norm_halved, xHatObj, xObj, meanObj,
-                       denominatorObj);
+                       denominatorObj, inner);
   using namespace torchlean;
   return invoke([&] {
     return box(exact::halved(tensor(xHatObj), tensor(xObj), tensor(meanObj),
-                             tensor(denominatorObj)));
+                             tensor(denominatorObj), inner));
   });
 }

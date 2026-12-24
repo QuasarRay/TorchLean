@@ -30,10 +30,16 @@ import TorchLeanBlueprint.Guide.Ch3_Backend.Sequential
 import TorchLeanBlueprint.Guide.Ch3_Backend.IRAndCompilers
 import TorchLeanBlueprint.Guide.Ch3_Backend.StableHLO
 import TorchLeanBlueprint.Guide.Ch3_Backend.Floats
+import TorchLeanBlueprint.Guide.Specs.SixWords
+import TorchLeanBlueprint.Guide.Specs.TensorSpecs
+import TorchLeanBlueprint.Guide.Specs.ScienceSpecs
+import TorchLeanBlueprint.Guide.Specs.MLSpecs
+import TorchLeanBlueprint.Guide.Specs.KernelSpecs
 import TorchLeanBlueprint.Guide.Ch3_Backend.FloatingPointLiterature
 import TorchLeanBlueprint.Guide.Ch3_Backend.GPUAndCUDA
 import TorchLeanBlueprint.Guide.Ch3_Backend.ExternalToolsAndFFI
 import TorchLeanBlueprint.Guide.Profiling
+import TorchLeanBlueprint.Guide.Ch3_Backend.CostModel
 import TorchLeanBlueprint.Guide.Ch4_Verification.Verification
 import TorchLeanBlueprint.Guide.Ch4_Verification.ProofSystems
 import TorchLeanBlueprint.Guide.Ch4_Verification.AutogradProofs
@@ -88,13 +94,14 @@ numerical result states which arithmetic it assumes. Kernels generated from Lean
 NVIDIA and AMD GPUs, and a proof about a generated expression covers that expression, not the GPU
 compiler or the hardware.
 
-The guide has fourteen chapters. Chapters 1 to 4 cover the library as an ML framework: tensors,
-models, training and automatic differentiation. Chapters 5 to 9 treat the semantics of operators,
-the intermediate representation and its importers, floating-point arithmetic, and GPU execution
-with its profiling.
-Chapters 10 and 11 develop verification and the mathematical foundations of machine learning, and
-chapters 12 to 14 cover software bugs, applications and related work. The Formalization Map at the
-end connects the main definitions and theorems to their Lean declarations.
+The guide has fifteen chapters. Chapters 1 to 4 cover the library as an ML framework: tensors,
+models, training and automatic differentiation. Chapters 5 to 8 treat the semantics of operators,
+the intermediate representation and its importers, and floating-point arithmetic. Chapter 9 is
+about writing specs, what a computation may do and what must hold of every result, and chapter 10
+about GPU execution with its profiling. Chapters 11 and 12 develop verification and the
+mathematical foundations of machine learning, and chapters 13 to 15 cover software bugs,
+applications and related work. The Formalization Map at the end connects the main definitions and
+theorems to their Lean declarations.
 
 All commands are run from the repository root. Readers new to Lean may also use
 [*Functional Programming in Lean*](https://lean-lang.org/functional_programming_in_lean/),
@@ -284,8 +291,8 @@ accumulation as well as on its format.
 This chapter keeps the mathematical and the executable semantics apart. It covers IEEE formats and
 rounding as FloatLib defines them, configurable precision, accumulation and reduction orders, the
 propagation of rounding error through a network, approximation relations between a real-number
-specification and its floating-point runtime, roundoff bounds for attention, and the exact scope
-of the Float32 soundness results.
+specification and its floating-point runtime, roundoff bounds for attention, and the exact scope of
+the Float32 soundness results.
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.Floats}
 
@@ -296,6 +303,43 @@ of the Float32 soundness results.
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.AttentionRoundoff}
 
 {include 2 TorchLeanBlueprint.Guide.Ch4_Verification.FP32Soundness}
+
+
+# Writing Specs
+%%%
+file := "Writing-Specs"
+tag := "ch-writing-specs"
+%%%
+
+A spec says what a computation may do and what must hold of every result, in the words PyTorch,
+JAX and other frameworks already use. It is a relation of allowed results, and `g meets S`,
+`impl refines S`, `check "run.json" against S` and `run p under S on B x` all read the same one.
+The spec language is [SpecLib](https://github.com/lean-dojo/SpecLib), a library of its own built
+only on Lean. Its {specLib "Repos/TorchLean"}[`Repos/TorchLean`] gives words to what TorchLean
+does: the choices of an operator, the formats, the graph, the presets of the frameworks. The runs,
+the kernels and the checks are TorchLean's own. A spec elaborates to TorchLean's settings
+(`IR.Settings`), which `run`, `#explain` and `checkRecord` also take without a spec
+({src "docs/IR.md"}[`docs/IR.md`]). TorchLean does not depend on SpecLib, so the code in this
+chapter is a listing of that package's files.
+
+The first page is the language: a preset and six words, the claims, where lines apply and how specs
+combine. The next four go through the examples: tensors, scientific computing, models, and kernels
+and runs. Every word the language has is on
+{specLib "Repos/TorchLean/docs/SPECS.md"}[the words page]. Specs of floating-point arithmetic, where
+FloatLib decides refinement and finds counterexamples, are in
+{specLib "Repos/FloatLib/README.md"}[`Repos/FloatLib`], and
+{specLib "Repos/TorchLean/docs/EXTENDING.md"}[Extending the specs] shows how a library adds its own
+words and targets from its own repository.
+
+{include 2 TorchLeanBlueprint.Guide.Specs.SixWords}
+
+{include 2 TorchLeanBlueprint.Guide.Specs.TensorSpecs}
+
+{include 2 TorchLeanBlueprint.Guide.Specs.ScienceSpecs}
+
+{include 2 TorchLeanBlueprint.Guide.Specs.MLSpecs}
+
+{include 2 TorchLeanBlueprint.Guide.Specs.KernelSpecs}
 
 
 # GPU Execution and Kernel Generation
@@ -315,7 +359,9 @@ operation runs, which operations a backend does not support, and how execution f
 last page covers TorchLean's profiler. It records the steps, phases, operators and backward nodes
 of a run on the CPU or on CUDA as spans, with device time from timed events on torch's stream, the
 counts of native work and the static cost of each operator. The durations are measurements; the
-way the profiler aggregates them into rows, shares and schedules is proved.
+way the profiler aggregates them into rows, shares and schedules is proved. The cost model after it
+predicts a step from those counts and a chip's fitted constants, and ranks kernels by evidence and
+then by predicted time.
 
 {include 2 TorchLeanBlueprint.Guide.Ch3_Backend.GPUAndCUDA}
 
@@ -324,6 +370,8 @@ way the profiler aggregates them into rows, shares and schedules is proved.
 {include 2 TorchLeanBlueprint.Guide.Ch2_Frontend.BackendSelection}
 
 {include 2 TorchLeanBlueprint.Guide.Profiling}
+
+{include 2 TorchLeanBlueprint.Guide.Ch3_Backend.CostModel}
 
 
 # Formal Verification and Certificates
@@ -463,6 +511,8 @@ whole Lean files are on the site's Graphs tab.
 {include 2 TorchLeanBlueprint.FormalizationMap.Runtime}
 
 {include 2 TorchLeanBlueprint.FormalizationMap.Backends}
+
+{include 2 TorchLeanBlueprint.FormalizationMap.Specs}
 
 {include 2 TorchLeanBlueprint.FormalizationMap.Verification}
 

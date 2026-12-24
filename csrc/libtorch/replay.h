@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -24,13 +25,15 @@
 // nothing. The log is split into segments, each captured as a graph of its own. A segment ends
 // after max(64, ceil(calls / 16)) calls, where the device the calls run on changes, and at each
 // island (below). Each device's segments are captured on a stream that the replay owns for that
-// device (`Lane`), and the graphs read every outside buffer through a copy that the replay owns.
+// device (`Lane`), and the graphs read every outside buffer through a copy that the replay owns,
+// one for each run of outside buffers of one storage.
 //
 // Replay segments. Later runs of the region execute the same Lean code. Each replayable export
 // compares its call with the next entry of the log and, when they agree, launches nothing and
 // returns handles on the replay's tensors. Once all the calls of a segment have been matched, the
 // outside buffers supplied so far are copied into the replay's copies and the segment's graph is
 // launched, so the device executes one segment while the host matches the calls of the next.
+// Each run of outside buffers of one storage is copied in by one copy.
 // `Replay.finish` launches the last segment.
 //
 // Synchronization. Each graph launch, and each copy into the replay's tensors, is enqueued on
@@ -57,12 +60,17 @@
 //
 // Buffer ownership. The replay owns the tensors the graphs write and the copies of the outside
 // buffers they read, and the handles it returns are references to these tensors. Outside buffers
-// must be plain: one contiguous run at the start of a storage of exactly its size, with no lazy
-// negation or conjugation, and no two outside buffers of a region may share a storage. The
-// graph's inputs then have the same properties as the eager calls' inputs, so the graph launches
-// the same kernels with the same arguments. How a value's memory is reused inside the graphs, and
-// when a handle that is still alive forces eager execution, is described in `replay_log.h`
-// (`Value`, `Recording::baseline`).
+// must be plain: one contiguous part of a storage, with no lazy negation or conjugation, such as a
+// result of a running mean, which is a part of a buffer the means of one update share. The outside
+// buffers that are parts of one storage, all of one dtype, form runs (`Run` in `replay_log.h`) of
+// buffers within 1 MiB of each other: the replay keeps one copy of the bytes of the storage a run
+// reads, from its first byte, rounded down to a multiple of 512 bytes, to its last, and copies them
+// in with one copy, where each buffer keeps the place and so the alignment it has in its storage.
+// A later region's outside buffer matches when it is at the same place in its storage, and the
+// outside buffers of one storage are parts of one storage again. The graph's inputs then have the
+// same properties as the eager calls' inputs, so the graph launches the same kernels with the same
+// arguments. How a value's memory is reused inside the graphs, and when a handle that is still
+// alive forces eager execution, is described in `replay_log.h` (`Value`, `Recording::baseline`).
 //
 // The conditions an export must meet to be marked replayable, the macros that mark it and the
 // functions they call are in torchlean_libtorch.h, which the library exports, so that another
@@ -85,8 +93,13 @@ void poison(torchlean_cuda_buffer* buffer);
 // A new handle on `value`, encoded with `format` and `width` when `format` is set.
 lean_obj_res box_as(Tensor value, lean_object* format, size_t width);
 // The host arrays an upload reads: a `FloatArray`, a Lean `Array` of naturals below 2^63 or
-// Booleans (boxed scalars), or a Lean `Array` of boxed binary32 values.
+// Booleans (boxed scalars), or a `Float32Array` (`TorchLean/Tensor/Storage.lean`): a `ByteArray` of
+// the four bytes of each binary32 value.
 enum class HostKind : uint8_t { floats, naturals, binary32 };
+// Whether `object` is a byte array whose size is a whole number of binary32 values.
+bool is_binary32_array(b_lean_obj_arg object);
+// The number of host values the array `object` of `kind` holds.
+size_t host_count(b_lean_obj_arg object, HostKind kind);
 // The values of the host array `object` of `kind` in `dtype`, written into the pinned host tensor
 // `into` that an upload copies to the device.
 void stage(b_lean_obj_arg object, ScalarType dtype, Tensor& into, HostKind kind);
@@ -101,6 +114,16 @@ Tensor upload_naturals(b_lean_obj_arg object, ScalarType dtype);
 // vector that depends on shapes alone, such as the offsets of a gather's other axes, which the same
 // or an equal array asks for at every call. Inside a replay region it is `upload_naturals`.
 Tensor cached_naturals(b_lean_obj_arg object, ScalarType dtype);
+// The entries of the `Array` `object` of naturals in binary64 on the operation's device, exact below
+// 2^53 and at least 2^53 above, found by the array's identity as a resident upload is: for the index
+// data an operator reads at every step, such as a graph's edges. The caller holds a `replay::Depth`,
+// so a region reads the tensor as an outside buffer.
+Tensor resident_naturals(b_lean_obj_arg object);
+// The value `make` computes from the arrays `object` and `with`, kept in the device cache as a
+// resident upload of `object` is and found by its identity and the entries of `with`. The caller
+// holds a `replay::Depth`.
+Tensor resident_derived(b_lean_obj_arg object, b_lean_obj_arg with,
+                        const std::function<Tensor()>& make);
 
 // Scoped device selection: selects CUDA device `index` for the calling thread, as
 // `LibTorch.withDevice` does, and restores the previous selection on destruction (`controls.cpp`).

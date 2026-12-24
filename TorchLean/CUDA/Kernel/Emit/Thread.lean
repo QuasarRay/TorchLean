@@ -912,17 +912,19 @@ section Text
 
 variable (format : Format) (arithmetic : Arithmetic format.Value) (read : Reader format.Value)
   (inputs : Nat) (loads : Loads) (size : Nat → UInt64) (load : Nat → UInt64 → format.Value)
+  {vendor : Bool}
 
 /-- Rendering statements one after the other composes their text semantics. -/
 theorem denotes_render_sequence :
     ∀ (statements : List (Statement format.Value)),
       (∀ st ∈ statements, ∀ {text : String},
-        Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs st
+        Statement.render
+            (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs st
             loads = .ok text →
         Statement.Denotes format arithmetic inputs size load text
           (loads.run (st.eval arithmetic read))) →
       ∀ {text : String},
-        Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+        Statement.render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
           (Statement.sequence statements) loads = .ok text →
         Statement.Denotes format arithmetic inputs size load text
           (loads.run ((Statement.sequence statements).eval arithmetic read))
@@ -946,7 +948,8 @@ theorem denotes_lower {Γ : List Ty} {n : Nat} (body : Kernel.Thread.Body format
     (hNames : ∀ {s : Ty} (v : Var Γ s), (names.get v).Before first) :
     let ((statement, _), _) := (lower names body).run first
     ∀ {text : String},
-      Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs statement
+      Statement.render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs statement
         loads = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (statement.eval arithmetic read)) := by
@@ -961,7 +964,8 @@ theorem denotes_lower {Γ : List Ty} {n : Nat} (body : Kernel.Thread.Body format
         _ h'
   | bind value rest ih =>
       rw [run_lower_bind]
-      have hValue := @Statement.denotes_lower format arithmetic read inputs loads size load hRead
+      have hValue := @Statement.denotes_lower vendor
+          format arithmetic read inputs loads size load hRead
         _ _ (Target.lower value) names first hNames
       have hBounds := TorchLean.Kernel.CUDA.lower_bounds (Target.lower value) names first hNames
       generalize (TorchLean.Kernel.CUDA.lower names (Target.lower value)).run first = vr
@@ -979,7 +983,8 @@ theorem denotes_lower {Γ : List Ty} {n : Nat} (body : Kernel.Thread.Body format
         hValue hRest h
   | @loop Γ m n count initial step rest ihStep ihRest =>
       rw [run_lower_loop]
-      have hCount := @Statement.denotes_lower format arithmetic read inputs loads size load hRead
+      have hCount := @Statement.denotes_lower vendor
+          format arithmetic read inputs loads size load hRead
         _ _ (Target.lower count) names first hNames
       have hCountBounds :=
           TorchLean.Kernel.CUDA.lower_bounds (Target.lower count) names first hNames
@@ -1053,7 +1058,8 @@ theorem denotes_lowerMasked {ι : Type} {Γ : List Ty} (names : Names Γ)
     (l : List ι) (first : Nat) (hNames : ∀ {t : Ty} (v : Var Γ t), (names.get v).Before first) :
     let ((statement, _), _) := (lowerMasked names mask address l).run first
     ∀ {text : String},
-      Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs statement
+      Statement.render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs statement
         loads = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (statement.eval arithmetic read)) := by
@@ -1065,7 +1071,7 @@ theorem denotes_lowerMasked {ι : Type} {Γ : List Ty} (names : Names Γ)
       exact Statement.denotes_render_skip format arithmetic read inputs loads size load
   | cons i rest ih =>
       rw [run_lowerMasked_cons]
-      have hm := @Statement.denotes_lower format arithmetic read inputs loads size load hRead
+      have hm := @Statement.denotes_lower vendor format arithmetic read inputs loads size load hRead
         _ _ (Target.lower (mask i)) names first hNames
       have hmb := TorchLean.Kernel.CUDA.lower_bounds (Target.lower (mask i)) names first hNames
       generalize (TorchLean.Kernel.CUDA.lower names (Target.lower (mask i))).run
@@ -1074,7 +1080,7 @@ theorem denotes_lowerMasked {ι : Type} {Γ : List Ty} (names : Names Γ)
       dsimp only at hm hmb ⊢
       have hNames₁ : ∀ {s : Ty} (v : Var Γ s), (names.get v).Before n₁ :=
         fun v => Name.before_mono _ hmb.1 (hNames v)
-      have ha := @Statement.denotes_lower format arithmetic read inputs loads size load hRead
+      have ha := @Statement.denotes_lower vendor format arithmetic read inputs loads size load hRead
         _ _ (Target.lower (address i)) names n₁ hNames₁
       have hab := TorchLean.Kernel.CUDA.lower_bounds (Target.lower (address i)) names n₁ hNames₁
       generalize (TorchLean.Kernel.CUDA.lower names (Target.lower (address i))).run n₁ =
@@ -1098,7 +1104,8 @@ theorem denotes_lowerStore {β : Type} {slots : Nat}
     (first : Nat) :
     let ((statement, _), _) := (lowerStore store values).run first
     ∀ {text : String},
-      Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs statement
+      Statement.render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs statement
         loads = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (statement.eval arithmetic read)) := by
@@ -1110,7 +1117,7 @@ theorem denotes_lowerStore {β : Type} {slots : Nat}
       exact Statement.denotes_render_skip format arithmetic read inputs loads size load
   | masked mask address =>
       rw [run_lowerStore_masked]
-      have h := @denotes_lowerMasked format arithmetic read inputs loads size load hRead _ _
+      have h := @denotes_lowerMasked format arithmetic read inputs loads size load vendor hRead _ _
         Names.output mask address (List.finRange slots) first (Names.output_before first)
       generalize (lowerMasked Names.output mask address (List.finRange slots)).run first = sr
         at h ⊢
@@ -1123,17 +1130,18 @@ theorem denotes_lowerStore {β : Type} {slots : Nat}
 theorem denotes_lowerProgram {β : Type} (p : Kernel.Thread.Program format.Value β) :
     let ((statement, _), _) := (lowerProgram p).run 0
     ∀ {text : String},
-      Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) inputs statement
+      Statement.render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs statement
         loads = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (statement.eval arithmetic read)) := by
   rw [run_lowerProgram]
-  have hBody := @denotes_lower format arithmetic read inputs loads size load hRead _ _ p.body
+  have hBody := @denotes_lower format arithmetic read inputs loads size load vendor hRead _ _ p.body
     Names.output 0 (Names.output_before 0)
   generalize (lower Names.output p.body).run 0 = br at hBody ⊢
   rcases br with ⟨⟨bc, values⟩, n₁⟩
   dsimp only at hBody ⊢
-  have hStore := @denotes_lowerStore format arithmetic read inputs loads size load hRead _ _
+  have hStore := @denotes_lowerStore format arithmetic read inputs loads size load vendor hRead _ _
     p.store values n₁
   generalize (lowerStore p.store values).run n₁ = sr at hStore ⊢
   rcases sr with ⟨⟨sc, text', stores⟩, n₂⟩
@@ -1150,13 +1158,16 @@ def entrypoint (scalar : String) (inputs : Nat) (body stores : String) : String 
 
 /-- Render a thread program with direct reads: `fits` proves that no read leaves inputs of at least
 `need[i]` scalars for threads below `bound`, and each thread checks those extents before its body
-(`TorchLean.Kernel.CUDA.extentGuard`). Scalars are native values with their exact encodings. This
-is the one renderer of direct-read thread kernels: the program's store says how the thread writes
-its slots. -/
+(`TorchLean.Kernel.CUDA.extentGuard`). Scalars are native values with their exact encodings, and a
+function of one scalar is rendered only where IEEE 754 fixes its result, or with `vendor` as the
+device's math library computes it (`Dialect.native`). This is the one renderer of direct-read
+thread kernels: the program's store says how the thread writes its slots. -/
 def render {β : Type} (format : Format) (p : Kernel.Thread.Program format.Value β)
-    (bound : UInt64) (need : Array UInt64) (_fits : p.Fits bound need) : Except String Source := do
+    (bound : UInt64) (need : Array UInt64) (_fits : p.Fits bound need) (vendor : Bool := false) :
+    Except String Source := do
   let ((statement, stores, _), _) := (lowerProgram p).run 0
-  let body ← Statement.render (.native format (fun x => (Literal.ofValue format x).bits)) need.size
+  let body ← Statement.render
+      (.native format (fun x => (Literal.ofValue format x).bits) vendor) need.size
       statement .direct
   let text := entrypoint (Format.typeName format) need.size (extentGuard bound need ++ body) stores
   return { format, inputs := need.size, text }
@@ -1166,8 +1177,8 @@ program whose threads below `bound` also write every output index below `count` 
 that a launcher may allocate the output uninitialized (`launch_owns`). -/
 def source {β : Type} (format : Format) (p : Kernel.Thread.Program format.Value β)
     (bound : UInt64) (need : Array UInt64) (fits : p.Fits bound need) (count : Nat)
-    (_owns : p.Owns bound count need) : Except String Source :=
-  render format p bound need fits
+    (_owns : p.Owns bound count need) (vendor : Bool := false) : Except String Source :=
+  render format p bound need fits vendor
 
 /-! ## Entrypoint semantics -/
 
@@ -1263,11 +1274,13 @@ theorem denotes_source {β : Type} (format : Format) (arithmetic : Arithmetic fo
     (hRead : ∀ operand, operand < need.size → ∀ index,
       read operand index = if index ≥ size operand then
         .error (.bounds operand index (size operand).toNat) else .ok (load operand index))
-    {generated : Source} (hSource : render format p bound need fits = .ok generated) :
+    {vendor : Bool} {generated : Source}
+    (hSource : render format p bound need fits vendor = .ok generated) :
     Denotes format arithmetic need.size size load generated.text
       (guarded (TorchLean.Kernel.CUDA.isWithinExtents bound need size) p.store.idle
         (p.run arithmetic read)) := by
-  have hText := @denotes_lowerProgram format arithmetic read need.size .direct size load hRead _ p
+  have hText :=
+    @denotes_lowerProgram format arithmetic read need.size .direct size load vendor hRead _ p
   have hEval := fun (locals : Locals format.Value) (index : UInt64) =>
     eval_lowerProgram p arithmetic read index (locals.set .index index) (Locals.get_set _ _ _)
   have hStores : let ((_, text, stores), _) := (lowerProgram p).run 0
@@ -1284,7 +1297,8 @@ theorem denotes_source {β : Type} (format : Format) (arithmetic : Arithmetic fo
   generalize (lowerProgram p).run 0 = allocated at hSource hText hEval hStores
   rcases allocated with ⟨⟨statement, storesText, stores⟩, next⟩
   dsimp only at hText hEval hSource hStores
-  cases hRender : Statement.render (.native format (fun x => (Literal.ofValue format x).bits))
+  cases hRender : Statement.render
+      (.native format (fun x => (Literal.ofValue format x).bits) vendor)
       need.size statement .direct with
   | error message => simp [hRender, bind, Except.bind] at hSource
   | ok body =>
@@ -1311,7 +1325,7 @@ certificates' `bound` and the inputs hold at least `need` scalars, the guard of 
 every thread runs to its stores (`fits`), and those stores write each output index below `count`
 exactly once (`owns`), so a launcher may allocate the `count` output scalars uninitialized. A
 launch whose inputs are shorter is rejected by the guard and stores nothing, so the native launcher
-checks the extents first (`Matmul.Launch.need`). -/
+checks the extents first (`Kernel.CUDA.Direct.need`). -/
 theorem launch_owns {α β : Type} (p : Kernel.Thread.Program α β) {bound : UInt64}
     {need : Array UInt64} {count : Nat} (fits : p.Fits bound need) (owns : p.Owns bound count need)
     (arithmetic : Arithmetic α) (read : Reader α) (size : Nat → UInt64) (load : Nat → UInt64 → α)
@@ -1356,8 +1370,8 @@ theorem denotes_ofExpr (format : Format) (arithmetic : Arithmetic format.Value)
     (hRead : ∀ operand, operand < need.size → ∀ index,
       read operand index = if index ≥ size operand then
         .error (.bounds operand index (size operand).toNat) else .ok (load operand index))
-    {generated : Source}
-    (hSource : render format (.ofExpr expr) bound need (fits_ofExpr fits) = .ok generated) :
+    {vendor : Bool} {generated : Source}
+    (hSource : render format (.ofExpr expr) bound need (fits_ofExpr fits) vendor = .ok generated) :
     Denotes format arithmetic need.size size load generated.text
       (guarded (TorchLean.Kernel.CUDA.isWithinExtents bound need size) none fun index =>
         (expr.eval arithmetic read (Env.output index)).map some) := by

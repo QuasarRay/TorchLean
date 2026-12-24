@@ -34,7 +34,9 @@ into the rows their indices name, which is the sum over the fibers of that map, 
 the read (`Tensor.inner_embedding`). A gather reads its input through `Tensor.gatherSource`, and
 its stored backward adds each upstream entry into the coordinate that `Op.gatherSources` names,
 which is again the sum over the fibers of the read (`Tensor.scatter_gatherSources_eq_sumFibers`,
-`Tensor.inner_gather`). A selection with a fixed condition scales its first value input by the
+`Tensor.inner_gather`). Each of these three reads through the graph of its map of coordinates and
+writes back through it, so its identity is `Tensor.inner_pull_sumFibers`, the case of a pullback of
+`Tensor.inner_eq_of_reads`. A selection with a fixed condition scales its first value input by the
 indicator of the condition and its second by the indicator of the negation, so
 `HasPullbackAt.select` follows from `HasPullbackAt.pointwise₂`.
 -/

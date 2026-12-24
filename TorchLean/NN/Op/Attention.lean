@@ -12,7 +12,8 @@ public import TorchLean.NN.Op.Matmul
 public import TorchLean.NN.Attention.HardMask
 public import TorchLean.NN.Attention.HardMask.FDeriv
 public import TorchLean.NN.Tactic.OpDeriv
-public import TorchLean.Tensor.AdjacentSwap.Adjoint
+public import TorchLean.Tensor.Movement.AdjacentSwap.Adjoint
+public import TorchLean.NN.IR.Order
 import Mathlib.Analysis.Calculus.Deriv.Prod
 
 /-!
@@ -35,7 +36,7 @@ entry `(row, column)` along a curve of the scores, the values and the multiplier
 certificates. Attention without a multiplier is the same value product with the multiplier one
 (`Attention.weightedValues_none_eq`) after the scaled score product and the key transpose
 (`HasPullbackAt.batchTranspose`). Its certificate at every schedule is in
-`TorchLean.Verify.RuntimeApprox.OnlineSoftmax.FDeriv`, since it needs the theorem that over the
+`TorchLean.Verify.Roundoff.OnlineSoftmax.FDeriv`, since it needs the theorem that over the
 reals the online schedule computes the two-pass forward.
 
 For multi-head attention we prove the step of one head from these rules: by the two-pass schedule,
@@ -176,15 +177,25 @@ variable {s : Shape}
 
 /-- At every shape, axis and Boolean mask, masked softmax is differentiable in its scores and its
 stored backward is the adjoint of the derivative. A fiber without an allowed entry is the constant
-zero map. -/
+zero map. It holds in every order of the sums of `Op.maskedSoftmax` that `Op.check` admits, since
+over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.maskedSoftmax derivative]
 theorem maskedSoftmax_backward_eq_adjoint (dim : Fin s.rank) (x : Tensor ℝ s)
-    (mask : Tensor Bool s) (δ : Tensor ℝ s) :
-    DifferentiableAt ℝ (fun y => (((Op.maskedSoftmax dim).rule? (α := ℝ) |>.get rfl).forward
+    (mask : Tensor Bool s) (δ : Tensor ℝ s)
+    (denominatorOrder : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.maskedSoftmax dim (denominator := denominatorOrder)).check = .ok () := by rfl) :
+    DifferentiableAt ℝ (fun y => (((Op.maskedSoftmax dim (denominator := denominatorOrder)).rule?
+        (α := ℝ) |>.get rfl).forward
         (y, mask, ())).1) x ∧
-      (((Op.maskedSoftmax dim).rule? (α := ℝ) |>.get rfl).backward (x, mask, ()) (δ, ())).1 =
-        (fderiv ℝ (fun y => (((Op.maskedSoftmax dim).rule? (α := ℝ) |>.get rfl).forward
+      (((Op.maskedSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ) |>.get
+          rfl).backward (x, mask, ()) (δ, ())).1 =
+        (fderiv ℝ (fun y => (((Op.maskedSoftmax dim (denominator := denominatorOrder)).rule?
+            (α := ℝ) |>.get rfl).forward
           (y, mask, ())).1) x).adjoint δ := by
+  have e : (Op.maskedSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ) =
+      (Op.maskedSoftmax dim).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.maskedSoftmax dim (denominator := denominatorOrder)) (.inr hc)
+  simp only [e]
   op_deriv
 
 end Op
@@ -235,7 +246,7 @@ theorem vectorToVec_unstack_batchSlice (S : Tensor ℝ (batch ++ [rows, keys])) 
 `k` is `HardMask.weights` of the mask row and the fiber of `S` at `(b, i)`. -/
 theorem innermost_batchSlice_apply (S : Tensor ℝ (batch ++ [rows, keys]))
     (mask : Tensor Bool [rows, keys]) (b : batch.Coord) (i : Fin rows) (k : Fin keys) :
-    Softmax.innermost (S.batchSlice b) (some mask) (i, k, PUnit.unit) =
+    (Softmax.innermost (S.batchSlice b) (some mask)) (i, k, PUnit.unit) =
       Softmax.HardMask.weights (mask.unstack i)
           (Tensor.fiberCLM (rowEquiv batch rows keys) (b, i) S)
         k := by
@@ -262,7 +273,7 @@ theorem backwardFromWeights_batchSlice_apply (S dS : Tensor ℝ (batch ++ [rows,
 smooth hard-masked weight, the multiplier entry and the value entry. -/
 theorem weightedValues_weights_some_apply (S M : Tensor ℝ (batch ++ [rows, keys]))
     (V : Tensor ℝ (batch ++ [keys, width])) (mask : Option (Tensor Bool [rows, keys]))
-    (b : batch.Coord) (i : Fin rows) (d : Fin width) : weightedValues (weights S mask) V (some M)
+    (b : batch.Coord) (i : Fin rows) (d : Fin width) : (weightedValues (weights S mask) V (some M))
         ((Shape.Coord.appendEquiv batch [rows, width]).symm (b, (i, d, PUnit.unit))) =
       ∑ k, Softmax.HardMask.weights ((mask.getD (Tensor.full [rows, keys] true)).unstack i)
           (Tensor.fiberCLM (rowEquiv batch rows keys) (b, i) S) k *
@@ -361,7 +372,7 @@ theorem hasFDerivAt_weightedValues_weights (mask : Option (Tensor Bool [rows, ke
   have key (c : (batch ++ [rows, width]).Coord) :
       HasFDerivAt (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, width]) × Tensor ℝ (batch ++ [rows, keys]))) =>
-          weightedValues (weights p.fst mask) p.snd.fst (some p.snd.snd) c)
+          (weightedValues (weights p.fst mask) p.snd.fst (some p.snd.snd)) c)
         ((coordinateCLM c).comp (weightedValuesDerivCLM S V M mask))
         (WithLp.toLp 2 (S, WithLp.toLp 2 (V, M))) := by
     obtain ⟨⟨b, i, d, ⟨⟩⟩, rfl⟩ : ∃ q, (Shape.Coord.appendEquiv batch [rows, width]).symm q = c :=
@@ -396,7 +407,7 @@ theorem hasFDerivAt_weightedValues_weights (mask : Option (Tensor Bool [rows, ke
       ((hw k).mul (hm k)).mul (hv k)
     have hfun : (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, width]) × Tensor ℝ (batch ++ [rows, keys]))) =>
-          weightedValues (weights p.fst mask) p.snd.fst (some p.snd.snd)
+          (weightedValues (weights p.fst mask) p.snd.fst (some p.snd.snd))
             ((Shape.Coord.appendEquiv batch [rows, width]).symm (b, (i, d, PUnit.unit)))) =
         fun p => ∑ k, Softmax.HardMask.weights
           ((mask.getD (Tensor.full [rows, keys] true)).unstack i)
@@ -522,39 +533,58 @@ end HasPullbackAt
 
 namespace Op
 
-/-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port) and matrix
-sizes, attention after its score product is
-differentiable jointly in the scores, the value and the multiplier, and its stored backward is the
-adjoint of the derivative. A row without an allowed key has constant zero weights. -/
+/-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port) and matrix sizes,
+attention after its score product is differentiable jointly in the scores, the value and the
+multiplier, and its stored backward is the adjoint of the derivative. A row without an allowed key
+has constant zero weights. It holds in every order of the sums of `Op.attentionFromScores` that
+`Op.check` admits, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.attentionFromScores derivative 0 1 2]
 theorem attentionFromScores_prod_backward_eq_adjoint {batch : Shape} {rows keys width : Nat}
     (masking : Op.Masking) (ms : Port.Values ℝ (Op.maskPorts masking [rows, keys]))
     (s : Tensor ℝ (batch ++ [rows, keys]))
     (v : Tensor ℝ (batch ++ [keys, width])) (m : Tensor ℝ (batch ++ [rows, keys]))
-    (δ : Tensor ℝ (batch ++ [rows, width])) :
+    (δ : Tensor ℝ (batch ++ [rows, width]))
+    (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)).check = .ok () := by rfl) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, width]) × Tensor ℝ (batch ++ [rows, keys]))) =>
         (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking).rule? (α := ℝ)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ms)).1)
       (WithLp.toLp 2 (s, WithLp.toLp 2 (v, m))) ∧
     WithLp.toLp 2
         ((((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking).rule? (α := ℝ)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).backward (s, v, m, ms) (δ, ())).1,
         WithLp.toLp 2
           ((((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-              (width := width) masking).rule? (α := ℝ)
+              (width := width) masking (denominator := denominatorOrder)
+                  (values := valueOrder)).rule? (α := ℝ)
             |>.get rfl).backward (s, v, m, ms) (δ, ())).2.1,
           (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-              (width := width) masking).rule? (α := ℝ)
+              (width := width) masking (denominator := denominatorOrder)
+                  (values := valueOrder)).rule? (α := ℝ)
             |>.get rfl).backward (s, v, m, ms) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           WithLp 2 (Tensor ℝ (batch ++ [keys, width]) × Tensor ℝ (batch ++ [rows, keys]))) =>
         (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking).rule? (α := ℝ)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ms)).1)
         (WithLp.toLp 2 (s, WithLp.toLp 2 (v, m)))).adjoint δ := by
+  have e : (Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ) = (Op.attentionFromScores (batch := batch)
+                    (rows := rows) (keys := keys)
+            (width := width) masking).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking (denominator := denominatorOrder)
+                (values := valueOrder)) (.inr hc)
+  simp only [e]
   op_deriv
 
 end Op
@@ -1169,35 +1199,55 @@ end HasPullbackAt
 
 namespace Op
 
-/-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port) and matrix
-sizes, attention after its score product without a multiplier is differentiable jointly in the
-scores and the value, and its stored backward is the adjoint of the derivative
-(`Attention.hasPullbackAt_attentionFromScores`). -/
+/-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port) and matrix sizes,
+attention after its score product without a multiplier is differentiable jointly in the scores and
+the value, and its stored backward is the adjoint of the derivative
+(`Attention.hasPullbackAt_attentionFromScores`). It holds in every order of the sums of
+`Op.attentionFromScores` that `Op.check` admits, since over `ℝ` each has the left fold's rule
+(`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.attentionFromScores derivative 0 1]
 theorem attentionFromScores_unweighted_backward_eq_adjoint {batch : Shape} {rows keys width : Nat}
     (masking : Op.Masking) (ms : Port.Values ℝ (Op.maskPorts masking [rows, keys]))
     (s : Tensor ℝ (batch ++ [rows, keys])) (v : Tensor ℝ (batch ++ [keys, width]))
-    (δ : Tensor ℝ (batch ++ [rows, width])) :
+    (δ : Tensor ℝ (batch ++ [rows, width]))
+    (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).check = .ok () := by rfl) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           Tensor ℝ (batch ++ [keys, width])) =>
         (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking .unweighted).rule? (α := ℝ)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd, ms)).1)
       (WithLp.toLp 2 (s, v)) ∧
     WithLp.toLp 2
         ((((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking .unweighted).rule? (α := ℝ)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).backward (s, v, ms) (δ, ())).1,
         (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking .unweighted).rule? (α := ℝ)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).backward (s, v, ms) (δ, ())).2.1) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ (batch ++ [rows, keys]) ×
           Tensor ℝ (batch ++ [keys, width])) =>
         (((Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-            (width := width) masking .unweighted).rule? (α := ℝ)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd, ms)).1)
-        (WithLp.toLp 2 (s, v))).adjoint δ :=
-  (Attention.hasPullbackAt_attentionFromScores (Op.maskOf masking ms) s v).derivCert rfl
+        (WithLp.toLp 2 (s, v))).adjoint δ := by
+  have e : (Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)).rule? (α := ℝ) = (Op.attentionFromScores (batch := batch)
+                    (rows := rows) (keys := keys)
+            (width := width) masking .unweighted).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
+            (width := width) masking .unweighted (denominator := denominatorOrder)
+                (values := valueOrder)) (.inr hc)
+  simp only [e]
+  exact
+    (Attention.hasPullbackAt_attentionFromScores (Op.maskOf masking ms) s v).derivCert rfl
 
 /-- With no leading axes, multi-head attention is differentiable jointly in the four projections
 and the input, with or without its mask input, and its stored backward is the adjoint of the
@@ -1276,42 +1326,60 @@ theorem multiheadAttention_single_backward_eq_adjoint {n numHeads dModel headDim
   rfl
 
 /-- At every leading shape, mask (`masked` and its value `ms` at the Boolean port) and size,
-multi-head self-attention is differentiable jointly in
-the four projections and the input, and its stored backward is the adjoint of the derivative. -/
+multi-head self-attention is differentiable jointly in the four projections and the input, and its
+stored backward is the adjoint of the derivative. It holds in every order of the sums of
+`Op.multiheadAttention` that `Op.check` admits, since over `ℝ` each has the left fold's rule
+(`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.multiheadAttention derivative 0 1 2 3 4]
 theorem multiheadAttention_backward_eq_adjoint {batch : Shape} {n numHeads dModel headDim : Nat}
     (h1 : n ≠ 0) (masking : Op.Masking)
     (ms : Port.Values ℝ (Op.maskPorts masking [n, n]))
     (wq wk wv : Tensor ℝ [numHeads * headDim, dModel])
-    (wo : Tensor ℝ [dModel, numHeads * headDim]) (x δ : Tensor ℝ (batch ++ [n, dModel])) :
+    (wo : Tensor ℝ [dModel, numHeads * headDim]) (x δ : Tensor ℝ (batch ++ [n, dModel]))
+    (projectionOrder scoreOrder denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)).check = .ok () := by rfl) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ [numHeads * headDim, dModel] ×
           WithLp 2 (Tensor ℝ [numHeads * headDim, dModel] ×
             WithLp 2 (Tensor ℝ [numHeads * headDim, dModel] ×
               WithLp 2 (Tensor ℝ [dModel, numHeads * headDim] ×
                 Tensor ℝ (batch ++ [n, dModel]))))) =>
         (((Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
-          (headDim := headDim) h1 masking).rule? (α := ℝ) |>.get rfl).forward
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)).rule? (α :=
+                  ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd.fst, p.snd.snd.snd.fst, p.snd.snd.snd.snd, ms)).1)
       (WithLp.toLp 2 (wq, WithLp.toLp 2 (wk, WithLp.toLp 2 (wv, WithLp.toLp 2 (wo, x))))) ∧
     WithLp.toLp 2
         ((((Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
-          (headDim := headDim) h1 masking).rule? (α := ℝ) |>.get rfl).backward
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)).rule? (α :=
+                  ℝ) |>.get rfl).backward
           (wq, wk, wv, wo, x, ms) (δ, ())).1,
         WithLp.toLp 2
           ((((Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
-            (headDim := headDim) h1 masking).rule? (α := ℝ) |>.get rfl).backward
+            (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+                (denominator := denominatorOrder) (values := valueOrder)).rule? (α :=
+                    ℝ) |>.get rfl).backward
             (wq, wk, wv, wo, x, ms) (δ, ())).2.1,
           WithLp.toLp 2
             ((((Op.multiheadAttention (batch := batch) (numHeads := numHeads)
-              (dModel := dModel) (headDim := headDim) h1 masking).rule? (α := ℝ)
+              (dModel := dModel) (headDim := headDim) h1 masking (projections := projectionOrder)
+                  (scores := scoreOrder) (denominator := denominatorOrder)
+                      (values := valueOrder)).rule? (α := ℝ)
               |>.get rfl).backward
               (wq, wk, wv, wo, x, ms) (δ, ())).2.2.1,
             WithLp.toLp 2
               ((((Op.multiheadAttention (batch := batch) (numHeads := numHeads)
-                (dModel := dModel) (headDim := headDim) h1 masking).rule? (α := ℝ)
+                (dModel := dModel) (headDim := headDim) h1 masking (projections := projectionOrder)
+                    (scores := scoreOrder) (denominator := denominatorOrder)
+                        (values := valueOrder)).rule? (α := ℝ)
                 |>.get rfl).backward (wq, wk, wv, wo, x, ms) (δ, ())).2.2.2.1,
               (((Op.multiheadAttention (batch := batch) (numHeads := numHeads)
-                (dModel := dModel) (headDim := headDim) h1 masking).rule? (α := ℝ)
+                (dModel := dModel) (headDim := headDim) h1 masking (projections := projectionOrder)
+                    (scores := scoreOrder) (denominator := denominatorOrder)
+                        (values := valueOrder)).rule? (α := ℝ)
                 |>.get rfl).backward (wq, wk, wv, wo, x, ms) (δ, ())).2.2.2.2.1)))) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ [numHeads * headDim, dModel] ×
           WithLp 2 (Tensor ℝ [numHeads * headDim, dModel] ×
@@ -1319,10 +1387,23 @@ theorem multiheadAttention_backward_eq_adjoint {batch : Shape} {n numHeads dMode
               WithLp 2 (Tensor ℝ [dModel, numHeads * headDim] ×
                 Tensor ℝ (batch ++ [n, dModel]))))) =>
         (((Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
-          (headDim := headDim) h1 masking).rule? (α := ℝ) |>.get rfl).forward
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)).rule? (α :=
+                  ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd.fst, p.snd.snd.snd.fst, p.snd.snd.snd.snd, ms)).1)
         (WithLp.toLp 2 (wq, WithLp.toLp 2 (wk, WithLp.toLp 2 (wv,
           WithLp.toLp 2 (wo, x)))))).adjoint δ := by
+  have e : (Op.multiheadAttention (batch := batch) (numHeads := numHeads) (dModel := dModel)
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)).rule? (α :=
+                  ℝ) = (Op.multiheadAttention (batch := batch) (numHeads := numHeads)
+                      (dModel := dModel)
+          (headDim := headDim) h1 masking).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.multiheadAttention (batch := batch) (numHeads := numHeads)
+        (dModel := dModel)
+          (headDim := headDim) h1 masking (projections := projectionOrder) (scores := scoreOrder)
+              (denominator := denominatorOrder) (values := valueOrder)) (.inr hc)
+  simp only [e]
   op_deriv
 
 end Op

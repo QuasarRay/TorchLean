@@ -47,7 +47,7 @@ that a rerun on the same work directory starts where the last run stopped:
 | `device` | `device_check.py`: compiles a few kernels with hipRTC and the bridge's options, launches them and compares them bit for bit with the CPU (no contraction, subnormals, division, square root, binary16 and bfloat16 through the bundled header); a failure is recorded and the run goes on |
 | `cache` | `lake exe cache get`: Mathlib's build |
 | `bridge` | builds the LibTorch bridge with `-Krocm=true` and checks its imports (`scripts/checks/libtorch_abi.py`) and where the loader finds them (`bridge-ldd.txt`) |
-| `build` | builds `gpu_checks` (`TorchLeanTest/GPU/Main.lean`) and the modules it imports, not `TorchLean.Verify.Coverage`, and the examples' `torchlean` |
+| `build` | builds `gpu_checks` (`TorchLeanTest/GPU/Main.lean`) and the modules it imports, not `TorchLean.Verify.Roundoff.Coverage`, and the examples' `torchlean` |
 | `checks` | runs each check of `gpu_checks list` in its own process, with its own log and time limit, dumping every kernel source to `results/kernels` |
 | `models` | runs each example of `TL_MODELS` (by default `gat`, which trains with its leaky ReLU on the generated kernel, and `quickstart_custom_ops`, whose `gate` runs on its generated kernel) with `--device cuda`, one log each in `results/models`; an example passes when it exits 0 |
 | `summary` | writes `versions.txt` and `SUMMARY.md`, with the checks, the models and how many logs still start with libdrm's `(null): No such file or directory`, and packs `<work>/results.tar.gz` |
@@ -55,7 +55,7 @@ that a rerun on the same work directory starts where the last run stopped:
 The checks compare the device's kernels with the CPU semantics (`CUDA.Suite`'s parts, the
 derivative kernels, the mixtures of experts, the scheduler, the tree kernels), run the formats of
 the steps and elementwise kernels in binary16 and bfloat16, and check a GPT-2-small block in
-float32 against the proved bound on its rounding (`block-rounding`). `TORCHLEAN_REQUIRE_CUDA=1` and
+binary32 against the proved bound on its rounding (`block-rounding`). `TORCHLEAN_REQUIRE_CUDA=1` and
 the `cuda` device keep their names on ROCm: a ROCm torch runs HIP under torch's CUDA device type.
 
 ## Preemption and results

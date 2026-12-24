@@ -98,8 +98,8 @@ structure ConvPoolBlock.Config (d : Nat) where
   block : ConvBlock.Config d
   /-- Pooling stage. -/
   pooling : Shape.Window d
-  /-- Pooling reduction: `.max` (`nn.MaxPool2d`) or `.avg countIncludePad` (`nn.AvgPool2d` with
-  `count_include_pad`). -/
+  /-- Pooling reduction: `Tensor.PoolOp.max` (`nn.MaxPool2d`) or `avg countIncludePad`
+  (`nn.AvgPool2d` with `count_include_pad`). -/
   poolKind : Tensor.PoolOp := .max
 
 namespace ConvPoolBlock.Config
@@ -201,7 +201,7 @@ Example:
 ```lean
 -- A ReLU branch plus a linear shortcut, both from `[32]` to `[8]`.
 def model : nn.Builder (nn.Sequential [32] [8]) := do
-  let wide ← nn.Sequential![nn.linear 32 8, nn.op .relu]
+  let wide ← nn.Sequential![nn.linear 32 8, nn.op Op.relu]
   let shortcut ← nn.linear 32 8
   pure (nn.addBranches wide shortcut)
 ```
@@ -220,7 +220,7 @@ every Transformer sublayer since Vaswani et al., *Attention Is All You Need* (Ne
 Example:
 ```lean
 def inner : nn.Builder (nn.Sequential [64] [64]) :=
-  nn.Sequential![nn.linear 64 64, nn.op .relu]
+  nn.Sequential![nn.linear 64 64, nn.op Op.relu]
 
 def model : nn.Builder (nn.Sequential [64] [64]) := do
   pure (nn.residual (← inner))
@@ -244,9 +244,9 @@ Example:
 -- `4 + 6 = 10` of the result type.
 def model : nn.Builder (nn.Sequential [16] [10, 8]) := do
   let left ← nn.Sequential![nn.linear 16 (4 * 8),
-    nn.op (.reshape (s := [4 * 8]) (t := [4, 8]) rfl)]
+    nn.op (Op.reshape (s := [4 * 8]) (t := [4, 8]) rfl)]
   let right ← nn.Sequential![nn.linear 16 (6 * 8),
-    nn.op (.reshape (s := [6 * 8]) (t := [6, 8]) rfl)]
+    nn.op (Op.reshape (s := [6 * 8]) (t := [6, 8]) rfl)]
   pure (nn.concatBranches (batchShape := []) left right)
 ```
 -/

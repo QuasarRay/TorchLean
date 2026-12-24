@@ -48,6 +48,7 @@ Certificate JSON format:
 
 ```json
 {
+  "format": "torchlean.crown-nodes", "version": 1,
   "ctx": { "inputId": 0, "inputDim": 2 },
   "ibp": [ null | { "lo": [...], "hi": [...] }, ... ],
   "crown": [
@@ -62,6 +63,9 @@ Certificate JSON format:
   "phases": [ null | [-1,0,1,...], ... ]  // optional per-node ReLU phases
 }
 ```
+
+A file without this `"format"` and `"version"`, or with another field, is refused
+(`CROWNNode.readFile`).
 
 `ctx`, `crown` and `alpha` are the safety payload (`CROWNNode`, read by `parse`), the only fields
 that `check` decodes. `ibp` and `phases` are the trace (`CROWNNode.Trace`, read by `Trace.parse`),
@@ -123,11 +127,16 @@ Lean's (`replayAgrees_spec`). Agreement does not imply an enclosure for real inp
 replay rounds to nearest.
 -/
 
+/-- The document of a CROWN node certificate on disk, the payload's fields and the trace's
+(`DecimalJson.readCertificateFile`). -/
+def readFile (path : String) : IO DecimalJson.Value :=
+  DecimalJson.readCertificateFile path "torchlean.crown-nodes"
+    ["ctx", "crown", "alpha", "ibp", "phases"]
+
 /-- Read the safety payload of a CROWN node certificate for graph `G` from JSON on disk
 (`parse`), without its trace. -/
 def read (G : IR.Graph) (path : String) : IO CROWNNode := do
-  parse (G.nodes.map outputSize)
-    (← DecimalJson.readObjectFile path)
+  parse (G.nodes.map outputSize) (← readFile path)
 
 /-- Whether node `id` of `G` reads only outputs of earlier nodes, with an entry in `cert` at every
 node that a reference to scalar values names. An input or constant node reads nothing and passes. -/
@@ -237,7 +246,7 @@ def replayStep (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     Array (Option (FlatAffineBounds (ExecFloat.Binary 8 23))) → Nat →
       Option (FlatAffineBounds (ExecFloat.Binary 8 23)) :=
   fun replay id =>
-    CROWN.Op.alphaStep? G P authoritativeIbp cert.alpha trace.phases replay cert.ctx id
+    CROWN.Op.alphaStep? G P authoritativeIbp cert.alpha trace.phases none replay cert.ctx id
 
 /--
 The node diagnostics of the replay of `cert` on graph `G` with the node step `step`: a line when
@@ -311,9 +320,10 @@ def replayDiagnostic (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     return #["[CROWNNode] an input box is missing, has the wrong size or has unordered bounds"]
   unless IBPNode.isConstantPayloadComplete G P do
     return #["[CROWNNode] a constant node has no payload constant at its port"]
-  let top ← DecimalJson.readObjectFile path
+  let top ← readFile path
   let cert ← parse (G.nodes.map outputSize) top
   let trace ← Trace.parse (G.nodes.map outputSize) top
+  let G := G.withLeftFold
   let authoritativeIbp := CROWN.Op.runIBP G P (CROWN.Op.inputSeeds G inputs)
   return mismatches G authoritativeIbp cert trace (replayStep G P authoritativeIbp cert trace)
 

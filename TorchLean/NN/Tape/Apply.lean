@@ -293,13 +293,15 @@ theorem apply_eq_validate {ins outs : List Port} (t : Tape (Value α)) (name : S
         (prepared rule (Port.Args.refs id ins args) xs (Args.flags t ins args))) := by
   simp only [apply, checkedPrepared_eq, bind_assoc, pure_bind]
 
-/-- The checked stages of `apply` before anything is recorded: the rule, the reads of the parents,
-the runtime flags and the prepared node, or the first failure among them in `apply`'s order. It
-only reads `t`. -/
+/-- The checked stages of `apply` before anything is recorded: the attributes, the rule, the reads
+of the parents, the runtime flags and the prepared node, or the first failure among them in
+`apply`'s order. It only reads `t`. The rule is `rule?`: the operator's by default, and in a session
+the one its CPU capsule selects (`Backend.Host.rule?`). -/
 def plan {ins outs : List Port} (t : Tape (Value α)) (name : String) (op : Op ins outs)
-    (args : Tape.Args (Tensor α ·) ins) :
+    (args : Tape.Args (Tensor α ·) ins) (rule? : Option (Op.Rule α ins outs) := op.rule?) :
     Result (Op.Rule α ins outs × Port.Flags ins × (Op.Prepared α ins outs × Option Nat)) := do
-  let rule ← op.checkedRule s!"op: {name} has no rule for this scalar"
+  op.check
+  let some rule := rule? | throw s!"op: {name} has no rule for this scalar"
   let xs ← Args.read t ins args
   let flags := Args.flags t ins args
   pure (rule, flags, ← checkedPrepared rule (Port.Args.refs id ins args) xs flags)
@@ -307,11 +309,13 @@ def plan {ins outs : List Port} (t : Tape (Value α)) (name : String) (op : Op i
 /-- `apply` returning the tape it started from when it fails, the step a session stores back.
 Every check runs in `plan`, which only reads the tape, before the tape is extended, and no branch
 holds the tape across the push: a tape that nothing else holds is extended in place, so recording
-`n` operators costs `O(n)` array writes rather than `O(n²)` copies. It is `apply`'s result with `t`
-in place of the tape on failure (`applyKeep_eq`). -/
+`n` operators costs `O(n)` array writes rather than `O(n²)` copies. With the operator's
+rule it is `apply`'s result with `t` in place of the tape on failure (`applyKeep_eq`); another
+`rule?` is recorded in its place (`plan`). -/
 def applyKeep {ins outs : List Port} (t : Tape (Value α)) (name : String) (op : Op ins outs)
-    (args : Tape.Args (Tensor α ·) ins) : Tape (Value α) × Result (Tape.Outs outs) :=
-  match plan t name op args with
+    (args : Tape.Args (Tensor α ·) ins) (rule? : Option (Op.Rule α ins outs) := op.rule?) :
+    Tape (Value α) × Result (Tape.Outs outs) :=
+  match plan t name op args rule? with
   | .error e => (t, .error e)
   | .ok (rule, flags, p) =>
       if valuePorts outs > 1 then (t, .error s!"op: {name} has several value outputs") else
@@ -334,10 +338,13 @@ theorem applyKeep_eq {ins outs : List Port} (t : Tape (Value α)) (name : String
       | .ok (t', o) => (t', .ok o)
       | .error e => (t, .error e) := by
   unfold applyKeep plan apply
-  simp only [bind, Except.bind, pure, Except.pure]
-  cases op.checkedRule (α := α) s!"op: {name} has no rule for this scalar" with
+  simp only [Op.checkedRule, bind, Except.bind, pure, Except.pure]
+  cases op.check with
   | error e => rfl
-  | ok rule =>
+  | ok _ =>
+  cases op.rule? (α := α) with
+  | none => rfl
+  | some rule =>
     cases Args.read t ins args with
     | error e => rfl
     | ok xs =>

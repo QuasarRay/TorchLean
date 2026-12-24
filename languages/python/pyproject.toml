@@ -1,0 +1,25 @@
+[project]
+name = "torchlean"
+version = "0.1.0"
+description = "Compile PyTorch and JAX graphs to TorchLean IR and check them"
+requires-python = ">=3.12"
+# The pullback of a PyTorch capture reads torchgen's derivatives.yaml.
+dependencies = ["PyYAML"]
+
+[project.optional-dependencies]
+# torchlean.jaxpr and torchlean.stablehlo read JAX's programs, and torchlean.onnx traces a model in it.
+jax = ["jax>=0.12.1"]
+onnx = ["jax>=0.12.1", "onnx>=1.22"]
+# torchlean.hf builds Hugging Face models with transformers on fake tensors.
+hf = ["torch>=2.13", "transformers>=4.57.6"]
+
+[build-system]
+# setuptools-lean builds the extension torchlean._native; setup.py leaves it out where it can't.
+requires = ["setuptools>=82", "setuptools-lean>=0.2.0; python_version >= '3.14'"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["torchlean"]
+
+[[tool.setuptools-lean.ext-modules]]
+lean-module = "TorchLeanPython"

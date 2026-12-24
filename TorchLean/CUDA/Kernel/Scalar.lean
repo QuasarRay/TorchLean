@@ -30,6 +30,9 @@ and per operation: the configured template has no fused multiply-add
 `precision.bytes` little-endian bytes per word, which hold every word of the type
 (`Scalar.width_le_bytes`) on the way in, and no word wider than the format on the way out.
 `Scalar.pack` and `Scalar.unpack` apply them to tensors, and `Table.Of.runDevice` to arrays.
+Compiled code runs both through the byte forms of `Numeric.Word`
+(`Scalar.packArray_eq_packArrayFast`, `Scalar.unpackWords_eq_unpackWordsFast`), which form no
+natural number for a native float.
 
 The round-trip law `TorchLean.Numeric.Word.ofBits_toBits` is about Lean values. Moving the bytes
 and computing with them on the device is native code.
@@ -41,7 +44,9 @@ namespace TorchLean.Kernel
 open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 
 /-- Arithmetic from the type's own `+`, `-`, `*`, `/`, negation, `FMA.fma`, `==`, `<` and `≤`,
-applied in the original evaluation order without algebraic reassociation. -/
+applied in the original evaluation order without algebraic reassociation. It has no functions or
+tests of one scalar of its own: they keep the defaults of `Arithmetic`, the identity and `false`.
+`Arithmetic.ofFunctions` takes them from the type. -/
 def Arithmetic.ofOps {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [FMA α]
     [BEq α] [LT α] [LE α] [DecidableLT α] [DecidableLE α] : Arithmetic α where
   binary
@@ -55,6 +60,60 @@ def Arithmetic.ofOps {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [F
     | .lt, x, y => x < y
     | .le, x, y => x ≤ y
   fma := FMA.fma
+
+/-- The functions and tests of one scalar of a scalar type, which kernels call through
+`Expr.unary` and `Expr.test`. -/
+class ScalarFunctions (α : Type) where
+  /-- Each function of one scalar. -/
+  unary : UnaryOp → α → α
+  /-- Each classification of one scalar. -/
+  test : Test → α → Bool
+
+/-- `Arithmetic.ofOps` with the functions and tests of the type's `ScalarFunctions`. -/
+def Arithmetic.ofFunctions {α : Type} [Add α] [Sub α] [Mul α] [Div α] [Neg α] [FMA α]
+    [BEq α] [LT α] [LE α] [DecidableLT α] [DecidableLE α] [ScalarFunctions α] : Arithmetic α :=
+  { Arithmetic.ofOps with unary := ScalarFunctions.unary, test := ScalarFunctions.test }
+
+/-- The functions of `Float32`: the C library's `fabsf`, `sqrtf`, `expf`, `logf`, `tanhf`,
+`sinf`, `cosf`, `sinhf` and `coshf` in compiled code, and the CPU tape's `log1p` and `expm1`
+(`Context.log1p`, `Context.expm1`); the sign test is bit 31 of the word of a number that is not a
+NaN. -/
+instance instScalarFunctionsFloat32 : ScalarFunctions Float32 where
+  unary
+    | .abs, x => x.abs
+    | .sqrt, x => x.sqrt
+    | .exp, x => x.exp
+    | .log, x => x.log
+    | .log1p, x => Context.log1p x
+    | .tanh, x => x.tanh
+    | .sin, x => x.sin
+    | .cos, x => x.cos
+    | .sinh, x => x.sinh
+    | .cosh, x => x.cosh
+    | .expm1, x => Context.expm1 x
+  test
+    | .nan, x => x.isNaN
+    | .signBit, x => !x.isNaN && x.toBits >>> 31 != 0
+
+/-- The functions of `Float`: the C library's `fabs`, `sqrt`, `exp`, `log`, `tanh`, `sin`, `cos`,
+`sinh` and `cosh` in compiled code, and the CPU tape's `log1p` and `expm1` (`Context.log1p`,
+`Context.expm1`); the sign test is bit 63 of the word of a number that is not a NaN. -/
+instance instScalarFunctionsFloat : ScalarFunctions Float where
+  unary
+    | .abs, x => x.abs
+    | .sqrt, x => x.sqrt
+    | .exp, x => x.exp
+    | .log, x => x.log
+    | .log1p, x => Context.log1p x
+    | .tanh, x => x.tanh
+    | .sin, x => x.sin
+    | .cos, x => x.cos
+    | .sinh, x => x.sinh
+    | .cosh, x => x.cosh
+    | .expm1, x => Context.expm1 x
+  test
+    | .nan, x => x.isNaN
+    | .signBit, x => !x.isNaN && x.toBits >>> 63 != 0
 
 /-- The precision of a native kernel format. -/
 def CUDA.Format.precision : CUDA.Format → Precision
@@ -103,12 +162,15 @@ def ScalarFormat.decode : (precision : ScalarFormat) → Nat → precision.Value
   | .native .binary64, n => Float.ofBits n.toUInt64
   | .binary format, n => ⟨BitVec.ofNat format.bitWidth n⟩
 
-/-- The arithmetic that the device computes in a format: the operations of `Float32` and `Float`
-for the native formats, and round-to-nearest-even `Model` arithmetic with IEEE comparisons for a
-configured binary format. -/
+/-- The arithmetic of a format: the operations, functions and tests of `Float32` and `Float`
+(`Arithmetic.ofFunctions`) for the native formats, and round-to-nearest-even `Model` arithmetic
+with IEEE comparisons, and the defaults of `Arithmetic` for functions and tests, for a configured
+binary format. A device computes the operations, and in a native format the functions with
+`UnaryOp.isExact` and the tests, as this arithmetic does; it runs no other function in a custom
+kernel (`Kernel.CUDA.Dialect.native`), and no function or test in a configured format. -/
 def ScalarFormat.arithmetic : (precision : ScalarFormat) → Arithmetic precision.Value
-  | .native .binary32 => Arithmetic.ofOps
-  | .native .binary64 => Arithmetic.ofOps
+  | .native .binary32 => Arithmetic.ofFunctions
+  | .native .binary64 => Arithmetic.ofFunctions
   | .binary _ =>
     { binary
         | .add, x, y => Model.add x y
@@ -155,11 +217,11 @@ theorem ScalarFormat.decode_binary64_toBits (x : Float) :
   rw [UInt64.toNat_toBitVec, Nat.toUInt64, UInt64.ofNat_toNat]
   exact Numeric.Word.ofBits_toBits x
 
-/-- `Float32` computes in native binary32 with its own operations. -/
+/-- `Float32` computes in native binary32 with its own operations and functions. -/
 instance instScalarFloat32 : Scalar Float32 where
   precision := .native .binary32
   width_eq := rfl
-  arithmetic := Arithmetic.ofOps
+  arithmetic := Arithmetic.ofFunctions
   isHom_arithmetic := Arithmetic.isHom_of_eq_id ScalarFormat.decode_binary32_toBits
   decode_toBits_ofBits b := by
     rw [ScalarFormat.decode_binary32_toBits]
@@ -167,11 +229,11 @@ instance instScalarFloat32 : Scalar Float32 where
     rw [Nat.toUInt32, UInt32.ofNat, BitVec.ofNat_toNat]
     exact congrArg (Float32.ofBits ⟨·⟩) (BitVec.setWidth_eq (n := 32) b).symm
 
-/-- `Float` computes in native binary64 with its own operations. -/
+/-- `Float` computes in native binary64 with its own operations and functions. -/
 instance instScalarFloat : Scalar Float where
   precision := .native .binary64
   width_eq := rfl
-  arithmetic := Arithmetic.ofOps
+  arithmetic := Arithmetic.ofFunctions
   isHom_arithmetic := Arithmetic.isHom_of_eq_id ScalarFormat.decode_binary64_toBits
   decode_toBits_ofBits b := by
     rw [ScalarFormat.decode_binary64_toBits]
@@ -191,7 +253,8 @@ theorem ScalarFormat.decode_binary_toBits (x : ExecFloat (Configured.Family form
   show (⟨BitVec.ofNat format.bitWidth (ExecFloat.Binary.toModel x).bits.toNat⟩ : Model format) = _
   rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
 
-/-- A configured binary format computes in that format with its own operations. -/
+/-- A configured binary format computes in that format with its own operations, and has no
+functions of one scalar. -/
 instance instScalarConfigured : Scalar (ExecFloat (Configured.Family format code plan)) where
   precision := .binary format
   width_eq := rfl
@@ -212,6 +275,10 @@ instance instScalarConfigured : Scalar (ExecFloat (Configured.Family format code
       · exact Bool.decide_eq_true
       · exact Bool.decide_eq_true
     · exact TorchLean.ConfiguredBinary.toModel_fma
+    · intro _ _
+      rfl
+    · intro _ _
+      rfl
   decode_toBits_ofBits b := by
     rw [ScalarFormat.decode_binary_toBits]
     show ExecFloat.Binary.toModel (ExecFloat.Binary.ofModel (plan := plan) (code := code) ⟨b⟩) =
@@ -221,15 +288,31 @@ instance instScalarConfigured : Scalar (ExecFloat (Configured.Family format code
 
 end Configured
 
+/-- `instScalarConfigured` for a value stored as FloatLib's `Configured.Code` of its plan, with the
+bytes of `Numeric.Word.stored`. -/
+instance instScalarStored {format : FloatFormat} {plan : Configured.StoragePlan format} :
+    Scalar (ExecFloat (Configured.Family format (Configured.Code plan) plan)) :=
+  { instScalarConfigured with toWord := Numeric.Word.stored }
+
+/-- `instScalarStored` at the limb plan, as `Numeric.Word.limbs` states it. -/
+instance instScalarLimbs {format : FloatFormat} (h : 128 < format.bitWidth) :
+    Scalar (ExecFloat (Configured.Family format (Model.WideLimb.Value format) (.limbs h))) :=
+  instScalarStored (plan := .limbs h)
+
 /-- Bytes per complete value: the width rounded up to whole bytes, 4 for binary32 and 8 for
 binary64. -/
 def ScalarFormat.bytes (precision : ScalarFormat) : Nat :=
   (precision.width + 7) / 8
 
+/-- The bytes of a value are the width of its word rounded up to whole bytes. -/
+theorem Scalar.bytes_eq {α : Type} (scalar : Scalar α) :
+    scalar.precision.bytes = (scalar.width + 7) / 8 := by
+  rw [ScalarFormat.bytes, scalar.width_eq]
+
 /-- The bytes of a value hold its word. -/
 theorem Scalar.width_le_bytes {α : Type} (scalar : Scalar α) :
     scalar.width ≤ 8 * scalar.precision.bytes := by
-  rw [scalar.width_eq, ScalarFormat.bytes]
+  rw [scalar.bytes_eq]
   omega
 
 /-- Whether custom GPU arithmetic supports the format: every native format, and configured binary
@@ -266,6 +349,39 @@ def Scalar.unpackWords {α : Type} (scalar : Scalar α) (count : Nat) (bytes : B
     unless word i < 2 ^ scalar.width do
       throw "a word is wider than the scalar format"
   return fun i => scalar.ofNatBits (word i)
+
+/-- `Scalar.packArray` with each word appended by `Word.pushLE`, into one array of their size. -/
+def Scalar.packArrayFast {α : Type} (scalar : Scalar α) (xs : Array α) : ByteArray :=
+  xs.foldl scalar.pushLE (.emptyWithCapacity (xs.size * scalar.precision.bytes))
+
+/-- Compiled code packs an array with `Word.pushLE`. -/
+@[csimp] theorem Scalar.packArray_eq_packArrayFast : @Scalar.packArray = @Scalar.packArrayFast := by
+  funext α scalar xs
+  refine congrArg (Array.foldl · ByteArray.empty xs) ?_
+  funext out x
+  rw [scalar.pushLE_eq, scalar.bytes_eq]
+
+/-- `Scalar.unpackWords` with each scalar read by `Word.readLE`. A word of whole bytes fits the
+format, so the loop over the words, which checks their last bytes (`Bytes.fits`), runs only for a
+width that is no multiple of 8. -/
+def Scalar.unpackWordsFast {α : Type} (scalar : Scalar α) (count : Nat) (bytes : ByteArray) :
+    Except String (Nat → α) := do
+  let size := scalar.precision.bytes
+  unless bytes.size == count * size do
+    throw s!"expected {count * size} bytes, received {bytes.size}"
+  unless scalar.width % 8 = 0 do
+    for i in [:count] do
+      unless Bytes.fits bytes (i * size) scalar.width do
+        throw "a word is wider than the scalar format"
+  return fun i => scalar.readLE bytes (i * size)
+
+/-- Compiled code reads the scalars of a block with `Word.readLE`. -/
+@[csimp] theorem Scalar.unpackWords_eq_unpackWordsFast :
+    @Scalar.unpackWords = @Scalar.unpackWordsFast := by
+  funext α scalar count bytes
+  simp only [Scalar.unpackWords, Scalar.unpackWordsFast, scalar.readLE_eq, scalar.bytes_eq,
+    ← Bytes.fits_iff]
+  by_cases h : scalar.width % 8 = 0 <;> simp [h, Bytes.fits]
 
 /-- A tensor's scalar words in row-major order, as `Scalar.packArray` writes them. -/
 def Scalar.pack {α : Type} [Storage α] {shape : Shape} (scalar : Scalar α)

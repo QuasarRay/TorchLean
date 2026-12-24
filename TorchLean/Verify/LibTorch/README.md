@@ -31,12 +31,16 @@ The tree gives `1` and the fold `0`.
   within half an ulp of the exact result (`Agreement.abs_toReal_sub_le`).
   `scripts/checks/cuda.sh parity` compares binary32 addition, multiplication, division, square root
   and fused multiply-add bit for bit, except NaN encodings.
-- `TreeSum.lean`: the schedule `treeSum` of the deterministic CUDA sum, its evaluation
-  `reduceSumTree`, and the unit-roundoff enclosure, in the depth of the schedule, of a finite
-  native sum that agrees with it (`abs_toReal_sub_sum_le`). `reduceSumTree_eq_fold` proves for
-  every input list that the sum is `Tensor.ReduceOrder.fold` in the order `sumOrder`. That order
-  is not `blocked`, since a lane adds entries one stride apart. For a nonempty input it does not
-  satisfy `ReduceOrder.Covers`, because every lane starts from a padding leaf.
+- `TreeSum.lean`: the deterministic CUDA sum `reduceSumTree`, the fold of its inputs in the grid
+  order `Tensor.ReduceOrder.cudaTree` (`grid 256 65535`), and the unit-roundoff enclosure, in the
+  depth of the order's tree, of a finite native sum that agrees with it (`abs_toReal_sub_sum_le`).
+  For a nonempty input the order does not satisfy `ReduceOrder.Covers`, because every lane starts
+  from the start value. Model sums and means default to it.
+
+- `Adam.lean`: the three formulas of the CUDA step of Adam and AdamW, over the reals, compute the
+  entries of `optim.AdamW.update` in every one of their branches (`adam_formulas_eq_update`), and
+  the branch for a quotient that leaves the normal range has a normal intermediate to go through
+  wherever the update itself is in range (`quotient_out_of_range`).
 
 ## Documentation
 

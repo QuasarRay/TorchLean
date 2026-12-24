@@ -17,14 +17,18 @@ and this module holds its scalar and indexing API. The type itself is defined wi
 module `TorchLean.Tensor.Rep`, and `dim`, `unstack` and `map` in `TorchLean.Tensor.Rep.Pointwise`.
 
 Every tensor has one row-major buffer, and the scalar type selects its physical form through
-`Storage`. Generic types such as `Real` and `Float32` use `Array`, whose entries may be boxed, and
-specialized instances use unboxed storage (`FloatArray` for `Float`, `ByteArray` for `UInt8`).
+`Storage`. Generic types such as `Real` use `Array`, whose entries may be boxed, and specialized
+instances use unboxed storage (`FloatArray` for `Float`, `Float32Array` for `Float32`, `ByteArray`
+for `UInt8`).
 
 Proofs build tensors with `scalar` and `dim`, smart constructors over the flat buffer, and take
 them apart through typed lookup, `scalarEquiv`, `stackLeadingEquiv` and extensionality. A tensor
 applied to a typed coordinate reads it, and a tensor of any shape is its function on coordinates
 through `coordFnEquiv`; `get?`, `set?` and `modify?` take a runtime coordinate list and return
-`none` when it is not a coordinate of the shape (`Shape.Coord.ofList?`).
+`none` when it is not a coordinate of the shape (`Shape.Coord.ofList?`). Setting a coordinate sets
+the entry of the array (`toArray`) at its row-major index (`toArray_set`), and on a rank-one tensor
+the entries, the checked read and the checked write are those of its array (`apply_vector`,
+`get?_vector`, `toArray_set_vector`, `set?_vector`).
 -/
 
 @[expose] public section
@@ -282,6 +286,47 @@ def modify? {α : Type u} [TorchLean.Storage α] [TorchLean.Storage.Update α]
     (indices : List Nat) (f : α → α) : Option (Tensor α shape) :=
   (Shape.Coord.ofList? shape indices).map fun coordinate =>
     tensor.modify coordinate f
+
+/-- Setting the entry at a coordinate sets the entry of the array at its row-major index. -/
+theorem toArray_set {α : Type u} [Storage α] [Storage.Update α] {shape : Shape}
+    (tensor : Tensor α shape) (coordinate : Shape.Coord shape) (value : α) :
+    (tensor.set coordinate value).toArray =
+      tensor.toArray.set (Shape.Coord.linearize coordinate).val value (by simp) := by
+  simp only [Tensor.toArray, Tensor.set, Tensor.setFlat, Storage.Update.toArray_set]
+
+/-- Entry `i` of a rank-one tensor is entry `i` of its array. -/
+theorem apply_vector {α : Type u} [Storage α] {n : Nat} (tensor : Tensor α [n]) (i : Fin n) :
+    tensor (i, PUnit.unit) = tensor.toArray[i.val]'(by simp) :=
+  (Tensor.toArray_getFlat tensor _).symm.trans
+    (getElem_congr_idx (Shape.Coord.val_linearize_vector i))
+
+/-- The checked read of a rank-one tensor at `[i]` is entry `i` of its array. -/
+theorem get?_vector {α : Type u} [Storage α] {n : Nat} (tensor : Tensor α [n]) (i : Nat) :
+    tensor.get? [i] = tensor.toArray[i]? := by
+  rw [get?_stackLeading_cons]
+  split
+  · next h =>
+    rw [get?_scalar_nil, Array.getElem?_eq_getElem (by simpa using h)]
+    exact congrArg some
+      ((Tensor.unstack_apply tensor ⟨i, h⟩ PUnit.unit).trans (apply_vector tensor ⟨i, h⟩))
+  · next h => exact (Array.getElem?_eq_none (by simpa using Nat.le_of_not_lt h)).symm
+
+/-- Setting entry `i` of a rank-one tensor sets entry `i` of its array. -/
+theorem toArray_set_vector {α : Type u} [Storage α] [Storage.Update α] {n : Nat}
+    (tensor : Tensor α [n]) (i : Fin n) (value : α) :
+    (tensor.set (i, PUnit.unit) value).toArray = tensor.toArray.set i.val value (by simp) := by
+  rw [toArray_set]
+  congr 1
+  exact Shape.Coord.val_linearize_vector i
+
+/-- The checked write of a rank-one tensor at `[i]` sets entry `i` when `i` is in bounds. -/
+theorem set?_vector {α : Type u} [Storage α] [Storage.Update α] {n : Nat} (tensor : Tensor α [n])
+    (i : Nat) (value : α) :
+    tensor.set? [i] value =
+      if h : i < n then some (tensor.set (⟨i, h⟩, PUnit.unit) value) else none := by
+  unfold set?
+  simp only [Shape.Coord.ofList?]
+  split <;> rfl
 
 /--
 Indexing a vector with a `Fin n` index returns the scalar entry.
@@ -667,19 +712,6 @@ theorem forall₂_map {α : Type u} {β : Type v} {γ : Type w} {δ : Type x}
   intro coordinate
   simpa only [Tensor.map_apply] using
     hMap (left coordinate) (right coordinate) (hTensors coordinate)
-
-/-- Every mapped entry is related to its source entry when `f` relates each admissible value
-to itself. -/
-theorem forall₂_map_left {α : Type u} {β : Type v} [TorchLean.Storage α] [TorchLean.Storage β]
-    {predicate : α → Prop} {relation : β → α → Prop} {f : α → β} {shape : Shape}
-    {tensor : Tensor α shape} (hTensor : Forall predicate tensor)
-    (hMap : ∀ value, predicate value → relation (f value) value) :
-    Forall₂ relation (map f tensor) tensor := by
-  rw [forall_iff] at hTensor
-  rw [forall₂_iff]
-  intro coordinate
-  simpa only [Tensor.map_apply] using
-    hMap (tensor coordinate) (hTensor coordinate)
 
 /-- Mapping `g` and then `f` returns the tensor when `f` undoes `g` on every entry. -/
 theorem map_map_eq_self_of_forall {α : Type u} {β : Type v} [TorchLean.Storage α]

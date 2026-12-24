@@ -30,8 +30,7 @@ them.
 
 It is `WideSum.abs_fold_sub_le` with FloatLib's local errors: the rounding of a finite product and
 of a finite conversion down (`Model.abs_roundAt_sub_le_unitRoundoffAt`), the exact conversion up
-(`Model.cast_exact_of_extends`) and the relative error of a finite sum
-(`Model.abs_toReal_add_sub_le_unitRoundoffAt`).
+(`Model.cast_exact_of_extends`) and the relative error of a finite sum (`add_local`).
 
 ## Verifying a kernel
 
@@ -105,15 +104,7 @@ theorem abs_fold_wide_sub_le
         rwa [hup] at hx
       have hfin := Model.isFinite_of_isFinite_cast hwide hcast
       exact ⟨hfin, by rw [hup]; exact Model.cast_exact_of_extends hext hwide .nearest hfin⟩)
-    (fun x y hxy => by
-      obtain ⟨hx, hy⟩ := ExecFloat.Binary.isFinite_of_isFinite_add hxy hwide
-      refine ⟨hx, hy, ?_⟩
-      have hmodel : Model.isFinite (Model.add (toModel x) (toModel y)) = true := by
-        unfold ExecFloat.Binary.isFinite at hxy
-        rwa [ExecFloat.Binary.toModel_hAdd] at hxy
-      rw [ExecFloat.Binary.toModel_hAdd, add_zero]
-      exact (Model.abs_toReal_add_sub_le_unitRoundoffAt _ _ hwide hmodel).trans
-        (mul_le_mul_of_nonneg_left (abs_add_le _ _) hv))
+    (fun _ _ hxy => (add_local hxy hwide).imp_right (.imp_right (·.trans (add_zero _).ge)))
     (fun x hx => by
       have hcast : Model.isFinite (Model.cast wide narrow (toModel x)) = true := by
         unfold ExecFloat.Binary.isFinite at hx

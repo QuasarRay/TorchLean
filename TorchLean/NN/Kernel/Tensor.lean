@@ -8,6 +8,7 @@ module
 public import TorchLean.NN.Backend
 public import TorchLean.CUDA.Kernel.Program
 public import TorchLean.CUDA.Kernel.Launch
+public import TorchLean.CUDA.LibTorch.Controls
 public import TorchLean.Tensor.Constructors
 public import TorchLean.Tensor.TensorPack
 
@@ -27,7 +28,6 @@ scalar words in byte arrays, which callers never handle.
 
 namespace TorchLean.Kernel
 
-open Backend.Device
 
 /-- Read tensor arguments by operand number and row-major unsigned index.
 
@@ -86,17 +86,17 @@ private def upload {α : Type} [Storage α] (scalar : Scalar α) :
 
 /-- Execute a custom operation on `device`, returning an output of the requested shape.
 
-The Lean evaluator `Program.eval` runs it on the CPU and generated CUDA on the GPU. A scalar format
-outside the GPU arithmetic's limits, or without a GPU fused multiply-add for a kernel that has one
-(`ScalarFormat.supportsFma`), falls back to the Lean evaluator at the same precision and prints a
-diagnostic. A GPU output of more than `2 ^ 63 - 1` entries is an error. The GPU path is
+The Lean evaluator `Program.eval` runs it on `cpu` and the generated kernel on the others. A scalar
+format outside the GPU arithmetic's limits, or without a GPU fused multiply-add for a kernel that
+has one (`ScalarFormat.supportsFma`), falls back to the Lean evaluator at the same precision and
+prints a diagnostic. A GPU output of more than `2 ^ 63 - 1` entries is an error. The GPU path is
 foreign code that no theorem here covers.
 -/
 @[no_expose] def Program.run {α : Type} [Storage α]
     {shapes : List Shape} (program : Program α)
     (inputs : TensorPack α shapes) (shape : Shape)
-    (device : Backend.Device := cpu) : IO (Tensor α shape) := do
-  if device == cpu then
+    (device : Backend.Device := .cpu) : IO (Tensor α shape) := do
+  if device == .cpu then
     return ← IO.ofExcept (program.eval inputs shape |>.mapError reprStr)
   if !program.scalar.precision.isSupportedOnGPU then
     IO.eprintln "custom computation: this scalar format is CPU-only; keeping its precision on CPU"
@@ -108,7 +108,8 @@ foreign code that no theorem here covers.
   if shape.size > 2 ^ 63 - 1 then
     throw (IO.userError s!"kernel: output size {shape.size} exceeds native tensor addressing")
   let launch ← IO.ofExcept (Launch.ofScalar program.scalar shapes.length program.expression)
-  let values ← launch.runBytes (upload program.scalar inputs #[]) shape.size.toUInt64
+  let values ← LibTorch.withRuntime (host := device == .libTorch) <|
+    launch.runBytes (upload program.scalar inputs #[]) shape.size.toUInt64
   IO.ofExcept (program.scalar.unpack shape values)
 
 end TorchLean.Kernel

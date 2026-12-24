@@ -7,6 +7,9 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.IR.Loaded
+public import TorchLean.Tensor.Op.Columns.Ulps
+public import TorchLean.Verify.Capture.Compare
+public import TorchLean.Verify.Witness.Check
 
 /-!
 # Checking captured tensor computations
@@ -25,10 +28,14 @@ artifact with control flow, that its blocks compose (`TorchLean.IR.Flow.types`).
 over all paths: the possible state types are propagated through every branch and loop iteration,
 whether or not a run takes it, and each block must accept every state type that can reach it,
 each `cond` must select by a value usable as a branch index, and each loop's test must return one
-scalar Boolean. The arguments are not part of the artifact, so the types of the values the flow
-starts on are left to execution. The arguments and reference outputs are tensors that
+scalar Boolean. A request of `types` without `execute` or `compare` reads the artifact through
+`TorchLean.IR.loadPrograms` instead, which checks the count and bounds of each constant's words
+without decoding them. The arguments are not part of the artifact, so the types of the values the
+flow starts on are left to execution. The arguments and reference outputs are tensors that
 `TorchLean.IR.loadValue` reads, and an artifact with control flow runs by `TorchLean.IR.Flow.eval`
-in the language `TorchLean.IR.Flow.programs`.
+in the language `TorchLean.IR.Flow.programs`. Every tensor of a document of version 2 may be an
+entry of its tensors file, which the checks read from the tensors they are given
+(`TorchLean.IR.Tensors`).
 
 The report preserves the document's `capture_constraints` as unchecked metadata. The type and
 example-execution checks do not establish these conditions for all inputs.
@@ -51,6 +58,13 @@ agree with the IR or to be reproduced without `jax.jit`'s rewrites. An artifact 
 not emulated, and a mismatch in it fails without advice. The checker trusts the document's record of
 how XLA compiled the reference, so a forged record can at most add this advice to a failure.
 
+`certify` checks that the reference outputs are outputs the program allows under resolved choices
+(`TorchLean.IR.Choices`, the empty choices by default), step by step at the orders, schedules and
+outputs of the document's optional `"witness"` (`TorchLean.Witness.checkDocument`), and its meaning
+is `TorchLean.Witness.checkDocument_sound`. Under the empty choices the outputs it certifies match
+the evaluator's under the NaN policy, as `compare` checks them
+(`TorchLean.Witness.certified_empty`). An artifact with control flow is not certified.
+
 An unknown request is reported as unsupported and makes the report fail. Certificate checkers
 and proof APIs are separate tools with their own contracts.
 -/
@@ -72,50 +86,6 @@ def finding (name status message : String)
     (extra : List (String × Json) := []) : Json :=
   Json.mkObj ([("name", toJson name), ("status", toJson status), ("message", toJson message)] ++
     extra)
-
-/-- FloatLib's classification of one binary word: whether it is a NaN and whether it is
-subnormal, under the format's exceptional-value encoding. -/
-def binaryWordClass (format : FloatFormat) (word : Nat) : Bool × Bool :=
-  let model : Model format := Model.ofNatBits word
-  (Model.isNaN model, Model.isSubnormal model)
-
-/-- Whether two words of `dtype` agree: equal, or both NaNs unless `bitwise` is set. -/
-def isWordMatch (bitwise : Bool) (dtype : DType) (a b : Nat) : Bool :=
-  a == b || !bitwise && match dtype with
-    | .binary format => (Capture.binaryWordClass format a).1 && (Capture.binaryWordClass format b).1
-    | _ => false
-
-/-- The elements of one result that disagree with its reference. -/
-structure Mismatch where
-  /-- Positions of the elements that disagree under the requested NaN policy. -/
-  elements : Array Nat := #[]
-  /-- Elements where both words are NaNs with a different sign or payload. -/
-  nanWords : Nat := 0
-  /-- Elements of the result. -/
-  total : Nat := 0
-
-/-- Compare one result with its reference. Two NaNs agree unless `bitwise` is set. A result of
-index tuples fails, since a reference tensor has an element type and holds no index tuples. -/
-def compareResult (bitwise : Bool)
-    (output expected : Value Machine.reference) :
-    Except String Capture.Mismatch := do
-  if let .index bounds := output.type.port.kind then
-    throw s!"index tuples below {bounds}, and a reference tensor holds no index tuples"
-  unless output.type.dtype? == expected.type.dtype? &&
-      output.type.port.shape == expected.type.port.shape do
-    throw "a different element type or shape"
-  let (dtype, _, actual) ← IR.Program.Value.words output
-  let (_, _, wanted) ← IR.Program.Value.words expected
-  let mut result : Capture.Mismatch := { total := actual.size }
-  for index in [:actual.size] do
-    let a := actual[index]!
-    let b := wanted[index]!
-    if a != b then
-      if Capture.isWordMatch false dtype a b then
-        result := { result with nanWords := result.nanWords + 1 }
-      unless Capture.isWordMatch bitwise dtype a b do
-        result := { result with elements := result.elements.push index }
-  pure result
 
 end Capture
 
@@ -165,18 +135,20 @@ def Behavior.power : Behavior :=
 
 /--
 The window, in units in the last place of `dtype`, within which a value that XLA's own `rsqrt` or
-power function computes in `dtype` counts as reproduced: the largest distance measured between
-XLA's function and the IR's in that format, 2 for `rsqrt` and 1 for the power, in binary32 and
-binary64. XLA's power is within 1 ulp of the IR's for integral exponents and where `|y log x| < 1`.
-Elsewhere FloatLib's power is farther from it, and such a result is not reproduced. XLA computes
-binary16 and bfloat16 `rsqrt` and powers in binary32 and rounds once, so the window applies to the
-binary32 value before that rounding, and a node of a reduced format has none.
+power function computes in `dtype` counts as reproduced: the XLA bound of the op table's accuracy
+column (`Op.Ulps.window?` of `Op.Ulps.find?` at `rsqrt` or `pow`), the largest distance measured
+between XLA's function and the IR's in that format, in binary32 and binary64. XLA's power is within
+it of the IR's for integral exponents and where `|y log x| < 1`. Elsewhere FloatLib's power is
+farther from it, and such a result is not reproduced. XLA computes binary16 and bfloat16 `rsqrt`
+and powers in binary32 and rounds once, so the window applies to the binary32 value before that
+rounding, and a node of a reduced format has none.
 -/
-def Behavior.window (behavior : Behavior) (dtype : DType) : Option Nat :=
-  if !(dtype == DType.float32 || dtype == DType.float64) then none
-  else if behavior == reciprocalSquareRoot then some 2
-  else if behavior == power then some 1
-  else none
+def Behavior.window (behavior : Behavior) (dtype : DType) : Option Nat := do
+  let tag ← if behavior == reciprocalSquareRoot then some "rsqrt"
+    else if behavior == power then some "pow" else none
+  let precision ← if dtype == DType.binary .binary32 then some Op.Ulps.Precision.binary32
+    else if dtype == DType.binary .binary64 then some .binary64 else none
+  (← Op.Ulps.find? tag).window? .xla precision
 
 /-- How XLA compiled a Jaxpr reference, as the document records it. -/
 structure Compilation where
@@ -345,13 +317,14 @@ def castTo (r : IR.Ref) (target : DType) (site : Site) : BuildM IR.Ref := do
 step rounded to the format. XLA computes bfloat16 in binary32, where the conversions between
 operations block the rewrites. -/
 def isDivisionRewriteFormat (dtype : DType) : Bool :=
-  dtype == DType.float16 || dtype == DType.float32 || dtype == DType.float64
+  dtype == DType.binary .binary16 || dtype == DType.binary .binary32 ||
+    dtype == DType.binary .binary64
 
 /-- Formats in which the emulation rewrites divisions by square roots, reciprocal square roots
 and powers. The IR computes binary16 `rsqrt` and `pow` in binary32, so these patterns are not
 binary16 operations there. -/
 def isRootRewriteFormat (dtype : DType) : Bool :=
-  dtype == DType.float32 || dtype == DType.float64
+  dtype == DType.binary .binary32 || dtype == DType.binary .binary64
 
 /--
 A division as XLA's CPU code computes it. A broadcast divisor, or under `jax.jit` a constant one,
@@ -373,13 +346,13 @@ def emitDivision (fuel : Nat) (num den : IR.Ref) (shape : Shape) (dtype : DType)
     emulation.isInComputation site.computation den.node
   if emulation.isBroadcastIn site.computation den || constant then
     let site := { site with behavior := some Behavior.divisorReciprocal }
-    if dtype == DType.bfloat16 then
-      let wide ← castTo num DType.float32 site
-      let divisor ← castTo den DType.float32 site
-      let one ← ones DType.float32 shape site
-      let reciprocal ← divide one divisor DType.float32 site
-      let product ← multiply wide reciprocal DType.float32 site
-      castTo product DType.bfloat16 site
+    if dtype == DType.binary .bfloat16 then
+      let wide ← castTo num (DType.binary .binary32) site
+      let divisor ← castTo den (DType.binary .binary32) site
+      let one ← ones (DType.binary .binary32) shape site
+      let reciprocal ← divide one divisor (DType.binary .binary32) site
+      let product ← multiply wide reciprocal (DType.binary .binary32) site
+      castTo product (DType.binary .bfloat16) site
     else
       let one ← ones dtype shape site
       let reciprocal ← divide one den dtype site
@@ -423,7 +396,8 @@ def emitDivision (fuel : Nat) (num den : IR.Ref) (shape : Shape) (dtype : DType)
 /-- The exponent `2`, `3` or `-1` that `jax.jit` computes as products or a reciprocal, when every
 element of a binary16, binary32 or binary64 exponent is that integer. -/
 def productExponent (dtype : DType) (exponent : Value Machine.reference) : Option Int := do
-  guard (dtype == DType.float16 || dtype == DType.float32 || dtype == DType.float64)
+  guard (dtype == DType.binary .binary16 || dtype == DType.binary .binary32 ||
+    dtype == DType.binary .binary64)
   let .binary format := dtype | none
   let (_, _, words) ← (IR.Program.Value.words exponent).toOption
   guard !words.isEmpty
@@ -432,9 +406,9 @@ def productExponent (dtype : DType) (exponent : Value Machine.reference) : Optio
 /-- The binary16 operand of a binary32 output: a conversion of a binary16 value, as the JAX
 importer writes the base of a binary16 power. -/
 def Emulation.halfSource (emulation : Emulation) (r : IR.Ref) : Option IR.Ref := do
-  guard (emulation.dtypeAt r == some DType.float32)
+  guard (emulation.dtypeAt r == some (DType.binary .binary32))
   let some (.cast _ source _, _) := emulation.output? r | none
-  guard (emulation.dtypeAt source == some DType.float16)
+  guard (emulation.dtypeAt source == some (DType.binary .binary16))
   pure source
 
 /-- Build the emulated program from the IR program, its payload and the outputs `steps` of its
@@ -470,7 +444,7 @@ def emulate (program : IR.Program) (payload : Program.Payload Machine.reference)
                   productExponent dtype
               else none
             let (operand, format) := match Emulation.halfSource emulation base with
-              | some source => (source, DType.float16)
+              | some source => (source, DType.binary .binary16)
               | none => (base, dtype)
             let multiply (a b : IR.Ref) : BuildM IR.Ref :=
               emit (.node (.op ⟨_, _, Op.mul (s := shape) .scalar⟩ #[a, b]))
@@ -496,7 +470,8 @@ def emulate (program : IR.Program) (payload : Program.Payload Machine.reference)
 /-- Whether XLA's CPU code flushes subnormal values of `dtype`: bfloat16, binary32 and binary64.
 It computes binary16 in binary32, where binary16 subnormals are normal. -/
 def isFlushingFormat (dtype : DType) : Bool :=
-  dtype == DType.bfloat16 || dtype == DType.float32 || dtype == DType.float64
+  dtype == DType.binary .bfloat16 || dtype == DType.binary .binary32 ||
+    dtype == DType.binary .binary64
 
 /-- Operations whose subnormal operands and results XLA's CPU code flushes to zero, as measured.
 Negation, `abs`, `sin`, layout operations and binary32 and bfloat16 `tanh` keep them. -/
@@ -509,7 +484,7 @@ def isFlushingOperation (node : Program.Step) (dtype : DType) : Bool :=
   | .node (.op ⟨_, _, .mean ..⟩ _) | .node (.op ⟨_, _, .contract ..⟩ _)
   | .node (.op ⟨_, _, .matmul ..⟩ _) | .node (.op ⟨_, _, .div .none _⟩ _)
   | .node (.op ⟨_, _, .rsqrt⟩ _) => true
-  | .node (.op ⟨_, _, .tanh⟩ _) => dtype == DType.float64
+  | .node (.op ⟨_, _, .tanh⟩ _) => dtype == DType.binary .binary64
   | _ => false
 
 /-- Whether step `id`, `node`, flushes its operands and its result, where a step that `jax.jit`
@@ -521,8 +496,10 @@ def Emulation.flushing (emulation : Emulation) (id : Nat) (node : Program.Step) 
   match node with
   | .cast _ source _ =>
       let source := emulation.dtypeAt source
-      (dtype == DType.float64 && (source == some DType.float32 || source == some DType.bfloat16),
-        source == some DType.float64 && (dtype == DType.float32 || dtype == DType.bfloat16))
+      (dtype == DType.binary .binary64 &&
+          (source == some (DType.binary .binary32) || source == some (DType.binary .bfloat16)),
+        source == some (DType.binary .binary64) &&
+          (dtype == DType.binary .binary32 || dtype == DType.binary .bfloat16))
   | _ =>
       let flush := isFlushingFormat dtype && isFlushingOperation node dtype
       (flush, flush)
@@ -926,13 +903,13 @@ end XLA
 
 namespace Capture
 
-/-- Compare the IR's results with the reference tensors in `field`, returning the references and
-the elements that differ. -/
+/-- Compare the IR's results with the reference tensors in `field`, read from `tensors` where they
+are entries of the document's tensors file, returning the references and the elements that
+differ. -/
 def mismatches (bitwise : Bool) (document : Json) (field : String)
-    (results : Array (Value Machine.reference)) :
+    (results : Array (Value Machine.reference)) (tensors : Tensors := ∅) :
     Except String (Array (Value Machine.reference) × Array (Nat × Capture.Mismatch)) := do
-  let reference ← (← (← document.getObjVal? field).getArr?).mapM
-    (IR.loadValue Machine.reference)
+  let reference ← IR.loadTensors Machine.reference field document tensors
   unless results.size == reference.size do
     throw s!"IR comparison: {field} has {reference.size} results, the program {results.size}"
   let found ← (results.zip reference).mapIdxM fun i (output, expected) =>
@@ -965,10 +942,11 @@ whether the IR agrees with it, or the emulation of XLA's CPU code without `jax.j
 with a sentence and report entries. -/
 def eagerCheck (bitwise : Bool) (document : Json) (program : IR.Program)
     (payload : Program.Payload Machine.reference) (arguments : Array (Value Machine.reference))
-    (steps : Array (List (Value Machine.reference))) (results : Array (Value Machine.reference)) :
-    Bool × String × Json :=
+    (steps : Array (List (Value Machine.reference))) (results : Array (Value Machine.reference))
+    (tensors : Tensors := ∅) : Bool × String × Json :=
   let outcome : Except String (Bool × String × Json) := do
-    let (reference, found) ← Capture.mismatches bitwise document "eager_reference_outputs" results
+    let (reference, found) ←
+      Capture.mismatches bitwise document "eager_reference_outputs" results tensors
     let differing := found.filter (!·.2.elements.isEmpty)
     if differing.isEmpty then
       return (true, "the IR's results equal the primitive-by-primitive reference",
@@ -996,13 +974,14 @@ without control flow, or a `"flow"` that is one `block`), and is `none` for any 
 Jaxpr document with a CPU reference and a trace, a failure whose differing elements the emulation
 of XLA's CPU code reproduces carries the behaviours in `consistent_with` as advice. With a
 `jax.jit` reference this also needs the document's primitive-by-primitive reference, when it has
-one, to agree with the IR or be reproduced without `jax.jit`. -/
+one, to agree with the IR or be reproduced without `jax.jit`. The reference tensors are read from
+`tensors` where they are entries of the document's tensors file. -/
 def compareFinding (bitwise : Bool) (document : Json)
     (trace : Option (IR.Program × Program.Payload Machine.reference ×
       Array (Value Machine.reference) × Array (List (Value Machine.reference))))
-    (results : Array (Value Machine.reference)) : Bool × Json :=
+    (results : Array (Value Machine.reference)) (tensors : Tensors := ∅) : Bool × Json :=
   let name := "compare"
-  match Capture.mismatches bitwise document "reference_outputs" results with
+  match Capture.mismatches bitwise document "reference_outputs" results tensors with
   | .error message => (false, Capture.finding name "failed" message)
   | .ok (reference, found) =>
       let nanWords := found.foldl (· + ·.2.nanWords) 0
@@ -1061,6 +1040,7 @@ def compareFinding (bitwise : Bool) (document : Json)
               else
                 let (consistent, sentence, eager) :=
                   Capture.eagerCheck bitwise document program payload arguments steps results
+                    tensors
                 if consistent then
                   (false, Capture.finding name "failed"
                     (advice ++ s!" Without jax.jit, {sentence}.")
@@ -1115,34 +1095,54 @@ select, so for another platform the IR need not contain the program that compute
 agree whatever their sign and payload unless `bitwise` is set (`compareFinding`).
 A comparison can expose legitimate differences in reduction or elementary-function
 implementations, so a mismatch alone does not identify a bug, but it always fails.
+`certify` checks the reference outputs against the outputs the program allows under `choices`,
+with the document's `"witness"` if it has one (`Witness.checkDocument`, sound by
+`Witness.checkDocument_sound`): `certified`, `failed`, or `unsupported` for an artifact with
+control flow. Under the default empty choices the outputs it certifies match the evaluator's, as
+`compare` checks them (`Witness.certified_empty`).
 
-After a run, the report's `outputs` holds each result as `Capture.resultToJson` writes it, and
-`conversion_flags` the run's complete conversion status (`Capture.flagsToJson`). A result that
-`Capture.resultToJson` cannot write fails `execute` and `compare` with its message.
+The report's `bitwise` and `choices` are the arguments, and `witness` says whether the document
+holds one, so a `certified` finding names the freedoms it was found under. After a run, `outputs`
+holds each result as `Capture.resultToJson` writes it, and `conversion_flags` the run's complete
+conversion status (`Capture.flagsToJson`). A result that `Capture.resultToJson` cannot write fails
+`execute` and `compare` with its message.
+
+Every tensor that is an entry of the document's tensors file is read from `tensors`. Without
+`execute` or `compare`, the artifact is read by `IR.loadPrograms`, which checks the count and
+bounds of each constant's words without decoding them; with either, by `IR.loadFlow`, and `types`
+checks the programs it loads.
 -/
 def Capture.check (document : Json) (requests : Array String := #["types"])
-    (bitwise : Bool := false) : Json := Id.run do
+    (bitwise : Bool := false) (choices : IR.Choices := {}) (tensors : Tensors := ∅) :
+    Json := Id.run do
   let mut findings : Array Json := #[]
   let mut ok := true
   let mut outputs : Json := .null
   let mut conversionFlags : Json := .null
   let platform := document.getObjValD "reference_platform"
-  let device : Except String Backend.Device :=
-    if platform.isNull then pure .cpu else do
-      let name ← platform.getStr?
-      let device ← Backend.Device.parse name
-      if device.cliName == name then pure device else throw s!"{name} is not a device's own name"
-  let loaded := IR.loadFlow document (device.toOption.getD .cpu)
-  let typed : Except String Unit := do
+  let device := IR.loadDevice document
+  let runs := requests.any fun request => request == "execute" || request == "compare"
+  let loaded? := if runs then some (IR.loadFlow document (device.toOption.getD .cpu) tensors)
+    else none
+  let programs? := if runs then none else some (IR.loadPrograms document tensors)
+  let typesOf {P : Type} (loaded : Except String (Flow (IR.Program × P) × Nat)) :
+      Except String Unit := do
     let (flow, fuel) ← loaded
     discard <| Flow.types fuel flow 0 [none]
+  let typed : Except String Unit := match loaded?, programs? with
+    | some loaded, _ => typesOf loaded
+    | none, some programs => typesOf programs
+    | none, none => throw "IR: the document was not loaded"
+  let flat : Bool := match loaded?, programs? with
+    | some (.ok (.block _, _)), _ | some (.error _), _ => true
+    | none, some (.ok (.block _, _)) | none, some (.error _) => true
+    | _, _ => false
   let execution : Except String _ := do
-    unless requests.any (fun request => request == "execute" || request == "compare") do
-      throw "Execution was not requested."
+    let some loaded := loaded? | throw "Execution was not requested."
     let (flow, fuel) ← loaded
     discard <| device.mapError (s!"IR: the document's reference_platform \
       {platform.compress} names no device the program runs on: " ++ ·)
-    let arguments ← IR.loadArguments Machine.reference document
+    let arguments ← IR.loadArguments Machine.reference document tensors
     let (trace, results, flags) ← match flow with
       | .block (program, payload) => do
           let (steps, flags) ← program.run Machine.reference payload arguments
@@ -1172,9 +1172,19 @@ def Capture.check (document : Json) (requests : Array String := #["types"])
           | .ok (trace, results, _, _) =>
               if request == "execute" then
                 (true, finding request "executed"
-                  "CPU reference execution completed for the supplied arguments.")
+                  "The reference execution completed for the supplied arguments.")
               else
-                compareFinding bitwise document trace results
+                compareFinding bitwise document trace results tensors
+      | "certify" =>
+          if flat then
+            match Witness.checkDocument document choices bitwise tensors with
+            | .ok () => (true, finding request "certified"
+                "The reference outputs are outputs the program allows under the choices, run \
+                step by step on the reference runtime at the witnessed orders, schedules and \
+                outputs, for the supplied arguments only.")
+            | .error message => (false, finding request "failed" message)
+          else (false, finding request "unsupported"
+            "certify checks artifacts without control flow; nothing was certified.")
       | _ =>
           (false, finding request "unsupported"
             s!"No checker for `{request}`; no proof was produced.")
@@ -1184,8 +1194,10 @@ def Capture.check (document : Json) (requests : Array String := #["types"])
     ok := false
     findings := #[finding "request" "failed" "At least one check must be requested."]
   return Json.mkObj [
-    ("format", toJson "torchlean.verification"), ("ok", toJson ok),
-    ("checks", toJson findings), ("outputs", outputs), ("conversion_flags", conversionFlags),
+    ("format", toJson "torchlean.verification"), ("version", toJson (1 : Nat)), ("ok", toJson ok),
+    ("checks", toJson findings), ("bitwise", toJson bitwise), ("choices", choices.toJson),
+    ("witness", toJson (document.getObjVal? "witness").isOk), ("outputs", outputs),
+    ("conversion_flags", conversionFlags),
     ("capture_constraints", (document.getObjVal? "capture_constraints").toOption.getD (.arr #[])),
     ("capture_constraints_status", toJson "not_checked"),
     ("frontend_equivalence", toJson "not_checked"),

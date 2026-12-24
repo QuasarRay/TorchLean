@@ -177,6 +177,7 @@ def parseFlatBox? (dim : Nat) (v : Value) : IO (Option (FlatBox (ExecFloat.Binar
   match v with
   | .null => pure none
   | _ =>
+      IO.ofExcept <| v.checkKeys ["lo", "hi"] "ibp[i]"
       let lo ← decimalVec "ibp[i].lo" dim (← IO.ofExcept (v.field "lo" "ibp[i]"))
       let hi ← decimalVec "ibp[i].hi" dim (← IO.ofExcept (v.field "hi" "ibp[i]"))
       unless (List.finRange dim).all fun i => DecimalJson.Decimal.isLE (lo i) (hi i) do
@@ -236,6 +237,7 @@ def parseAffineBounds? (inDim outDim : Nat) (v : Value) :
   match v with
   | .null => pure none
   | _ =>
+      IO.ofExcept <| v.checkKeys ["loA", "loC", "hiA", "hiC"] "crown[i]"
       let field (k : String) : IO Value := IO.ofExcept (v.field k "crown[i]")
       let loA ← decimalMatrix "crown[i].loA" outDim inDim (← field "loA")
       let loC ← decimalVec "crown[i].loC" outDim (← field "loC")
@@ -347,6 +349,7 @@ The producer may omit `"alpha"`, and then no node has a custom α vector. Whenev
 def parse (dims : Array Nat) (top : Value) :
     IO CROWNNode := do
   let ctxV ← IO.ofExcept <| top.field "ctx" "top-level"
+  IO.ofExcept <| ctxV.checkKeys ["inputId", "inputDim"] "ctx"
   let inputId ← IO.ofExcept <| ctxV.field "inputId" "ctx" >>= (·.nat "ctx.inputId")
   let inputDim ← IO.ofExcept <| ctxV.field "inputDim" "ctx" >>= (·.nat "ctx.inputDim")
   let ctx : CROWN.AffineContext := { inputId := inputId, inputDim := inputDim }

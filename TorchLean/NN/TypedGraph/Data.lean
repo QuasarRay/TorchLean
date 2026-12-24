@@ -20,8 +20,7 @@ with the local adjointness law. `NodeData.prepare` saves one execution of a node
 
 ## Main declarations
 
-- `TorchLean.Tape.NodeData`, with `NodeData.prepare`, `NodeData.ofLocalCompact` and the
-  addition node `NodeData.add`.
+- `TorchLean.Tape.NodeData`, with `NodeData.prepare` and `NodeData.ofLocalCompact`.
 - `TorchLean.Tape.GraphData`, with the evaluator `GraphData.eval` (compiled through
   `GraphData.eval_eq_evalFast`), the JVP `GraphData.jvpCtx` (compiled through
   `GraphData.jvpCtx_eq_jvpCtxFast` to the one-pass `GraphData.evalJVP`) and the reverse pass
@@ -274,17 +273,6 @@ theorem prepare_validate_ofPack {α Δ : Type} [Storage α]
     (node.prepare (TensorContext.ofPack ctx) data).validate = fun _ => node.validate ctx data :=
   congrArg PreparedPrograms.validate (prepare_ofPack node ctx data)
 
-/-- Executable binary add node (two parents of the same shape). -/
-def add {α : Type} {Δ : Type} [Storage α] [Zero α] [Add α]
-    {Γ : List Shape} {s : Shape}
-    (a b : Idx Γ s) : NodeData α Δ Γ s :=
-  { forward := fun ctx _d => (getIdx (xs := ctx) a + getIdx (xs := ctx) b)
-    jvp := fun _ctx dctx _d => getIdx (xs := dctx) a + getIdx (xs := dctx) b
-    vjp := fun _ctx _d δ =>
-      TensorPack.add (α := α) (ss := Γ)
-        (TensorPack.single (α := α) (Γ := Γ) a δ)
-        (TensorPack.single (α := α) (Γ := Γ) b δ) }
-
 end NodeData
 
 /-- Executable-only graph: the `SnocGraph` of `NodeData`. -/
@@ -496,17 +484,6 @@ theorem backpropCtxSaved_eval [Add α] {ss : SnocList Shape} (g : GraphData α �
   | snoc g node ih =>
       simp only [backpropCtxSaved, backpropCtx_snoc, eval, Pack.cast_symm, Pack.unsnoc_snoc, ih]
 
-/-- `backpropCtx` over one forward evaluation, which does not re-evaluate the prefix at every
-node. -/
-def backpropCtxFast [Add α] {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
-    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α Γ :=
-  g.backpropCtxSaved d (g.eval x d) seed
-
-/-- Compile the reverse pass to the one forward evaluation. -/
-@[csimp] theorem backpropCtx_eq_backpropCtxFast : @backpropCtx = @backpropCtxFast := by
-  funext α storage Δ Γ add ss graph inputs data seed
-  simp only [backpropCtxFast, backpropCtxSaved_eval]
-
 end GraphData
 
 end
@@ -561,46 +538,6 @@ theorem backpropAllCtx_snoc {α : Type} {Δ : Type} [Storage α] [Add α] {Γ : 
       let gradsPrev := g.backpropAllCtx x d seedPrev'
       Pack.cast (h := assoc) (Pack.snoc (ss := Γ ++ ss) (τ := τ) gradsPrev seedOut) :=
   rfl
-
-/-- `backpropAllCtx` over a saved forward context `ctx` of `Γ ++ ss`, as `backpropCtxSaved` is for
-`backpropCtx`. -/
-def backpropAllCtxSaved {α : Type} {Δ : Type} [Storage α] [Add α]
-    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (d : Δ)
-    (ctx seed : TensorPack α (Γ ++ ss)) : TensorPack α (Γ ++ ss) :=
-  match g with
-  | .nil => seed
-  | .snoc (ss := ssPrev) (τ := τ) g node =>
-      let ctxPrev := (Pack.unsnoc (Pack.cast (h :=
-        (SnocList.append_toList_snoc Γ ssPrev τ).symm) ctx)).1
-      let seed' := Pack.cast (h := (SnocList.append_toList_snoc Γ ssPrev τ).symm) seed
-      Pack.cast (h := SnocList.append_toList_snoc Γ ssPrev τ)
-        (Pack.snoc
-          (backpropAllCtxSaved g d ctxPrev
-            (TensorPack.add (Pack.unsnoc seed').1 (node.vjp ctxPrev d (Pack.unsnoc seed').2)))
-          (Pack.unsnoc seed').2)
-
-/-- Over the context that `eval` computes, `backpropAllCtxSaved` is `backpropAllCtx`. -/
-theorem backpropAllCtxSaved_eval {α : Type} {Δ : Type} [Storage α] [Add α]
-    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ) (d : Δ)
-    (seed : TensorPack α (Γ ++ ss)) :
-    g.backpropAllCtxSaved d (g.eval x d) seed = g.backpropAllCtx x d seed := by
-  induction g with
-  | nil => rfl
-  | snoc g node ih =>
-      simp only [backpropAllCtxSaved, backpropAllCtx_snoc, eval, Pack.cast_symm, Pack.unsnoc_snoc,
-        ih]
-
-/-- `backpropAllCtx` over one forward evaluation. -/
-def backpropAllCtxFast {α : Type} {Δ : Type} [Storage α] [Add α]
-    {Γ : List Shape} {ss : SnocList Shape} (g : GraphData α Δ Γ ss) (x : TensorPack α Γ)
-    (d : Δ) (seed : TensorPack α (Γ ++ ss)) : TensorPack α (Γ ++ ss) :=
-  g.backpropAllCtxSaved d (g.eval x d) seed
-
-/-- Compile the dense reverse pass to the one forward evaluation. -/
-@[csimp] theorem backpropAllCtx_eq_backpropAllCtxFast :
-    @backpropAllCtx = @backpropAllCtxFast := by
-  funext α Δ storage add Γ ss graph inputs data seed
-  simp only [backpropAllCtxFast, backpropAllCtxSaved_eval]
 
 end GraphData
 

@@ -69,16 +69,25 @@ the triangle relaxation `ReLU.relaxUpperScalar`. Both are the identity when `l >
 the interval box proves fixes a neuron's relaxation instead. A certificate supplies the slopes, a
 ReLU whose slopes are not a vector of its width in `[0, 1]` gets no forms (`ReLU.slopes?`), and
 `Op.runAlphaCROWN` takes CROWN's adaptive slope `ReLU.defaultAlphaVector`, `1` when `u > -l` and `0`
-otherwise. TorchLean does not optimize the slopes. The forward rules reassociate the scalar's own
-arithmetic, so the pass runs only at an ordered field with `LawfulContext α`.
+otherwise. TorchLean does not optimize the slopes. `Op.runForward` is the same pass with the
+pre-activation boxes of the forward mode of Xu et al. (2020): a ReLU reads the box of its input's
+forms evaluated on the input box (`Op.concretize`), met with the interval table where it has a box.
+An optional `chord` replaces the upper line of an unstable neuron by the line of slope `ρ s` above
+ReLU on `[l, u]` (`ReLU.phaseChordUpperScalar`, `ReLU.chordUpper`), where `s` is the chord's slope;
+an exact scalar rounds `s` to a short dyadic so that the bit length of its forms grows linearly with
+depth. The forward rules reassociate the scalar's own arithmetic, so the pass runs only at an ordered
+field with `LawfulContext α`: `ℝ`, and `ℚ` with its scoped exact instances, where every rule is exact
+and the step at a node read as reals is the step over `ℝ` (`Certificate.Rational.alphaStep?_real`).
 
 **Soundness.** Each pass has an enclosure theorem about successful real runs of the graph:
 `Op.Directed.encloses_of_run` for interval propagation and
 `CROWN.BoundRun.outputBox_encloses_of_run` (with its siblings) for the backward queries, both at
-every scalar with lawful endpoint operations, and `Op.Alpha.encloses_of_run` for the forward pass at
-`ℝ`. Their premises are that the seed boxes or the interval table enclose the run, for the rounded
-passes that the payload of the real run holds the reals of the rounded constants, and for the
-forward pass that the designated input's value is the input point. A bound therefore holds at every
+every scalar with lawful endpoint operations, `ℚ` among them, and `Op.Alpha.encloses_of_run` and
+`Op.runForward_encloses` for the forward passes at `ℝ`, with `Certificate.Rational.runAlphaCROWN_encloses_rat`
+and `Certificate.Rational.runForward_encloses_rat` at `ℚ`. Their premises are that the seed boxes or
+the interval table enclose the run, for the rounded passes that the payload of the real run holds
+the reals of the rounded constants, and for the forward passes that the designated input's value is
+the input point (and, with intermediate bounds from the forms, that the input box encloses it). A bound therefore holds at every
 input of the box for the graph it was computed on. It says nothing about a source model that no
 theorem relates to that graph, or about a native execution. The theorems and their premises are
 listed file by file under [`Op/` modules](#op-modules).
@@ -111,12 +120,13 @@ the CROWN linear rule (`AffineBounds.linear`) uses.
    FloatLib, the exact real `LawfulNonlinearBoundOps` instance, and `BoundOps.outward` with its
    lawful and nonlinear companions, which round exact real results outward with a FloatLib
    rounder. `BoundOps/Rounded.lean` holds the instances of the rounded reals `Rounded format`
-   of every binary format, and `BoundOps/Binary32.lean` those of FloatLib's executable binary32
-   arithmetic.
+   of every binary format, `BoundOps/Binary32.lean` those of FloatLib's executable binary32
+   arithmetic, and `BoundOps/Rational.lean` the exact instances of `ℚ`.
 3. `MLP.lean` and `MLP/`: interval bounds `MLP.boundIBP l1 l2` of the library two-layer ReLU MLP
-   `MLP.forward l1 l2` on vectors. `MLP.boundIBP_sound` proves the interval bound sound over `ℝ`.
-   `MLP/Distillation.lean` holds the real-valued IBP check that a student two-layer MLP stays
-   within `eps` of its teacher on an input box, with its soundness theorem.
+   `MLP.forward l1 l2` on vectors. They are the interval pass of graphs on the MLP's graph
+   `MLP.graph`, the chain dense, ReLU, dense of the monotonicity checker, with the weights of `l1`
+   and `l2` (`MLP.runIBP_graph`, at every scalar without NaNs), so `MLP.boundIBP_sound`, the
+   interval bound sound over `ℝ`, follows from `Op.runIBP_encloses`.
 4. `Graph.lean`: the lower and upper affine forms between vectors of fixed lengths
    (`AffineBounds`) and their evaluation on a box, the same forms packed with both lengths for the
    CROWN passes (`FlatAffineBounds`), and the `ℓ∞` input box around a tensor
@@ -252,7 +262,7 @@ builds a dense matrix. General shape support is not a memory or speed guarantee.
 adjoint of convolution are those of `Op.conv` (`Tensor.convCLM`, `Tensor.conv_eq_sum`,
 `Tensor.inner_conv_eq_inner_convBackwardInput` and `HasPullbackAt.conv` in
 `TorchLean/NN/Op/Conv.lean`), and its rounding error at every IEEE format is
-`Roundoff.conv_mixedError`. At any geometry, valid or not, the real convolution `Tensor.convWith`
+`Roundoff.Tensor.conv.value_mixedError`. At any geometry, valid or not, the real convolution `Tensor.convWith`
 in the left fold is the bilinear map `Tensor.convWithCLM`, and the derivative of
 `Conv.forwardWith` in its input, with the kernel and bias fixed, sends a variation to the same
 convolution of it with zero bias (`Conv.fderiv_forwardWith_input`).
@@ -308,8 +318,12 @@ when an endpoint of its box is a NaN.
 The instances differ in what they can bound:
 
 - `ℝ`: exact arithmetic, with `LawfulBoundOps` holding by definition (`instLawfulBoundOpsReal`).
-- `ℚ`: the scoped exact instance and its laws in `TorchLean.Verify.Certificate.Rational`
-  (`instLawfulBoundOpsRat`).
+- `ℚ` (`BoundOps/Rational.lean`, scoped in `TorchLean.RationalAlgebraic`): exact arithmetic, with
+  `LawfulBoundOps` reading each rational as itself (`instLawfulBoundOpsRat`). Division by an
+  interval that avoids zero is exact, sigmoid gets `[0, 1]`, tanh, sine and cosine `[-1, 1]`, a
+  layer-normalization row of `n` entries the bound `⌈√n⌉`, and exp, log and the square root none
+  (`instLawfulNonlinearBoundOpsRat`). Every pass runs at `ℚ` in exact arithmetic on every graph, and
+  the theorems at a lawful scalar hold there.
 - `Rounded format` (`BoundOps/Rounded.lean`): exact real results rounded outward to the grid of
   `format` (`BoundOps.outward` at the format's rounder), with proved `LawfulBoundOps` and
   `LawfulNonlinearBoundOps` instances. It is a noncomputable proof model with an unbounded
@@ -345,13 +359,14 @@ the node's IBP box and propagates no coefficients to the parents. Binary product
 McCormick planes and ReLU its CROWN lines. A CROWN result need not tighten IBP. The soundness
 theorems of the passes are in `Op/`: `Op.Directed.encloses_of_run` for interval propagation at any
 scalar with lawful endpoint operations, `CROWN.BoundRun.outputBox_encloses_of_run` and its siblings
-for the backward queries, and `Op.Alpha.encloses_of_run` for the forward α-CROWN pass at `ℝ`. Each
-holds on a successful real run of the graph.
+for the backward queries, and `Op.Alpha.encloses_of_run` and `Op.runForward_encloses` for the
+forward α-CROWN passes at `ℝ`, through the cast at `ℚ`. Each holds on a successful real run of the
+graph.
 
 The backward sweep takes no supplied ReLU slopes: its lower line has CROWN's adaptive slope, and the
 supplied α slopes belong to the forward pass.
 Relating a rounded result to a separate native execution also needs the finite-precision bridge
-of [`TorchLean/Verify/RuntimeApprox`](../TorchLean/Verify/RuntimeApprox/README.md).
+of [`TorchLean/Verify/Roundoff`](../TorchLean/Verify/Roundoff/README.md).
 
 ### Adding an operator
 
@@ -372,8 +387,18 @@ node certificates, and `lake exe verify` has no command for them. Of these, only
 `CROWNNode.check` decides a per-node α-CROWN certificate by `Certificate.FiniteArtifact.isAccepted`
 (`CROWNNode.verdict_isAccepted_iff`). For nonempty vector linear/ReLU chains,
 `FiniteArtifact.isAccepted` checks the supplied bounds against exact rational transfers, with no
-binary32 replay. It rejects inward-rounded affine coefficients even when they agree with binary32
+binary32 replay: `Certificate.Rational.checkTable`, run on the graph of the decoded program, asks
+every entry to dominate over the input box the forward step at its node on the entries before it.
+That check works on every graph of registered operators (`Certificate.Rational.checkTable_sound`,
+from `Op.encloses_of_contained`), and the linear/ReLU chain is the fragment the binary32 certificate
+format decodes. It rejects inward-rounded affine coefficients even when they agree with binary32
 replay, and accepts bounds from any producer that dominate the exact transfers.
+
+The check validates the supplied entries, which a pass that computes its own bounds never reads, so
+it stays beside the passes. On the artifact the private suite tests, the
+binary32 replay's own table fails the check, since its upper form lies below the graph's value,
+while the exact forward pass with the same slopes, which ignores the table, proves the true claim.
+A certificate is a claim about its table, and the pass a claim about the network.
 `FiniteArtifact.isAccepted_graph_sound` (in `TorchLean.Verify.Certificate.FiniteArtifact.Semantics`)
 then proves that the original graph, read with the exact real values of those binary32 parameters,
 satisfies every requested output inequality on the whole input box. The checker needs bounds for the
@@ -462,13 +487,20 @@ every verdict and the path it uses.
   (`Op.Directed.layerNormBox?_encloses`, `Op.Directed.layerNormRange_encloses`).
 - `Op/Alpha.lean`: the forward pass (`Op.alphaStep?`) at `ℝ`. Every affine bound it gives a node
   encloses, at the input point, the node's flat value in a successful real run
-  (`Op.Alpha.encloses_of_run`). The theorem assumes that the interval table encloses the run and
-  that the designated input's value is the point. The slopes need no premise: a ReLU whose slopes
-  are not a vector of its width in `[0, 1]` gets no forms (`ReLU.slopes?`).
+  (`Op.Alpha.encloses_of_run`). The theorem assumes that the interval table encloses the run, that
+  the designated input's value is the point, and that the chord slopes (if any) stay nonnegative
+  (`ReLU.ChordNonneg`). The ReLU slopes need no premise: a ReLU whose slopes are not a vector of
+  its width in `[0, 1]` gets no forms (`ReLU.slopes?`).
   `CROWN.Op.alphaRule?_encloses` is the rule of one node, and `CROWN.Op.runAlphaCROWN_encloses`
   covers the engine's own table. `FlatBox/Affine/Real.lean` holds the real relaxation lemmas the
   α-CROWN and phased α-CROWN proofs share (the sign-split linear rule, the ReLU and phase
   relaxations) and the reading of affine bounds at an input point (`EnclosesAtInput`).
+- `Op/Forward.lean`: the forward pass with intermediate bounds from its forms (`Op.runForward`) at
+  `ℝ`. Its bounds enclose every successful real run whose input the input box encloses
+  (`Op.runForward_encloses`), and so does every table each of whose entries contains what the step
+  gives at its node from the entries before it (`Op.encloses_of_contained`), the theorem behind the
+  checked certificate tables. `TorchLean/Verify/Certificate/Rational/Forward.lean` casts both passes
+  from `ℚ` to `ℝ`, and `Rational/Check.lean` holds the exact table check `Rational.checkTable`.
 - `Op/ExecCROWN.lean`: CROWN on graphs of registered operators from an interval table. The backward
   pass (`Op.backwardObjective?`, `Op.affineBounds?`, `Op.nodeBounds?`, `Op.outputBoxCROWN?`,
   `Op.backwardObjectiveBox?`) runs a lower and an upper sweep of interval coefficients from an
@@ -496,8 +528,7 @@ every verdict and the path it uses.
   (`Op.alphaStep?`, `Op.runAlphaCROWN`, `Op.outputBoxAlphaCROWN?`) gives α-CROWN affine bounds with
   ReLU slopes and phases, and bounds such a sum by its 0/1 fiber matrix (`Op.sumMatrix`). It
   reassociates the scalar's own arithmetic, so `Op.runAlphaCROWN` and `Op.outputBoxAlphaCROWN?` ask
-  for an ordered field with the evidence `LawfulContext α`, which no rounded scalar has. The
-  verification API rejects a request for `alphaCROWN` with an error that names `crown`.
+  for an ordered field with the evidence `LawfulContext α`, which no rounded scalar has.
 - `Op/Backward.lean`, `Op/BackwardProduct.lean`: the backward pass of `Op/ExecCROWN.lean` at a
   scalar with lawful endpoint operations. The theorems hold at a supplied
   real point of the graph (`CROWN.Op.GraphPoint`) at which every operator node satisfies its real

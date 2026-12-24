@@ -20,7 +20,7 @@ of `Tensor.map` and `zipWith` applied to a scalar function.
 
 Some operations are domain-sensitive or non-smooth:
 
-- `Tensor.sqrt x .clampNegative` (`TorchLean/Tensor/Elementwise.lean`) takes the root of
+- `Tensor.sqrt x clampNegative` (`TorchLean/Tensor/Elementwise.lean`) takes the root of
   `max x 0` to stay total on ordered rings.
 - `Tensor.log` is total as a function, and its analytic properties need positivity assumptions.
 - `relu`, `clamp` and the comparisons are non-smooth. Analytic backpropagation theorems treat them

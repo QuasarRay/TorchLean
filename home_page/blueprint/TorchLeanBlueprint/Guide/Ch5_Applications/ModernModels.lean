@@ -1,29 +1,29 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
-import TorchLean.NN.Models.DeepONet
+import TorchLeanExamples.Zoo.DeepONet
 import TorchLean.NN.Builder.EncoderDecoder
 import TorchLean.NN.Models.PPO
 import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -42,8 +42,10 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device nn.ResNet.Shortcut nn.ViT.Pooling
+open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
+open autograd.Model (Target)
 
 /-! Guide page: the main architecture families, their constructors, and their proved properties. -/
 
@@ -65,16 +67,18 @@ Shapes are computed by evaluating the configuration in Lean, without running the
 transcripts next to them record the shapes and values of the corresponding PyTorch operations
 {Informal.citep pytorch2019}[].
 
-The reusable constructors live under {srcDir "TorchLean/NN/Models"}[`TorchLean/NN/Models`] and the
-runnable applications under {srcDir "TorchLeanExamples/Models"}[`TorchLeanExamples/Models`]. A
-constructor such as `nn.resnet` is rank-polymorphic, while the `resnet` command fixes a compact
-CIFAR configuration so that the complete data and training path is a short local run.
+The reusable constructors live under {srcDir "TorchLean/NN/Models"}[`TorchLean/NN/Models`], or
+under {srcDir "TorchLeanExamples/Zoo"}[`TorchLeanExamples/Zoo`] for the models without a theorem
+or a library user, and the runnable applications under
+{srcDir "TorchLeanExamples/Models"}[`TorchLeanExamples/Models`]. A constructor such as
+`nn.resnet` is rank-polymorphic, while the `resnet` command fixes a compact CIFAR configuration so
+that the complete data and training path is a short local run.
 
 Each architecture has its own module, and a file imports only the ones it uses. For the causal
 Transformer that's a single module, whose imports bring in the layers the model is built from:
 
 ```
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 ```
 
 # Batching and Parameter Sharing
@@ -100,7 +104,7 @@ thirty-two scalars in all. The state shapes account for them directly:
 def mmPerSample : nn.Builder (nn.Sequential [3] [2]) :=
   nn.Sequential![
     nn.linear 3 5,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 5 2
   ]
 
@@ -125,7 +129,7 @@ training.
 #eval do
   let model := nn.build 1 mmBatched
   let m ← nn.Module.instantiate model
-    { backend := .maintained cpu }
+    { backend := cpu }
   m.eval
   let out ← m.forward (Tensor.full [8, 3] 1.0)
   IO.println s!"{out}"
@@ -177,7 +181,7 @@ shapes, and the block's parameter list is the concatenation of the two branch li
 ```lean (name := mmBranches)
 -- Both branches map 32 features to 8.
 def mmBranches : nn.Builder (nn.Sequential [32] [8]) := do
-  let wide ← nn.Sequential![nn.linear 32 8, nn.op .relu]
+  let wide ← nn.Sequential![nn.linear 32 8, nn.op Op.relu]
   let shortcut ← nn.linear 32 8
   pure (nn.addBranches wide shortcut)
 
@@ -192,7 +196,7 @@ A shortcut of the wrong width is a type error, so the mismatched block is never 
 ```lean +error -keep (name := mmClash)
 -- The shortcut produces six coordinates instead of eight.
 def mmClash : nn.Builder (nn.Sequential [32] [8]) := do
-  let wide ← nn.Sequential![nn.linear 32 8, nn.op .relu]
+  let wide ← nn.Sequential![nn.linear 32 8, nn.op Op.relu]
   let shortcut ← nn.linear 32 6
   pure (nn.addBranches wide shortcut)
 ```
@@ -213,11 +217,11 @@ doubled:
 
 ```lean (name := mmResidual)
 def mmRes : nn.Builder (nn.Sequential [2] [2]) := do
-  pure (nn.residual (← nn.Sequential![nn.op .relu]))
+  pure (nn.residual (← nn.Sequential![nn.op Op.relu]))
 
 #eval do
   let m ← nn.Module.instantiate (nn.build 0 mmRes)
-    { backend := .maintained cpu }
+    { backend := cpu }
   m.eval
   let out ← m.forward [-1.0, 2.0]
   IO.println s!"x + relu x = {out}"
@@ -243,7 +247,7 @@ input, not the input itself.
 
 ## ResNet Configuration
 
-In {src "TorchLean/NN/Models/ResNet.lean"}[`TorchLean.NN.Models.ResNet`] the configuration
+In {src "TorchLeanExamples/Zoo/ResNet.lean"}[`TorchLeanExamples.Zoo.ResNet`] the configuration
 is indexed by the number $`d` of spatial axes:
 
 ```
@@ -387,7 +391,7 @@ $$`B\times D\times n'_1\times\cdots\times n'_d
 B\times N\times D,\qquad
 N=\prod_i n'_i.`
 
-In {src "TorchLean/NN/Models/ViT.lean"}[`TorchLean.NN.Models.ViT`] this conversion is
+In {src "TorchLeanExamples/Zoo/ViT.lean"}[`TorchLeanExamples.Zoo.ViT`] this conversion is
 `ViT.patchesToTokens`. It reshapes the patch grid and moves the channel axis to the end, so the
 Transformer blocks receive the conventional `batch × sequence × embedding` layout. Every
 intermediate shape is a derived field of the configuration. The following configuration takes
@@ -656,8 +660,10 @@ FlashAttention evaluates the same softmax over blocks of keys, keeping a running
 rescaling its partial sums whenever the maximum grows. We call that schedule
 `Softmax.Schedule.online`. Over the reals it gives the two-pass result for every block partition,
 mask and multiplier (`Tensor.scaledDotProductAttention_online_eq`), and
-{src "TorchLean/Verify/RuntimeApprox/OnlineSoftmax.lean"}[`OnlineSoftmax.lean`] bounds its rounding
-error in every IEEE format, with the scores as inputs: the rounding of $`QK^\top` isn't included.
+{src "TorchLean/Verify/Roundoff/OnlineSoftmax.lean"}[`OnlineSoftmax.lean`] bounds its rounding
+error for every scalar with its error laws, and
+{src "TorchLean/Verify/Roundoff/OnlineSoftmax/Configured.lean"}[its configured instances] in
+every IEEE format, with the scores as inputs: the rounding of $`QK^\top` isn't included.
 
 ## Causal Masks
 
@@ -883,7 +889,7 @@ depend only on the prefix.
 ## GPT-Family Constructor
 
 In
-{src "TorchLean/NN/Models/CausalTransformer.lean"}[`TorchLean.NN.Models.CausalTransformer`],
+{src "TorchLeanExamples/Zoo/CausalTransformer.lean"}[`TorchLeanExamples.Zoo.CausalTransformer`],
 the shared constructor has the architecture
 
 ```
@@ -912,7 +918,7 @@ layer uses RoPE, appends them to the cache and attends under the mask
 attention caches fewer heads than it queries. `Transformer.EncoderLayer.step` and
 `Transformer.Decoder.step` decode every stack of `TorchLean.Transformer`, decoder-only and
 encoder-decoder, with all the options of their forward passes, and
-{src "TorchLean/NN/Models/CausalTransformer/Decode.lean"}[`CausalTransformer/Decode.lean`] reads
+{src "TorchLeanExamples/Zoo/CausalTransformer/Decode.lean"}[`CausalTransformer/Decode.lean`] reads
 the trained parameter list of any `nn.CausalTransformer` model into those records:
 `Decoder.decode` runs a prompt and then one position at a time, and `Decoder.generate` decodes
 greedily.
@@ -922,7 +928,7 @@ The cached rows are the rows of the full computation.
 new query rows over the cached keys and values, under `causalMask new (past + new) past`, equals
 rows `past + j` of the causal attention of the whole sequence, and
 `Attention.scaledDotProductAttention_causal_prefix` that the causal attention of a prefix is the
-prefix of the causal attention. The test `TorchLeanTest.Models.Decode` compares every decoded
+prefix of the causal attention. A private test compares every decoded
 logit with the model's forward pass on the whole sequence.
 
 # Encoder-Decoder Transformers
@@ -943,7 +949,7 @@ example : nn.Builder
     (nn.Sequential [4, 6 + 6, 10] [4, 6, 10]) := do
   let config : nn.TransformerEncoderLayer.Config :=
     { headCount := 2, headWidth := 8
-      feedForwardWidth := 32, activation := .relu }
+      feedForwardWidth := 32, activation := Op.relu }
   let sourceEmbedding ←
     nn.linear 10 16 (batchShape := [4, 6])
   let encoder ←
@@ -964,7 +970,7 @@ example : nn.Builder
 ```
 
 For next-token training the target rows are the target shifted right by one position, a start
-token first. `TorchLeanTest.Models.EncoderDecoder` trains the three configurations above on a
+token first. A private test trains the three configurations above on a
 copy task through `Trainer.create` and checks that a decoder layer returns its memory rows
 unchanged.
 
@@ -978,7 +984,7 @@ recurrence is
 $$`h_t=A_t h_{t-1}+B_t x_t,\qquad
 y_t=C_t h_t+D_t x_t.`
 
-{src "TorchLean/NN/Models/Mamba.lean"}[`TorchLean.NN.Models.Mamba`] holds the trainable side
+{src "TorchLeanExamples/Zoo/Mamba.lean"}[`TorchLeanExamples.Zoo.Mamba`] holds the trainable side
 of this:
 
 - `Mamba.Config`, which records the vocabulary size and an ordered list of `modelWidths`, together
@@ -1028,7 +1034,7 @@ example :
 
 The input is one token id per position and the output one row of logits over the same vocabulary
 per position, so next-token training shifts the token ids by one position and scores the logits
-against them as labels (`target := .labels (mmMamba.tokenShape 8) [] 256`). The hidden widths,
+against them as labels (`target := Target.labels (mmMamba.tokenShape 8) [] 256`). The hidden widths,
 thirty-two and then sixteen, are independent of the external width 256, which the embedding maps
 from and the vocabulary projection restores after the recurrent layers.
 
@@ -1233,12 +1239,13 @@ print([i for i in range(16) if abs(int(freqs[i])) < 4 or int(freqs[i]) == -4])
 [0, 1, 2, 3, 12, 13, 14, 15]
 ```
 
-The constructor transforms each spatial axis separately. With `spectralPath := .automatic`, eager
-CUDA execution uses LibTorch FFTs and the other interpreters evaluate the per-axis rules
-`Tensor.rfft` and `Tensor.irfft`. With `spectralPath := .denseReference` each axis is multiplied
-by the dense DFT matrices of `nn.functional.rfft` and `nn.functional.irfft`, with the same weights
-and checkpoint layout. Both paths compute the same full-spectrum model. On the CPU they give the
-same values; on CUDA, cuFFT and the dense products round differently.
+The constructor transforms each spatial axis separately. With
+`spectralPath := automatic`, eager CUDA execution uses LibTorch FFTs and
+the other interpreters evaluate the per-axis rules `Tensor.rfft` and `Tensor.irfft`. With
+`spectralPath := denseReference` each axis is multiplied by the dense DFT
+matrices of `nn.functional.rfft` and `nn.functional.irfft`, with the same weights and checkpoint
+layout. Both paths compute the same full-spectrum model. On the CPU they give the same values; on
+CUDA, cuFFT and the dense products round differently.
 
 The field shape $`[8,64]` says that there are eight independent sampled fields with sixty-four
 spatial values each. It says nothing about the hidden channel width, the retained Fourier bands or
@@ -1273,7 +1280,7 @@ example : nn.Builder
   let trunk ← nn.Sequential![
     nn.mlp 1 40 { hiddenWidths := [40] }
       (batchShape := [64]),
-    nn.op .relu]
+    nn.op Op.relu]
   pure (nn.deepONet branch trunk)
 ```
 

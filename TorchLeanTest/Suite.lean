@@ -10,111 +10,77 @@ public import TorchLeanExamples.DeepDives.Floats.RoundingBugs
 public import TorchLeanTest.Harness
 public import TorchLeanTest.Harness.Runtime
 public import TorchLean.NN.Session.Lifecycle
-public import TorchLeanTest.Data.NPY
 public import TorchLeanTest.Data.Readers
-public import TorchLeanTest.Data.Text
 public import TorchLeanTest.IR.Pointwise
-public import TorchLeanTest.IR.Matmul
+public import TorchLeanTest.CUDA.Families
 public import TorchLeanTest.IR.MoEImport
 public import TorchLeanTest.IR.TupleImport
 public import TorchLeanTest.IR.PrimitiveImport
 public import TorchLeanTest.IR.Export
+public import TorchLeanTest.IR.Names
+public import TorchLeanTest.IR.Replay
+public import TorchLeanTest.IR.Schema
+public import TorchLeanTest.OpTable.Columns
+public import TorchLeanTest.Witness
+public import TorchLeanTest.Run
+public import TorchLeanTest.Run.CUDA
+public import TorchLeanTest.Run.Check
+public import TorchLeanTest.Run.Example
+public import TorchLeanTest.Run.Kernel
+public import TorchLeanTest.Conformance
 public import TorchLeanTest.Verification.BuilderImport
-public import TorchLeanTest.Verification.CameraCertificates
-public import TorchLeanTest.Verification.CertificateParsing
-public import TorchLeanTest.Verification.AbCROWNExport
+public import TorchLeanTest.Verification.BranchProof
 public import TorchLeanTest.Verification.Bundled
-public import TorchLeanTest.Verification.HostBounds
-public import TorchLeanTest.Verification.BlockRounding
 public import TorchLeanTest.Floats.NativePrimitives
 public import TorchLeanTest.Floats.Float32Semantics
 public import TorchLeanTest.CUDA.MoE
 public import TorchLeanTest.CUDA.ParameterAliases
-public import TorchLeanTest.CUDA.Scheduler
 public import TorchLeanTest.CUDA.KernelGradient
-public import TorchLeanTest.CUDA.Selections
-public import TorchLeanTest.CUDA.IndexData
-public import TorchLeanTest.CUDA.TapeData
+public import TorchLeanTest.CUDA.Pointwise
+public import TorchLeanTest.CUDA.Parity
+public import TorchLeanTest.CUDA.Steps
 public import TorchLeanTest.Interop.Suite
 public import TorchLeanTest.CUDA.Suite
 public import TorchLeanTest.Tensor.Elementwise
-public import TorchLeanTest.Tensor.EinopsLexer
-public import TorchLeanTest.Tensor.Elementary
-public import TorchLeanTest.Tensor.Operations
-public import TorchLeanTest.Tensor.Storage
+public import TorchLeanTest.Tensor.FFT
+public import TorchLeanTest.Tensor.EinopsOps
 public import TorchLeanTest.RL.PolicyKL
-public import TorchLeanTest.RL.CartPole
-public import TorchLeanTest.RL.DQN
-public import TorchLeanTest.RL.Losses
-public import TorchLeanTest.RL.OffPolicy
-public import TorchLeanTest.CLI.Recipe
-public import TorchLeanTest.Init.Seed
-public import TorchLeanTest.Profiler
-public import TorchLeanTest.Profiler.Trainer
 public import TorchLeanTest.Profiler.Work
-public import TorchLeanTest.Models.LinearRegression
-public import TorchLeanTest.Models.LogisticRegression
-public import TorchLeanTest.Models.SVM
-public import TorchLeanTest.Models.KNN
-public import TorchLeanTest.Models.NaiveBayes
-public import TorchLeanTest.Models.Trees
-public import TorchLeanTest.Models.PCA
-public import TorchLeanTest.Models.GMM
-public import TorchLeanTest.Models.HMM
-public import TorchLeanTest.Models.Hopfield
-public import TorchLeanTest.Models.Classifier
-public import TorchLeanTest.Models.Layers
-public import TorchLeanTest.Models.Minibatch
-public import TorchLeanTest.Models.KMeans
-public import TorchLeanTest.Models.VAE
-public import TorchLeanTest.Models.Diffusion
-public import TorchLeanTest.Models.Flow
-public import TorchLeanTest.Models.VQVAE
-public import TorchLeanTest.Models.GAN
-public import TorchLeanTest.Models.GCN
-public import TorchLeanTest.Models.MAE
-public import TorchLeanTest.Models.CausalTransformer
-public import TorchLeanTest.Models.Mamba
-public import TorchLeanTest.Models.Tokens
-public import TorchLeanTest.Models.T5
-public import TorchLeanTest.Models.Decode
-public import TorchLeanTest.Models.EncoderDecoder
-public import TorchLeanTest.Models.Learning
-public import TorchLeanTest.Models.InputDerivatives
 public import TorchLeanTest.Examples.Suite
 public import TorchLeanExamples.Tree.Hylos
 public import TorchLeanExamples.Tree.Unfolds
 public import TorchLean.CUDA.Kernel.Table
-import TorchLeanTest.Interop.PyTorchEmit
-import TorchLeanTest.OpTable
-import TorchLeanTest.Tape.BufferPlan
-import TorchLeanTest.Tensor.FMA
-import TorchLeanTest.Tensor.Frexp
-import TorchLeanTest.Tensor.RandomGamma
+import TorchLeanTest.OpTable.Binders
+import TorchLeanTest.OpTable.Schedule
+import TorchLeanTest.OpTable.Semantics
+import TorchLeanTest.Options
+import TorchLeanTest.Run.Function
+import TorchLeanTest.Run.Readings
+import TorchLeanTest.Tensor.Folds
+import TorchLeanTest.Tensor.Layout
+import TorchLeanTest.Tensor.Pack
 import TorchLeanTest.Tensor.ReduceOrder
-import TorchLeanTest.Verification.FloatTwin
-import TorchLeanTest.Verification.OpCert
-import TorchLeanTest.Verification.Recorder
-import TorchLeanTest.Verification.RoundoffMeaning
-import TorchLeanTest.Verification.RoundoffDiscrete
-import TorchLeanTest.Verification.RoundoffMatcher
-import TorchLeanTest.Verification.RoundoffMatcherTwin
-import TorchLeanTest.Verification.RoundoffReuse
+import TorchLeanTest.Tensor.Strided
+import TorchLeanTest.Verification.Bounds
+import TorchLeanTest.Verification.FmaWitness
+import TorchLeanTest.Verification.Injectivity
+import TorchLeanTest.Verification.Kernel
+import TorchLeanTest.Verification.Patterns
+import TorchLeanTest.Verification.Trust
+import TorchLeanTest.Verification.RoundoffRecords
+import TorchLeanTest.Verification.RoundoffRules
 
 /-!
 # Suite
 
 `run` calls the checks of TorchLean's executable code against references outside Lean's proofs:
-recorded PyTorch outputs and captures, ONNX, files in the NPY, CSV, PPM and certificate formats,
-results of CPython, numpy, scikit-learn and Hugging Face `transformers`, the C kernels in `csrc/`,
-LibTorch on CUDA and the host's floating point. It also runs one short training of each model
-family, the bundled certificate checks of the built `verify` executable, the global seed stream
-under concurrent draws, the profiler's recorder on generated recordings and the profiler's
-automatic spans on a short CPU training. When LibTorch is linked it runs the CUDA checks too.
+recorded PyTorch outputs and captures, ONNX, certificate files, results of CPython and mpmath, the
+C kernels in `csrc/`, LibTorch on CUDA and the host's floating point. It also trains the supervised
+example models, runs the bundled certificate checks of the built `verify` executable and the
+operators' static cost. When LibTorch is linked it runs the CUDA checks too.
 With `TORCHLEAN_RGEMM_PROBE` set it makes one rejected call of the reproducible product instead,
-with `TORCHLEAN_DEVICE_PROBE` one rejected operation on buffers of two devices, and with
-`TORCHLEAN_GRAPH_PROBE` one rejected host computation on configured buffers of incompatible storage
-or one rejected pooling.
+and with `TORCHLEAN_GRAPH_PROBE` one rejected host computation on configured buffers of
+incompatible storage or one rejected pooling.
 
 `checks` lists those checks for `Harness.runChecks`, which runs them on `TORCHLEAN_TEST_JOBS`
 threads (by default the hardware threads, at most 8): the CUDA checks one at a time on the main
@@ -136,7 +102,7 @@ open TorchLeanTest.Tensor
 open TorchLeanTest.IR
 open TorchLeanTest.Data
 open TorchLeanTest.RL
-open TorchLeanTest.Harness (Check timed)
+open TorchLeanTest.Harness (Check)
 
 /-- Help text of the `nn_tests_suite` executable. -/
 def usage : String :=
@@ -146,7 +112,7 @@ def usage : String :=
     , "Usage:"
     , "  scripts/lake.sh build nn_tests_suite && scripts/lake.sh exe nn_tests_suite"
     , "  scripts/lake.sh exe nn_tests_suite examples   # only the example models"
-    , "  scripts/lake.sh exe nn_tests_suite examples vision sequence   # only those families"
+    , "  scripts/lake.sh exe nn_tests_suite examples supervised   # only that family"
     , "  scripts/lake.sh exe nn_tests_suite checks   # only runRegistered and the session checks"
     , ""
     , "Notes:"
@@ -157,110 +123,57 @@ def usage : String :=
     , "  at most 8), the CUDA checks on one of them."
     ]
 
-/-- The host checks of the bundled certificates of the built `verify`, the α,β-CROWN exporter at the
-leaf checker, native binary32 parity, and MoE and the parameter-alias snapshots on the host. `run`
-calls them, and `nn_tests_suite checks` runs them alone, with the session-reference checks on the
-host and, when a CUDA device is usable, on CUDA (`run` reaches those through `Interop.Suite`). -/
+/-- The host checks of the bundled certificates of the built `verify`, native binary32 parity, MoE
+and the parameter-alias snapshots. `run` calls them, and `nn_tests_suite checks` runs them alone,
+with the session-reference checks on the host and, when a CUDA device is usable, on CUDA (`run`
+reaches those through `Interop.Suite`). -/
 def runRegistered : IO Unit := do
   Bundled.run
-  AbCROWNExport.run
+  BranchProof.run
   TorchLeanTest.Floats.NativePrimitives.run
   IO.println "  native binary32 parity: curated cases match configured binary32"
   TorchLeanTest.CUDA.MoE.run .cpu
   CUDA.ParameterAliases.runCPU
 
-/-- The checks that draw from the global seed stream (`Random.manualSeed`): the stream under
-concurrent draws and the CartPole and DQN trainings, in one check so that they do not
-run at once. Its CUDA check trains CartPole on CUDA, which `runChecks` starts after the host
-part. -/
-def seededRL : Check :=
-  { name := "RL seeded trainings"
-    run := do
-      timed "Init.Seed.run" TorchLeanTest.Init.Seed.run
-      timed "RL.CartPole.run .cpu" (TorchLeanTest.RL.CartPole.run .cpu)
-      timed "RL.DQN.run" TorchLeanTest.RL.DQN.run
-      pure [TorchLeanTest.RL.CartPole.run .cuda] }
-
-/-- The check `name` that runs `run .cpu` and gives `run .cuda` as its CUDA check. -/
-def onBoth (name : String) (run : Backend.Device → IO Unit) : Check :=
-  { name, run := do run .cpu; pure [run .cuda] }
-
 /-- The checks of the suite, for `Harness.runChecks`: the CUDA checks of no host check first, so
 the device works while the host checks start, `CUDA.Suite.run` among them (it restores the
 process-wide LibTorch settings it changes, and the host checks use none of them); then the host
-checks, the longest first, so that no long one starts last. -/
+checks, the longest first, so that no long one starts last: the example models
+(`Examples.Suite.families`), then the other long ones. -/
 def checks : List Check :=
   [ .onCUDA "CUDA.Suite.run" CUDA.Suite.run
-  , .onCUDA "CUDA.MoE.run .cuda" (TorchLeanTest.CUDA.MoE.run .cuda)
-  , .onCUDA "CUDA.Scheduler.run .cuda" (CUDA.Scheduler.run .cuda)
-  , .onCUDA "Models.Decode.run .cuda" (TorchLeanTest.Models.Decode.run .cuda)
-  , .onCUDA "Models.EncoderDecoder.run .cuda" (TorchLeanTest.Models.EncoderDecoder.run .cuda)
-  , .onCUDA "CUDA.IndexData.run .cuda" (CUDA.IndexData.run .cuda)
-  , .onCUDA "CUDA.DeviceData.runNoTarget .cuda" (CUDA.DeviceData.runNoTarget .cuda)
-  , .onCUDA "Models.Minibatch.run .cuda" (TorchLeanTest.Models.Minibatch.run .cuda)
-  , .onCUDA "Models.InputDerivatives.run .cuda"
-      (TorchLeanTest.Models.InputDerivatives.run .cuda) ] ++
-  TorchLeanTest.Models.Learning.checks .cuda ++
-  [ seededRL
-  , .host "Models.Hopfield.run" TorchLeanTest.Models.Hopfield.run
+  , .onCUDA "CUDA.MoE.run .cuda" (do TorchLeanTest.CUDA.MoE.run (← Harness.Runtime.device))
+  , .onCUDA "Run.CUDA.run" (CUDA.Suite.withReplayCheck Run.CUDA.run) ] ++
+  TorchLeanTest.Examples.Suite.families.flatMap TorchLeanTest.Examples.Suite.named ++
+  [ .host "Conformance.run" TorchLeanTest.Conformance.run
   , .host "IR.Export.run" IR.Export.run
   , { name := "Interop.Suite.run", run := Interop.Suite.run }
-  , .host "Elementwise.run" Elementwise.run ] ++
-  TorchLeanTest.Examples.Suite.families.flatMap TorchLeanTest.Examples.Suite.named ++
-  TorchLeanTest.Models.Learning.checks .cpu ++
-  [ { name := "Models.T5.run", run := TorchLeanTest.Models.T5.run }
-  , { name := "Models.Mamba.run", run := TorchLeanTest.Models.Mamba.run }
-  , { name := "Models.Tokens.run", run := TorchLeanTest.Models.Tokens.run }
+  , .host "Elementwise.run" Elementwise.run
+  , .host "Tensor.FFT.sessionRoute" TorchLeanTest.Tensor.FFT.sessionRoute
   , { name := "CUDA.KernelGradient.run", run := CUDA.KernelGradient.run }
-  , onBoth "CUDA.Selections.run" CUDA.Selections.run
-  , .host "CUDA.TapeData.run .cpu" (CUDA.TapeData.run .cpu)
-  , onBoth "Verification.BlockRounding.run" TorchLeanTest.Verification.BlockRounding.run
+  , .host "CUDA.Pointwise.checkHeader" CUDA.Pointwise.checkHeader
+  , .host "CUDA.Families.run" CUDA.Families.run
+  , .host "CUDA.Parity.runHost" CUDA.Parity.runHost
+  , .host "CUDA.Steps.runHost" CUDA.Steps.runHost
   , .host "MoEImport.run" MoEImport.run
   , .host "TupleImport.run" TupleImport.run
   , .host "PrimitiveImport.run" PrimitiveImport.run
+  , .host "Witness.run" TorchLeanTest.Witness.run
+  , .host "Run.run" TorchLeanTest.Run.run
+  , .host "Run.Check.run" TorchLeanTest.Run.Check.run
+  , .host "Run.Example.run" TorchLeanTest.Run.Example.run
+  , .host "Run.Kernel.run" TorchLeanTest.Run.Kernel.run
   , .host "IR.Pointwise.run" IR.Pointwise.run
-  , .host "IR.Matmul.run" IR.Matmul.run
-  , .host "Models.LinearRegression.run" TorchLeanTest.Models.LinearRegression.run
-  , .host "Models.LogisticRegression.run" TorchLeanTest.Models.LogisticRegression.run
-  , .host "Models.SVM.run" TorchLeanTest.Models.SVM.run
-  , .host "Models.KNN.run" TorchLeanTest.Models.KNN.run
-  , .host "Models.NaiveBayes.run" TorchLeanTest.Models.NaiveBayes.run
-  , .host "Models.Trees.run" TorchLeanTest.Models.Trees.run
-  , .host "Models.PCA.run" TorchLeanTest.Models.PCA.run
-  , .host "Models.GMM.run" TorchLeanTest.Models.GMM.run
-  , .host "Models.HMM.run" TorchLeanTest.Models.HMM.run
-  , .host "Models.Classifier.run" TorchLeanTest.Models.Classifier.run
-  , .host "Models.Layers.run" TorchLeanTest.Models.Layers.run
-  , .host "Models.KMeans.run" TorchLeanTest.Models.KMeans.run
-  , .host "Models.VAE.run" TorchLeanTest.Models.VAE.run
-  , .host "Models.Diffusion.run" TorchLeanTest.Models.Diffusion.run
-  , .host "Models.Flow.run" TorchLeanTest.Models.Flow.run
-  , .host "Models.MAE.run" TorchLeanTest.Models.MAE.run
-  , TorchLeanTest.Models.GAN.check
-  , .host "Models.GCN.run" TorchLeanTest.Models.GCN.run
-  , .host "Models.VQVAE.run" TorchLeanTest.Models.VQVAE.run
-  , .host "Models.CausalTransformer.run" TorchLeanTest.Models.CausalTransformer.run
+  , .host "IR.Schema.run" IR.Schema.run
+  , .host "OpTable.Columns.run" OpTable.Columns.run
   , .host "Floats.Float32Semantics.run" TorchLeanTest.Floats.Float32Semantics.run
   , .host "PolicyKL.run" PolicyKL.run
-  , onBoth "RL.Losses.run" TorchLeanTest.RL.Losses.run
-  , .host "RL.OffPolicy.run" TorchLeanTest.RL.OffPolicy.run
-  , .host "CLI.Recipe.run" TorchLeanTest.CLI.Recipe.run
   , .host "runRegistered" runRegistered
-  , .host "NPY.run" NPY.run
   , .host "Readers.run" Readers.run
-  , .host "Text.run" Text.run
   , .host "BuilderImport.run" BuilderImport.run
-  , .host "CameraCertificates.run" CameraCertificates.run
-  , .host "CertificateParsing.run" CertificateParsing.run
-  , .host "HostBounds.run" HostBounds.run
-  , .host "EinopsLexer.run" EinopsLexer.run
-  , .host "Elementary.run" Elementary.run
-  , .host "Tensor.Operations.run" TorchLeanTest.Tensor.Operations.run
+  , .host "Tensor.EinopsOps.run" TorchLeanTest.Tensor.EinopsOps.run
   , .host "RoundingBugs.SoftmaxCrossEntropy.run"
       TorchLeanExamples.DeepDives.Floats.RoundingBugs.SoftmaxCrossEntropy.run
-  , .host "Tensor.Storage.run" Tensor.Storage.run
-  , .host "Profiler.run" TorchLeanTest.Profiler.run
-  , .host "Profiler.Trainer.run" TorchLeanTest.Profiler.Trainer.run
   , .host "Profiler.Work.run" TorchLeanTest.Profiler.Work.run ]
 
 open TorchLeanExamples.Tree in
@@ -294,8 +207,8 @@ def runUnlinked : IO Unit := do
   unless match tree with | #[.ok ⟨_, .node .leaf x .leaf⟩] => x == 2.5 | _ => false do
     throw <| IO.userError "Tree.Unfold.run without LibTorch: the range [0, 1) is not one node"
 
-/-- Run the curated tests, or the one probe the environment selects (`CUDA.Suite.isProbe`), with
-the CUDA checks when `cuda` (`Harness.Runtime.cudaChecks`). -/
+/-- Run the curated tests, or the one probe the environment selects (`CUDA.Suite.isProbe`), with the
+CUDA checks when `cuda` (`Harness.Runtime.cudaChecks`). -/
 def run (cuda : Bool) : IO Unit := do
   if ← CUDA.Suite.isProbe then return
   IO.println "== TorchLean: curated tests =="
@@ -333,7 +246,3 @@ def main (args : List String) : IO Unit := do
       throw <| IO.userError "bad CLI args"
 
 end TorchLeanTest.Suite
-
-/-- The `nn_tests_suite` executable: `TorchLeanTest.Suite.main`. -/
-def main (args : List String) : IO Unit :=
-  TorchLeanTest.Suite.main args

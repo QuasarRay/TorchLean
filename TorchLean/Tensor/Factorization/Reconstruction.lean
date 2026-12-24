@@ -659,7 +659,7 @@ theorem eq_qMat_mul_rMat (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0
   simp only [Matrix.of_apply]
   exact eq_sum_qMat_mul_rMat A hrank i j
 
-/-- For a tensor `A` whose `R` pivots of `Tensor.qr A .sameShape` are positive, every entry of `A`
+/-- For a tensor `A` whose `R` pivots of `Tensor.qr A sameShape` are positive, every entry of `A`
 is reconstructed by `Q · R`: `A[i,j] = Σ_k Q[i,k]·R[k,j]`. -/
 theorem qr_reconstruction (A : Tensor ℝ [m, n])
     (hrank : ∀ j : Fin n, 0 < Tensor.get2 (Tensor.qr A .sameShape).r j j)

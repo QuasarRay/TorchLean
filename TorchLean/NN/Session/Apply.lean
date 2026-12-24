@@ -11,6 +11,7 @@ public import TorchLean.Tensor.Op.Args
 public import TorchLean.NN.Session.Backend
 public import TorchLean.NN.Session.Recording
 public import TorchLean.NN.Session.Random
+public import TorchLean.NN.Backend.Host
 
 /-!
 # Recording a registered operator in an eager session
@@ -26,6 +27,10 @@ the tape when the session was created. The session's profile selects the backend
 operator, and the capsule must name the provider and device of that tape. `atomic` records several
 operators as one operation. `detach` records `Op.detach`, a reference that receives no gradient, on
 either tape without a capsule selection.
+
+Behind `recordApply`, the CPU recording that the recorders share, is the rule of every registered
+operator, `Op.rule?`. The table is compiled once over every scalar type, so a recorder specialized
+at a concrete scalar carries no copy of it.
 
 PyTorch comparison: this is the standard eager autograd mechanism (a dynamic tape of ops).
 -/
@@ -65,7 +70,7 @@ def cpu (ps : List Port) (args : Session.Args α ps) : Tape.Args (Tensor α ·) 
 /-- The parents on the CUDA tape: the node id of every reference, and the host frozen tensors read
 as host `Float` in port order (`TensorTransfer.readFloatTensor`). A recorded node stays on the
 device. -/
-def cuda [TensorTransfer α] (ps : List Port) (args : Session.Args α ps) :
+def cuda [Context α] [TensorTransfer α] (ps : List Port) (args : Session.Args α ps) :
     IO (Tape.Args (Tensor Float ·) ps) :=
   List.TProd.mapM
     (Port.Slot.mapM (value' := fun _ => Nat)
@@ -81,15 +86,19 @@ end Args
 /-- Record the registered operator `op` on the session's CPU tape with `Tape.apply` under the
 node name `name`, and return its outputs: the id of the node of its value output and the ids of
 the data nodes of the others. A failure leaves the tape unchanged. It runs `Tape.applyKeep`, which
-checks before it appends, so the tape is extended in place. -/
+checks before it appends, so the tape is extended in place. The node records `rule?`: the
+operator's rule by default, the rule of the selected capsule in `recordSelected`
+(`Backend.Host.rule?`). -/
 def recordApply {α : Type} [Storage α] [Context α] [Op.Capabilities α]
     (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
-    (args : Tape.Args (Tensor α ·) ins) : IO (Tape.Outs outs) :=
-  s.recordCPU fun t => Tape.applyKeep t name op args
+    (args : Tape.Args (Tensor α ·) ins) (rule? : Option (Op.Rule α ins outs) := op.rule?) :
+    IO (Tape.Outs outs) :=
+  s.recordCPU fun t => Tape.applyKeep t name op args rule?
 
 /-- `recordCUDA` for a recording in `IO` that returns the tape it records on. The tape leaves the
 session's reference while `record` runs, so a recording that keeps no second reference appends in
-place. The returned tape is stored back and a failure in the result is rethrown. `record` must not
+place. The returned tape is stored back and a failure in the result is rethrown. `record` runs with
+a device of the session selected (`Config.withRuntime`), and must not
 throw, because the session would be left holding the empty tape put in its place. -/
 def recordCUDAIO {α β : Type} [Storage α] (s : Session α)
     (record : Tape LibTorch.SomeBuffer → IO (Tape LibTorch.SomeBuffer × Result β)) : IO β := do
@@ -98,27 +107,32 @@ def recordCUDAIO {α β : Type} [Storage α] (s : Session α)
     | other => (none, other)
   let some tape := taken |
     throw <| IO.userError "torch: this session records on the CPU, not on CUDA"
-  let (tape, result) ← record tape
+  let (tape, result) ← s.options.withRuntime (record tape)
   s.setCUDATape tape
   IO.ofExcept result
 
 /-- Whether the selected `capsule` for the operator named `tag` runs on the CUDA tape (`true`, a
-LibTorch or generated CUDA capsule) or on the reference CPU rules (`false`). A capsule of any other
-provider or device has no handler linked in this build, and the error lists those that are. -/
+LibTorch or generated capsule on CUDA or under `libTorch`) or on the CPU tape (`false`, a reference
+capsule, which records the operator's rule, or a host capsule, which records its host route). A
+capsule of any other provider or device has no handler linked in this build, and the error lists
+those that are. -/
 def runsOnCUDA (tag : String) (capsule : Backend.KernelCapsule) : Except String Bool :=
-  if capsule.provider == .reference && capsule.device == .cpu then pure false
+  if (capsule.provider == .reference || capsule.provider == .torchLean) &&
+      capsule.device == .cpu then pure false
   else if (capsule.provider == .libTorch || capsule.provider == .torchLean) &&
-      capsule.device == .cuda then pure true
+      capsule.device != .cpu then pure true
   else throw <|
     s!"torch: `{tag}` selected capsule `{capsule.name}` " ++
       s!"({reprStr capsule.provider}/{capsule.device.cliName}), but no matching executable " ++
       s!"handler is linked; available handlers: " ++
       s!"TorchLean reference CPU ({reprStr Backend.Provider.reference}/" ++
       s!"{Backend.Device.cpu.cliName}), " ++
-      s!"LibTorch CUDA executor ({reprStr Backend.Provider.libTorch}/" ++
-      s!"{Backend.Device.cuda.cliName}), " ++
-      s!"generated CUDA kernels ({reprStr Backend.Provider.torchLean}/" ++
-      s!"{Backend.Device.cuda.cliName})"
+      s!"TorchLean host CPU kernels ({reprStr Backend.Provider.torchLean}/" ++
+      s!"{Backend.Device.cpu.cliName}), " ++
+      s!"LibTorch executor ({reprStr Backend.Provider.libTorch}/" ++
+      s!"{Backend.Device.cuda.cliName}|{Backend.Device.libTorch.cliName}), " ++
+      s!"generated kernels ({reprStr Backend.Provider.torchLean}/" ++
+      s!"{Backend.Device.cuda.cliName}|{Backend.Device.libTorch.cliName})"
 
 /-- The CUDA entry of `op` for its selected `capsule`: `LibTorch.OpKernel.generated op` for a
 generated capsule (provider `torchLean`) and `LibTorch.OpKernel.ofOp op` otherwise. It fails when
@@ -127,7 +141,8 @@ binary format (`TensorTransfer.devicePlan?` is `.encoded`) that the entry does n
 when `op` has no entry or its entry has no capsule. It also fails when the entry's own capsule
 does not implement the selected one (`isImplementationOf`). The format is read from `α`, not from
 the tape, so the first recording on an empty tape is rejected too. -/
-def cudaEntry {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {ins outs : List Port}
+def cudaEntry {α : Type} [Storage α] [Context α] [TensorTransfer α] (s : Session α)
+    {ins outs : List Port}
     (capsule : Backend.KernelCapsule) (op : Op ins outs) :
     IO (LibTorch.OpKernel ins outs) := do
   let tag := op.tag
@@ -145,7 +160,7 @@ def cudaEntry {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {ins
     throw <| IO.userError s!"torch: cuda: `{tag}` is unsupported by LibTorch"
   let some contract := kernel.contract? |
     throw <| IO.userError s!"torch: cuda: the entry of `{tag}` has no capsule to select"
-  let own := contract.capsule capsule.provider .cuda op
+  let own := contract.capsule capsule.provider capsule.device op
   unless own.isImplementationOf capsule do
     throw <| IO.userError <|
       s!"torch: invalid executable backend binding: entry `{own.name}` " ++
@@ -163,10 +178,10 @@ def outputs {α : Type} [Storage α] (s : Session α) (ps : List Port)
     (·.mapRef fun id => { id, identity? := some identity }) ps ids)
 
 /-- Record `op` under its selected `capsule` after `checks`, which run once the implementation is
-known and before anything is recorded: the CUDA entry after `cudaEntry`'s checks, or the operator's
-rule on the CPU tape. We state the two programs in
-`Session.recordSelected_of_cuda` and
-`Session.recordSelected_of_reference_cpu`. -/
+known and before anything is recorded: the CUDA entry after `cudaEntry`'s checks, or on the CPU
+tape the operator's rule, its host route under a host capsule (`Backend.Host.rule?`). We state
+the programs in `Session.recordSelected_of_cuda`, `Session.recordSelected_of_reference_cpu` and
+`Session.recordSelected_of_cpu`. -/
 def recordSelected {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {ins outs : List Port} (name : String) (capsule : Backend.KernelCapsule)
     (op : Op ins outs) (args : Session.Args α ins) (checks : IO Unit) :
@@ -179,7 +194,7 @@ def recordSelected {α : Type} [Storage α] [Context α] [Op.Capabilities α] [T
       s.recordCUDAIO fun tape => kernel.record tape name (TensorTransfer.dtype (α := α)) parents
     else do
       checks
-      s.recordApply name op (Args.cpu ins args)
+      s.recordApply name op (Args.cpu ins args) (Backend.Host.rule? capsule op)
   s.outputs outs ids
 
 /-- Record the registered operator `op` under the node label `name` and return its outputs
@@ -187,11 +202,12 @@ def recordSelected {α : Type} [Storage α] [Context α] [Op.Capabilities α] [T
 current owner and generation, and the tensors of the others. The references are validated first.
 A session with overrides (`Session.operators?`) then asks `Overrides.apply?`, and a `some` answer
 is returned as the result. Otherwise the session's profile selects the capsule of `op`. A reference
-CPU capsule records `Tape.apply` on the CPU tape, with the operator's rule. A LibTorch CUDA capsule
-records the operator's entry on the CUDA tape after `cudaEntry`'s checks. On a maintained profile,
-with no operators, `Session.apply_of_cpu` and `Session.apply_of_cuda` state the program on the CPU
-and on CUDA. A capsule of another provider or device is rejected (`runsOnCUDA`). A failure of the
-session's own recording leaves the tape unchanged. -/
+CPU capsule records `Tape.apply` on the CPU tape, with the operator's rule, and a host CPU capsule
+records the same step with the operator's host route (`Backend.Host.rule?`). A LibTorch CUDA
+capsule records the operator's entry on the CUDA tape after `cudaEntry`'s checks. On a maintained
+profile, with no operators, `Session.apply_of_cpu` and `Session.apply_of_cuda` state the program on
+the CPU and on CUDA. A capsule of another provider or device is rejected (`runsOnCUDA`). A failure
+of the session's own recording leaves the tape unchanged. -/
 def apply {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTransfer α]
     (s : Session α) {ins outs : List Port} (name : String) (op : Op ins outs)
     (args : Session.Args α ins) : IO (Session.Outs α outs) := do
@@ -217,7 +233,7 @@ def applyRandom {α : Type} [Storage α] [Context α] [Op.Capabilities α] [Tens
     IO (Session.Outs α outs) := do
   s.validateRefIdentities (Args.identities ins args)
   let op := operator (← s.peekRandomKey seed)
-  if s.options.isCUDA then
+  if s.options.usesLibTorch then
     -- A CUDA session over a CPU tape is rejected before the selection.
     let _ ← s.cudaTape
   let capsule ← s.selectedCapsule op
@@ -237,7 +253,7 @@ def detach {α : Type} [Storage α] [Context α] [Op.Capabilities α] [TensorTra
     (x : TensorRef α sh) (name : Option String := none) : IO (TensorRef α sh) := do
   s.validateTensorRef x
   let x ← s.node x
-  if s.options.isCUDA then
+  if s.options.usesLibTorch then
     let some stored := (← s.cudaTape).getValue? x.id |
       throw <| IO.userError "torch: detach: invalid tensor id (missing CUDA value)"
     unless stored.shape = sh do

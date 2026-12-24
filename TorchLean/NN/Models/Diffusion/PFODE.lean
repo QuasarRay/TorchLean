@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Dynamics
+public import TorchLean.NN.StateSpace.Dynamics
 public import TorchLean.NN.Models.Diffusion
 public import TorchLean.Tensor.Context.Real
 
@@ -166,7 +166,7 @@ def PFODE.sampleEuler (sch : VPLinearSchedule α) (model : EpsModel α s)
 Real-valued probability-flow Euler step as a `Dynamics.System`.
 
 At a fixed time and step size, Euler integration is an autonomous discrete update on the current
-sample, so the trajectory, fixed-point and contraction lemmas of `TorchLean.NN.Dynamics`
+sample, so the trajectory, fixed-point and contraction lemmas of `TorchLean.NN.StateSpace.Dynamics`
 apply.
 -/
 noncomputable def PFODE.eulerSystem (sch : VPLinearSchedule ℝ)

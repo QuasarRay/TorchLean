@@ -121,6 +121,22 @@ namespace TorchLean
 
 open FloatLib.Numerics (MathFunctions)
 
+/-- A keep test of 32-bit draws prepared from one value (`Algebraic.unitCut`): the draws below a
+count, one answer for every draw, or the test itself. -/
+inductive UnitCut where
+  /-- The draws `d` with `d < count`. -/
+  | below (count : Int)
+  /-- Every draw when `keep`, none otherwise. -/
+  | const (keep : Bool)
+  /-- The draws `d` with `keep d`. -/
+  | test (keep : Nat → Bool)
+
+/-- Whether draw `d` passes the cut. -/
+def UnitCut.keeps : UnitCut → Nat → Bool
+  | .below count, d => decide ((d : Int) < count)
+  | .const keep, _ => keep
+  | .test keep, d => keep d
+
 /-- The algebraic part of the scalar interface: arithmetic, comparisons, the casts, division by a
 count, the absolute value, the floating-point classification of `isNaN` and `isInf`, and the
 range-aware `addSub` and `mulDiv`. None of it needs an elementary function, so an operation built
@@ -169,13 +185,37 @@ class Algebraic (α : Type) extends
   /-- The unit of a 32-bit draw `d`, the fraction `d / 2^32` rounded as `ratCast` rounds it, for
   every draw `d < 2^32`, computed without forming the rational: `Random.sampleUnit` takes it
   (`Random.sampleUnit_eq_sampleUnitFast`), so the uniform, Bernoulli and normal draws do. The
-  default casts the fraction; binary64 divides the draw by `2^32` in binary64
+  default casts the fraction; binary64 and binary32 divide the draw by `2^32` in the format
   (`Numeric.HostFloat.unitDraw`), which rounds the fraction once. -/
   unitDraw : {unit : Nat → α //
       ∀ d, d < 2 ^ 32 → unit d = Rat.cast ((d : Rat) / ((2 ^ 32 : Nat) : Rat))} :=
     ⟨fun d => Rat.cast ((d : Rat) / ((2 ^ 32 : Nat) : Rat)), fun _ _ => rfl⟩
   /-- Decision procedure for the scalar type's strict order. -/
   decidableGT : DecidableRel (· > · : α → α → Prop)
+  /-- Whether the unit `d / 2^32` of a 32-bit draw `d < 2^32` is below `x`, comparing exact
+  values: the keep test of `Random.keepBit`, so a Bernoulli mask keeps exactly the draws
+  `d < ⌈2^32 x⌉` for `0 < x < 1`. The default compares `x` with the unit of `unitDraw`, which is
+  exact where that unit is exact: in a lawful context (`LawfulContext.unitBelow_iff`) and in
+  binary64. Lean's `Float32`, the 16-bit formats and the configured binary formats compare the
+  exact rational of their FloatLib model with the unit (`Numeric.unitBelowModel`, exact by
+  `Random.unitBelow_float32_iff` and its siblings), and `NF` compares real numbers. -/
+  unitBelow (d : Nat) (x : α) : Bool :=
+    letI : DecidableRel ((· > ·) : α → α → Prop) := decidableGT
+    decide (x > unitDraw.val d)
+  /-- `unitBelow` with the value given first, as data computed from it once: `(unitCut.val x).keeps
+  d` is `unitBelow d x` for every draw `d < 2^32`, so a mask of one keep probability
+  (`Random.bernoulli`) prepares the test once and then compares each draw. The default holds the
+  test itself. Lean's `Float32`, the 16-bit formats and the configured binary formats cut at the
+  exact rational of their FloatLib model (`Numeric.unitCutModel`): the draws below `⌈2^32 q⌉`. -/
+  unitCut : {cut : α → UnitCut // ∀ x d, d < 2 ^ 32 → (cut x).keeps d = unitBelow d x} :=
+    ⟨fun x => .test fun d => unitBelow d x, fun _ _ _ => rfl⟩
+  /-- Whether the scalar's tables of sines and cosines of exact angles, those of the rotary and
+  the sinusoidal position encodings (`PositionalEncoding.sinCos`), are computed in FloatLib's
+  binary64 and rounded once into the scalar (`true`), or in the scalar itself (`false`, the
+  default). Lean's `Float` and `Float32`, the 16-bit formats and the configured binary formats take
+  binary64, as PyTorch computes such tables in one wide format and casts them to the model's
+  dtype; `ℝ`, `ℚ` and `NF` keep the default, so over `ℝ` the tables are exact. -/
+  binary64Tables : Bool := false
   /--
   Remove differentiation metadata from a scalar at a `detach` boundary.
 
@@ -642,6 +682,12 @@ class LawfulContext (α : Type) [Algebraic α] [Field α] [LinearOrder α]
   abs_eq (x : α) : Algebraic.abs x = |x|
   /-- The backend tolerance is strictly positive. -/
   defaultEpsilon_pos : (0 : α) < Algebraic.defaultEpsilon
+  /-- The unit of a 32-bit draw is below `x` (`Algebraic.unitBelow`) exactly when the fraction
+  `d / 2^32` is, in the field order. -/
+  unitBelow_iff (d : Nat) (x : α) (hd : d < 2 ^ 32) :
+    Algebraic.unitBelow d x = true ↔
+      @LT.lt α Preorder.toLT
+        (@Rat.cast α DivisionRing.toRatCast ((d : ℚ) / ((2 ^ 32 : Nat) : ℚ))) x
 
 attribute [simp] LawfulContext.add_eq LawfulContext.mul_eq LawfulContext.sub_eq
   LawfulContext.div_eq LawfulContext.neg_eq LawfulContext.zero_eq LawfulContext.one_eq
@@ -715,6 +761,42 @@ operands and a nonzero divisor. -/
   let r := remainder a b
   if !isZero r && signBit r != signBit a then r + copysign b a else r
 
+/-- Whether the unit `d / 2^32` of a 32-bit draw is below the binary value `m`, comparing exact
+rationals: `+∞` is above every unit, and `-∞` and a NaN are above none. It is the keep test
+(`Algebraic.unitBelow`) of Lean's `Float32`, the 16-bit formats and the configured binary formats,
+each at its FloatLib model. -/
+def Numeric.unitBelowModel {fmt : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat} (d : Nat)
+    (m : FloatLib.Floats.Formats.BinaryInterchange.Model fmt) : Bool :=
+  match FloatLib.Floats.Formats.BinaryInterchange.Model.toRat? m with
+  | some q => decide (((d : ℚ) / ((2 ^ 32 : Nat) : ℚ)) < q)
+  | none => FloatLib.Floats.Formats.BinaryInterchange.Model.isInfinite m &&
+      !FloatLib.Floats.Formats.BinaryInterchange.Model.signBit m
+
+/-- The cut of `unitBelowModel · m` (`Algebraic.unitCut`), computed from `m` once: the draws below
+`⌈2^32 q⌉` where `m` is the finite value `q`, and otherwise the answer of `unitBelowModel` for
+every draw. -/
+def Numeric.unitCutModel {fmt : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat}
+    (m : FloatLib.Floats.Formats.BinaryInterchange.Model fmt) : UnitCut :=
+  match FloatLib.Floats.Formats.BinaryInterchange.Model.toRat? m with
+  | some q => .below ⌈q * ((2 ^ 32 : Nat) : ℚ)⌉
+  | none => .const (FloatLib.Floats.Formats.BinaryInterchange.Model.isInfinite m &&
+      !FloatLib.Floats.Formats.BinaryInterchange.Model.signBit m)
+
+/-- The cut of a binary value keeps the draws `unitBelowModel` keeps: an integer `d` is below
+`⌈2^32 q⌉` exactly when `d / 2^32` is below `q`. -/
+theorem Numeric.unitCutModel_keeps {fmt : FloatLib.Floats.Formats.BinaryInterchange.FloatFormat}
+    (m : FloatLib.Floats.Formats.BinaryInterchange.Model fmt) (d : Nat) :
+    (unitCutModel m).keeps d = unitBelowModel d m := by
+  unfold unitCutModel unitBelowModel
+  cases FloatLib.Floats.Formats.BinaryInterchange.Model.toRat? m with
+  | none => rfl
+  | some q =>
+    have h : ((d : Int) < ⌈q * ((2 ^ 32 : Nat) : ℚ)⌉) ↔ ((d : ℚ) / ((2 ^ 32 : Nat) : ℚ) < q) := by
+      rw [Int.lt_ceil, div_lt_iff₀ (by positivity)]
+      push_cast
+      rfl
+    simp only [UnitCut.keeps, h]
+
 namespace Numeric.HostFloat
 
 open FloatLib.Floats.Formats.BinaryInterchange
@@ -767,7 +849,9 @@ end Numeric.HostFloat
 /-- Full `Context` instance for `Float` (runtime backend). -/
 @[inline] instance : Context Float where
   toRatCast := inferInstance
-  unitDraw := ⟨Numeric.HostFloat.unitDraw, fun _ hd => Numeric.HostFloat.unitDraw_eq hd⟩
+  unitDraw := ⟨fun d => Numeric.HostFloat.unitDraw d,
+    fun _ hd => Numeric.HostFloat.unitDraw_float hd⟩
+  binary64Tables := true
   sqrtNat n := Numeric.HostFloat.sqrtNat n
   divNat x n := Numeric.HostFloat.divNat x n
   decidableGT := inferInstance
@@ -799,9 +883,19 @@ end Numeric.HostFloat
   acosh := Float.acosh
   atanh := Float.atanh
 
-/-- Full `Context` instance for native binary32 execution. -/
+/-- Full `Context` instance for native binary32 execution. A draw's unit is compared with the
+exact rational of the binary32 word. -/
 @[inline] instance : Context Float32 where
   toRatCast := inferInstance
+  unitDraw := ⟨fun d => Numeric.HostFloat.unitDraw d,
+    fun _ hd => Numeric.HostFloat.unitDraw_float32 hd⟩
+  unitBelow d x := Numeric.unitBelowModel d
+    (FloatLib.Floats.ExecFloat.Binary.toModel
+      (FloatLib.Floats.ExecFloat.Binary.ofFloat32 x : FloatLib.Floats.Binary32))
+  unitCut := ⟨fun x => Numeric.unitCutModel (FloatLib.Floats.ExecFloat.Binary.toModel
+      (FloatLib.Floats.ExecFloat.Binary.ofFloat32 x : FloatLib.Floats.Binary32)),
+    fun _ d _ => Numeric.unitCutModel_keeps _ d⟩
+  binary64Tables := true
   sqrtNat n := Numeric.HostFloat.sqrtNat n
   divNat x n := Numeric.HostFloat.divNat x n
   decidableGT := inferInstance

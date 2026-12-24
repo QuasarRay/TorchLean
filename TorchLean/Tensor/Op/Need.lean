@@ -73,9 +73,9 @@ inductive Op.Need where
 
 /-- The capability `Op.rule?` reads for `op`, `.none` for an operator that reads none. -/
 @[reducible] def Op.need : {ins outs : List Port} → Op ins outs → Op.Need
-  | _, _, .div .trunc | _, _, .div .floor => .rounding
+  | _, _, .div .trunc .scalar | _, _, .div .floor .scalar => .rounding
   | _, _, .floor | _, _, .ceil | _, _, .round | _, _, .trunc | _, _, .frac => .rounding
-  | _, _, .fmod | _, _, .remainder => .rounding
+  | _, _, .fmod | _, _, .remainder .scalar => .rounding
   | _, _, .atan | _, _, .asin | _, _, .acos | _, _, .atan2 => .inverseTrig
   | _, _, .erf | _, _, .gelu .none => .erf
   | _, _, .cbrt => .cbrt

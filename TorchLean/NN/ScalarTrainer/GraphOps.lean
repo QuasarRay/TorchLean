@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Ops
+public import TorchLean.NN.Program.Ops
 public import TorchLean.NN.TypedGraph.GraphM.Apply
 
 /-!

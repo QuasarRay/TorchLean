@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -181,9 +181,11 @@ The four representations side by side:
 None of these boundaries is crossed implicitly. The runtime doesn't execute from an accepted kernel
 plan: the eager session selects and runs an implementation per operator. An IR semantics theorem
 applies to a native tape node only together with a refinement result for its provider. CUDA graph
-replay is a separate mechanism again. With the session option `replay`, off by default, the native
-calls of a CUDA training step are captured and relaunched as CUDA graphs (`LibTorch.Replay`). That
-replay is trusted native code, compared with one-by-one launches in the CUDA tests and not proved.
+replay is a separate mechanism again. With the session option `replay`, on by default, the native
+calls of a CUDA training step whose shapes repeat are captured once and relaunched as CUDA graphs
+(`LibTorch.Replay`), and whatever cannot be captured runs eagerly; `replay := false` turns it off.
+That replay is trusted native code, compared with one-by-one launches in the CUDA tests and not
+proved.
 
 The distinction also organizes debugging. A wrong tensor value belongs to an execution artifact,
 the tape or an evaluated graph context. A wrong operator belongs to the graph IR. An unexpected
@@ -229,7 +231,8 @@ def rtTwice :
   let (t, z, _) ← Tape.apply t "add" (Op.add (s := [2]))
     (a, b, ())
   let (t, out, _) ← Tape.apply t "sum"
-    (Op.reduce (s := [2]) .sum [⟨0, by decide⟩] false
+    (Op.reduce (s := [2]) Tensor.ReduceOp.sum
+      [⟨0, by decide⟩] false
       (by decide)) (z, ())
   pure (out, t)
 
@@ -413,7 +416,8 @@ def rtStopped :
   let (t, z, _) ← Tape.apply t "add" (Op.add (s := [2]))
     (a, bStop, ())
   let (t, out, _) ← Tape.apply t "sum"
-    (Op.reduce (s := [2]) .sum [⟨0, by decide⟩] false
+    (Op.reduce (s := [2]) Tensor.ReduceOp.sum
+      [⟨0, by decide⟩] false
       (by decide)) (z, ())
   pure (out, t)
 
@@ -492,29 +496,31 @@ and the same text can be interpreted either way:
 /-- `sum (x*x + x*x)`, for the transform API. -/
 def rtQuad : autograd.TensorFunction [2] [] :=
   fun x => do
-    let a ← Ops.apply .mul (x, x, ())
-    let b ← Ops.apply .mul (x, x, ())
-    let z ← Ops.apply .add (a, b, ())
+    let a ← Ops.apply Op.mul (x, x, ())
+    let b ← Ops.apply Op.mul (x, x, ())
+    let z ← Ops.apply Op.add (a, b, ())
     Ops.Ref.cast
         (Shape.reduce_finRange _) <$>
       Ops.apply
-        (.reduce .sum (List.finRange _) false
+        (Op.reduce Tensor.ReduceOp.sum
+          (List.finRange _) false
           (fun h => by rcases h with h | h <;> cases h))
         (z, ())
 
 /-- The same program, second branch stopped. -/
 def rtQuadStopped : autograd.TensorFunction [2] [] :=
   fun x => do
-    let a ← Ops.apply .mul (x, x, ())
-    let b ← Ops.apply .mul (x, x, ())
+    let a ← Ops.apply Op.mul (x, x, ())
+    let b ← Ops.apply Op.mul (x, x, ())
     let bStop ←
-      Ops.apply .detach (b, ())
+      Ops.apply Op.detach (b, ())
     let z ←
-      Ops.apply .add (a, bStop, ())
+      Ops.apply Op.add (a, bStop, ())
     Ops.Ref.cast
         (Shape.reduce_finRange _) <$>
       Ops.apply
-        (.reduce .sum (List.finRange _) false
+        (Op.reduce Tensor.ReduceOp.sum
+          (List.finRange _) false
           (fun h => by rcases h with h | h <;> cases h))
         (z, ())
 

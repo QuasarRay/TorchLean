@@ -7,6 +7,9 @@ Authors: TorchLean Team
 module
 
 import TorchLean.Tensor.Bytes
+public import FloatLib.Floats.Formats.BinaryInterchange.Format.Catalog
+public import TorchLean.Tensor.Options.Words
+import TorchLean.Tensor.Trust
 
 /-!
 # LibTorch CUDA Runtime Controls
@@ -19,9 +22,12 @@ operation, or bit agreement with FloatLib.
 Devices. A buffer stays on the CUDA device it was made on. An operation on buffers runs on their
 device, whatever device is selected, and fails when its buffers are on different devices
 (`Buffer.toDevice` copies one). The selected device is where a thread makes buffers from host data:
-uploads, constants and random tensors. `setDevice` selects it for the process, `setThreadDevice`
-for the calling thread until its next selection and `withDevice` for the calling thread during one
-action, so several threads can each work on a device of their own.
+uploads, constants and random tensors. `setDevice` selects a CUDA device for the process,
+`setThreadDevice` a device for the calling thread until its next selection and `withDevice` for the
+calling thread during one action, so several threads can each work on a device of their own. The CPU
+is a device too, `host`, which only a thread selects. `withRuntime` runs an action on the CPU or on
+CUDA whatever its thread selected before, so sessions of both kinds can run in one process, in turn
+or on threads of their own.
 
 TorchLean owns its tape and selected local VJPs, and these controls never enable LibTorch autograd.
 They keep every native tensor in its hardware dtype and select no FloatLib format. `version` reports
@@ -30,10 +36,13 @@ native build is compiled against.
 
 The raw ABI uses setting IDs 0–10: TF32 matmul, TF32 cuDNN convolution, strict determinism, cuDNN
 benchmarking, flash SDP, efficient SDP, math SDP, cuDNN SDP, cuDNN enablement, reproducible matrix
-products, and convolutions as such products. Public callers use the typed operations below. Setting
-and memory-fraction reads, like configuration requests, return native failures through `IO`, and
-boolean settings are read back to detect a rejected request. Without LibTorch linked, numeric reads
-return zero, raw setting reads reject IDs above 10 and configuration requests fail.
+products, and convolutions as such products. Public callers use the
+typed operations below. Setting and memory-fraction reads, like configuration requests, return
+native failures through `IO`, and boolean settings are read back to detect a rejected request.
+Without LibTorch linked, numeric reads return zero, raw setting reads reject IDs above 10 and
+configuration requests fail. `Switches` is the part a run sets, as one value with `Switches.apply`
+and `Switches.read`, and `readSettings` reads every setting back under the name PyTorch reads it by
+(`settingNames`), as a run's capture records them.
 
 Device timing for TorchLean's profiler (`TorchLean.Profiler`) is in `Timing`. `Timing.mark` records
 a timed event on torch's current stream of a device and returns its id; `Timing.resolve` waits for
@@ -55,6 +64,8 @@ each export it runs as a native call with marks at its first buffer read and at 
 `Timing.calls` takes; a native call never anchors a device, and one on a device with no mark
 outstanding is dropped.
 `nativeCounter` reads counts of native work: per thread, except the number of outstanding marks.
+The ATen calls among them are counted only while `setDispatchCounting` has turned counting on,
+for the cost model (`TorchLean.Cost`); off, the bridge's calls pay one atomic load for it.
 Every reading is a measurement and nothing about it is proved. Without LibTorch linked no mark is
 taken, no call is recorded and the counters read zero.
 -/
@@ -66,21 +77,24 @@ namespace LibTorch
 
 /-- The release of the loaded torch runtime, such as `"2.13.0"`, or `"unavailable"` when LibTorch
 is not linked. -/
-@[never_extract, extern "torchlean_libtorch_version"]
+@[never_extract, extern "torchlean_libtorch_version", trusted runtime]
 opaque version : IO String
 
-/-- The GPU runtime the bridge is built against and its release, `"CUDA 13.0"` or `"HIP 7.2"`,
-which with `version` names the backend of the admission table (`TorchLean.Backend.Admission`), or
-`"unavailable"` when LibTorch is not linked. -/
-@[never_extract, extern "torchlean_libtorch_platform"]
+/-- The GPU runtime the bridge is built against and its release, `"CUDA 13.0"` or `"HIP 7.2"`, or
+`"CPU"` for a bridge built for the CPU alone. With `version` it names the backend of the admission
+table (`TorchLean.Backend.Admission`). It is `"unavailable"` when LibTorch is not linked. -/
+@[never_extract, extern "torchlean_libtorch_platform", trusted runtime]
 opaque platform : IO String
 
+/-- The CPU as a device of LibTorch: the index of a buffer there, and the one that selects it. -/
+protected def host : UInt32 := 0xFFFFFFFE
+
 /-- Number of CUDA devices visible to the linked runtime, or zero without LibTorch. -/
-@[never_extract, extern "torchlean_libtorch_device_count"]
+@[never_extract, extern "torchlean_libtorch_device_count", trusted runtime]
 opaque deviceCount : IO UInt32
 
 /-- The compute capability of CUDA device `device` as `10 * major + minor`, or zero. -/
-@[never_extract, extern "torchlean_libtorch_compute_capability"]
+@[never_extract, extern "torchlean_libtorch_compute_capability", trusted runtime]
 private opaque getDeviceCapabilityRaw (device : UInt32) : IO UInt32
 
 /-- The compute capability `(major, minor)` of CUDA device `device`, as
@@ -95,52 +109,52 @@ capability, which is what the CUDA tests use this for. -/
 
 /-- Index of the device selected for the calling thread: the one `withDevice` selected for it,
 else the process's (`setDevice`). This read alone does not establish availability. -/
-@[never_extract, extern "torchlean_libtorch_get_device"]
+@[never_extract, extern "torchlean_libtorch_get_device", trusted runtime]
 opaque currentDevice : IO UInt32
 
-@[never_extract, extern "torchlean_libtorch_set_device"]
+@[never_extract, extern "torchlean_libtorch_set_device", trusted runtime]
 private opaque setDeviceRaw (device : UInt32) : IO Unit
 
 /-- Select device `selection - 1` for the calling thread, or none with `0`, and return the
 thread's previous selection in the same encoding. -/
-@[never_extract, extern "torchlean_libtorch_set_thread_device"]
+@[never_extract, extern "torchlean_libtorch_set_thread_device", trusted runtime]
 private opaque setThreadDeviceRaw (selection : UInt32) : IO UInt32
 
 /-- Select device `selection - 1` for the calling thread, or none with `selection = 0`, and return
-the thread's previous selection in the same encoding. A selection above the visible device count
-fails before anything is selected. -/
+the thread's previous selection in the same encoding. A selection of no visible device and not of
+`host` fails before anything is selected. -/
 @[no_expose] def setThreadDevice (selection : UInt32) : IO UInt32 := do
   let count ← deviceCount
-  unless selection ≤ count do
+  unless selection ≤ count || selection == LibTorch.host + 1 do
     throw <| IO.userError s!"LibTorch: device selection {selection} is outside 0 to {count}"
   setThreadDeviceRaw selection
 
-@[never_extract, extern "torchlean_libtorch_get_setting"]
+@[never_extract, extern "torchlean_libtorch_get_setting", trusted runtime]
 private opaque getSettingRaw (id : UInt32) : IO UInt32
 
-@[never_extract, extern "torchlean_libtorch_set_setting"]
+@[never_extract, extern "torchlean_libtorch_set_setting", trusted runtime]
 private opaque setSettingRaw (id enabled : UInt32) : IO Unit
 
-@[never_extract, extern "torchlean_libtorch_get_memory_fraction"]
+@[never_extract, extern "torchlean_libtorch_get_memory_fraction", trusted runtime]
 private opaque getMemoryFractionRaw : IO Float
 
-@[never_extract, extern "torchlean_libtorch_set_memory_fraction"]
+@[never_extract, extern "torchlean_libtorch_set_memory_fraction", trusted runtime]
 private opaque setMemoryFractionRaw (fraction : Float) : IO Unit
 
 /-- Wait for the selected CUDA device's work, propagating native errors through `IO`. -/
-@[never_extract, extern "torchlean_libtorch_synchronize"]
+@[never_extract, extern "torchlean_libtorch_synchronize", trusted runtime]
 opaque synchronize : IO Unit
 
 /-- Release unused native allocator cache blocks. Live tensors, saved forward state and library
 workspaces such as cuBLAS's keep their memory, so allocated and reserved bytes can stay nonzero. -/
-@[never_extract, extern "torchlean_libtorch_empty_cache"]
+@[never_extract, extern "torchlean_libtorch_empty_cache", trusted runtime]
 opaque emptyCache : IO Unit
 
 /-- Restart the peak counters of the CUDA allocator on every device from what is allocated and
 reserved there now, so that `LibTorch.MemoryStats.peakAllocatedBytes` and `peakReservedBytes`
 measure from this call on. Where `torch.cuda.reset_peak_memory_stats` resets one device, this
 resets every device. -/
-@[never_extract, extern "torchlean_libtorch_reset_peak_memory"]
+@[never_extract, extern "torchlean_libtorch_reset_peak_memory", trusted runtime]
 opaque resetPeakMemoryStats : IO Unit
 
 @[no_expose] private def getSetting (id : UInt32) : IO Bool := do
@@ -174,19 +188,29 @@ change while buffers are alive. The call moves no buffer.
 Run `action` with `device` selected for the calling thread, and give the thread its previous
 selection back afterwards, also when `action` fails.
 
-Only the calling thread is affected: other threads, tasks started by `action` included, keep their
-own selection, so threads can work on different devices at once. Buffers made before stay on their
-device, and `action` may use them.
+The device is a visible CUDA device or `host`. Only the calling thread is affected: other threads,
+tasks started by `action` included, keep their own selection, so threads can work on different
+devices at once. Buffers made before stay on their device, and `action` may use them.
 
 The body is exposed, so a proof about a program that runs inside `withDevice` can unfold it; it
 selects and restores through `setThreadDevice`.
 -/
 def withDevice {β : Type} (device : UInt32) (action : IO β) : IO β := do
   let count ← deviceCount
-  unless device < count do
+  unless device < count || device == LibTorch.host do
     throw <| IO.userError s!"LibTorch: CUDA device {device} is outside the visible count {count}"
   let previous ← setThreadDevice (device + 1)
   try action finally discard <| setThreadDevice previous
+
+/-- Run `action` with a device of one runtime selected for the calling thread: with `host` the CPU,
+else a CUDA device. A thread that selects such a device already keeps its selection, and another
+one selects `host`, or the process's CUDA device (`setDevice`), during `action` (`withDevice`). -/
+@[no_expose] def withRuntime {β : Type} (host : Bool) (action : IO β) : IO β := do
+  if ((← currentDevice) == LibTorch.host) == host then action
+  else if host then withDevice LibTorch.host action
+  else
+    let previous ← setThreadDevice 0
+    try action finally discard <| setThreadDevice previous
 
 /-- Float32 input precision for matrix multiplication or cuDNN convolution. -/
 inductive Float32Precision where
@@ -219,10 +243,10 @@ warning-only mode off. -/
 /--
 Request strict deterministic execution, or withdraw the request.
 
-Enabling it makes ATen fail on any operation without a deterministic implementation, selects
-deterministic cuDNN algorithms and turns cuDNN benchmarking off. The flat sum then follows the tree
-of `LibTorch.reduceSumTree`, and other reductions follow no particular tree. Results may differ
-between builds or devices. Keep the setting fixed between an attention forward call and its
+Enabling it makes ATen fail on any operation without a deterministic implementation and turns cuDNN
+benchmarking off; cuDNN runs its deterministic algorithms in every mode. The flat sum then follows
+the tree of `LibTorch.reduceSumTree`, and other reductions follow no particular tree. Results may
+differ between builds or devices. Keep the setting fixed between an attention forward call and its
 backward call.
 -/
 @[no_expose] def setDeterministic (enabled : Bool) : IO Unit :=
@@ -308,6 +332,70 @@ matrix-product and softmax kernels, which these flags do not affect.
 @[no_expose] def setCuDNNEnabled (enabled : Bool) : IO Unit :=
   setSetting 8 enabled
 
+/-- The settings of the runtime by their raw ids, each under the name PyTorch reads it by, or
+TorchLean's name for the two that are TorchLean's: the TF32 permissions of matrix products and cuDNN
+convolutions, strict deterministic mode, cuDNN benchmarking, the four SDP implementations, cuDNN
+itself, and the reproducible products and convolutions. -/
+def settingNames : List (UInt32 × String) :=
+  [(0, "torch.backends.cuda.matmul.allow_tf32"), (1, "torch.backends.cudnn.allow_tf32"),
+    (2, "torch.are_deterministic_algorithms_enabled()"), (3, "torch.backends.cudnn.benchmark"),
+    (4, "torch.backends.cuda.flash_sdp_enabled()"),
+    (5, "torch.backends.cuda.mem_efficient_sdp_enabled()"),
+    (6, "torch.backends.cuda.math_sdp_enabled()"), (7, "torch.backends.cuda.cudnn_sdp_enabled()"),
+    (8, "torch.backends.cudnn.enabled"), (9, "torchlean.reproducible_matmul"),
+    (10, "torchlean.reproducible_conv")]
+
+/-- Every setting of the runtime as it reads now, under its name (`settingNames`). -/
+@[no_expose] def readSettings : IO (List (String × Bool)) :=
+  settingNames.mapM fun (id, name) => return (name, ← getSetting id)
+
+/-- **The switches a run sets**: the float32 precision of matrix products and of cuDNN
+convolutions, strict deterministic mode, cuDNN benchmarking, and TorchLean's reproducible products
+and convolutions. The default is the strictest choice: IEEE precision and every other switch off.
+`apply` sets them, each checked by its readback, and `requested` names them as `readSettings`
+does. -/
+structure Switches where
+  /-- The float32 precision of matrix products (`setMatmulPrecision`). -/
+  matmulPrecision : Float32Precision := .ieee
+  /-- The float32 precision of cuDNN convolutions (`setConvPrecision`). -/
+  convPrecision : Float32Precision := .ieee
+  /-- Strict deterministic mode (`setDeterministic`). -/
+  deterministic : Bool := false
+  /-- cuDNN benchmarking (`setCuDNNBenchmark`), which deterministic mode excludes. -/
+  cudnnBenchmark : Bool := false
+  /-- The reproducible matrix product (`setReproducibleMatmul`). -/
+  reproducibleMatmul : Bool := false
+  /-- Convolutions as products over their windows (`setReproducibleConv`). -/
+  reproducibleConv : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
+namespace Switches
+
+/-- The switches with their raw ids, as `setSetting` takes them. -/
+def settings (s : Switches) : List (UInt32 × Bool) :=
+  [(0, s.matmulPrecision == .tf32), (1, s.convPrecision == .tf32), (2, s.deterministic),
+    (3, s.cudnnBenchmark), (9, s.reproducibleMatmul), (10, s.reproducibleConv)]
+
+/-- The switches under their names (`settingNames`), as a run's capture records what it set. -/
+def requested (s : Switches) : List (String × Bool) :=
+  s.settings.filterMap fun (id, v) => (settingNames.lookup id).map (·, v)
+
+/-- Set every switch, each checked by its readback. Deterministic mode is set before cuDNN
+benchmarking, which fails in it, and withdrawn before benchmarking is enabled. A failed request
+leaves the switches set before it as set. -/
+@[no_expose] def apply (s : Switches) : IO Unit :=
+  for (id, v) in s.settings do setSetting id v
+
+/-- The switches as the runtime reads them now, so that a run can put them back. -/
+@[no_expose] def read : IO Switches := do
+  let precision (id : UInt32) : IO Float32Precision := do
+    return if ← getSetting id then .tf32 else .ieee
+  return { matmulPrecision := ← precision 0, convPrecision := ← precision 1,
+           deterministic := ← getSetting 2, cudnnBenchmark := ← getSetting 3,
+           reproducibleMatmul := ← getSetting 9, reproducibleConv := ← getSetting 10 }
+
+end Switches
+
 /--
 Read the selected device's allocator memory fraction.
 
@@ -369,7 +457,7 @@ structure Call where
   stop : Option Reading
   deriving DecidableEq, Repr
 
-@[never_extract, extern "torchlean_profiler_mark"]
+@[never_extract, extern "torchlean_profiler_mark", trusted runtime]
 private opaque markRaw (selection : UInt32) : IO UInt64
 
 /-- Record a mark on torch's current stream of `device`, by default the device selected for the
@@ -387,7 +475,7 @@ it. -/
       throw <| IO.userError s!"LibTorch: CUDA device {index} does not exist"
     else markRaw (index + 1)
 
-@[never_extract, extern "torchlean_profiler_resolve"]
+@[never_extract, extern "torchlean_profiler_resolve", trusted runtime]
 private opaque resolveRaw (marks : @& ByteArray) : IO ByteArray
 
 /-- The reading of three little-endian words at `offset`: the time, the error, and the device in
@@ -408,10 +496,10 @@ from its anchor to that reference, which then anchors the device's later marks w
 outstanding. Every mark should be resolved once, also in a capture that is discarded, since an
 outstanding mark keeps its event and its device's reference. -/
 @[no_expose] def resolve (marks : Array UInt64) : IO (Array (Option Reading)) := do
-  let out ← resolveRaw (Bytes.pushWords .empty 8 UInt64.toNat marks)
+  let out ← resolveRaw (marks.foldl Bytes.pushUInt64LE .empty)
   return (Array.range marks.size).map fun i => reading out (24 * i)
 
-@[never_extract, extern "torchlean_profiler_calls"]
+@[never_extract, extern "torchlean_profiler_calls", trusted runtime]
 private opaque callsRaw (owner : UInt32) : IO ByteArray
 
 /-- Take the native calls recorded under the scopes whose upper 32 bits are `owner`, in the order
@@ -429,7 +517,7 @@ calls, is recorded as a `Call` with marks at its first buffer read and at its en
 reads no buffer, such as an upload, is not recorded, and one on a device with no mark outstanding
 is dropped (`NativeCounter.droppedMarks`), since its marks would synchronize the device to anchor
 it. -/
-@[never_extract, extern "torchlean_profiler_scope"]
+@[never_extract, extern "torchlean_profiler_scope", trusted runtime]
 opaque setScope (id : UInt64) : IO UInt64
 
 end Timing
@@ -464,17 +552,38 @@ inductive NativeCounter where
   and reuses it for the later calls, up to 256 at a time, so a call that reuses one counts
   nothing. -/
   | scalarOperands
+  /-- ATen operator calls made while counting is on (`setDispatchCounting`): through torch's
+  dispatcher or through the C shims of addition, subtraction and padding. -/
+  | atenCalls
+  /-- Those of the counted ATen calls that launch a kernel, by the operator's schema: all but views
+  and allocations. An estimate of the kernels; the device's tracer counts the kernels themselves. -/
+  | atenLaunches
   deriving DecidableEq, Repr
 
 /-- The counter's index in the native ABI, its constructor index. -/
 private def NativeCounter.code (c : NativeCounter) : UInt32 := c.ctorIdx.toUInt32
 
-@[never_extract, extern "torchlean_profiler_counter"]
+@[never_extract, extern "torchlean_profiler_counter", trusted runtime]
 private opaque nativeCounterRaw (which : UInt32) : IO UInt64
 
 /-- Read native counter `c`, zero without LibTorch. -/
 @[no_expose] def nativeCounter (c : NativeCounter) : IO Nat :=
   return (← nativeCounterRaw c.code).toNat
 
+/-- Turn the counting of ATen calls (`NativeCounter.atenCalls` and `atenLaunches`) on or off for
+every thread, and return whether it was on. It is off unless something turns it on, and then a call
+pays one relaxed atomic load. The profiler's native meter turns it on for the spans it measures
+and puts it back after them, and so does `cost fit`. Without LibTorch it reads as off and counts
+nothing. -/
+@[never_extract, extern "torchlean_dispatch_counting", trusted runtime]
+opaque setDispatchCounting (on : Bool) : IO Bool
+
 end LibTorch
 end TorchLean
+
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat) in
+/-- The precision of a float32 product: the word `ieee`, or FloatLib's `tf32`, the format whose
+rounding of the factors the precision allows (`setMatmulPrecision tf32`). -/
+plain_options TorchLean.LibTorch.Float32Precision where
+  | FloatFormat.tf32 => .tf32
+plain_options TorchLean.LibTorch.NativeCounter

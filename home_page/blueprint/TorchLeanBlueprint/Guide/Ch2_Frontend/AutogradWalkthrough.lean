@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -33,7 +33,7 @@ import TorchLean.NN.Op.Pointwise.Domain
 import TorchLean.NN.Op.Pointwise.Binary
 import TorchLean.NN.Op.Pointwise.ForwardMode
 import TorchLean.NN.FDeriv
-import TorchLean.NN.Gradients.Linear
+import TorchLean.NN.FDeriv.Linear
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 import TorchLean.NN.Loss
@@ -43,6 +43,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open TorchLean (Ops)
 open Tape
 open Tape.AdjointOp (mlp)
@@ -598,7 +599,7 @@ $`a_1=\operatorname{ReLU}(W_1x+b_1)` for the hidden activation and $`y=W_2a_1+b_
 With respect to $`W_2`, the activation $`a_1` is a constant input to the last layer, so
 $`\bar W_2=\bar y\,a_1^{\mathsf T}`.
 
-{src "TorchLean/NN/Gradients/Linear.lean"}[`Linear.lean`] states this rule for the derivative
+{src "TorchLean/NN/FDeriv/Linear.lean"}[`Linear.lean`] states this rule for the derivative
 specification of a linear layer, with the layer input in the role of $`a_1`:
 
 ```lean (name := agFDeriv)
@@ -636,7 +637,7 @@ TorchLean returns zero:
 ```lean (name := agKink)
 -- The middle input sits on the kink.
 def agRelu : autograd.TensorFunction [3] [3] := fun x =>
-  Ops.apply .relu (x, ())
+  Ops.apply Op.relu (x, ())
 
 #eval show IO Unit from do
   let z : Tensor Float [3] := [-1.0, 0.0, 1.0]
@@ -702,7 +703,7 @@ each of the two paths contributes $`x`, so the gradient is $`2x`:
 def agTwice : autograd.TensorFunction [2] [] := fun x => do
   let a ← nn.functional.square x
   let b ← nn.functional.square x
-  let s ← Ops.apply .add (a, b, ())
+  let s ← Ops.apply Op.add (a, b, ())
   nn.functional.mean s
 
 #eval show IO Unit from do

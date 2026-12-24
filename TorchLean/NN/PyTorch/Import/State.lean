@@ -23,10 +23,10 @@ its shape, and its scalar type with its checkpoint encoding, which fixes the bit
 The entries of one signature can have different scalar types, as the float32 weights and the int64
 `num_batches_tracked` of a batch norm do. `TorchLean.PyTorch.readState signature document` reads a
 document into `State signature`, one tensor per entry, and `writeState signature s` writes the
-document that `python/torchlean/state.py` writes from `module.state_dict()`:
+document that `languages/python/torchlean/state.py` writes from `module.state_dict()`:
 
 ```
-{"format": "torchlean.state",
+{"format": "torchlean.state", "version": 1,
  "entries": {"fc.bias": {"dtype": "float32", "shape": [2], "words": [1065353216, 2147483648]},
    "bn.num_batches_tracked": {"dtype": "int64", "shape": [], "words": [3]}}}
 ```
@@ -64,6 +64,9 @@ open Lean
 /-- The format name of a state document, `torchlean.state`. -/
 def stateFormat : String := "torchlean.state"
 
+/-- The version of the state documents this file reads and writes. -/
+def stateVersion : Nat := 1
+
 /-- The dtype name of the words of `α`: `float64` for `Float` and FloatLib's `Binary64`, `float32`
 for `Float32` and `Binary32`, `float16` for `Binary16`, `bfloat16` for `BFloat16`, `bool` for
 `Bool` and `int8` to `int64` and `uint8` to `uint64` for `Checkpoint.Encoding.integer`, recognized
@@ -76,12 +79,12 @@ def dtype (α : Type) [Checkpoint.Encoding α] : String :=
       (@Checkpoint.Encoding.format _ (Checkpoint.Encoding.integer signed width),
         .integer signed (some width))
   let named : List (String × IR.DType) :=
-    [(Checkpoint.Encoding.format (α := Float), .float64),
-      (Checkpoint.Encoding.format (α := Float32), .float32),
-      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary16), .float16),
-      (Checkpoint.Encoding.format (α := FloatLib.Floats.BFloat16), .bfloat16),
-      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary32), .float32),
-      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary64), .float64),
+    [(Checkpoint.Encoding.format (α := Float), .binary .binary64),
+      (Checkpoint.Encoding.format (α := Float32), .binary .binary32),
+      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary16), .binary .binary16),
+      (Checkpoint.Encoding.format (α := FloatLib.Floats.BFloat16), .binary .bfloat16),
+      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary32), .binary .binary32),
+      (Checkpoint.Encoding.format (α := FloatLib.Floats.Binary64), .binary .binary64),
       (Checkpoint.Encoding.format (α := Bool), .bool)] ++ integers
   match List.lookup tag named with
   | some name => name.describe
@@ -153,7 +156,7 @@ private def entryList : (signature : List StateEntry) → State signature → Li
 
 /-- The document of a state. -/
 private def stateJson (signature : List StateEntry) (s : State signature) : Json :=
-  Json.mkObj [("format", Json.str stateFormat),
+  Json.mkObj [("format", Json.str stateFormat), ("version", toJson stateVersion),
     ("entries", Json.mkObj (entryList signature s))]
 
 /-- The names in double quotes, separated by commas, as PyTorch's `load_state_dict` lists missing
@@ -165,7 +168,8 @@ def quoted (names : List String) : String :=
 private def repeated (names : List String) : List String :=
   (names.filter fun name => names.count name > 1).eraseDups
 
-/-- The state dict of `s` as `python/torchlean/state.py` writes it, or, when the signature repeats
+/-- The state dict of `s` as `languages/python/torchlean/state.py` writes it, or, when the signature
+repeats
 a name, the error that `readState` reports for that name. `readState_writeState` reads it back. -/
 def writeState (signature : List StateEntry) (s : State signature) : Except String Json :=
   let names := signature.map StateEntry.name
@@ -235,11 +239,15 @@ named by the signature, the names must not repeat, and the entry of each `StateE
 its dtype, its shape and one word per element, every word decoding at its scalar type. The
 entries are read in the order of the signature, and the first error is returned. -/
 def readState (signature : List StateEntry) (json : Json) : Except String (State signature) := do
-  let document ← exactKeys "the document" ["format", "entries"] json
+  let document ← exactKeys "the document" ["format", "version", "entries"] json
   let stored ← Json.string "PyTorch state format"
     (← Json.field "PyTorch state" "format" document)
   unless stored = stateFormat do
     throw s!"PyTorch state: expected the format {stateFormat}, got {stored}."
+  let version ← Json.nat "PyTorch state version"
+    (← Json.field "PyTorch state" "version" document)
+  unless version = stateVersion do
+    throw s!"PyTorch state: expected version {stateVersion}, got {version}."
   let entries ← exactKeys "state_dict" (signature.map StateEntry.name)
     (← Json.field "PyTorch state" "entries" document)
   entryTensors entries signature
@@ -262,8 +270,8 @@ private def toPack : (shapes : List Shape) → (names : List String) →
   | _ :: _, [], h, _ => absurd h (by simp)
 
 /-- The state dict of `s` at `uniformSignature α names shapes`, its tensor `i` named `names[i]`, as
-`python/torchlean/state.py` writes it. It is an error unless there is one name per tensor and no
-name repeats. `loadStateDict_stateDict` reads it back. -/
+`languages/python/torchlean/state.py` writes it. It is an error unless there is one name per tensor
+and no name repeats. `loadStateDict_stateDict` reads it back. -/
 def stateDict {shapes : List Shape} (names : List String) (s : TensorPack α shapes) :
     Except String Json :=
   if h : names.length = shapes.length then
@@ -359,17 +367,21 @@ private theorem readState_stateJson {signature : List StateEntry}
   have htensors := entryTensors_entryList
     (Std.TreeMap.Raw.ofList (entryList signature s) compare) signature hexact s
     (fun ⟨_, _⟩ hpair => Json.field_ofList hdistinct hpair)
-  have hdocument : ∀ f e : Json, exactKeys "the document" ["format", "entries"]
-      (.obj (Std.TreeMap.Raw.ofList [("format", f), ("entries", e)] compare)) =
-      .ok (Std.TreeMap.Raw.ofList [("format", f), ("entries", e)] compare) :=
-    fun _ _ => exactKeys_ofList (by simp) rfl
-  have hformat : ∀ f e : Json, Json.field "PyTorch state" "format"
-      (Std.TreeMap.Raw.ofList [("format", f), ("entries", e)] compare) = .ok f :=
-    fun _ _ => Json.field_ofList (by simp) (by simp)
-  have hentries : ∀ f e : Json, Json.field "PyTorch state" "entries"
-      (Std.TreeMap.Raw.ofList [("format", f), ("entries", e)] compare) = .ok e :=
-    fun _ _ => Json.field_ofList (by simp) (by simp)
-  simp [readState, stateJson, Json.mkObj, hdocument, hformat, hentries, Json.string,
+  have hdocument : ∀ f v e : Json, exactKeys "the document" ["format", "version", "entries"]
+      (.obj (Std.TreeMap.Raw.ofList [("format", f), ("version", v), ("entries", e)] compare)) =
+      .ok (Std.TreeMap.Raw.ofList [("format", f), ("version", v), ("entries", e)] compare) :=
+    fun _ _ _ => exactKeys_ofList (by simp) rfl
+  have hformat : ∀ f v e : Json, Json.field "PyTorch state" "format"
+      (Std.TreeMap.Raw.ofList [("format", f), ("version", v), ("entries", e)] compare) = .ok f :=
+    fun _ _ _ => Json.field_ofList (by simp) (by simp)
+  have hversion : ∀ f v e : Json, Json.field "PyTorch state" "version"
+      (Std.TreeMap.Raw.ofList [("format", f), ("version", v), ("entries", e)] compare) = .ok v :=
+    fun _ _ _ => Json.field_ofList (by simp) (by simp)
+  have hentries : ∀ f v e : Json, Json.field "PyTorch state" "entries"
+      (Std.TreeMap.Raw.ofList [("format", f), ("version", v), ("entries", e)] compare) = .ok e :=
+    fun _ _ _ => Json.field_ofList (by simp) (by simp)
+  simp [readState, stateJson, Json.mkObj, hdocument, hformat, hversion, hentries, Json.string,
+    Json.nat_toJson "PyTorch state version" stateVersion,
     exactKeys_ofList hdistinct hkeys, htensors, bind, Except.bind]
 
 /-- Writing a state and reading the document back gives the state when the signature repeats no

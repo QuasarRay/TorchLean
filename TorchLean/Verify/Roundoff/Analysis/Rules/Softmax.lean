@@ -1,0 +1,39 @@
+/-
+Copyright (c) 2026 TorchLean
+Released under MIT license as described in the file LICENSE.
+Authors: TorchLean Team
+-/
+module
+
+public import TorchLean.Tensor.Layers.Attention
+public import TorchLean.Tensor.Layers.Loss
+public meta import TorchLean.Verify.Roundoff.Analysis.Rules
+public import FloatLib.Tactic.Roundoff.Extension
+public import TorchLean.Verify.Roundoff.Analysis.Rules
+
+/-!
+# Softmax reads for `roundoff`
+
+Softmax, log-softmax at either normalizer, their derivatives and the terms of cross-entropy are
+read at a coordinate as their vector kernels on the row or fiber through it. The last-axis kernels
+are read by their row here, and their reads at any `Fin` axis are in
+`TorchLean.Verify.Roundoff.Analysis.Rules.Composite`. The batched attention products and
+weights, and the value and multiplier cotangents of the normalized matrix product, are read as their
+unbatched forms on the slices at the batch coordinate. All of these reads are registered with
+`roundoff_read`, so they apply where the shape is not literal, and elsewhere the producers unfold.
+-/
+
+public section
+
+attribute [roundoff_read]
+  TorchLean.Softmax.innermost_apply
+  TorchLean.Softmax.innermostBackward_apply
+  TorchLean.LogSoftmax.innermost_apply
+  TorchLean.LogSoftmax.innermostJVP_apply
+  TorchLean.LogSoftmax.innermostBackward_apply
+  TorchLean.Loss.CrossEntropy.terms_apply
+  TorchLean.Attention.scaledProducts_apply
+  TorchLean.Attention.weights_apply
+  TorchLean.Attention.weightedValues_apply
+  TorchLean.Attention.weightedValuesBackward_snd_fst_apply
+  TorchLean.Attention.weightedValuesBackward_snd_snd_apply

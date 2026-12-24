@@ -9,36 +9,41 @@ module
 public import TorchLean.NN.LibTorch.OpKernel
 
 /-!
-# CUDA entries of strided slices, padding, concatenation, replacing scatters and cumulative sums
+# CUDA entries of strided slices, padding, concatenation, replacing scatters and scans
 
-Data movements and a scan of any rank composed from native calls that already exist. Three data
-movements, each a copy of words that keeps every value's bits, are built on two native calls:
-`Buffer.stridedSlice` reads the entries of a buffer at `start + step * i` along every axis, and
-`Buffer.stridedEmbed` writes a buffer at those positions of a copy of another.
+Data movements composed from native calls, and the cumulative sums and products in generated
+kernels. Three data movements, each a copy of words that keeps every value's bits, are built on
+three native calls: `Buffer.stridedSlice` reads the entries of a buffer at `start + step * i` along
+every axis, `Buffer.stridedEmbed` writes a buffer at those positions of a copy of another, and
+`Buffer.concatAxis` joins buffers along an axis.
 
 * `strided` is the entry of `Op.slice` along any axes with any positive steps: one strided read,
   whose pullback writes the cotangent at the positions it read into zeros.
 * `pad` is the entry of `Op.pad`: the scalar `value` broadcast to the output, the input written at
   `low + (interior + 1) * i` along every axis. The input's pullback reads the cotangent at those
-  positions, and the value's sums the cotangent with them replaced by zeros (`Buffer.reduceSum`,
-  ATen's sum, in its own order where the CPU rule adds in row-major order).
-* `concat` is the entry of `Op.cat` of any number of inputs along any axis: each input written at
-  its offset along the axis, each pullback the cotangent read at that block.
+  positions, and the value's sums the cotangent with them replaced by zeros, in row-major order as
+  the rule does (`Families.reduce?` in one block, one thread).
+* `concat` is the entry of `Op.cat` of any number of inputs along any axis: one native
+  concatenation along the axis (`Buffer.concatAxis`), each pullback the cotangent read at its
+  block.
 
-Two more entries compose other native calls:
+`scatterReplace` is the entry of `Op.scatter .replace` (ONNX's ScatterND and ScatterElements
+without a reduction): every output entry, and every entry of both pullbacks, is a copy that the
+native gather (`Buffer.gatherOuter`) reads at positions computed on the host from the index
+storage, so the bits are the rule's.
 
-* `scatterReplace` is the entry of `Op.scatter .replace` (ONNX's ScatterND and ScatterElements
-  without a reduction): every output entry, and every entry of both pullbacks, is a copy that the
-  native gather (`Buffer.gatherOuter`) reads at positions computed on the host from the index
-  storage, so the bits are the rule's.
-* `cumsum` is the entry of `Op.cumsum` in the left fold: the prefixes along the axis by one device
-  addition per index from `+0`, in the rule's order, so the bits are the rule's.
+`cumsum` and `cumprod` are the entries of `Op.cumsum` and `Op.cumprod` in the left fold and in
+every order `blocked w` (`scanWidth?`), every combination the order's, so the bits are the rule's.
+The sums are the native parallel scan (`Buffer.cumsumAxis`), at binary16, bfloat16, binary32 and
+binary64, and their pullback the same scan from the last index down. The products are two generated
+kernels per scan (`Families.scan?`), the carries of chunks of about `√n` positions and then the
+entries from them, and their pullback the generated `Tensor.cumprodBackward`.
 
-The native calls take binary16, bfloat16, binary32 and binary64 buffers, not buffers of a configured
-scalar format. Their checks of shapes and positions abort on input that the operator's type rules
-out, as other pure kernels do. Every start and step reaches them clamped to the extent of its axis
-(`clamped`), which keeps every position read or written, so a step of any size (an ONNX Slice step
-of `2^63 - 1`, say) never meets the interface's `UInt32` bound.
+The native calls of the data movements take binary16, bfloat16, binary32 and binary64 buffers, not
+buffers of a configured scalar format. Their checks of shapes and positions abort on input that
+the operator's type rules out, as other pure kernels do. Every start and step reaches them clamped
+to the extent of its axis (`clamped`), which keeps every position read or written, so a step of any
+size (an ONNX Slice step of `2^63 - 1`, say) never meets the interface's `UInt32` bound.
 -/
 
 public section
@@ -85,7 +90,7 @@ def stridedNode (s out : Shape) (starts steps : Array Nat) (t : Tape SomeBuffer)
 axis its start and step, `0` and `1` for an axis not listed). One strided read. -/
 def strided {s : Shape} (axes : List (Fin s.rank)) (starts stops steps : List Nat) :
     OpKernel [.value s] [.value (s.slice axes starts stops steps)] :=
-  ofResult (viewContract "slice" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
+  ofResult (viewContract "slice" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun t name (x, ()) =>
     let along (values : List Nat) (default : Nat) : Array Nat :=
       ((List.finRange s.rank).map (Shape.valueAt axes values default)).toArray
@@ -95,10 +100,11 @@ def strided {s : Shape} (axes : List (Fin s.rank)) (starts stops steps : List Na
 the input written at `low d + (interior d + 1) * i` along every axis `d` (`clamped` to the padded
 shape, so an interior padding of any size along an axis of one entry is never read). The input's
 pullback reads the cotangent there; the value's is the sum of the cotangent with those entries
-replaced by zeros, by the device's sum. -/
+replaced by zeros, the left fold of the rule in one block of the generated reduction, one thread;
+it runs only where the value requires a gradient. -/
 def pad {s : Shape} (low high interior : Fin s.rank → Nat) :
     OpKernel [.value s, .value []] [.value (s.pad low high interior)] :=
-  ofResult (viewContract "pad" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
+  ofResult (viewContract "pad" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun t name (x, v, ()) => do
     let out := s.pad low high interior
     let whole ← dims name out
@@ -110,14 +116,17 @@ def pad {s : Shape} (low high interior : Fin s.rank → Nat) :
       (fun x v => Buffer.stridedEmbed (broadcastScalarToShape v out) x whole starts steps counts)
       (fun _x _v dLdy => Buffer.stridedSlice dLdy whole starts steps counts)
       fun x _v dLdy =>
-        Buffer.reduceSum (Buffer.stridedEmbed dLdy (Buffer.zerosLike x n) whole starts steps counts)
+        let border := Buffer.stridedEmbed dLdy (Buffer.zerosLike x n) whole starts steps counts
+        let fold := Families.ScanShape.along #[size out] 0 0 (size out) false
+        (Families.reduce? border fold).getD (Buffer.zerosLike border 1)
 
-/-- The entry of `Op.cat dim sizes`, any number of inputs: input `k` written at offset
-`sizes[0] + ... + sizes[k - 1]` along `dim` of zeros of the output's shape, every position written
-once. Input `k`'s pullback reads its block of the cotangent. -/
+/-- The entry of `Op.cat dim sizes`, any number of inputs: one launch of ATen's `cat` along the
+middle axis of the inputs' `(outer, sizes[k], inner)` layouts (`Buffer.concatAxis`), input `k` at
+offset `sizes[0] + ... + sizes[k - 1]` along `dim`, every word a copy. Input `k`'s pullback reads
+its block of the cotangent. -/
 def concat {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
     OpKernel (sizes.map fun n => .value (s.set dim n)) [.value (s.set dim sizes.sum)] :=
-  ofResult (viewContract "concat" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
+  ofResult (viewContract "concat" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun t name args => do
     let out := s.set dim sizes.sum
     let whole ← dims name out
@@ -132,11 +141,11 @@ def concat {s : Shape} (dim : Fin s.rank) (sizes : List Nat) :
       pure (s.set dim n, starts, counts)
     let ones := Array.replicate s.rank 1
     let inputs ← (ids.zip blocks).mapM fun (id, (shape, _)) => Tape.requireValue t id shape
-    let some first := inputs.head? | throw s!"autograd: cuda: {name}: no inputs"
-    let some total := Bytes.toUInt32? (size out) | throw SomeBuffer.tooLarge
-    let value := (inputs.zip blocks).foldl
-      (fun acc (x, (_, starts, counts)) => Buffer.stridedEmbed acc x whole starts ones counts)
-      (Buffer.zerosLike first total)
+    if inputs.isEmpty then throw s!"autograd: cuda: {name}: no inputs"
+    let some outer := Bytes.toUInt32? (Shape.size (s.take dim.val)) | throw SomeBuffer.tooLarge
+    let some inner := Bytes.toUInt32? (Shape.size (s.drop (dim.val + 1)))
+      | throw SomeBuffer.tooLarge
+    let value := Buffer.concatAxis inputs.toArray sizes.toArray outer inner
     pure <| Tape.node t name { shape := out, buffer := value } ids.toArray fun g flags =>
       pure <| Tape.pick flags <| (blocks.zipIdx.map fun ((shape, starts, counts), k) =>
         (k, shape, fun _ => Buffer.stridedSlice g whole starts ones counts)).toArray
@@ -153,7 +162,7 @@ update the cotangent at its landing position where no later update lands there a
 of the rule's. -/
 def scatterReplace {s t : Shape} (dims : List (Fin s.rank)) (_h : dims.Nodup) :
     OpKernel [.value s, .index (dims.map s.extent) t, .value (t ++ s.eraseAxes dims)] [.value s] :=
-  ofResult (primitiveContract "scatter" (full "TorchLeanTest.CUDA.Indexing")
+  ofResult (primitiveContract "scatter" (full "TorchLeanTest.CUDA.Parity")
       "Each output entry copies the last update landing on it, or the base entry where none does."
       ("The VJP copies each output gradient to the entry that output entry copies, and gives +0 " ++
         "to the base entries and updates that a later update overwrites.")
@@ -189,50 +198,60 @@ def scatterReplace {s t : Shape} (dims : List (Fin s.rank)) (_h : dims.Nodup) :
       (fun _ _ gradient => read gradient baseRead)
       fun _ _ gradient => read gradient updateRead
 
-/-- The flat buffers `parts`, each with its entry count, joined in order by rounds that join
-neighbours pairwise with the native one-dimensional concatenation (`Buffer.concat`), so each entry
-is copied once per round; `fuel` bounds the rounds, and `parts.size` rounds suffice. `empty` is the
-result of no parts. -/
-private def joinFlat (empty : Buffer) : Nat → Array (Buffer × UInt32) → Buffer
-  | 0, level => (level[0]?.map Prod.fst).getD empty
-  | fuel + 1, level =>
-    if level.size ≤ 1 then (level[0]?.map Prod.fst).getD empty
-    else joinFlat empty fuel <| (Array.range ((level.size + 1) / 2)).map fun i =>
-      match level[2 * i]?, level[2 * i + 1]? with
-      | some (a, n), some (b, m) => (Buffer.concat a b n m, n + m)
-      | some part, none => part
-      | none, _ => (empty, 0)
+/-- The block width of a scan in the order `order` on the device: `1` for the left fold, which is
+the order `blocked 1`, `max w 1` for `blocked w`, and `none` for an order whose prefixes each have
+a tree of their own, which no scan computes. -/
+def scanWidth? : Tensor.ReduceOrder → Option Nat
+  | .leftFold => some 1
+  | .blocked w => some (max w 1)
+  | _ => none
 
-/-- The cumulative sum along `dim` in the left fold (`Op.cumsum dim .leftFold`, `Tensor.cumsum`) as
-one node. Adjacent swaps move `dim` to the front, as the `slice` entry moves it, where index `k`
-along `dim` is the run of the `inner` entries from `k * inner` (`Buffer.slice`); the prefix at `k`
-is the prefix at `k - 1` plus that run, from `+0`, one rounded device addition per index in the
-rule's order, and the prefixes are joined in index order (`joinFlat`) and moved back. The pullback
-is the same fold of the cotangent from the last index down (`Tensor.cumsumBackward`). Both have the
-bits of the rule's. The swaps read native values, so the entry takes native binary16, bfloat16,
-binary32 and binary64 buffers only. -/
-def cumsum {s : Shape} (dim : Fin s.rank) : OpKernel [.value s] [.value s] :=
-  ofResult (primitiveContract "cumsum" (full "TorchLeanTest.CUDA.Layout")
-      "Each entry is the left fold of its prefix along the axis from +0, in index order."
+/-- The cumulative sum along `dim` (`Op.cumsum dim order`, `Tensor.cumsum`) in the order `order` of
+block width `width` (`scanWidth?`) as one node: the native scan in that order
+(`Buffer.cumsumAxis`), so every entry has the bits of the rule's. The pullback is the left fold of
+the cotangent from the last index down from `+0` (`Tensor.cumsumBackward`), the same scan from the
+end. A block at least as wide as the axis is one block, so its width is passed as the extent. -/
+def cumsum {s : Shape} (dim : Fin s.rank) (order : Tensor.ReduceOrder) (width : Nat) :
+    OpKernel [.value s] [.value s] :=
+  ofResult (primitiveContract "cumsum" (full "TorchLeanTest.CUDA.Parity")
+      "Each entry is the fold of its prefix along the axis from +0 in the operator's order."
       "The VJP is the left fold of the cotangent's suffix from +0, from the last index down."
-      .torchLeanTape (.fixed .leftFold)) fun t name (x, ()) => do
-    let n := s.extent dim
-    let total ← SomeBuffer.numelU32 s
-    let inner := Shape.size (s.eraseIdx dim)
-    let some inner32 := Bytes.toUInt32? inner | throw SomeBuffer.tooLarge
-    let steps ← Buffer.checkedSwapSteps s.rank (Buffer.moveAxisToFrontDepths dim.val)
-    let front : Shape := .dim n (s.eraseIdx dim)
-    -- The folds of the runs at the indices `order`, each prefix stored at its own index.
-    let scan (b : Buffer) (order : List Nat) : Buffer :=
-      if total = 0 then Buffer.copy b else
-      let moved := Buffer.applySwaps b s steps
-      let (_, prefixes) := order.foldl (init := (Buffer.zerosLike moved inner32,
-          Array.replicate n moved)) fun (acc, out) k =>
-        let next := Buffer.add acc (Buffer.slice moved total (k * inner).toUInt32 inner32)
-        (next, out.set! k next)
-      Buffer.applySwaps (joinFlat moved n (prefixes.map (·, inner32))) front steps.reverse
-    Tape.unary t name x s s (fun x => scan x (List.range n))
-      fun _x dLdy => scan dLdy (List.range n).reverse
+      .torchLeanTape (.fixed order)) fun t name (xId, ()) => do
+    let x ← Tape.requireValue t xId s
+    let _ ← SomeBuffer.numelU32 s
+    let rows := Families.RowShape.along s.toArray dim.val
+    let scan (b : Buffer) (width : Nat) (reverse : Bool) : Buffer :=
+      Buffer.cumsumAxis b rows.outer.toUInt32 rows.cols.toUInt32 rows.inner.toUInt32
+        (max 1 (min width (s.extent dim))).toUInt32 reverse
+    pure <| Tape.node t name { shape := s, buffer := scan x width false } #[xId] fun g _ => do
+      pure #[(0, { shape := s, buffer := scan g 1 true })]
+
+/-- The cumulative product along `dim` (`Op.cumprod dim order`, `Tensor.cumprod`) in the order
+`order` of block width `width` (`scanWidth?`) as one node: the generated scan kernels from `1`
+(`Families.scan?`). The pullback is `Tensor.cumprodBackward` in one generated kernel
+(`Families.cumprodBackward?`), each entry the rule's fold over its fiber in the rule's order, so
+values and gradients have the bits of the rule's. Encoded buffers are refused. -/
+def cumprod {s : Shape} (dim : Fin s.rank) (order : Tensor.ReduceOrder) (width : Nat) :
+    OpKernel [.value s] [.value s] :=
+  ofResult (primitiveContract "cumprod" (full "TorchLeanTest.CUDA.Parity")
+      "Each entry is the product of its prefix along the axis from 1 in the operator's order."
+      ("The VJP adds, for every later index, its cotangent times the other entries of its " ++
+        "prefix, in the rule's order.")
+      .torchLeanTape (.fixed order)) fun t name (xId, ()) => do
+    let x ← Tape.requireValue t xId s
+    let refuse : Result Buffer :=
+      throw s!"autograd: cuda: {name}: the cumulative product runs on native buffers"
+    let y ← if Shape.size s = 0 then pure (Buffer.copy x) else
+      match Families.scan? x (Families.ScanShape.along s.toArray dim.val 1 width false) with
+      | some y => pure y
+      | none => refuse
+    let rows := Families.RowShape.along s.toArray dim.val
+    pure <| Tape.node t name { shape := s, buffer := y } #[xId] fun g _ => do
+      let dx ← if Shape.size s = 0 then pure (Buffer.copy g) else
+        match Families.cumprodBackward? x g rows with
+        | some dx => pure dx
+        | none => refuse
+      pure #[(0, { shape := s, buffer := dx })]
 
 end OpKernel
 end LibTorch

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Latent
+public import TorchLean.NN.Models.Latent
 public import TorchLean.Tensor.Layers.Loss
 
 /-!

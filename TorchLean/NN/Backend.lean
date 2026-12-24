@@ -24,8 +24,12 @@ namespace Backend
 
 /-- Hardware or execution target visible to the planner. -/
 inductive Device where
+  /-- The CPU, on TorchLean's own loops. -/
   | cpu
+  /-- A GPU, on LibTorch's kernels and TorchLean's generated ones. -/
   | cuda
+  /-- The CPU, on the kernels of `cuda`: LibTorch's CPU kernels and the generated ones. -/
+  | libTorch
   deriving DecidableEq, Repr
 
 namespace Device
@@ -34,9 +38,10 @@ namespace Device
 def cliName : Device → String
   | .cpu => "cpu"
   | .cuda => "cuda"
+  | .libTorch => "libtorch"
 
 /-- The device names `parse` accepts, separated by `|`, for help texts. -/
-def choices : String := "cpu|gpu|cuda"
+def choices : String := "cpu|gpu|cuda|libtorch"
 
 /-- Parse a backend device name, failing with a diagnostic that lists the names in `help`. `gpu`
 parses to `cuda` as well, and CLI layers resolve policy names such as `auto` before calling
@@ -45,6 +50,7 @@ def parse : String → Except String Device
   | "cpu" => pure .cpu
   | "cuda" => pure .cuda
   | "gpu" => pure .cuda
+  | "libtorch" => pure .libTorch
   | value => throw s!"unknown device {value} (known devices: {choices})"
 
 /-- `parse` reads back every `cliName`. -/

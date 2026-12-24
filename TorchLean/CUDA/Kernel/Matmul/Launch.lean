@@ -7,6 +7,8 @@ module
 
 public import TorchLean.CUDA.Kernel.Matmul.Tiled
 public import TorchLean.CUDA.Kernel.Matmul.Staged
+public import TorchLean.CUDA.Kernel.Families
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Choosing and launching the reproducible product's kernel
@@ -37,19 +39,11 @@ the index arithmetic, with tiles measured before: `4 × 2` when the right operan
 contiguous across neighbouring entries, `4 × 4` when the left operand's rows are too, and `8 × 2`
 otherwise. Smaller products, and matrix-vector products, keep one thread per entry.
 
-`Launch` is what the native code needs to run a generated kernel:
-
-- its source text;
-- the number of threads, at most the number of output entries: one per entry, one per tile for a
-  tiled kernel, and a block's lanes per tile for the staged kernel;
-- the threads per block, taken from the source (`Kernel.CUDA.Source.lanes`), which the staged
-  kernel's guard requires;
-- the launch contract of a fresh output: the number of output entries, which the threads store
-  once each (the sources' certificates `Kernel.Thread.Program.Owns`,
-  `Kernel.Block.Program.Owns`), and the input extents the kernel's guard checks (`need`).
-
-The native code allocates the output uninitialized, so it checks both before it launches: a kernel
-whose guard rejected the inputs would return without storing.
+`launch` gives the chosen kernel as a `Kernel.CUDA.Direct`, what the native code needs to run a
+generated direct-read kernel: its text, its threads (one per entry, one per tile for a tiled kernel,
+and a block's lanes per tile for the staged kernel), its block width, its output entries and its
+inputs' extents. The native code allocates the output uninitialized, so it checks the last two
+before it launches: a kernel whose guard rejected the inputs would return without storing.
 -/
 
 @[expose] public section
@@ -88,29 +82,11 @@ def Variant.choose (s : Problem) : Variant :=
   else if 2 ^ 18 ≤ s.count ∧ g.rows ≤ s.m ∧ g.cols ≤ s.p ∧ Tiled.Representable s g then .tiled g
   else .scalar
 
-/-- A generated kernel and the threads to launch it with. The default, an empty source with no
-thread, is the placeholder of a product that runs no generated kernel. -/
-structure Launch where
-  /-- The kernel's CUDA source. -/
-  text : String
-  /-- The number of threads, which the native code also passes as the kernel's logical count. -/
-  threads : UInt64
-  /-- The threads of a block, the source's `lanes`: the native code launches blocks of
-  `lanes × 1 × 1` threads. -/
-  lanes : UInt64
-  /-- The output entries, which the threads store once each, so the native code allocates them
-  uninitialized. -/
-  count : UInt64
-  /-- The scalars each input must hold, which the kernel's guard checks before its body and the
-  native code before it launches. -/
-  need : Array UInt64
-  deriving Inhabited
-
 /-- The kernel of `variant` for a product of shape `s` in a native format, continuing from input
 2 when `start` is set, its thread count, its source's block width, its output entries and its
 inputs' extents. -/
 def launch (format : TorchLean.Kernel.CUDA.Format) (s : Problem) (start : Bool) :
-    Variant → Except String Launch
+    Variant → Except String Kernel.CUDA.Direct
   | .scalar => do
       let source ← Matmul.source format s start
       return { text := source.text, threads := s.count.toUInt64, lanes := source.lanes.toUInt64,
@@ -130,7 +106,7 @@ tile, or the staged kernel with a block's lanes per tile, each in blocks of its 
 text's meaning, and every launch carries the product's output entries and input extents. -/
 theorem exists_source_of_launch_eq_ok {format : TorchLean.Kernel.CUDA.Format} {s : Problem}
     {start : Bool} {variant : Variant}
-    {l : Launch} (h : launch format s start variant = .ok l) :
+    {l : Kernel.CUDA.Direct} (h : launch format s start variant = .ok l) :
     l.count = s.count.toUInt64 ∧ l.need = s.need start ∧
     ((∃ source, variant = .scalar ∧ Matmul.source format s start = .ok source ∧
       l.text = source.text ∧ l.threads = s.count.toUInt64 ∧ l.lanes = source.lanes.toUInt64) ∨
@@ -164,3 +140,5 @@ theorem exists_source_of_launch_eq_ok {format : TorchLean.Kernel.CUDA.Format} {s
             .inr (.inr ⟨source, rfl, rfl, by rw [← h], by rw [← h], by rw [← h]⟩)⟩
 
 end TorchLean.Kernel.Matmul
+
+plain_options TorchLean.Kernel.Matmul.Variant

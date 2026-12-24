@@ -220,7 +220,7 @@ theorem grid_step (a δ : ℝ) (k : ℕ) : grid a δ (k + 1) - grid a δ k = δ 
   ring
 
 /-- Nonnegative spacing gives an ordered grid. -/
-theorem grid_mono (a : ℝ) {δ : ℝ} (hδ : 0 ≤ δ) : Monotone (grid a δ) := by
+theorem grid_monotone (a : ℝ) {δ : ℝ} (hδ : 0 ≤ δ) : Monotone (grid a δ) := by
   intro m n hmn
   exact add_le_add_right (mul_le_mul_of_nonneg_right (Nat.cast_le.mpr hmn) hδ) a
 
@@ -257,7 +257,7 @@ theorem interpolant_affine {N k : ℕ} {a δ x : ℝ} (y : ℕ → ℝ) (hδ : 0
     interpolant N a δ y x = interpolant N a δ y (grid a δ k) +
       gridSlope δ y k * (x - grid a δ k) := by
   classical
-  have hmono := grid_mono a hδ
+  have hmono := grid_monotone a hδ
   have hsum :
       (∑ i ∈ Finset.range N, hingeCoeff δ y i *
         (Activation.relu (x - grid a δ i) - Activation.relu (grid a δ k - grid a δ i))) =
@@ -297,10 +297,10 @@ theorem interpolant_grid {N : ℕ} (a : ℝ) {δ : ℝ} (y : ℕ → ℝ) (hδ :
         hingeCoeff δ y i * Activation.relu (grid a δ 0 - grid a δ i)) = 0 := by
       apply Finset.sum_eq_zero
       intro i _
-      rw [relu_sub_eq_zero_of_le (grid_mono a hδ.le (Nat.zero_le i)), mul_zero]
+      rw [relu_sub_eq_zero_of_le (grid_monotone a hδ.le (Nat.zero_le i)), mul_zero]
     simp only [interpolant, hsum, add_zero]
   | succ k ih =>
-    rw [interpolant_affine y hδ.le hk (grid_mono a hδ.le (Nat.le_succ k)) le_rfl,
+    rw [interpolant_affine y hδ.le hk (grid_monotone a hδ.le (Nat.le_succ k)) le_rfl,
       ih ((Nat.le_succ k).trans hk), grid_step, gridSlope_mul (ne_of_gt hδ)]
     ring
 
@@ -350,7 +350,7 @@ theorem relu_Icc_hinge_of_mesh {f : ℝ → ℝ} {a b L ε : ℝ} {N : ℕ}
     grid_step a δ
   have hmδ : ∀ k : ℕ, mNat k * δ = f (grid (k + 1)) - f (grid k) :=
     gridSlope_mul hδne y
-  have grid_mono : Monotone grid := UniversalApproximation.grid_mono a hδnonneg
+  have grid_monotone : Monotone grid := UniversalApproximation.grid_monotone a hδnonneg
   have g_affine_on_segment :
       ∀ {k : ℕ}, k + 1 ≤ N → ∀ {x : ℝ}, grid k ≤ x → x ≤ grid (k + 1) →
         g x = g (grid k) + mNat k * (x - grid k) := by
@@ -406,10 +406,10 @@ theorem relu_Icc_hinge_of_mesh {f : ℝ → ℝ} {a b L ε : ℝ} {N : ℕ}
       -- bound via Lipschitz: |f x - g x| ≤ 2 L δ < ε
       have hgrid_mem (i : ℕ) (hi : i ≤ N) : grid i ∈ Set.Icc a b := by
         have ha : a ≤ grid i := by
-          have : grid 0 ≤ grid i := grid_mono (Nat.zero_le i)
+          have : grid 0 ≤ grid i := grid_monotone (Nat.zero_le i)
           simpa [hgrid0] using this
         have hb : grid i ≤ b := by
-          have : grid i ≤ grid N := grid_mono hi
+          have : grid i ≤ grid N := grid_monotone hi
           simpa [hgridN] using this
         exact ⟨ha, hb⟩
       have hx_dist : |x - grid k| ≤ δ := by

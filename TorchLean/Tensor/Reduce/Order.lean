@@ -26,28 +26,32 @@ module states that tree form at every order and when the order does not change t
 - At the count each operation reduces, an order is read only through its tree there, so the
   operation in any order is the operation in the order `ofTree` of that tree: `reduce_ofTree_tree`,
   `mean_ofTree_tree`, `contract_ofTree_tree`, `matmulCommonBatch_ofTree_tree`,
-  `batchMatmul_ofTree_tree`, `cumsum_apply_ofTree_tree` and `pool_ofTree_tree` (sum, maximum
+  `cumsum_apply_ofTree_tree` and `pool_ofTree_tree` (sum, maximum
   and minimum pools). A bound proved at every `ofTree` order for one of these operations, as the
   roundoff rows are, holds at every order through them. `cumprod`, `cummax`, `cummin`, the
   adaptive pools and `einsum` have no such theorem.
-- Under an associative and commutative step, an order that covers the count each operation reduces
-  gives the left fold: `reduce_eq_leftFold`, `mean_eq_leftFold`, `contract_eq_leftFold`,
-  `matmulCommonBatch_eq_leftFold`, `batchMatmul_eq_leftFold`, `pool_eq_leftFold`,
-  `cumsum_eq_leftFold` and `cumprod_eq_leftFold`, through `ReduceOrder.fold_eq_leftFold` and
-  `ReduceOrder.scan_eq_leftFold`. A maximum or minimum pool selects an entry, the same in every
-  order.
+- Under an associative and commutative step, an order that regroups the left fold at the count
+  each operation reduces (`ReduceOrder.Folds`: it covers the count, or the start value is an
+  identity of the step) gives the left fold: `reduce_eq_leftFold`, `mean_eq_leftFold`,
+  `contract_eq_leftFold`, `matmulCommonBatch_eq_leftFold`, `batchMatmul_eq_leftFold`,
+  `pool_eq_leftFold`, `cumsum_eq_leftFold` and `cumprod_eq_leftFold`, through
+  `ReduceOrder.fold_eq_leftFold` and `ReduceOrder.scan_eq_leftFold`. A reduction without a seed
+  folds from `none`, an identity of `Option.merge`, so it needs nothing there. A maximum or minimum
+  pool selects an entry, the same in every order.
 - `ReduceOrder.pick` is associative when its test compares the images of the entries in a linear
   order, so `ReduceOrder.scanPick_eq_leftFold` holds then, and `cummax_eq_leftFold` and
   `cummin_eq_leftFold` hold at every scalar whose tests of `cummax` and `cummin` are such
   comparisons.
 - `reduce_sum_eq_leftFold_real` and its companions instantiate them over `ℝ` for sums, products,
-  maxima, minima, means, pools and scans, `cummax_eq_leftFold_real` and
-  `cummin_eq_leftFold_real` for running maxima and minima with their indices, and
-  `cummaxBackward_eq_leftFold_real` and `cumminBackward_eq_leftFold_real` for their pullbacks.
+  maxima, minima, means, pools and scans in every order, since there `0` and `1` are identities
+  of addition and multiplication and a maximum or minimum has no seed; `cummax_eq_leftFold_real`
+  and `cummin_eq_leftFold_real` do so for running maxima and minima with their indices, and
+  `cummaxBackward_eq_leftFold_real` and `cumminBackward_eq_leftFold_real` for their pullbacks, in
+  every order that covers the axis.
   `TorchLean/Tensor/ConfiguredBinary/Order.lean` instantiates the last two at every configured
   binary format, NaN included.
 
-`Einops.Lowering.einsum` (`TorchLean/Tensor/Einops/Lowering/Einsum/Order.lean`) and
+`Einops.OpTable.Einsum.einsum` (`TorchLean/Tensor/Einops/Ops/Einsum.lean`) and
 `Attention.scaledMatmul` (`TorchLean/Tensor/Layers/Attention/Order.lean`) have the same statements.
 The floating-point error of an ordered sum is bounded by the depth of its order in
 `TorchLean/Verify/Floats/IEEE754/Order.lean`.
@@ -150,31 +154,39 @@ theorem reduce_min_apply_eq_fold [Context α] (order : ReduceOrder) (x : Tensor 
   rw [reduce_eq_fold _ _ _ _ _ order]
   exact Tensor.get_ofCoordFn _ o
 
-/-- Under an associative and commutative step, `reduce` in an order that covers the fiber is the
-left fold. -/
+/-- Under an associative and commutative step, `reduce` in an order that regroups the left fold of
+the fiber from the seed of `op`, when `op` has one, is the left fold. Without a seed it folds
+`Option.merge` of the step from `none`, an identity of it, so every order gives the left fold. -/
 theorem reduce_eq_leftFold {order : ReduceOrder} (op : ReduceOp) [ReduceOp.Scalar op α]
     (hassoc : ∀ x y z : α, ReduceOp.Scalar.step (op := op) (ReduceOp.Scalar.step (op := op) x y) z =
       ReduceOp.Scalar.step (op := op) x (ReduceOp.Scalar.step (op := op) y z))
     (hcomm : ∀ x y : α, ReduceOp.Scalar.step (op := op) x y = ReduceOp.Scalar.step (op := op) y x)
     (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
     (h : (ReduceOp.Scalar.seed (op := op) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+    (hfold : ∀ seed, ReduceOp.Scalar.seed (op := op) (α := α) = some seed →
+      order.Folds (Shape.size (s.selectAxes dims)) (ReduceOp.Scalar.step (op := op)) seed) :
     reduce op x dims keepdim h order = reduce op x dims keepdim h := by
   have : Std.Associative (ReduceOp.Scalar.step (op := op) (α := α)) := ⟨hassoc⟩
   have : Std.Commutative (ReduceOp.Scalar.step (op := op) (α := α)) := ⟨hcomm⟩
   rw [reduce_eq_fold _ _ _ _ _ order, reduce_eq_fold _ _ _ _ _ .leftFold]
-  simp only [ReduceOrder.fold_eq_leftFold hcov hassoc hcomm,
-    ReduceOrder.fold_eq_leftFold hcov (Std.Associative.assoc (op := Option.merge _))
-      (Std.Commutative.comm (op := Option.merge _))]
+  refine congrArg (Tensor.ofCoordFn (α := α)) (funext fun o => ?_)
+  dsimp only
+  split
+  next seed hs => exact ReduceOrder.fold_eq_leftFold (hfold seed hs) hassoc hcomm _
+  next =>
+    rw [ReduceOrder.fold_eq_leftFold (.inr fun _ => Option.merge_none_left)
+      (Std.Associative.assoc (op := Option.merge _)) (Std.Commutative.comm (op := Option.merge _))]
 
-/-- Under associative and commutative addition, `mean` in an order that covers the fiber is the
-left fold. -/
+/-- Under associative and commutative addition, `mean` in an order that regroups the left fold of
+the fiber from zero is the left fold. -/
 theorem mean_eq_leftFold [Context α] {order : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+    (hfold : order.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α)) :
     mean x dims keepdim order = mean x dims keepdim := by
-  simp only [mean, reduce_eq_leftFold .sum hassoc hcomm x dims keepdim _ hcov]
+  simp only [mean, reduce_eq_leftFold .sum hassoc hcomm x dims keepdim _ fun _ hs => by
+    obtain rfl := Option.some.inj hs
+    exact hfold]
 
 /-- `reduce` in any order is `reduce` in the order `ofTree` of the order's tree over the fiber
 (`ReduceOrder.fold_ofTree_tree`): a theorem proved at every `ofTree` order holds at every order. -/
@@ -228,16 +240,16 @@ theorem contract_apply_eq_fold [Add α] [Mul α] [Zero α] (x : Tensor α s) (y 
   rw [contract_eq_fold _ _ _ _ _ _ _ order]
   exact Tensor.get_ofCoordFn _ o
 
-/-- Under associative and commutative addition, `contract` in an order that covers the contracted
-coordinates is the left fold. -/
+/-- Under associative and commutative addition, `contract` in an order that regroups the left fold
+of the contracted coordinates from zero is the left fold. -/
 theorem contract_eq_leftFold [AddCommSemigroup α] [Mul α] [Zero α] {order : ReduceOrder}
     (x : Tensor α s) (y : Tensor α t) (dims batchDims : List (Fin s.rank × Fin t.rank))
     (out : Shape) (h : Shape.ContractValid s t dims batchDims)
     (hout : out = s.contract t dims batchDims)
-    (hcov : order.Covers (Shape.size ((dims.map Prod.fst).map s.extent))) :
+    (hfold : order.Folds (Shape.size ((dims.map Prod.fst).map s.extent)) (· + ·) (0 : α)) :
     contract x y dims batchDims out h hout order = contract x y dims batchDims out h hout := by
   rw [contract_eq_fold _ _ _ _ _ _ _ order, contract_eq_fold _ _ _ _ _ _ _ .leftFold]
-  simp only [ReduceOrder.fold_eq_leftFold (β := α) hcov add_assoc add_comm]
+  simp only [ReduceOrder.fold_eq_leftFold (β := α) hfold add_assoc add_comm]
 
 /-- `contract` in any order is `contract` in the order `ofTree` of the order's tree over the
 contracted coordinates (`ReduceOrder.fold_ofTree_tree`). -/
@@ -252,15 +264,15 @@ theorem contract_ofTree_tree [Add α] [Mul α] [Zero α] (x : Tensor α s) (y : 
   rw [contract_eq_fold _ _ _ _ _ _ _ (.ofTree _), contract_eq_fold _ _ _ _ _ _ _ order]
   simp only [ReduceOrder.fold_ofTree_tree]
 
-/-- Under associative and commutative addition, `matmulCommonBatch` in an order that covers the
-inner dimension is the left fold. -/
+/-- Under associative and commutative addition, `matmulCommonBatch` in an order that regroups the
+left fold of the inner dimension from zero is the left fold. -/
 theorem matmulCommonBatch_eq_leftFold [AddCommSemigroup α] [Mul α] [Zero α]
     {order : ReduceOrder} {batch : Shape} {m n p : Nat} (A : Tensor α (batch ++ [m, n]))
-    (B : Tensor α (batch ++ [n, p])) (hcov : order.Covers n) :
+    (B : Tensor α (batch ++ [n, p])) (hfold : order.Folds n (· + ·) (0 : α)) :
     matmulCommonBatch A B order = matmulCommonBatch A B := by
   induction batch with
   | scalar =>
-      refine contract_eq_leftFold A B _ _ _ _ _ (hcov.mono ?_)
+      refine contract_eq_leftFold A B _ _ _ _ _ (hfold.mono ?_)
       exact Nat.le_of_eq (Shape.size_vector n)
   | dim k rest ih => simp only [matmulCommonBatch, ih]
 
@@ -284,35 +296,26 @@ theorem matmulCommonBatch_ofTree_tree [Add α] [Mul α] [Zero α] {batch : Shape
       exact key _ (Shape.size_vector n) _ _ _
   | dim k rest ih => simp only [matmulCommonBatch, ih]
 
-/-- Under associative and commutative addition, `batchMatmul` in an order that covers the inner
-dimension is the left fold. -/
+/-- Under associative and commutative addition, `batchMatmul` in an order that regroups the left
+fold of the inner dimension from zero is the left fold. -/
 theorem batchMatmul_eq_leftFold [AddCommSemigroup α] [Mul α] [Zero α] {order : ReduceOrder}
     {batchA batchB batch : Shape} {m n p : Nat} (broadcastA : Shape.CanBroadcastTo batchA batch)
     (broadcastB : Shape.CanBroadcastTo batchB batch) (A : Tensor α (batchA ++ [m, n]))
-    (B : Tensor α (batchB ++ [n, p])) (hcov : order.Covers n) :
+    (B : Tensor α (batchB ++ [n, p])) (hfold : order.Folds n (· + ·) (0 : α)) :
     batchMatmul broadcastA broadcastB A B order = batchMatmul broadcastA broadcastB A B :=
-  matmulCommonBatch_eq_leftFold _ _ hcov
-
-/-- `batchMatmul` in any order is `batchMatmul` in the order `ofTree` of the order's tree over the
-inner dimension (`matmulCommonBatch_ofTree_tree`). -/
-theorem batchMatmul_ofTree_tree [Add α] [Mul α] [Zero α] {batchA batchB batch : Shape}
-    {m n p : Nat} (broadcastA : Shape.CanBroadcastTo batchA batch)
-    (broadcastB : Shape.CanBroadcastTo batchB batch) (A : Tensor α (batchA ++ [m, n]))
-    (B : Tensor α (batchB ++ [n, p])) (order : ReduceOrder) :
-    batchMatmul broadcastA broadcastB A B (.ofTree ((order.tree n).map (Option.map Fin.val))) =
-      batchMatmul broadcastA broadcastB A B order :=
-  matmulCommonBatch_ofTree_tree _ _ order
+  matmulCommonBatch_eq_leftFold _ _ hfold
 
 /-! ## Scans and running selections -/
 
-/-- Under an associative and commutative step, a scan in an order that covers the length of the
-axis is the left-fold scan. -/
+/-- Under an associative and commutative step, a scan in an order that regroups the left fold of
+the axis from `init` is the left-fold scan. -/
 theorem ReduceOrder.scan_eq_leftFold {order : ReduceOrder} {step : α → α → α}
     (hassoc : ∀ x y z, step (step x y) z = step x (step y z)) (hcomm : ∀ x y, step x y = step y x)
-    (init : α) (x : Tensor α s) (dim : Fin s.rank) (hcov : order.Covers (s.extent dim)) :
+    (init : α) (x : Tensor α s) (dim : Fin s.rank)
+    (hfold : order.Folds (s.extent dim) step init) :
     order.scan step init x dim = ReduceOrder.leftFold.scan step init x dim := by
   simp only [ReduceOrder.scan,
-    fun c : s.Coord => ReduceOrder.fold_eq_leftFold (hcov.mono (Shape.Coord.get c dim).isLt)
+    fun c : s.Coord => ReduceOrder.fold_eq_leftFold (hfold.mono (Shape.Coord.get c dim).isLt)
       hassoc hcomm (n := (Shape.Coord.get c dim).val + 1)]
 
 /-- In every order, `cumsum` is the scan of `+` from zero in that order. -/
@@ -348,22 +351,22 @@ theorem cumprod_apply_eq_fold [Mul α] [One α] (x : Tensor α s) (dim : Fin s.r
   rw [cumprod_eq_scan x dim order]
   exact Tensor.get_ofCoordFn _ c
 
-/-- Under associative and commutative addition, `cumsum` in an order that covers the length of
-the axis is the left fold. -/
+/-- Under associative and commutative addition, `cumsum` in an order that regroups the left fold
+of the axis from zero is the left fold. -/
 theorem cumsum_eq_leftFold [Add α] [Zero α] {order : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
-    (x : Tensor α s) (dim : Fin s.rank) (hcov : order.Covers (s.extent dim)) :
+    (x : Tensor α s) (dim : Fin s.rank) (hfold : order.Folds (s.extent dim) (· + ·) (0 : α)) :
     cumsum x dim order = cumsum x dim := by
-  rw [cumsum_eq_scan x dim order, ReduceOrder.scan_eq_leftFold hassoc hcomm _ x dim hcov,
+  rw [cumsum_eq_scan x dim order, ReduceOrder.scan_eq_leftFold hassoc hcomm _ x dim hfold,
     ← cumsum_eq_scan x dim .leftFold]
 
-/-- Under associative and commutative multiplication, `cumprod` in an order that covers the
-length of the axis is the left fold. -/
+/-- Under associative and commutative multiplication, `cumprod` in an order that regroups the left
+fold of the axis from one is the left fold. -/
 theorem cumprod_eq_leftFold [Mul α] [One α] {order : ReduceOrder}
     (hassoc : ∀ x y z : α, x * y * z = x * (y * z)) (hcomm : ∀ x y : α, x * y = y * x)
-    (x : Tensor α s) (dim : Fin s.rank) (hcov : order.Covers (s.extent dim)) :
+    (x : Tensor α s) (dim : Fin s.rank) (hfold : order.Folds (s.extent dim) (· * ·) (1 : α)) :
     cumprod x dim order = cumprod x dim := by
-  rw [cumprod_eq_scan x dim order, ReduceOrder.scan_eq_leftFold hassoc hcomm _ x dim hcov,
+  rw [cumprod_eq_scan x dim order, ReduceOrder.scan_eq_leftFold hassoc hcomm _ x dim hfold,
     ← cumprod_eq_scan x dim .leftFold]
 
 /-- When `ReduceOrder.pick` is associative on every fiber, a running selection in an order that
@@ -375,10 +378,11 @@ theorem ReduceOrder.scanPick_eq_leftFold {order : ReduceOrder} {move : α → α
         ReduceOrder.pick move value a (ReduceOrder.pick move value b c))
     (x : Tensor α s) (hcov : order.Covers (s.extent dim)) :
     order.scanPick move x dim = ReduceOrder.leftFold.scanPick move x dim := by
-  simp only [ReduceOrder.scanPick, fun (c : s.Coord) (value : Fin (s.extent dim) → α) =>
-    ReduceOrder.fold_eq_leftFold (step := ReduceOrder.pick move value)
-      (hcov.mono (Shape.Coord.get c dim).isLt) (hassoc value) (ReduceOrder.pick_comm move value)
-      (n := (Shape.Coord.get c dim).val + 1)]
+  simp only [ReduceOrder.scanPick,
+    fun (c : s.Coord) (value : Fin (s.extent dim) → α) (start : Fin (s.extent dim)) =>
+      ReduceOrder.fold_eq_leftFold (step := ReduceOrder.pick move value) (start := start)
+        (.inl (hcov.mono (Shape.Coord.get c dim).isLt)) (hassoc value)
+        (ReduceOrder.pick_comm move value) (n := (Shape.Coord.get c dim).val + 1)]
 
 section Extrema
 
@@ -465,15 +469,15 @@ theorem pool_avg_apply_eq_fold (countIncludePad : Bool) (x : Tensor α s)
   rw [← poolSum_eq_fold]
   exact Tensor.get_ofCoordFn _ o
 
-/-- Under associative and commutative addition, `pool` in an order that covers the window is the
-left fold. -/
+/-- Under associative and commutative addition, `pool` in an order that regroups the left fold of
+the window from zero is the left fold. -/
 theorem pool_eq_leftFold {order : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (op : PoolOp) (x : Tensor α s) (window : Shape.Window s.rank) (ceilMode : Bool)
-    (hcov : order.Covers (Shape.size (s.poolWindow window))) :
+    (hfold : order.Folds (Shape.size (s.poolWindow window)) (· + ·) (0 : α)) :
     pool op x window ceilMode order = pool op x window ceilMode := by
   cases op <;>
-    simp only [pool, poolSum_eq_fold, ReduceOrder.fold_eq_leftFold hcov hassoc hcomm]
+    simp only [pool, poolSum_eq_fold, ReduceOrder.fold_eq_leftFold hfold hassoc hcomm]
 
 /-- `pool` in any order is `pool` in the order `ofTree` of the order's tree over the window
 (`ReduceOrder.fold_ofTree_tree`). -/
@@ -514,23 +518,26 @@ section Real
 
 variable {s : Shape} {order : ReduceOrder}
 
-/-- Over `ℝ`, a sum in an order that covers the fiber is the left fold. -/
-theorem reduce_sum_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+/-- Over `ℝ`, a sum in every order is the left fold: zero is an identity of addition. -/
+theorem reduce_sum_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool) :
     reduce .sum x dims keepdim (order := order) = reduce .sum x dims keepdim :=
   reduce_eq_leftFold (α := ℝ) .sum (fun a b c => add_assoc a b c) (fun a b => add_comm a b)
-    x dims keepdim _ hcov
+    x dims keepdim _ fun _ hs => by
+      obtain rfl := Option.some.inj hs
+      exact .inr zero_add
 
-/-- Over `ℝ`, a product in an order that covers the fiber is the left fold. -/
-theorem reduce_prod_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+/-- Over `ℝ`, a product in every order is the left fold: one is an identity of multiplication. -/
+theorem reduce_prod_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank))
+    (keepdim : Bool) :
     reduce .prod x dims keepdim (order := order) = reduce .prod x dims keepdim :=
   reduce_eq_leftFold (α := ℝ) .prod (fun a b c => mul_assoc a b c) (fun a b => mul_comm a b)
-    x dims keepdim _ hcov
+    x dims keepdim _ fun _ hs => by
+      obtain rfl := Option.some.inj hs
+      exact .inr one_mul
 
-/-- Over `ℝ`, a maximum in an order that covers the fiber is the left fold. -/
+/-- Over `ℝ`, a maximum in every order is the left fold. -/
 theorem reduce_max_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (h : ∀ d ∈ dims, 0 < s.extent d) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+    (h : ∀ d ∈ dims, 0 < s.extent d) :
     reduce .max x dims keepdim (fun _ => h) order = reduce .max x dims keepdim (fun _ => h) :=
   reduce_eq_leftFold (α := ℝ) .max
     (fun a b c => by
@@ -539,11 +546,11 @@ theorem reduce_max_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)
     (fun a b => by
       change Context.maximum a b = Context.maximum b a
       simp only [Context.maximum_real, max_comm])
-    x dims keepdim _ hcov
+    x dims keepdim _ fun _ hs => nomatch hs
 
-/-- Over `ℝ`, a minimum in an order that covers the fiber is the left fold. -/
+/-- Over `ℝ`, a minimum in every order is the left fold. -/
 theorem reduce_min_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (h : ∀ d ∈ dims, 0 < s.extent d) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+    (h : ∀ d ∈ dims, 0 < s.extent d) :
     reduce .min x dims keepdim (fun _ => h) order = reduce .min x dims keepdim (fun _ => h) :=
   reduce_eq_leftFold (α := ℝ) .min
     (fun a b c => by
@@ -552,31 +559,29 @@ theorem reduce_min_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)
     (fun a b => by
       change Context.minimum a b = Context.minimum b a
       simp only [Context.minimum_real, min_comm])
-    x dims keepdim _ hcov
+    x dims keepdim _ fun _ hs => nomatch hs
 
-/-- Over `ℝ`, a mean in an order that covers the fiber is the left fold. -/
-theorem mean_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
+/-- Over `ℝ`, a mean in every order is the left fold. -/
+theorem mean_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank)) (keepdim : Bool) :
     mean x dims keepdim order = mean x dims keepdim :=
-  mean_eq_leftFold (fun a b c => add_assoc a b c) (fun a b => add_comm a b) x dims keepdim hcov
+  mean_eq_leftFold (fun a b c => add_assoc a b c) (fun a b => add_comm a b) x dims keepdim
+    (.inr zero_add)
 
-/-- Over `ℝ`, a pool in an order that covers the window is the left fold. -/
+/-- Over `ℝ`, a pool in every order is the left fold. -/
 theorem pool_eq_leftFold_real (op : PoolOp) (x : Tensor ℝ s) (window : Shape.Window s.rank)
-    (ceilMode : Bool) (hcov : order.Covers (Shape.size (s.poolWindow window))) :
-    pool op x window ceilMode order = pool op x window ceilMode :=
+    (ceilMode : Bool) : pool op x window ceilMode order = pool op x window ceilMode :=
   pool_eq_leftFold (fun a b c => add_assoc a b c) (fun a b => add_comm a b) op x window ceilMode
-    hcov
+    (.inr zero_add)
 
-/-- Over `ℝ`, a cumulative sum in an order that covers the length of the axis is the left fold. -/
-theorem cumsum_eq_leftFold_real (x : Tensor ℝ s) (dim : Fin s.rank)
-    (hcov : order.Covers (s.extent dim)) : cumsum x dim order = cumsum x dim :=
-  cumsum_eq_leftFold add_assoc add_comm x dim hcov
+/-- Over `ℝ`, a cumulative sum in every order is the left fold. -/
+theorem cumsum_eq_leftFold_real (x : Tensor ℝ s) (dim : Fin s.rank) :
+    cumsum x dim order = cumsum x dim :=
+  cumsum_eq_leftFold add_assoc add_comm x dim (.inr zero_add)
 
-/-- Over `ℝ`, a cumulative product in an order that covers the length of the axis is the left
-fold. -/
-theorem cumprod_eq_leftFold_real (x : Tensor ℝ s) (dim : Fin s.rank)
-    (hcov : order.Covers (s.extent dim)) : cumprod x dim order = cumprod x dim :=
-  cumprod_eq_leftFold mul_assoc mul_comm x dim hcov
+/-- Over `ℝ`, a cumulative product in every order is the left fold. -/
+theorem cumprod_eq_leftFold_real (x : Tensor ℝ s) (dim : Fin s.rank) :
+    cumprod x dim order = cumprod x dim :=
+  cumprod_eq_leftFold mul_assoc mul_comm x dim (.inr one_mul)
 
 /-- Over `ℝ`, running maxima in an order that covers the length of the axis are the left fold's,
 indices included. -/

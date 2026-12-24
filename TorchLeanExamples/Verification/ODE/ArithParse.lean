@@ -32,12 +32,7 @@ multiplications (`Grammar.pow`), so the expression grows with `n`, and `x ^ 0` i
 Powers bind more tightly than unary minus: `-u^2` is `-(u^2)`. Recursion is bounded by a fuel
 budget of 16 per byte of the source plus 48.
 
-The theorems about `Grammar.pow` state its expansion. In
-`TorchLeanExamples.Verification.ODE.ArithParseLanguage` we prove four facts about `parse`: the fuel
-budget is never exhausted, round-trip correctness (the printed text of every well-formed
-`ArithParseLanguage.AST` with a value parses to that value), soundness (every successful result is
-the value of such a tree), and whitespace insensitivity (inserting whitespace at either end or
-between two characters that are not both letters, digits, `_` or `.` leaves the result unchanged).
+The theorems about `Grammar.pow` state its expansion.
 -/
 
 @[expose] public section

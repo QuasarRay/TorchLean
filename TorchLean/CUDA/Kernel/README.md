@@ -33,7 +33,7 @@ def gradientInA (a b cot : Tensor Float32 [16]) : IO (Tensor Float32 [16]) :=
 When every entry of `a` is `-2`, of `b` is `2` and of `cot` is `1`, every entry of the result of
 `gradientInA` is `-0.24000001` in `Float32`, and the exact derivative is
 `b (1 - a²) / (a² + 1)² = -0.24`. `run` takes
-`(device := .cuda)` to run the same program on the GPU.
+`(device := cuda)` to run the same program on the GPU.
 
 `Expr.map_gradient_eq_adjoint_withInputs` in `Map.lean` concerns the real-arithmetic reading of a
 program, with its constants read as reals by a map that keeps `0` and `1`. Suppose that near the
@@ -57,6 +57,8 @@ or `-Krocm=true` links the runtime compilation. The modules:
   `Thread.lean` and `Block.lean` describe kernels that compute several outputs per thread or
   share values across a thread block.
 - `Launch.lean`: a generated kernel in a scalar format, run from host bytes or on resident buffers.
+- `Pointwise.lean`: the kernels of pointwise expressions, with constants passed by value and one
+  launch over a table of parts, which the LibTorch backend's pointwise formulas use.
 - `Scalar.lean`: the scalar encodings, and `Raw.lean`: scalars held as their bit patterns, NaN
   payloads included.
 - `Tangent.lean`, `Gradient.lean` and `Map.lean`: the derivative programs and their proofs.

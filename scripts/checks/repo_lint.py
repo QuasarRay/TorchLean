@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import os
 import pathlib
 import re
@@ -60,9 +61,10 @@ GENERATED_DOC_DIRS = {
 ALLOWED_AXIOMS: dict[str, set[str]] = {}
 
 # Visibility and attributes do not change an axiom's contribution to the trusted boundary.
-# Run this on masked Lean source so comments and string literals cannot create declarations.
+# Run this on masked Lean source so comments and string literals cannot create declarations. A
+# match starts on the line of the declaration or of its first attribute, not on a blank line above.
 AXIOM_DECL_RE = re.compile(
-    r"^\s*(?:@\[[^\]]*\]\s*)*"
+    r"^[ \t]*(?:@\[[^\]]*\]\s*)*"
     r"(?:(?:public|private|protected|noncomputable|unsafe)\s+)*"
     r"axiom\s+([^\s:({]+)",
     flags=re.MULTILINE,
@@ -138,19 +140,23 @@ TENSOR_VECTOR_BOUNDARY_FILES = {
     "TorchLean/Tensor/Conversion.lean",
 }
 
+# A line of a Lean header that imports a module (`import`, `public import`, `meta import`, with or
+# without `all`).
+IMPORT_LINE_RE = re.compile(r"(?m)^[ \t]*(?:(?:public|meta)[ \t]+)*import\b.*$")
+
 
 CONTRACT_GUARD_SOURCE_PATH_RE = re.compile(
     r"\.runtimeGuard\s+\"[^\"]*\.(?:c|cc|cpp|cu|cuh|h|hpp)\"",
 )
 
 
-# The source roots: the four libraries under `TorchLean/`, the examples and the tests.
+# The source roots: the libraries under `TorchLean/`, the examples and the tests.
 SOURCE_ROOTS = ("TorchLean", "TorchLeanExamples", "TorchLeanTest")
 
 # Path-scoped rules name files and directories under these roots. A rule whose path matches no
 # file passes vacuously, so `_check_rule_paths` fails on such a path.
 RULE_PATH_RE = re.compile(
-    r"(?:TorchLean|TorchLeanExamples|TorchLeanTest|python)(?:/[^\s\"'`*?\[\]]*)?"
+    r"(?:TorchLean|TorchLeanExamples|TorchLeanTest|languages)(?:/[^\s\"'`*?\[\]]*)?"
 )
 
 # `{src "path"}` and `{srcDir "path"}` (TorchLeanBlueprint/Roles.lean) link a file or a directory.
@@ -178,6 +184,53 @@ class Finding:
         if self.col is None:
             return f"{self.level}: {rel}:{self.line}: {self.message}"
         return f"{self.level}: {rel}:{self.line}:{self.col}: {self.message}"
+
+
+# Words banned in the code of every Lean file, each with its message, which may name a group of the
+# match (`\1`). They are matched in the text with comments and strings masked (`banned_findings`);
+# `test_repo_lint.py` tests each one.
+BANNED_REGEXES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bnative_decide\b"), "`native_decide` is banned in TorchLean."),
+    (re.compile(r"\bsorry\b"), "`sorry` is banned in TorchLean sources."),
+    (re.compile(r"\badmit\b"), "`admit` is banned in TorchLean sources."),
+    (re.compile(r"\bsimp\s*\[\s*\*(\s*[,\]])"), "`simp [*]` is banned; prefer `simp [h₁, h₂]` or `simp (config := ...)` with explicit hypotheses."),
+    (
+        re.compile(r"\bset_option\s+maxHeartbeats\b"),
+        "proof-level `maxHeartbeats` overrides are not allowed; split the declaration or isolate expensive normalization behind reusable lemmas.",
+    ),
+    (
+        re.compile(r"^\s*public\s+import\s+Mathlib\.Tactic\b", flags=re.MULTILINE),
+        "Do not `public import Mathlib.Tactic.*`; import the specific tactic modules you use (non-public).",
+    ),
+    (
+        re.compile(r"^\s*import\s+Mathlib\.Tactic(?!\.)\b", flags=re.MULTILINE),
+        "Do not `import Mathlib.Tactic` (umbrella import). Import the specific `Mathlib.Tactic.*` modules you use.",
+    ),
+    (re.compile(r"@\[\s*de" r"precated\b"), "`@[de" "precated]` is banned in TorchLean sources."),
+    # Warning and visibility checks are part of the build contract, `linter.patternDefaults` and
+    # `linter.all` among them. Do not hide them locally: fix the declaration or proof that emits the
+    # diagnostic.
+    (
+        re.compile(r"set_option\s+linter\.([A-Za-z0-9_]+)\s+false(?:\s+in)?"),
+        r"suppresses Lean linter `\1`; fix the diagnostic instead.",
+    ),
+]
+
+
+def banned_findings(path: pathlib.Path, text: str, masked: str) -> list[Finding]:
+    """The findings of `BANNED_REGEXES` in the Lean file `path` with text `text`, read in `masked`,
+    the text with its comments and strings masked."""
+    findings = []
+    for rx, msg in BANNED_REGEXES:
+        for m in rx.finditer(masked):
+            line, col = _line_col(text, m.start())
+            findings.append(Finding("ERROR", path, line, col, m.expand(msg)))
+    return findings
+
+
+def mask_lean(text: str) -> str:
+    """The text of a Lean file with its comments, strings and Verso prose masked, positions kept."""
+    return _mask_lean_comments_and_strings(_mask_verso_prose(text))
 
 
 def _iter_lean_files() -> Iterable[pathlib.Path]:
@@ -248,7 +301,7 @@ def _in_source_roots(path: pathlib.Path) -> bool:
 
 def _check_rule_paths(findings: list[Finding]) -> None:
     """Fail on a path in this file's rules (a string literal under `TorchLean/`,
-    `TorchLeanExamples/`, `TorchLeanTest/` or `python/`) that matches no project file, so a rule
+    `TorchLeanExamples/`, `TorchLeanTest/` or `languages/`) that matches no project file, so a rule
     cannot pass vacuously after files move."""
 
     source = pathlib.Path(__file__).resolve()
@@ -329,7 +382,7 @@ def _iter_doc_paths() -> Iterable[pathlib.Path]:
     yield from (REPO_ROOT / "docs").glob("*.md")
     yield from _iter_source_files(REPO_ROOT / "home_page/blueprint", ".lean")
     for relative in (
-        "home_page", "TorchLean", "TorchLeanExamples", "TorchLeanTest", "python",
+        "home_page", "TorchLean", "TorchLeanExamples", "TorchLeanTest", "languages",
         "scripts",
     ):
         yield from _iter_source_files(REPO_ROOT / relative, ".md")
@@ -396,8 +449,8 @@ TORCHLEAN_HEADER = (
 
 
 def _has_torchlean_header(path: pathlib.Path, text: str) -> bool:
-    """Check whether a source file under `TorchLean/`, `TorchLeanExamples/` or
-    `TorchLeanTest/` carries the standard TorchLean header."""
+    """Check whether a source file under one of the source roots (`SOURCE_ROOTS`) carries the
+    standard TorchLean header."""
     # TorchLean policy: library, example and test sources carry a consistent header at the top
     # of the file.
     if not _in_source_roots(path):
@@ -602,6 +655,33 @@ def _check_site_figures(path: pathlib.Path, text: str, findings: list[Finding]) 
             )
 
 
+# The headings of the trust ledger's reasons with their counts, and the figure of those counts, which
+# scripts/figures.py draws with matplotlib and the lint only reads.
+TRUST_LEDGER_PATH = "docs/TRUST_BOUNDARIES.md"
+TRUST_FIGURE_PATH = "docs/figures/trust-ledger.svg"
+TRUST_COUNT_RE = re.compile(r"^### `\w+` \((\d+)\)$", re.M)
+TRUST_FIGURE_RE = re.compile(r"^!\[([^]]*)\]\(figures/trust-ledger\.svg\)", re.M)
+
+
+def _check_trust_figure(findings: list[Finding]) -> None:
+    """The figure of the trust ledger and its description give the counts of the ledger's headings,
+    the largest first."""
+    path = REPO_ROOT / TRUST_LEDGER_PATH
+    text = path.read_text(encoding="utf-8")
+    counts = sorted(map(int, TRUST_COUNT_RE.findall(text)), reverse=True)
+    described = TRUST_FIGURE_RE.search(text)
+    drawn = (REPO_ROOT / TRUST_FIGURE_PATH).read_text(encoding="utf-8")
+    for place, numbers in (
+            ("its description", re.findall(r"\b\d+\b", described.group(1)) if described else []),
+            ("the figure", re.findall(r">(\d+)</text>", drawn))):
+        if list(map(int, numbers)) != counts:
+            findings.append(
+                Finding("ERROR", path, None, None,
+                        f"{TRUST_FIGURE_PATH}: {place} has the counts {numbers}, and the ledger "
+                        f"{counts}: run scripts/figures.py and correct the description.")
+            )
+
+
 # `Op.cost` (TorchLean/Tensor/Op/Work.lean) has one arm per constructor of `Op`
 # (TorchLean/Tensor/Op/Table.lean) and no wildcard, so that a new operator gets its own cost.
 OP_TABLE_PATH = "TorchLean/Tensor/Op/Table.lean"
@@ -646,6 +726,66 @@ def _check_op_cost_arms(findings: list[Finding]) -> None:
                                 f"{missing}, unknown or repeated {extra}."))
 
 
+# `formalization.yaml` describes the FloatLib dependency that `lake-manifest.json` pins.
+FORMALIZATION_PATH = "formalization.yaml"
+MANIFEST_PATH = "lake-manifest.json"
+NUMERIC_DEPENDENCY_RE = re.compile(r"^numeric_dependency:\n((?:[ \t]+.*\n|[ \t]*\n)*)",
+                                   re.MULTILINE)
+
+
+def _check_floatlib_revision(findings: list[Finding]) -> None:
+    """Fail unless the repository and revision of `numeric_dependency` in `formalization.yaml` are
+    those of the `floatlib` package in `lake-manifest.json`."""
+    manifest = REPO_ROOT / MANIFEST_PATH
+    described = REPO_ROOT / FORMALIZATION_PATH
+    try:
+        packages = json.loads(manifest.read_text(encoding="utf-8"))["packages"]
+        entry = next(p for p in packages if p.get("name") == "floatlib")
+        pinned = {"repository": entry["url"], "revision": entry["rev"]}
+    except (OSError, ValueError, KeyError, StopIteration) as e:
+        findings.append(Finding("ERROR", manifest, None, None,
+                                f"cannot read the floatlib package of the manifest: {e!r}"))
+        return
+    text = described.read_text(encoding="utf-8")
+    block = NUMERIC_DEPENDENCY_RE.search(text)
+    if block is None:
+        findings.append(Finding("ERROR", described, None, None,
+                                "cannot find the `numeric_dependency` block."))
+        return
+    for key, value in pinned.items():
+        field = re.search(rf'^[ \t]+{key}:[ \t]*"([^"]*)"', block.group(1), re.MULTILINE)
+        if field is None or field.group(1) != value:
+            line = text.count("\n", 0, block.start(1) + (field.start() if field else 0)) + 1
+            found = field.group(1) if field else "missing"
+            findings.append(Finding("ERROR", described, line, None,
+                                    f"`numeric_dependency.{key}` is {found!r}, but "
+                                    f"{MANIFEST_PATH} pins floatlib at {value!r}."))
+
+
+# `docs/MAP.md` has one table of the folders of each layer, under the heading of the layer.
+MAP_PATH = "docs/MAP.md"
+MAP_LAYER_RE = re.compile(r"^### `TorchLean/(\w+)`.*\n((?:(?!#).*\n)*)", re.MULTILINE)
+MAP_ROW_RE = re.compile(r"^\| `(\w+)` \|", re.MULTILINE)
+
+
+def _check_map(findings: list[Finding]) -> None:
+    """Fail unless the tables of `docs/MAP.md` list exactly the folders of each layer of
+    `TorchLean/`."""
+    path = REPO_ROOT / MAP_PATH
+    listed = [f"{layer}/{folder}" for layer, table in MAP_LAYER_RE.findall(
+        path.read_text(encoding="utf-8")) for folder in MAP_ROW_RE.findall(table)]
+    folders = {"/".join(f.relative_to(REPO_ROOT).parts[1:3])
+               for f in _iter_lean_files()
+               if f.relative_to(REPO_ROOT).parts[0] == "TorchLean"
+               and len(f.relative_to(REPO_ROOT).parts) > 3}
+    for folder in sorted(folders.symmetric_difference(listed)):
+        problem = "has no row for" if folder in folders else "lists the missing folder"
+        findings.append(Finding("ERROR", path, None, None, f"{problem} `TorchLean/{folder}`."))
+    for folder in sorted({f for f in listed if listed.count(f) > 1}):
+        findings.append(Finding("ERROR", path, None, None,
+                                f"lists `TorchLean/{folder}` more than once."))
+
+
 def lint_repo() -> list[Finding]:
     """Run TorchLean's repository hygiene checks and return all findings."""
     findings: list[Finding] = []
@@ -663,6 +803,8 @@ def lint_repo() -> list[Finding]:
 
     _check_rule_paths(findings)
     _check_op_cost_arms(findings)
+    _check_floatlib_revision(findings)
+    _check_map(findings)
 
     for path in _iter_generated_script_artifacts():
         findings.append(
@@ -756,25 +898,6 @@ def lint_repo() -> list[Finding]:
                 Finding("ERROR", path, 1, 1, "Python scripts/helpers should start with a module docstring.")
             )
 
-    banned_regexes: list[tuple[re.Pattern[str], str]] = [
-        (re.compile(r"\bnative_decide\b"), "`native_decide` is banned in TorchLean."),
-        (re.compile(r"\bsorry\b"), "`sorry` is banned in TorchLean sources."),
-        (re.compile(r"\badmit\b"), "`admit` is banned in TorchLean sources."),
-        (re.compile(r"\bsimp\s*\[\s*\*(\s*[,\]])"), "`simp [*]` is banned; prefer `simp [h₁, h₂]` or `simp (config := ...)` with explicit hypotheses."),
-        (
-            re.compile(r"\bset_option\s+maxHeartbeats\b"),
-            "proof-level `maxHeartbeats` overrides are not allowed; split the declaration or isolate expensive normalization behind reusable lemmas.",
-        ),
-        (
-            re.compile(r"^\s*public\s+import\s+Mathlib\.Tactic\b", flags=re.MULTILINE),
-            "Do not `public import Mathlib.Tactic.*`; import the specific tactic modules you use (non-public).",
-        ),
-        (
-            re.compile(r"^\s*import\s+Mathlib\.Tactic(?!\.)\b", flags=re.MULTILINE),
-            "Do not `import Mathlib.Tactic` (umbrella import). Import the specific `Mathlib.Tactic.*` modules you use.",
-        ),
-        (re.compile(r"@\[\s*de" r"precated\b"), "`@[de" "precated]` is banned in TorchLean sources."),
-    ]
 
     for path in _iter_lean_files():
         try:
@@ -790,7 +913,7 @@ def lint_repo() -> list[Finding]:
             continue
 
         text = raw.decode("utf-8", errors="replace")
-        masked = _mask_lean_comments_and_strings(_mask_verso_prose(text))
+        masked = mask_lean(text)
         rel = path.relative_to(REPO_ROOT).as_posix()
         _check_line_style(path, text, findings)
         _check_local_source_refs(path, text, findings)
@@ -815,13 +938,18 @@ def lint_repo() -> list[Finding]:
                 )
             )
         # A namespace names a concept, never a role or stage.
+        declared_types = set(re.findall(
+            r"^[ \t]*(?:@\[[^\]]*\]\s*)?(?:(?:public|private|protected|noncomputable)\s+)*"
+            r"(?:abbrev|def|structure|class|inductive)\s+([A-Za-z_][\w']*)\b", masked, re.M))
         for match in re.finditer(
             r"^[ \t]*(?:namespace|(?:(?:private|protected|noncomputable|partial|unsafe|public)\s+)*"
             r"(?:def|theorem|lemma|abbrev|instance|structure|class|inductive|opaque))\s+"
             r"([A-Za-z_][\w'?!.]*)", masked, re.M):
             parts = match.group(1).split(".")[:-1] if not match.group(0).lstrip().startswith("namespace") \
                 else match.group(1).split(".")
-            bad = [part for part in parts if part in ROLE_NAMESPACES]
+            # The namespace of a type the file declares is that type's concept: `Core.fn` for a type
+            # `Core`.
+            bad = [part for part in parts if part in ROLE_NAMESPACES and part not in declared_types]
             if bad:
                 line, col = _line_col(text, match.start(1))
                 findings.append(
@@ -987,11 +1115,14 @@ def lint_repo() -> list[Finding]:
 
         if _in_source_roots(path):
             fixed_vector_re = re.compile(r"\b(?:List\.)?Vector\b|#v\[")
+            # An import names a module, not data: `import all Init.Data.Vector.OfFn` lets the kernel
+            # read a core body. The masked text keeps every position, so columns stay exact.
+            code = IMPORT_LINE_RE.sub(lambda m: " " * len(m.group(0)), masked)
             if (
                 not rel.startswith(TENSOR_COMPILER_PATHS)
                 and rel not in TENSOR_VECTOR_BOUNDARY_FILES
             ):
-                for m in fixed_vector_re.finditer(masked):
+                for m in fixed_vector_re.finditer(code):
                     line, col = _line_col(text, m.start())
                     findings.append(
                         Finding(
@@ -1016,9 +1147,9 @@ def lint_repo() -> list[Finding]:
             # are inductions, and run on a `ByteArray` (`Reader.agrees`): proof-recursive structure,
             # one `abbrev Bytes`; no runtime path holds a header in it. `List.bytesKey` is the number
             # whose digits are a list of bytes, by structural recursion, so that `decide +kernel`
-            # evaluates `List.nodupKeys List.stringKey`: proof-recursive too. Only those
-            # declarations are exempt, so a runtime list added to either file later is still
-            # reported.
+            # evaluates `List.nodupKeys List.stringKey`: proof-recursive too.
+            # Only those declarations are exempt, so a runtime list added to any of these files
+            # later is still reported.
             proof_recursive_bytes = {
                 "TorchLean/NN/Checkpoint/Safetensors/Json.lean": "abbrev Bytes :=",
                 "TorchLean/Tensor/List/Nodup.lean": "def bytesKey : List UInt8 → Nat",
@@ -1040,15 +1171,14 @@ def lint_repo() -> list[Finding]:
                         )
                     )
 
-        for rx, msg in banned_regexes:
-            for m in rx.finditer(masked):
-                line, col = _line_col(text, m.start())
-                findings.append(Finding("ERROR", path, line, col, msg))
+        findings.extend(banned_findings(path, text, masked))
 
-        is_shape_generic_public_api = (
-            rel.startswith(("TorchLean/NN/Models/", "TorchLean/NN/Builder/"))
-            or rel.startswith("TorchLean/NN/Sequential/")
-        )
+        # The models of the zoo have no theorem and no library user. They keep the library's rules
+        # for model APIs.
+        is_shape_generic_public_api = rel.startswith((
+            "TorchLean/NN/Models/", "TorchLean/NN/Builder/", "TorchLean/NN/Sequential/",
+            "TorchLeanExamples/Zoo/",
+        ))
         if is_shape_generic_public_api:
             for m in re.finditer(r"\bPNat\b", masked):
                 line, col = _line_col(text, m.start())
@@ -1066,7 +1196,9 @@ def lint_repo() -> list[Finding]:
             for m in re.finditer(r"\bList\s+Nat\b", masked):
                 line_start = masked.rfind("\n", 0, m.start()) + 1
                 binder = masked[line_start:m.start()]
-                if re.search(r"\b(?:hiddenWidths|modelWidths)\s*:\s*$", binder):
+                # a coordinate is the list `Tensor.get?` takes, no geometry
+                if re.search(r"\b(?:hiddenWidths|modelWidths|coordinates?|coordinatePrefix)\s*:\s*$"
+                             r"|\bTensor\.to coordinate \($", binder):
                     continue
                 line, col = _line_col(text, m.start())
                 findings.append(
@@ -1078,11 +1210,13 @@ def lint_repo() -> list[Finding]:
                         "public tensor and model geometry must use `Shape` for static "
                         "shape indices or `Tensor Nat [d]` for computed geometry, not `List Nat`; "
                         "ordinary lists are reserved for explicitly named recursive architecture "
-                        "plans named `hiddenWidths` or `modelWidths`.",
+                        "plans named `hiddenWidths` or `modelWidths` and for coordinates.",
                     )
                 )
 
-        if rel.endswith(".lean") and rel.startswith("TorchLeanExamples/"):
+        # The zoo's model definitions follow the library's rules, not those of runnable examples.
+        if (rel.endswith(".lean") and rel.startswith("TorchLeanExamples/")
+                and not rel.startswith("TorchLeanExamples/Zoo/")):
             for rx, msg in NUMERICAL_EXAMPLE_BANNED_PATTERNS:
                 for m in rx.finditer(masked):
                     line, col = _line_col(text, m.start())
@@ -1103,23 +1237,6 @@ def lint_repo() -> list[Finding]:
                         f"axiom `{axiom_name}` is not allowlisted; quarantine and document trusted axioms.",
                     )
                 )
-
-        # Warning and visibility checks are part of the build contract. Do not hide them locally:
-        # fix the declaration or proof that emits the diagnostic.
-        suppressed_linter_re = re.compile(
-            r"set_option\s+linter\.([A-Za-z0-9_]+)\s+false(?:\s+in)?"
-        )
-        for m in suppressed_linter_re.finditer(masked):
-            line, col = _line_col(text, m.start())
-            findings.append(
-                Finding(
-                    "ERROR",
-                    path,
-                    line,
-                    col,
-                    f"suppresses Lean linter `{m.group(1)}`; fix the diagnostic instead.",
-                )
-            )
 
         # A `nolint` attribute, first in its list or not, is accepted only with its reason: a line
         # comment directly above the line that holds it, as in Mathlib. The exceptions are a
@@ -1181,6 +1298,8 @@ def lint_repo() -> list[Finding]:
             findings.append(Finding("ERROR", path, None, None, f"failed to read file: {e}"))
             continue
         _check_python_native_decide(path, text, findings)
+
+    _check_trust_figure(findings)
 
     site = _iter_source_files(REPO_ROOT / "home_page", ".md", exclude_dirs={"blueprint", "docs"})
     for path in site:

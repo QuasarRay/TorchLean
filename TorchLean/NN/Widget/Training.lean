@@ -6,10 +6,10 @@ Authors: TorchLean Team
 
 module
 
-public meta import TorchLean.NN.Training
+public meta import TorchLean.NN.Trainer.Training
 public meta import TorchLean.NN.Widget.Tensor -- shake: keep
 public import TorchLean.NN.Widget.UI
-import TorchLean.NN.Training
+import TorchLean.NN.Trainer.Training
 import ProofWidgets.Component.HtmlDisplay
 public import Mathlib.Algebra.Order.Algebra
 public import Mathlib.Analysis.SpecialFunctions.Pow.Real

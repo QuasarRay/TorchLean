@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.CUDA.LibTorch.Buffer
+import TorchLean.Tensor.Trust
 
 /-!
 # Flat layouts of several buffers
@@ -28,12 +29,12 @@ namespace TorchLean.LibTorch.Buffer
 512 bytes, with zeros between them. Parts that are already the parts of a flat buffer in this
 layout, as `unflatten` returns them, are read where they are, without a copy; one part is returned
 as it is. An empty array, two dtypes or two devices give an error. -/
-@[never_extract, extern "torchlean_cuda_buffer_flatten"]
+@[never_extract, extern "torchlean_cuda_buffer_flatten", trusted transfer]
 opaque flatten (parts : @& Array Buffer) : Buffer
 
 /-- The parts of `flat` in `flatten`'s layout for buffers of the sizes of `like`, in order: views
 of `flat`, or each a copy of its own when `copy`. `like` gives only the sizes and the dtype. -/
-@[never_extract, extern "torchlean_cuda_buffer_unflatten"]
+@[never_extract, extern "torchlean_cuda_buffer_unflatten", trusted transfer]
 opaque unflatten (flat : @& Buffer) (like : @& Array Buffer) (copy : Bool) : Array Buffer
 
 end TorchLean.LibTorch.Buffer

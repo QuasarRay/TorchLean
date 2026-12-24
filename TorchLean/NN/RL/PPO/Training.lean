@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PPO.Rollout
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 public import TorchLean.Tensor.Random
 
 /-!

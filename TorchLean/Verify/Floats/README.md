@@ -32,9 +32,10 @@ example (x y : Binary32) (h : isFinite (ExecFloat.div x y) = true) :
 - `IEEE754/Reductions.lean`: FloatLib's reduction trees evaluated with configured operations, and
   their error enclosures.
 - `IEEE754/Order.lean`: the rounding error of a sum in a `Tensor.ReduceOrder`.
-- `IEEE754/BlockedDot.lean`, `IEEE754/WideSum.lean`, `IEEE754/ZeroStart.lean`: the rounding error of
-  the blocked dot product with fused multiply-add, of a dot product accumulated in a wider format,
-  and of a sum from a zero start value in any order.
+- `IEEE754/BlockedDot.lean`, `IEEE754/WideSum.lean`: the rounding error of the blocked dot product
+  with fused multiply-add and of a dot product accumulated in a wider format.
+- `IEEE754/Family.lean`: the rounding error of every order of a sum, and of a sum from a zero start
+  value in any order at the depth of its tree without the start leaves.
 - `IEEE754/Native.lean`: the same for the zero-start sum and the blocked dot product run with Lean's
   `Float32`.
 

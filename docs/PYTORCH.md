@@ -2,7 +2,7 @@
 
 If you've already defined a model in Lean, you can load its weights from a PyTorch `state_dict` or
 a safetensors file. To bring over the computation as well, capture the graph with
-`python/torchlean` or import an ONNX model. We also show how to go the other way and generate a
+`languages/python/torchlean` or import an ONNX model. We also show how to go the other way and generate a
 PyTorch module from a Lean graph. The [PyTorch README](../TorchLean/NN/PyTorch/README.md) has an
 example, and [the IR reference](IR.md) describes the IR that the captures write.
 
@@ -17,7 +17,7 @@ uses.
 
 - Proved in Lean: the round trip of the codec of operator records (`Op.decode_encode`, under
   [Wire records](#wire-records)) and of artifacts (`TorchLean.IR.Artifact.ofJson_toJson`); that a
-  loaded program passes `Program.check .reference` and its payload `Payload.check`
+  loaded program passes `Program.check` at the reference runtime (`IR.Program.Machine.reference`) and its payload `Payload.check`
   (`TorchLean.IR.load_ok`, and `TorchLean.IR.loadFlow_ok` for every block of a flow); that the
   program gives each value of the document's `declared_types` the element type and shape that the
   capture recorded (`TorchLean.IR.load_declared`); and the round trips of `state_dict` documents
@@ -38,7 +38,7 @@ uses.
 From the repository root,
 
 ```bash
-PYTHONPATH=python python3 -m torchlean.export model.py Net graph.json --example-shape 1,4
+PYTHONPATH=languages/python python3 -m torchlean.export model.py Net graph.json --example-shape 1,4
 ```
 
 builds the model with the zero-argument constructor `Net` of `model.py` in evaluation mode,
@@ -61,9 +61,14 @@ refused, including inside nested regions. `torchlean.export` does not fall back 
 there, since it would drop the mode. A mode that PyTorch's exporter erases before capture cannot be
 recovered from its graph; the checks therefore make no claim that the source's gradient choices were
 preserved. Capture also checks node provenance for grad-mode regions in core ATen decompositions.
-The modules of `python/torchlean` split the work:
+The modules of `languages/python/torchlean` split the work:
 
-- `_fx` reads the dtypes, shapes, operator names and parameter payloads of FX nodes.
+- `_fx` reads the dtypes, shapes, operator names and parameter payloads of FX nodes, and their
+  names (`_node_names`): the module path that PyTorch records in `nn_module_stack`, the dotted
+  path of `named_modules()` (`layers.0.mlp`, Hugging Face's names), with every other path of a
+  shared module, and for a parameter, buffer or lifted constant its own path and its role
+  (`params`, `buffers`, `constants`). Every step lowered from a node gets them, in the artifact's
+  `"names"` ([docs/IR.md](IR.md#names)).
 - `_bind.bind_arguments` gives every call's keywords PyTorch's parameter names, once per graph and
   before any lowering reads them. PyTorch's parser accepts NumPy's `axis`, `keepdims`, `x`, `a`,
   `x1` and `x2` for `dim`, `keepdim`, `input` and `other`, so `torch.sum(x, axis=1, keepdims=True)`
@@ -116,23 +121,96 @@ The modules of `python/torchlean` split the work:
   and the element type and shape that FX's metadata records for it, and `TorchLean.IR.loadFlow`
   refuses a program that gives one of them another type. `torchlean.verify` adds the
   `"arguments"` for an execution and the `"reference_outputs"` for a comparison.
+- Every tensor of the document is a `torchlean.Words`: its bytes, each element's bit pattern
+  little-endian, written once per capture by one encoder for PyTorch, NumPy and JAX
+  (`_artifact._bytes`; a tensor is encoded again only after an in-place write changes its
+  version). `torchlean.verify` sends the checker the document of version 2, its tensors the
+  entries of a safetensors file beside the JSON, or the same bytes in memory to the extension
+  ([IR reference](IR.md#capture-documents)). `torchlean.write_document(document, "x.json")` writes
+  the two files and `torchlean.read_document("x.json")` reads either version back; a `.json`
+  export of `verify` stays one file with arrays of words. A document is no longer plain JSON for
+  `json.dumps`: write it with `write_document` (`tensors=False` gives one file with arrays of
+  words). A `Words` is a read-only sequence of its words; to change a word, put a list of words
+  in its place.
 
 The facts that the capture shares with Lean come from Lean's op table (`TorchLean.IR.opTable`,
 `TorchLean/NN/IR/Table.lean`), which `torchlean._table.op_table()` reads and keeps until its source
 changes. It reads the file `$TORCHLEAN_OP_TABLE` when that variable is set, else the table that the
 default checker of `torchlean.verify` writes: `$TORCHLEAN_VERIFY ir --op-table`, the native
-binding's `op_table`, or the repository's `.lake/build/bin/verify ir --op-table`. The table gives
-the format name, the record version, the JSON of each element type, the codec's codes (the bitcast
-word and cast source codes among them) and the steps of every pointwise operator at each operand and
-result type.
+binding's `op_table`, or the repository's `torchlean_check --op-table`, from `.lake/build/bin` or,
+where the last build has none, from the newest build for another device. The table gives the format
+name, the record version, the JSON of each element type, the codec's codes (the bitcast word and
+cast source codes among them), the steps of every pointwise operator at each operand and result
+type, and each operator's kinds, spec names, ports, stages, attributes, axes and accuracy entry,
+which `torchlean._table.columns`, `tags_named` and `default_ulps` read.
 
 A PyTorch model can also come in through StableHLO. With PyTorch 2.8.0 and torch_xla 2.8.0,
 `torch_xla.stablehlo.exported_program_to_stablehlo(torch.export.export(model, args)).get_stablehlo_text("forward")`,
 with `PJRT_DEVICE=CPU`, writes the module, and `torchlean.stablehlo` imports it
-([python/README.md](../python/README.md#stablehlo)). The importer parses with JAX's MLIR bindings,
+([languages/python/README.md](../languages/python/README.md#stablehlo)). The importer parses with JAX's MLIR bindings,
 so it needs JAX whichever framework wrote the module. It follows the StableHLO spec, so the
 imported program has the spec's meaning of the operations that torch_xla wrote, not the ATen
 meanings listed under [Captured operators](#captured-operators).
+
+## Runs under resolved choices
+
+`out, run = torchlean.run(model, x, spec=choices)` runs a model under resolved choices, the JSON of
+`TorchLean.IR.Choices` ([IR.md](IR.md#witnesses-and-certificates)) as a dictionary or a `.json`
+file:
+
+1. It captures the model as `torchlean.verify` does, on copies of the model and its inputs, with
+   `frontend` and `example_kwargs` as there.
+2. It sets the switches those choices fix and reads them back: float32 products and convolutions in
+   IEEE precision (`torch.set_float32_matmul_precision("highest")`, TF32 and reduced-precision
+   reductions off), since resolved choices never admit those, and only the math kernel of
+   `scaled_dot_product_attention` unless a schedule site admits an online softmax. It runs the
+   exported program node by node and puts every switch back, also when the run fails. A JAX run
+   sets `jax_default_matmul_precision` to `highest`.
+3. It returns the outputs and a `Run`. `run.document` is the capture: the arguments and outputs,
+   `"settings"` (each switch as requested and as read back, under PyTorch's names, beside
+   `torch.are_deterministic_algorithms_enabled()`, `torch.backends.cudnn.benchmark` and the autocast
+   state, which it only reads), `"node_hashes"` (a hash of the outputs of each step the run computed)
+   and `"fingerprint"` (the hashes of the choices and of the program, the backend and the versions),
+   both as Lean writes them ([runs under settings](IR.md#runs-under-settings)). With `full=True` it
+   keeps the outputs too (`"node_outputs"`). `run.save(path)` writes it.
+
+`torchlean.check(run)` runs `certify` under the run's choices through `torchlean_check` or the
+extension, with the meaning of Lean's `Witness.checkDocument_sound`. PyTorch records no
+summation order, so the capture has no witness and the check recomputes every step in the order the
+choices give. A run whose sums PyTorch added in another order is rejected, naming the first result
+that differs and how many of its elements do.
+
+In Lean, the same choices come from settings (`TorchLean.IR.choicesOf`, in
+[runs under settings](IR.md#runs-under-settings)).
+
+`spec=` also takes the name of a spec in Lean (`"MyProject.Specs.Forward"`) where the Python
+package of SpecLib's [`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean) is
+installed, which resolves the name with Lean and adds `torchlean.spec_of`. Without it both raise
+`torchlean.SpecError`, which names that package.
+
+## Hugging Face models
+
+`python -m torchlean.hf org/model --out exports/`, or `torchlean.from_hf("org/model", "exports/")`,
+writes a Hugging Face model's graph:
+
+1. It reads the model's `config.json` through `transformers`' config object. Nothing else is
+   downloaded unless `weights=True`.
+2. It builds the model on fake tensors (`FakeTensorMode`) in evaluation mode and exports its forward
+   pass with `torch.export` under `torch.no_grad()`, at `input_ids` of shape `(1, sequence)`
+   (`sequence=` is 8 by default and at most `max_position_embeddings`). The graph names its steps
+   by the module paths Hugging Face prints (`model.layers.0.self_attn.q_proj`), and the parameters
+   and buffers are inputs after `input_ids`, each named by its path, with its role. With
+   `weights=True` they are the checkpoint's tensors, as constants. Rotary embeddings switch
+   autocast off around their products; where no autocast is on around such a region, the importer
+   reads it as its body.
+3. It writes `graph.json`, the capture document. Where the Python package of SpecLib's
+   [`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean) is installed it also
+   writes `Base.lean`, a spec of the model to edit, whose lines come from the configuration.
+
+`attn_implementation=` picks the attention, by default what `transformers` resolves. A model that
+needs its own code is refused unless `trust_remote_code=True` is passed. A failure names its stage
+(`configuration`, `construction`, `tracing`, `lowering` or `mapping`) and what PyTorch or the
+importer named, such as an operator one of them does not take. Existing files are never replaced.
 
 ## ONNX
 
@@ -155,10 +233,11 @@ models.
 - `Export/IR.lean` is the general model code path: it writes an operator graph with its
   payload (`TorchLean.IR.LoweredGraph`) as a standalone PyTorch module (`PyTorch.emit`). Its
   `nn.Parameter`s are the trainable slots of the model's state that the lowered graph lists
-  (`LoweredGraph.state`, which `IR.lowerForward` fills from the model's `requiresGrad` flags), one
-  attribute per slot however often it is read, and every other constant is a buffer.
+  (`LoweredGraph.state`, which `IR.lowerForward` fills from the model's roles), one attribute per
+  slot however often it is read, and every other constant is a buffer.
 
-`Export/IR.lean` writes an operator with a PyTorch function as one call of it, by its
+`Export/IR.lean` has a row for each operator it writes, and refuses a graph with any other, such as
+`erf`, by name. An operator with a PyTorch function is mostly one call of it, by its
 `TorchLean.Op` constructor: the inputs in port order and the attributes as PyTorch's keywords
 (`dim`, `dims`, `shape`, `rounding_mode`). Its layer and batch normalizations are the first pass
 of `Tensor.layerNorm` and `Tensor.batchNorm`: with running statistics the centered input divided by
@@ -172,7 +251,14 @@ running variance and epsilon of `2^1023` give the input `2^512` the value `0`, w
 `BatchNorm.runningStd` is `2^512` and the value is `1`. It has its own code for graph inputs,
 constants and random draws, for the parameters of `linear`, convolution and the normalizations,
 and for layouts PyTorch has no one call for (pooling, `gather`, `scatter`, `slice`, `pad`,
-`broadcast`, `contract`, `broadcastedIota`). The reductions have their own code too:
+`broadcast`, `contract`, `broadcastedIota`). The movements, `select`, `gather`, `sort`, the
+comparisons, the sums, products and extrema, and the constants are written at a floating-point, an
+integer and a Boolean element type alike, for the integer types whose kernels PyTorch has (the
+signed ones of 8 to 64 bits and the unsigned one of 8), so an embedding and a Boolean mask go back
+to PyTorch. A row whose kernel or gradient isn't known to be the operator's, the embedding's among
+them, is written only at `nativeKernels := true` (`PyTorch.nativeRow?` says why). An index held in an
+integer type is converted to `torch.long` with its bound in place of a negative index, so a read of
+an index outside its bound fails in both. The reductions have their own code too:
 PyTorch names each `reduce` operation separately and reads an empty axis list as every axis, and a
 product over axes is a loop over each fiber in row-major order, which `torch.prod` would regroup.
 So do the IR's own formulas (sigmoid, SiLU, softplus, GELU, `safeLogSoftplus`, the clamped `sqrt`,
@@ -215,10 +301,12 @@ no order.
 ## Wire records
 
 A `torchlean.ir` artifact records each registered operator by its codec record
-(`TorchLean/Tensor/Op/Wire.lean`): `Op.encode` writes the record version
+(`TorchLean/Tensor/Op/Schema.lean`): `Op.encode` writes the record version
 (`Op.Wire.formatVersion`, 21), the operator's tag and its implicit shapes and attributes, one field
 each (`Op.Wire.Field`). `Op.decode` reads a record of that version back and rejects any other
-record, version or tag. The round trip is proved in Lean:
+record, version or tag. The capture writes each record with the operator's function of
+`torchlean._ops`, which is generated from Lean's op schema ([docs/IR.md](IR.md#operator-records)).
+The round trip is proved in Lean:
 
 ```lean
 theorem Op.decode_encode (op : Σ ins outs, Op ins outs) : Op.decode (Op.encode op) = some op
@@ -239,8 +327,11 @@ fields of the record. PyTorch, JAX, StableHLO and ONNX fix no order for a sum, a
 contraction, a matrix product, a pool or a cumulative sum, product, maximum or minimum, so the
 captures write each of them in the left fold, the field `{"order": "leftFold"}`
 (`Tensor.ReduceOrder.leftFold`, the operator table's default order). Each parameter tensor, such
-as the weight and bias of a `linear` node, becomes a constant step holding its words. The format
-name is `TorchLean.IR.formatName`, which the capture reads from the op table.
+as the weight and bias of a `linear` node, is an operand of the operators that read it: one
+constant step holding its words, which steps no output depends on are pruned from (`_flow.prune`).
+A grouped convolution's kernel keeps PyTorch's and JAX's layout, output channels then each group's
+input channels, which is the IR convolution's kernel operand. The format name is
+`TorchLean.IR.formatName`, which the capture reads from the op table.
 
 ## Captured operators
 
@@ -573,7 +664,7 @@ An ATen backward operator the capture has no lowering of (`convolution_backward`
 `native_layer_norm_backward`, `native_group_norm_backward`, `embedding_dense_backward`,
 `max_pool2d_with_indices_backward`, `avg_pool2d_backward`, `_adaptive_avg_pool2d_backward`,
 `sigmoid_backward`, `tanh_backward`, and any other the formulas below name) is the pullback of its
-forward operator, by one rule (`python/torchlean/_pullback.py`). PyTorch's autograd formulas
+forward operator, by one rule (`languages/python/torchlean/_pullback.py`). PyTorch's autograd formulas
 (torchgen's `derivatives.yaml`, in the torch wheel) give the derivative of a forward operator F as a
 call of a backward operator B on F's arguments, results and cotangents. The capture reads a call of
 B as that derivative: it writes a call of F at the arguments the formula reads off B's, with a
@@ -782,7 +873,7 @@ depending on Python's pickle formats.
 - `Import/State.lean` reads a PyTorch `state_dict` word for word into the tensors of a signature,
   a list of names with their shapes and scalar types, which may differ from entry to entry
   (`TorchLean.PyTorch.readState`), from the `torchlean.state` document that
-  `python/torchlean/state.py` writes. `TorchLean.PyTorch.writeState` writes that document and
+  `languages/python/torchlean/state.py` writes. `TorchLean.PyTorch.writeState` writes that document and
   `readState_writeState` proves the round trip. `loadStateDict` and `stateDict` are the two at one
   scalar type, with the state a `TensorPack α shapes`, and `loadStateDict_stateDict` is their round
   trip.
@@ -804,7 +895,7 @@ loads.
 payload, or an error message. It refuses a document without an `"artifact"`, decodes the artifact
 (`TorchLean.IR.Artifact.ofJson`) and loads it under the reference runtime with no registered custom
 operations or calls (`TorchLean.IR.Artifact.load`). `TorchLean.IR.load_ok` proves that the program
-it returns passes `Program.check .reference` and its payload passes `Payload.check`. It refuses a
+it returns passes `Program.check` at the reference runtime (`IR.Program.Machine.reference`) and its payload passes `Payload.check`. It refuses a
 flow artifact, which `TorchLean.IR.loadFlow` loads block by block, and `TorchLean.IR.loadFlow_ok`
 proves the same of every block. A graph's artifact is a flow when a `torch.cond` on a predicate not
 known at capture, a `while_loop`, a `map` whose body does not draw or a size read from data gives a

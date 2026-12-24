@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.ArgMax
+public import TorchLean.Tensor.Strided
 
 /-!
 # Cumulative reductions along an axis
@@ -41,8 +41,9 @@ along `dim` up to and including its own index.
   `cummin_fst_apply` in every order. `le_cummax` and `cummin_le` state the extremal property for
   real readings that reflect the order of entries that equal themselves.
 * `cumsum_eq_cumsumFast`, `cumprod_eq_cumprodFast`, `cummax_eq_cummaxFast` and
-  `cummin_eq_cumminFast` run the cumulative operators in the left fold with one scan of each fiber
-  (`prefixFolds`, `selectionScans`).
+  `cummin_eq_cumminFast` run the cumulative operators in the left fold as one flat scan
+  (`Tensor.stridedScan`): `cumsum` and `cumprod` fold each prefix of the entries, and `cummax` and
+  `cummin` keep the flat offset of the selected entry (`selectionOffsets`, `selectionAt`).
 
 Like the reductions, the scans are folds written by hand. The PyTorch 2.8 pages of `torch.cummax`
 and `torch.cummin` give the running extremum and its index but no rule for ties or NaN, so we took
@@ -152,106 +153,132 @@ theorem cumprod_last [Mul α] [One α] (x : Tensor α s) (dim : Fin s.rank) (h :
   rw [cumprod_apply, reduce_prod_apply]
   exact foldl_prefix_last (· * ·) 1 x dim h o
 
-/-- The prefix folds of every fiber along `dim`, each computed by one scan. -/
-def prefixFolds (step : α → α → α) (seed : α) (x : Tensor α s) (dim : Fin s.rank) :
-    Tensor (Array α) (s.reduce [dim] false) :=
-  Tensor.ofCoordFn fun o =>
-    (((List.finRange (s.extent dim)).map fun j => x (s.axisSource dim false o j)).scanl step
-      seed).toArray
-
-/-- The first `k + 1` entries of `List.finRange n` are `List.finRange (k + 1)` cast up. -/
-private theorem take_finRange_succ {n : Nat} (k : Fin n) :
-    (List.finRange n).take (k.val + 1) = (List.finRange (k.val + 1)).map (Fin.castLE k.isLt) := by
-  apply List.ext_getElem
-  · simp only [List.length_take, List.length_finRange, List.length_map]
-    exact Nat.min_eq_left k.isLt
-  · intro i h₁ h₂
-    simp [List.getElem_take, List.getElem_finRange]
-
-/-- The prefix fold through `c` along `dim` is the scan entry of its fiber after its index. -/
-private theorem foldl_prefix_eq_prefixFolds (step : α → α → α) (seed : α) (x : Tensor α s)
-    (dim : Fin s.rank) (c : s.Coord) :
-    Tensor.foldl step seed
-        (Tensor.ofFn fun i : Fin ((Shape.Coord.get c dim).val + 1) =>
-          x (Shape.Coord.update c dim (Fin.castLE (Shape.Coord.get c dim).isLt i))) =
-      (prefixFolds step seed x dim (s.axisTarget dim c))[
-        (Shape.Coord.get c dim).val + 1]?.getD seed := by
-  have htake := take_finRange_succ (Shape.Coord.get c dim)
-  rw [foldl_ofFn, prefixFolds, Tensor.get_ofCoordFn, List.getElem?_toArray,
-    List.getElem?_scanl, ite_eq_left (by simp),
-    Option.getD_some, ← List.map_take, htake, List.foldl_map, List.foldl_map]
-  simp only [Shape.axisSource_axisTarget]
-
-/-- `cumsum` reading the prefix sums of each fiber from one scan of it in the left fold, and
-`order.scan` in another order. -/
+/-- `cumsum` in the left fold as one flat scan along `dim` (`Tensor.stridedScan`), each entry the
+previous entry of its fiber plus its input entry, read at flat offsets; `order.scan` in another
+order. -/
 def cumsumFast [Add α] [Zero α] (x : Tensor α s) (dim : Fin s.rank)
     (order : ReduceOrder := .leftFold) : Tensor α s :=
   match order with
   | .leftFold =>
-    let sums := Tensor.prefixFolds (· + ·) 0 x dim
-    Tensor.ofCoordFn fun c => (sums (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD 0
+    let size := Shape.size s
+    let inner := s.stride dim
+    Tensor.stridedScan s dim (fun _ => 0) fun acc base j =>
+      acc + x.getFlatOr size rfl 0 (base + j * inner)
   | order => order.scan (· + ·) 0 x dim
 
-/-- `cumprod` reading the prefix products of each fiber from one scan of it in the left fold, and
-`order.scan` in another order. -/
+/-- `cumprod` in the left fold as one flat scan along `dim` (`Tensor.stridedScan`), each entry the
+previous entry of its fiber times its input entry, read at flat offsets; `order.scan` in another
+order. -/
 def cumprodFast [Mul α] [One α] (x : Tensor α s) (dim : Fin s.rank)
     (order : ReduceOrder := .leftFold) : Tensor α s :=
   match order with
   | .leftFold =>
-    let products := Tensor.prefixFolds (· * ·) 1 x dim
-    Tensor.ofCoordFn fun c =>
-      (products (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD 1
+    let size := Shape.size s
+    let inner := s.stride dim
+    Tensor.stridedScan s dim (fun _ => 1) fun acc base j =>
+      acc * x.getFlatOr size rfl 1 (base + j * inner)
   | order => order.scan (· * ·) 1 x dim
 
-/-- `cumsum` runs as `cumsumFast`, which scans each fiber once in the left fold. -/
+/-- `cumsum` runs as `cumsumFast`, one flat scan in the left fold. -/
 @[csimp] theorem cumsum_eq_cumsumFast : @cumsum = @cumsumFast := by
   funext α _ s _ _ x dim order
   cases order
-  · apply Tensor.ext
-    intro c
-    rw [cumsum_apply, foldl_prefix_eq_prefixFolds]
-    exact (Tensor.get_ofCoordFn (fun c => (prefixFolds (· + ·) 0 x dim
-      (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD 0) c).symm
+  · exact Tensor.ext fun c => by
+      rw [cumsum_apply, foldl_ofFn]
+      exact (Tensor.stridedScan_fold_apply x dim _
+        (fun c => Tensor.getFlatOr_linearize x 0 c rfl) 0 (· + ·) c).symm
   all_goals rfl
 
-/-- `cumprod` runs as `cumprodFast`, which scans each fiber once in the left fold. -/
+/-- `cumprod` runs as `cumprodFast`, one flat scan in the left fold. -/
 @[csimp] theorem cumprod_eq_cumprodFast : @cumprod = @cumprodFast := by
   funext α _ s _ _ x dim order
   cases order
-  · apply Tensor.ext
-    intro c
-    rw [cumprod_apply, foldl_prefix_eq_prefixFolds]
-    exact (Tensor.get_ofCoordFn (fun c => (prefixFolds (· * ·) 1 x dim
-      (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD 1) c).symm
+  · exact Tensor.ext fun c => by
+      rw [cumprod_apply, foldl_ofFn]
+      exact (Tensor.stridedScan_fold_apply x dim _
+        (fun c => Tensor.getFlatOr_linearize x 1 c rfl) 1 (· * ·) c).symm
   all_goals rfl
 
-/-- The prefix folds of a running selection through every fiber along `dim`, each computed by one
-scan: from index `0`, the choice moves to the next index `j` when `move` holds of the entries at
-the current choice and at `j`. -/
-def selectionScans (move : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank) :
-    Tensor (Array (Fin (s.extent dim))) (s.reduce [dim] false) :=
-  Tensor.ofCoordFn fun o =>
-    if h : 0 < s.extent dim then
-      ((List.finRange (s.extent dim)).scanl (fun best j =>
-        if move (x (s.axisSource dim false o best)) (x (s.axisSource dim false o j)) then j
-        else best) ⟨0, h⟩).toArray
-    else #[]
+/-- The flat offsets of the entries that a running selection picks along `dim`, by one flat
+scan (`Tensor.stridedScan`): from the first entry of each fiber, the selection moves to the entry
+at index `j` when `better` holds of the selected entry and that one. `cummaxFast` and `cumminFast`
+read their values and indices from it. -/
+def selectionOffsets (better : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank) :
+    Tensor Nat s :=
+  let size := Shape.size s
+  let inner := s.stride dim
+  Tensor.stridedScan s dim (fun base => base) fun p base j =>
+    let q := base + j * inner
+    if h : p < size ∧ q < size then
+      if better (x.getFlat ⟨p, h.1⟩) (x.getFlat ⟨q, h.2⟩) then q else p
+    else p
 
-/-- The scan entry of a fiber after the index of `c` is the selection fold over the prefix
-through `c`. -/
-private theorem selectionScans_read (move : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank)
+/-- At an entry, `selectionOffsets` is the flat offset of the entry its fiber's selection through it
+ends at. -/
+private theorem selectionOffsets_apply (better : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank)
     (c : s.Coord) :
-    (selectionScans move x dim (s.axisTarget dim c))[
-        (Shape.Coord.get c dim).val + 1]?.getD (Shape.Coord.get c dim) =
-      ((List.finRange ((Shape.Coord.get c dim).val + 1)).map
-        (Fin.castLE (Shape.Coord.get c dim).isLt)).foldl (fun best j =>
-          if move (x (Shape.Coord.update c dim best)) (x (Shape.Coord.update c dim j)) then j
-          else best) ⟨0, Nat.zero_lt_of_lt (Shape.Coord.get c dim).isLt⟩ := by
-  have htake := take_finRange_succ (Shape.Coord.get c dim)
-  simp only [selectionScans, Tensor.get_ofCoordFn,
-    dite_eq_left (Nat.zero_lt_of_lt (Shape.Coord.get c dim).isLt), List.getElem?_toArray,
-    List.getElem?_scanl, Shape.axisSource_axisTarget]
-  rw [ite_eq_left (by simp), Option.getD_some, htake]
+    selectionOffsets better x dim c =
+      (Shape.Coord.linearize (c.update dim
+        (((List.finRange ((Shape.Coord.get c dim).val + 1)).map
+          (Fin.castLE (Shape.Coord.get c dim).isLt)).foldl
+            (fun best j =>
+              if better (x (c.update dim best)) (x (c.update dim j)) then j else best)
+            ⟨0, Nat.zero_lt_of_lt (Shape.Coord.get c dim).isLt⟩))).val := by
+  have hstep : (fun p base j =>
+      if h : p < Shape.size s ∧ base + j * s.stride dim < Shape.size s then
+        if better (x.getFlat ⟨p, h.1⟩) (x.getFlat ⟨base + j * s.stride dim, h.2⟩) then
+          base + j * s.stride dim
+        else p
+      else p) =
+      (fun p base j =>
+        if (fun p q => if h : p < Shape.size s ∧ q < Shape.size s then
+            better (x.getFlat ⟨p, h.1⟩) (x.getFlat ⟨q, h.2⟩) else false) p
+            (base + j * s.stride dim) then base + j * s.stride dim else p) := by
+    funext p base j
+    by_cases h : p < Shape.size s ∧ base + j * s.stride dim < Shape.size s <;> simp [h]
+  simp only [selectionOffsets]
+  rw [hstep]
+  refine Tensor.stridedScan_select_apply x dim better
+    (fun p q => if h : p < Shape.size s ∧ q < Shape.size s then
+      better (x.getFlat ⟨p, h.1⟩) (x.getFlat ⟨q, h.2⟩) else false) (fun c c' => ?_) c
+  rw [dite_eq_left ⟨(Shape.Coord.linearize c).isLt, (Shape.Coord.linearize c').isLt⟩]
+  rfl
+
+/-- The entry of `x` and its index along `dim` at a flat offset that `selectionOffsets` gives at
+the flat index `m`. -/
+def selectionAt (better : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank) :
+    Tensor α s × Tensor (Fin (s.extent dim)) s :=
+  let size := Shape.size s
+  let inner := s.stride dim
+  let offsets := selectionOffsets better x dim
+  (Tensor.ofFlatFn fun m =>
+      let p := offsets.getFlat m
+      if h : p < size then x.getFlat ⟨p, h⟩ else x.getFlat m,
+    Tensor.ofFlatFn fun m =>
+      ⟨offsets.getFlat m / inner % s.extent dim, Nat.mod_lt _
+        (Shape.stride_pos_and_extent_pos dim
+          (Nat.pos_iff_ne_zero.mp (Nat.zero_lt_of_lt m.isLt))).2⟩)
+
+/-- `selectionAt` reads the selected entry and its index. -/
+private theorem selectionAt_apply (better : α → α → Bool) (x : Tensor α s) (dim : Fin s.rank)
+    (c : s.Coord) :
+    let best := ((List.finRange ((Shape.Coord.get c dim).val + 1)).map
+          (Fin.castLE (Shape.Coord.get c dim).isLt)).foldl
+            (fun best j =>
+              if better (x (c.update dim best)) (x (c.update dim j)) then j else best)
+            ⟨0, Nat.zero_lt_of_lt (Shape.Coord.get c dim).isLt⟩
+    (selectionAt better x dim).1 c = x (c.update dim best) ∧
+      (selectionAt better x dim).2 c = best := by
+  intro best
+  have hoff : (selectionOffsets better x dim).getFlat (Shape.Coord.linearize c) =
+      (Shape.Coord.linearize (c.update dim best)).val := selectionOffsets_apply better x dim c
+  constructor
+  · simp only [selectionAt, Tensor.get_ofFlatFn, hoff, (Shape.Coord.linearize _).isLt, dite_true]
+    rfl
+  · simp only [selectionAt, Tensor.get_ofFlatFn, hoff]
+    apply Fin.ext
+    show (Shape.Coord.linearize (c.update dim best)).val / s.stride dim % s.extent dim = best.val
+    rw [← Shape.Coord.val_get_eq_div_mod, Shape.Coord.get_update_self]
 
 /-! ## Running extrema -/
 
@@ -346,72 +373,52 @@ theorem cummin_fst_apply (x : Tensor α s) (dim : Fin s.rank) (c : s.Coord)
     (cummin x dim order).1 c = x (Shape.Coord.update c dim ((cummin x dim order).2 c)) := by
   cases order <;> exact Tensor.get_ofCoordFn _ c
 
-/-- `cummax` reading its indices from one scan of each fiber in the left fold, and
+/-- `cummax` in the left fold by one flat scan of each fiber (`selectionAt`), and
 `order.scanPick` in another order. -/
 def cummaxFast (x : Tensor α s) (dim : Fin s.rank) (order : ReduceOrder := .leftFold) :
     Tensor α s × Tensor (Fin (s.extent dim)) s :=
   match order with
   | .leftFold =>
-    let scans := Tensor.selectionScans (fun best a =>
-      !(a == a) || ((best == best) && !decide (best > a))) x dim
-    let indices : Tensor (Fin (s.extent dim)) s := Tensor.ofCoordFn fun c =>
-      (scans (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD (Shape.Coord.get c dim)
-    (Tensor.ofCoordFn fun c => x (Shape.Coord.update c dim (indices c)), indices)
+    selectionAt (fun best a => !(a == a) || ((best == best) && !decide (best > a))) x dim
   | order =>
     order.scanPick (fun best a => !(a == a) || ((best == best) && !decide (best > a))) x dim
 
-/-- `cummin` reading its indices from one scan of each fiber in the left fold, and
+/-- `cummin` in the left fold by one flat scan of each fiber (`selectionAt`), and
 `order.scanPick` in another order. -/
 def cumminFast (x : Tensor α s) (dim : Fin s.rank) (order : ReduceOrder := .leftFold) :
     Tensor α s × Tensor (Fin (s.extent dim)) s :=
   match order with
   | .leftFold =>
-    let scans := Tensor.selectionScans (fun best a =>
-      !(a == a) || ((best == best) && !decide (a > best))) x dim
-    let indices : Tensor (Fin (s.extent dim)) s := Tensor.ofCoordFn fun c =>
-      (scans (s.axisTarget dim c))[(Shape.Coord.get c dim).val + 1]?.getD (Shape.Coord.get c dim)
-    (Tensor.ofCoordFn fun c => x (Shape.Coord.update c dim (indices c)), indices)
+    selectionAt (fun best a => !(a == a) || ((best == best) && !decide (a > best))) x dim
   | order =>
     order.scanPick (fun best a => !(a == a) || ((best == best) && !decide (a > best))) x dim
 
-/-- The indices of `cummaxFast` are those of `cummax` in the left fold. -/
-private theorem cummaxFast_snd (x : Tensor α s) (dim : Fin s.rank) :
-    (cummaxFast x dim).2 = (cummax x dim).2 :=
-  Tensor.ext fun c => by
-    rw [cummax_snd_apply]
-    simp only [cummaxFast, Tensor.get_ofCoordFn]
-    exact selectionScans_read _ x dim c
-
-/-- The indices of `cumminFast` are those of `cummin` in the left fold. -/
-private theorem cumminFast_snd (x : Tensor α s) (dim : Fin s.rank) :
-    (cumminFast x dim).2 = (cummin x dim).2 :=
-  Tensor.ext fun c => by
-    rw [cummin_snd_apply]
-    simp only [cumminFast, Tensor.get_ofCoordFn]
-    exact selectionScans_read _ x dim c
-
-/-- `cummax` runs as `cummaxFast`, which scans each fiber once in the left fold. -/
+/-- `cummax` runs as `cummaxFast`, one flat scan in the left fold. -/
 @[csimp] theorem cummax_eq_cummaxFast : @cummax = @cummaxFast := by
   funext α _ s _ _ _ x dim order
   cases order
-  · refine Prod.ext ?_ (cummaxFast_snd x dim).symm
-    apply Tensor.ext
-    intro c
-    rw [cummax_fst_apply, ← cummaxFast_snd]
-    exact (Tensor.get_ofCoordFn (fun c =>
-      x (Shape.Coord.update c dim ((cummaxFast x dim).2 c))) c).symm
+  · have hsnd : (cummaxFast x dim).2 = (cummax x dim).2 := Tensor.ext fun c => by
+      rw [cummax_snd_apply]
+      exact (selectionAt_apply (fun best a => !(a == a) || ((best == best) && !decide (best > a)))
+        x dim c).2
+    refine Prod.ext (Tensor.ext fun c => ?_) hsnd.symm
+    rw [cummax_fst_apply, cummax_snd_apply]
+    exact ((selectionAt_apply (fun best a => !(a == a) || ((best == best) && !decide (best > a)))
+      x dim c).1).symm
   all_goals rfl
 
-/-- `cummin` runs as `cumminFast`, which scans each fiber once in the left fold. -/
+/-- `cummin` runs as `cumminFast`, one flat scan in the left fold. -/
 @[csimp] theorem cummin_eq_cumminFast : @cummin = @cumminFast := by
   funext α _ s _ _ _ x dim order
   cases order
-  · refine Prod.ext ?_ (cumminFast_snd x dim).symm
-    apply Tensor.ext
-    intro c
-    rw [cummin_fst_apply, ← cumminFast_snd]
-    exact (Tensor.get_ofCoordFn (fun c =>
-      x (Shape.Coord.update c dim ((cumminFast x dim).2 c))) c).symm
+  · have hsnd : (cumminFast x dim).2 = (cummin x dim).2 := Tensor.ext fun c => by
+      rw [cummin_snd_apply]
+      exact (selectionAt_apply (fun best a => !(a == a) || ((best == best) && !decide (a > best)))
+        x dim c).2
+    refine Prod.ext (Tensor.ext fun c => ?_) hsnd.symm
+    rw [cummin_fst_apply, cummin_snd_apply]
+    exact ((selectionAt_apply (fun best a => !(a == a) || ((best == best) && !decide (a > best)))
+      x dim c).1).symm
   all_goals rfl
 
 /-- Every index that the prefix fold through `k` visits, the start `0` and then `0` up to `k`, is
@@ -545,21 +552,23 @@ variable [BEq α] [LT α] [DecidableRel ((· > ·) : α → α → Prop)] [Add �
 
 /-- The vector-Jacobian product of the values of `cummax` in the order `order`: from zero, each
 incoming gradient entry is added at the index its value comes from in that order, in index order
-along `dim`. -/
+along `dim`. The indices of the forward are bound once, outside the entries. -/
 def cummaxBackward (x g : Tensor α s) (dim : Fin s.rank) (order : ReduceOrder := .leftFold) :
     Tensor α s :=
+  let indices := (cummax x dim order).2
   Tensor.ofCoordFn fun c => (List.finRange (s.extent dim)).foldl (fun acc j =>
-    if (cummax x dim order).2 (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
+    if indices (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
       acc + g (Shape.Coord.update c dim j)
     else acc) 0
 
 /-- The vector-Jacobian product of the values of `cummin` in the order `order`: from zero, each
 incoming gradient entry is added at the index its value comes from in that order, in index order
-along `dim`. -/
+along `dim`. The indices of the forward are bound once, outside the entries. -/
 def cumminBackward (x g : Tensor α s) (dim : Fin s.rank) (order : ReduceOrder := .leftFold) :
     Tensor α s :=
+  let indices := (cummin x dim order).2
   Tensor.ofCoordFn fun c => (List.finRange (s.extent dim)).foldl (fun acc j =>
-    if (cummin x dim order).2 (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
+    if indices (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
       acc + g (Shape.Coord.update c dim j)
     else acc) 0
 

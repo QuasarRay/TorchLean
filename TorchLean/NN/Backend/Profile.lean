@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Backend.ContractCheck
 public import TorchLean.NN.Backend.Registry
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Backend Profiles
@@ -17,6 +18,10 @@ kernel-selection policy and the ordered implementation tables. Downstream APIs p
 around, which keeps device availability, provider preference and the permission to accept
 trusted-boundary evidence in step. A run's `Backend.Selection` is the maintained profile of a device
 or a profile the caller supplies, and its device is that profile's.
+
+A configuration names the selection by the device or the profile itself, as `backend := cuda` or
+`backend := Backend.Profile.checkedCUDA`: the tables below coerce a device and a profile into a
+selection, and the words `cpu`, `cuda` and `libTorch` stand for the devices (`plain_options`).
 -/
 
 @[expose] public section
@@ -97,11 +102,15 @@ def libTorchCUDA : Profile :=
     name := "libtorch_cuda"
     policy := { checkedCUDA.policy with assurance := .external } }
 
-/-- The maintained execution profile of a device: `checkedCPU` for the CPU and `libTorchCUDA` for
-CUDA. -/
+/-- The maintained execution profile of a device: `checkedCPU` for the CPU, `libTorchCUDA` for
+CUDA, and `libTorchCUDA` with the CPU as its device for `libTorch`. -/
 def maintainedForDevice : Device → Profile
   | .cpu => checkedCPU
   | .cuda => libTorchCUDA
+  | .libTorch =>
+    { libTorchCUDA with
+      name := "libtorch_cpu"
+      policy := { libTorchCUDA.policy with device := .libTorch } }
 
 /-- Whether this profile registers an implementation table for its selected device. -/
 def isDeviceImplemented (profile : Profile) : Bool :=
@@ -137,4 +146,22 @@ def device (selection : Selection) : Device :=
 end Selection
 
 end Backend
+
+/-- The devices, written as the words `cpu`, `cuda` and `libTorch` where `TorchLean.Options.Words`
+is open. -/
+plain_options Backend.Device
+
+/-- The backend's policies and modes, written as their words, as `checked` or `torchLeanTape`. -/
+plain_options Backend.AssurancePolicy
+plain_options Backend.Provider
+plain_options Backend.Provider.Preference
+plain_options Backend.TrustLevel
+plain_options Backend.VJPMode
+
+/-- A selection is written as its device, for the maintained profile of the device, or as its
+profile. -/
+plain_options Backend.Selection where
+  | ↑Backend.Device => .maintained
+  | ↑Backend.Profile => .supplied
+
 end TorchLean

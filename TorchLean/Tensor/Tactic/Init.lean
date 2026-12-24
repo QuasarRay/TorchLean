@@ -13,7 +13,7 @@ public import Aesop
 
 We declare the Aesop rule set `Verify` used by `verify`, and the expression helper
 `instantiateOuterLets` used by the einops tactics and by
-`TorchLean.Verify.RuntimeApprox.Roundoff.Coverage`.
+`TorchLean.Verify.Roundoff.Analysis.Coverage`.
 -/
 
 declare_aesop_rule_sets [Verify]

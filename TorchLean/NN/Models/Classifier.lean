@@ -23,9 +23,9 @@ the head at `batchShape = []`. For every scalar with `Storage` and `Context`,
 flattened feature output, with the features' state followed by the head's weight and bias.
 `nn.classifierHead` draws the head's seeds and checks that the sizes are positive.
 
-`TorchLeanTest/Models/Classifier.lean` evaluates both sides of the theorem in `Float`, checks the
+The private test suite evaluates both sides of the theorem in `Float`, checks the
 logits and the tape's gradients of the cross-entropy against PyTorch and trains a classifier with
-the trainer; `TorchLeanTest/CUDA/Classifier.lean` repeats the training on CUDA.
+the trainer; the private test suite repeats the training on CUDA.
 -/
 
 @[expose] public section

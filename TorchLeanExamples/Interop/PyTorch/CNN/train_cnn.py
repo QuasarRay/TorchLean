@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.optim as optim
 
 THIS_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(THIS_DIR.parents[3] / "python"))
+sys.path.insert(0, str(THIS_DIR.parents[3] / "languages" / "python"))
 
 from torchlean import state  # noqa: E402
 

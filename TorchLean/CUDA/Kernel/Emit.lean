@@ -10,7 +10,9 @@ public import TorchLean.CUDA.Kernel.Target
 public import Mathlib.Logic.Function.Basic
 import Batteries.Data.List.Lemmas
 import FloatLib.Floats.Formats.IEEE754.Native.Representation
+public import FloatLib.Floats.Formats.BinaryInterchange.Format.Catalog
 import Std.Data.String.ToNat
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # CUDA emission for custom operations
@@ -124,9 +126,10 @@ def Literal.render {format : Format} : Literal format → String
   | .binary32 bits => s!"__uint_as_float({bits.toNat}U)"
   | .binary64 bits => s!"__longlong_as_double((long long){bits.toNat}ULL)"
 
-/-- How an emitter spells scalars: the type name, literals, the four binary operations and the
-single-rounding fused multiply-add. A dialect without such an FMA gives an error for it, never a
-product followed by a sum. The native and configured binary emitters each supply one. -/
+/-- How an emitter spells scalars: the type name, literals, the four binary operations, the
+single-rounding fused multiply-add, the functions of one scalar and the tests. A dialect without
+such an FMA, function or test gives an error for it, never another computation. The native and
+configured binary emitters each supply one. -/
 structure Dialect (α : Type) where
   /-- The scalar type name, such as `float`. -/
   scalar : String
@@ -137,6 +140,12 @@ structure Dialect (α : Type) where
   /-- The intrinsic name of the single-rounding fused multiply-add, such as `__fmaf_rn`, or an
   error for a dialect without one. -/
   fma : Except String String
+  /-- The name of each function of one scalar, such as `expf`, or an error for a dialect without
+  it. -/
+  unary : UnaryOp → Except String String
+  /-- The text of each test of one scalar at the text of its operand, such as `isnan(x)`, or an
+  error for a dialect without it. -/
+  test : Test → Except String (String → String)
 
 /-- Remove an exact prefix and suffix, rejecting mismatched emitted syntax. -/
 def unframe (first last text : String) : Option String := do
@@ -287,6 +296,10 @@ inductive Primitive (α : Type) (ν : Ty → Type) : Ty → Type where
   | binary (op : ScalarOp) (x y : Atom α ν .scalar) : Primitive α ν .scalar
   /-- Scalar negation of the arithmetic contract. -/
   | neg (x : Atom α ν .scalar) : Primitive α ν .scalar
+  /-- The function `op` of one scalar atom, of the arithmetic contract. -/
+  | unary (op : UnaryOp) (x : Atom α ν .scalar) : Primitive α ν .scalar
+  /-- The classification `kind` of one scalar atom, of the arithmetic contract. -/
+  | test (kind : Test) (x : Atom α ν .scalar) : Primitive α ν .predicate
   /-- A single-rounding fused multiply-add `x * y + z` of the arithmetic contract. -/
   | fma (x y z : Atom α ν .scalar) : Primitive α ν .scalar
   /-- Unsigned arithmetic on index atoms. -/
@@ -309,6 +322,8 @@ def Primitive.eval {α : Type} (arithmetic : Arithmetic α) (read : Reader α)
   | .unsigned value => (value.eval (fun x => x.eval values)).map Except.ok
   | .compare op x y => some (.ok (arithmetic.compare op (x.eval values) (y.eval values)))
   | .indexCompare op x y => some (.ok (op.isTrueForIndices (x.eval values) (y.eval values)))
+  | .unary op x => some (.ok (arithmetic.unary op (x.eval values)))
+  | .test kind x => some (.ok (arithmetic.test kind (x.eval values)))
 
 /-- Lower a target primitive, inserting native unsigned guards before rendering. -/
 def Primitive.lower {α : Type} {Γ : List Ty} {ν : Ty → Type} {t : Ty}
@@ -320,6 +335,8 @@ def Primitive.lower {α : Type} {Γ : List Ty} {ν : Ty → Type} {t : Ty}
   | .indexBinary op x y => .unsigned (Unsigned.lower op (Atom.map names x) (Atom.map names y))
   | .compare op x y => .compare op (Atom.map names x) (Atom.map names y)
   | .indexCompare op x y => .indexCompare op (Atom.map names x) (Atom.map names y)
+  | .unary op x => .unary op (Atom.map names x)
+  | .test kind x => .test kind (Atom.map names x)
 
 /-- Lowering introduces no undefined operation and preserves both values and input errors.
 
@@ -661,6 +678,24 @@ def Format.fma : Format → String
   | .binary32 => "__fmaf_rn"
   | .binary64 => "__fma_rn"
 
+/-- The name of a function of one scalar in each native format, the math library's, such as
+`sqrtf` and `exp`. The native bridge compiles with correctly rounded square roots
+(`--prec-sqrt=true`, and hipRTC's default), where HIP's `__fsqrt_rn` would not be. -/
+def Format.function (format : Format) (op : UnaryOp) : String :=
+  let suffix := if format == .binary32 then "f" else ""
+  match op with
+  | .abs => "fabs" ++ suffix
+  | .sqrt => "sqrt" ++ suffix
+  | .exp => "exp" ++ suffix
+  | .log => "log" ++ suffix
+  | .log1p => "log1p" ++ suffix
+  | .tanh => "tanh" ++ suffix
+  | .sin => "sin" ++ suffix
+  | .cos => "cos" ++ suffix
+  | .sinh => "sinh" ++ suffix
+  | .cosh => "cosh" ++ suffix
+  | .expm1 => "expm1" ++ suffix
+
 end TorchLean.Kernel.CUDA
 
 namespace TorchLean.Kernel.Compare
@@ -673,6 +708,18 @@ def render : Compare → String
   | .le => "<="
 
 end TorchLean.Kernel.Compare
+
+namespace TorchLean.Kernel.Test
+open TorchLean.Kernel
+
+/-- The CUDA text of a test of the scalar whose text is `x`, the same in both formats: `isnan(x)`,
+and the sign of a number `(!isnan(x) && signbit(x))`, which is `false` at a NaN whatever its sign
+bit. -/
+def render : Test → String → String
+  | .nan, x => s!"isnan({x})"
+  | .signBit, x => s!"(!isnan({x}) && signbit({x}))"
+
+end TorchLean.Kernel.Test
 
 namespace TorchLean.Kernel.CUDA
 open Kernel
@@ -725,10 +772,36 @@ as `true` or `false`. -/
   | .predicate value => pure (if value then "true" else "false")
   | .var name => pure name.render
 
-/-- The dialect of a native format, which renders each literal from its checked word. -/
-abbrev Dialect.native {α : Type} (format : Format) (bits : α → UInt64) : Dialect α :=
+/-- The name of a function of one scalar in a native format, `Format.function`, when IEEE 754 fixes
+its result (`UnaryOp.isExact`) or `vendor` admits the vendor's math library, and an error
+otherwise: the device's exponential, logarithm and trigonometric functions need not give the CPU's
+results. -/
+def Format.functionAt (format : Format) (vendor : Bool) (op : UnaryOp) : Except String String :=
+  if vendor || op.isExact then .ok (Format.function format op)
+  else .error s!"kernel: `{Format.function format op}` comes from the device's math library, \
+    whose results the CPU's need not have; only the absolute value and the square root run on the \
+    GPU"
+
+/-- A name `Format.functionAt` gives is `Format.function`. -/
+theorem Format.functionAt_eq_ok {format : Format} {vendor : Bool} {op : UnaryOp} {name : String}
+    (h : Format.functionAt format vendor op = .ok name) : name = Format.function format op := by
+  unfold Format.functionAt at h
+  split at h
+  · injection h with h
+    exact h.symm
+  · contradiction
+
+/-- The dialect of a native format, which renders each literal from its checked word. It calls
+only the functions of one scalar whose results IEEE 754 fixes (`UnaryOp.isExact`), and with
+`vendor` every function of one scalar, the vendor's math library's included: the dialect of the
+kernels of operations whose contract is the device's function, such as the pointwise formulas and
+the kernel families of the LibTorch backend (`TorchLean.LibTorch.Pointwise`,
+`TorchLean.LibTorch.Families`). -/
+abbrev Dialect.native {α : Type} (format : Format) (bits : α → UInt64) (vendor : Bool := false) :
+    Dialect α :=
   ⟨Format.typeName format, fun value => (Literal.ofBits format (bits value)).map Literal.render,
-    Format.intrinsic format, .ok (Format.fma format)⟩
+    Format.intrinsic format, .ok (Format.fma format), Format.functionAt format vendor,
+    fun kind => .ok (Test.render kind)⟩
 
 /-- Emit a primitive expression. A load is a statement of its own (`Assignment.render`),
 checked or direct. -/
@@ -743,6 +816,14 @@ checked or direct. -/
   | .neg x => do
       let x ← Atom.render dialect x
       return s!"(-{x})"
+  | .unary op x => do
+      let name ← dialect.unary op
+      let x ← Atom.render dialect x
+      return s!"{name}({x})"
+  | .test kind x => do
+      let form ← dialect.test kind
+      let x ← Atom.render dialect x
+      return form x
   | .fma x y z => do
       let name ← dialect.fma
       let x ← Atom.render dialect x
@@ -963,3 +1044,10 @@ def extentGuard (bound : UInt64) (need : Array UInt64) : String :=
 
 
 end TorchLean.Kernel.CUDA
+
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat) in
+/-- A CUDA format is written as FloatLib's name of its format, `binary32` or `binary64`. -/
+plain_options TorchLean.Kernel.CUDA.Format where
+  | FloatFormat.binary32 => .binary32
+  | FloatFormat.binary64 => .binary64
+plain_options TorchLean.Kernel.CUDA.Loads

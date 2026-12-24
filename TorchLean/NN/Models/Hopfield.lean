@@ -67,7 +67,7 @@ as follows:
 
 There is no `TorchLean.nn` model builder for Hopfield networks. The definitions are used by the
 structural proofs in `TorchLean/NN/Models/Hopfield/*` and the guide's rational-arithmetic
-examples. `TorchLeanTest/Models/Hopfield.lean` runs them over `ℚ` and `Float`: `net`, `updateAt`,
+examples. The private test suite runs them over `ℚ` and `Float`: `net`, `updateAt`,
 `energy`, the sweeps to a fixed point and a schedule against NumPy on every state of a five-unit
 network, the theorems' one-step energy change and progress measure at every state and unit, two
 networks without the hypotheses that cycle, and the recall of three patterns stored by `hebbian`

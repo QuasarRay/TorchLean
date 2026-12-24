@@ -6,16 +6,16 @@ import FloatLib.Floats.Formats.BinaryInterchange
 import FloatLib.Floats.Formats.Flocq.Theory.Rounding.Affine
 import TorchLean.Verify.Floats.IEEE754
 import TorchLean.Verify.NumericalCertificate
-import TorchLean.Verify.RuntimeApprox.NF.Attention
-import TorchLean.Verify.RuntimeApprox.NF.Convolution
-import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-import TorchLean.Verify.RuntimeApprox.NF.Normalization
-import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
-import TorchLean.Verify.RuntimeApprox.OptimizerContract
-import TorchLean.Verify.RuntimeApprox.InverseTrigonometric
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax
-import TorchLean.Verify.RuntimeApprox.TransformerBlock
+import TorchLean.Verify.Roundoff.NF.Attention
+import TorchLean.Verify.Roundoff.NF.Convolution
+import TorchLean.Verify.Roundoff.NF.EndToEnd
+import TorchLean.Verify.Roundoff.NF.Normalization
+import TorchLean.Verify.Roundoff.NF.Optimizers
+import TorchLean.Verify.Roundoff.NF.ReductionOps
+import TorchLean.Verify.Roundoff.OptimizerContract
+import TorchLean.Verify.Roundoff.InverseTrigonometric
+import TorchLean.Verify.Roundoff.OnlineSoftmax.Configured
+import TorchLean.Verify.Roundoff.TransformerBlock
 
 open Verso.Genre
 open Verso.Genre.Manual
@@ -23,6 +23,7 @@ open Informal
 
 open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
+open TorchLean.Options.Words
 
 /-! Theorem index: FloatLib's formats, the executable scalars and the binary32 models. -/
 
@@ -152,9 +153,10 @@ the final output is formed.
 
 :::theorem "directed_addition_lower_bound" (parent := "binary32_semantics") (lean := "FloatLib.Floats.Formats.BinaryInterchange.Model.toEReal_add_down_le")
 `Model.toEReal_add_down_le`: in an IEEE format (binary32 included), for finite operands `x` and `y`,
-downward-rounded {uses "executable_binary32"}[addition] (`mode := .down`), read in the extended
-reals, is at most the exact sum $`\mathtt{toReal}\ x + \mathtt{toReal}\ y`. Overflow to negative
-infinity is covered.
+downward-rounded {uses "executable_binary32"}[addition]
+(`mode := down`), read in the extended
+reals, is at most the exact sum $`\mathtt{toReal}\ x + \mathtt{toReal}\ y`. Overflow to
+negative infinity is covered.
 :::
 
 :::proof "directed_addition_lower_bound"
@@ -166,8 +168,8 @@ result is a signed zero, which denotes zero.
 :::theorem "directed_addition_upper_bound" (parent := "binary32_semantics") (lean := "FloatLib.Floats.Formats.BinaryInterchange.Model.le_toEReal_add_up")
 `Model.le_toEReal_add_up`: in an IEEE format (binary32 included), for finite operands `x` and `y`,
 the exact sum $`\mathtt{toReal}\ x + \mathtt{toReal}\ y` is at most upward-rounded
-{uses "executable_binary32"}[addition] (`mode := .up`), read in the extended reals. Overflow to
-positive infinity is covered.
+{uses "executable_binary32"}[addition] (`mode := up`), read in the extended
+reals. Overflow to positive infinity is covered.
 :::
 
 :::proof "directed_addition_upper_bound"

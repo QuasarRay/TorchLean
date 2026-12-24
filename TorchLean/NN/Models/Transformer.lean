@@ -65,7 +65,7 @@ model width, `Encoder.forward` and `Decoder.forward` apply no final normalizatio
 
 `nn.transformerDecoderLayer` and `nn.encoderDecoder` (`TorchLean.NN.Builder.EncoderDecoder`) make
 the decoder a trainable `nn.Sequential` over a joint source-and-target stream, and
-`TorchLean.NN.Models.Transformer.Decode` decodes every causal stack of these layers with a
+`TorchLeanExamples.Zoo.Transformer.Decode` decodes every causal stack of these layers with a
 key-value cache (`EncoderLayer.step`, `DecoderLayer.step`).
 
 PyTorch analogy:
@@ -187,38 +187,7 @@ structure DecoderLayer (T : Shape → Type) (headCount modelWidth headWidth feed
   /-- Bias of the normalization of the feed-forward sublayer. -/
   norm3Bias : Option (T [modelWidth]) := none
 
-/-- The shapes of the parameters of a decoder layer with every bias and without a gate: the
-query, key, value and output weights of the self-attention and of the cross-attention, the weight
-and bias of the two affine maps of the feed-forward network, and the scale and bias of the three
-normalizations. -/
-abbrev DecoderLayer.shapes (headCount modelWidth headWidth feedForwardWidth : Nat) : List Shape :=
-  [[headCount * headWidth, modelWidth], [headCount * headWidth, modelWidth],
-    [headCount * headWidth, modelWidth], [modelWidth, headCount * headWidth],
-    [headCount * headWidth, modelWidth], [headCount * headWidth, modelWidth],
-    [headCount * headWidth, modelWidth], [modelWidth, headCount * headWidth],
-    [feedForwardWidth, modelWidth], [feedForwardWidth], [modelWidth, feedForwardWidth],
-    [modelWidth], [modelWidth], [modelWidth], [modelWidth], [modelWidth], [modelWidth],
-    [modelWidth]]
-
 variable {headCount modelWidth headWidth feedForwardWidth : Nat}
-
-/-- The decoder layer with the parameters `ps`, in the order of `DecoderLayer.shapes`. -/
-def DecoderLayer.ofPack {T : Shape → Type}
-    (ps : Pack T (DecoderLayer.shapes headCount modelWidth headWidth feedForwardWidth)) :
-    DecoderLayer T headCount modelWidth headWidth feedForwardWidth :=
-  match ps with
-  | .cons sq (.cons sk (.cons sv (.cons so (.cons cq (.cons ck (.cons cv (.cons co
-      (.cons w1 (.cons b1 (.cons w2 (.cons b2
-        (.cons s1 (.cons c1 (.cons s2 (.cons c2 (.cons s3 (.cons c3 .nil))))))))))))))))) =>
-      { selfAttention :=
-          { queryWeight := sq, keyWeight := sk, valueWeight := sv, outputWeight := so }
-        crossAttention :=
-          { queryWeight := cq, keyWeight := ck, valueWeight := cv, outputWeight := co }
-        feedForward :=
-          { linear1Weight := w1, linear1Bias := some b1, linear2Weight := w2,
-            linear2Bias := some b2 }
-        norm1Scale := s1, norm1Bias := some c1, norm2Scale := s2, norm2Bias := some c2
-        norm3Scale := s3, norm3Bias := some c3 }
 
 variable {α : Type} [Storage α] [Context α]
 variable {m : Type → Type} [Monad m] [Ops (m := m) (α := α)]

@@ -1,5 +1,5 @@
 import VersoManual
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 import TorchLean.Tensor.Constructors
@@ -60,9 +60,9 @@ yields a useful representation.
 # Block Masks
 
 The masker is defined in
-{src "TorchLean/NN/SelfSupervised.lean"}[`TorchLean/NN/SelfSupervised.lean`]. A mask is described
-by a rank-indexed policy tensor; it applies to any tensor whose scalar type has storage and a zero
-value, and the hidden positions are returned as an `Array (Fin n)` of flattened indices.
+{src "TorchLean/NN/Models/SelfSupervised.lean"}[`TorchLean/NN/Models/SelfSupervised.lean`]. A mask
+is described by a rank-indexed policy tensor; it applies to any tensor whose scalar type has storage
+and a zero value, and the hidden positions are returned as an `Array (Fin n)` of flattened indices.
 
 A policy has one entry per axis. `none` means the axis does not participate in the block index,
 and `some k` groups it into consecutive blocks of width $`k>0`, so an axis of extent $`n_a` has

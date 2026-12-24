@@ -3,6 +3,7 @@ title: Updates
 ---
 
 <nav class="timeline-nav" aria-label="TorchLean update timeline">
+  <a href="#december-2026-speed">Faster tensors, fused graphs and declared sums</a>
   <a href="#december-2026-lean-437">Lean 4.37, L-BFGS and training recipes</a>
   <a href="#december-2026-training">Training on the device, ONNX and safetensors</a>
   <a href="#december-2026-release">AMD GPUs and StableHLO</a>
@@ -17,6 +18,69 @@ title: Updates
 </nav>
 
 <div class="updates-timeline">
+
+<article class="update-card" id="december-2026-speed" markdown="1">
+  <div class="update-date">December 2026</div>
+  <div class="update-body" markdown="1">
+
+## Faster Tensors, Fused Graphs and Declared Sums
+
+TorchLean started out as a library for neural networks, but a tensor is a tensor. We'd like to solve
+heat equations and sort arrays with it too. So I took eleven programs that have little to do
+with ML, wrote them in TorchLean, and timed them against PyTorch, JAX, TensorFlow, CuPy and NumPy. I
+timed ten training steps as well.
+
+On an A100 we're within a factor of two of eager PyTorch on most of the programs, and we match it or do
+a bit better on seven of the ten steps. JAX compiles a whole step at once and is faster than both of us
+on nine of them. The long running sum is another story: at ten million entries we take almost eight
+times as long as PyTorch. Oof. The cause is simple enough. PyTorch reassociates the sum, and we keep the
+declared order. At the largest sizes our Lean loops are 15 to 782 times slower on the CPU than PyTorch, which
+calls MKL. On LibTorch's kernels the same programs stay within a factor of two. I'd like to close some of the other
+gaps, and there's no shortage of good work on fast kernels to learn from.
+[All the numbers]({{ '/performance/' | relative_url }})
+
+I'm quite happy with the rest, though:
+
+- **The order of a sum is part of the program.** What does a sum of a million floats compute? It
+  depends on the order, so every sum says its order. By default the sums of models use a tree that
+  suits a GPU. Over 4,099 entries the error bound pays for a depth of 13 there, against 4,098 from
+  the left. [Reduction order](https://github.com/lean-dojo/TorchLean/blob/main/docs/TENSOR.md#reduction-order)
+- **GPU kernels that keep it.** Running sums, sorts, scatters and sums along an axis have kernels of
+  their own, without a single atomic floating-point addition, so thread timing never changes a bit.
+  (A sum in the left fold still goes to ATen.)
+  [GPUs]({{ '/cuda/#scans-sorts-and-sums' | relative_url }})
+- **Fused graphs.** `Graph.fuse` runs a chain of operators as one kernel, and `Graph.eval_fuse` proves
+  that the graph's value doesn't change, not even by one bit, in binary32 and binary64. We prove one
+  fact per operator and get every chain. Nice! [Graphs]({{ '/graphs/#graphs-of-operators' | relative_url }})
+- **Proofs of complete verifiers.** α,β-CROWN and its relatives do the hard search, and we check
+  what they found in exact arithmetic. I tried one instance from each of 17 VNN-COMP families, and 15
+  are accepted, over the reals and in binary32. Whole families are next.
+  [Verification]({{ '/examples/verification/#proofs-of-complete-verifiers' | relative_url }})
+- **A trust ledger.** Our native code isn't proved, so each of its 255 declarations says why we trust
+  it and, when there is one, which Lean function it should compute. The lint fails if one doesn't say
+  why.
+  [The trust ledger](https://github.com/lean-dojo/TorchLean/blob/main/docs/TRUST_BOUNDARIES.md#the-trust-ledger)
+- **Large graphs.** Evaluation drops a value after its last use, and we can compute a node twice
+  instead of keeping it, with proofs that nobody can tell. A CNN of 16 blocks and one of 64 both
+  evaluate in about 103 MB.
+- **One Python package.** `pip install -e languages/python` captures graphs from PyTorch and JAX. If
+  Lean and CPython 3.14 are around, it builds the checker right into the package.
+- **Runs under settings.** `run p under S on cuda x` fixes the dtypes, orders and schedules of a run,
+  refuses up front what the backend can't honor, and records what it did so that we can check it
+  later. `#explain` says which kernel takes each step and why, and `@[kernel matmul]` on a proof adds
+  your own. [Runs](https://github.com/lean-dojo/TorchLean/blob/main/docs/IR.md#runs-under-settings)
+- **Specs in SpecLib.** The words of specs are a library of their own,
+  [SpecLib](https://github.com/lean-dojo/SpecLib), and a spec of a TorchLean program elaborates to these
+  settings. TorchLean itself builds without it.
+- **A second kernel.** [AnTT](https://github.com/anthropics/rattle/tree/main/antt) translates Lean's
+  proofs and checks them again. Its fast kernel accepts 14,017 of our 14,807 theorems, and more than
+  half of the others involve nested inductive types, which it can't read yet. It's optional.
+
+All of this runs on Lean 4.37 with FloatLib 4.6.0. If anyone has a tensor program that would be
+particularly painful for us, please send it over :)
+
+  </div>
+</article>
 
 <article class="update-card" id="december-2026-lean-437" markdown="1">
   <div class="update-date">December 2026</div>
@@ -36,7 +100,7 @@ and so are the benchmark programs of the TorchLean paper.
 
 - **The step.** `optim.LBFGS.step` is one call of torch's `step(closure)`, written operation by
   operation from PyTorch 2.13's code: the history of `historySize` pairs, the two-loop recursion,
-  the first step length, the stopping tests and, with `lineSearch? := some .torch`, the bracketing
+  the first step length, the stopping tests and, with `lineSearch? := some torch`, the bracketing
   and zoom of `_strong_wolfe`. It works on any carrier of flat parameter vectors
   (`optim.LBFGS.Space`), host tensors or device buffers. On Rosenbrock's function in binary64, with
   both closures written in the same operations, eight steps give torch's losses and parameters word
@@ -302,7 +366,7 @@ reduction orders. TorchLean now uses Lean 4.36 and FloatLib 4.3.0, and its publi
   bytecode, into TorchLean's IR. An operation it cannot map is refused with its name, never
   dropped. The tests run small modules produced by JAX 0.12.1, TensorFlow 2.22 and PyTorch 2.8 with
   torch_xla 2.8 in Lean and compare the results bit for bit with the producer's outputs. The
-  [package README](https://github.com/lean-dojo/TorchLean/blob/main/python/README.md#stablehlo)
+  [package README](https://github.com/lean-dojo/TorchLean/blob/main/languages/python/README.md#stablehlo)
   lists every operation of the specification with its IR translation or the reason it is refused.
   [From StableHLO]({{ '/examples/jaxpr/#from-stablehlo' | relative_url }})
 - **User-defined operators.** `custom_op gate (x y : α) : α := x * y + x` declares an operator with
@@ -316,7 +380,7 @@ reduction orders. TorchLean now uses Lean 4.36 and FloatLib 4.3.0, and its publi
 - **Roundoff bounds for user code.** `roundoff` reads a function written over any scalar type and
   proves its rounding bound for every IEEE format at once. `#roundoff_check` prints that bound next
   to the actual error at chosen inputs.
-  [Using `roundoff` on your own function](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/RuntimeApprox/README.md#using-roundoff-on-your-own-function)
+  [Using `roundoff` on your own function](https://github.com/lean-dojo/TorchLean/blob/main/TorchLean/Verify/Roundoff/README.md#using-roundoff-on-your-own-function)
 - **Composable reduction orders.** Besides the left fold, pairwise and blocked sums and explicit
   trees, a reduction order can split its entries into blocks (`split`), distribute them over lanes
   (`stride`), combine entries half the count apart (`halving`) or run in reverse (`reverse`), nested
@@ -531,7 +595,7 @@ device and seed when a trainer is created:
 ```lean
 def trainer (model : nn.Sequential [2] [1]) (runtime : Trainer.RunConfig) : Trainer [2] [1] :=
   Trainer.create model
-    { runtime with optimizer := optim.adam { lr := 0.03 }, objective := .mse }
+    { runtime with optimizer := optim.adam { lr := 0.03 }, objective := mse }
 ```
 
 Learning-rate schedules live in `Trainer.Schedule`, and training logs record the run's settings as
@@ -624,6 +688,7 @@ implementation. The device is chosen when the function is run:
 import TorchLean.NN.Kernel.Function
 import TorchLean.Tensor.Literal
 open TorchLean
+open TorchLean.Options.Words
 
 def square := fun (x : Float32) => x * x
 def input : Tensor Float32 [3] := [1, 2, 3]
@@ -631,7 +696,7 @@ def input : Tensor Float32 [3] := [1, 2, 3]
 #eval square.run input
 -- [1.000000, 4.000000, 9.000000]
 
-def onGpu := square.run input (device := .cuda)
+def onGpu := square.run input (device := cuda)
 ```
 
 The CPU is the default and evaluates the original Lean function. The GPU supports native FP32/FP64
@@ -736,7 +801,7 @@ represent $1+2^{-100}$, while binary64 rounds it to 1. The
 [tensor chapter]({{ '/blueprint/Tensor-Programming/Tensors/' | relative_url }})
 constructs that parameter directly from a rational, keeps it through a typed affine model, and
 compares its forward value, input derivatives and `nn.sgdStep` update with an elementary
-calculation. This uses software arithmetic on the typed CPU path. `trainer.open (.cpu α)` also
+calculation. This uses software arithmetic on the typed CPU path. `trainer.open α` also
 keeps the chosen scalar in supervised samples, predictions, loss, reports and checkpoints. These
 typed sessions run on the CPU and reject custom backend profiles. Their results carry no lowered
 model, so `Result.verify` on them raises an error. Initialization and optimizer settings enter

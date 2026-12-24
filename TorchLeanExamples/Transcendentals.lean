@@ -34,12 +34,12 @@ Other scales are converted through the scalar backend's natural-number and negat
 def exponential (scale : Int := 1) : autograd.TensorFunction [] [] :=
   fun x =>
     if scale = 1 then
-      Ops.apply .exp (x, ())
+      Ops.apply Op.exp (x, ())
     else do
-      let u ← Ops.apply .scale
+      let u ← Ops.apply Op.scale
           (x, .data (Ops.dataConst (Tensor.scalar (match scale with
         | .ofNat n => Nat.cast n
         | .negSucc n => -Nat.cast (n + 1)))), ())
-      Ops.apply .exp (u, ())
+      Ops.apply Op.exp (u, ())
 
 end TorchLeanExamples.Transcendentals

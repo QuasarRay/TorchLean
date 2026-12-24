@@ -4,26 +4,26 @@ import TorchLeanExamples.Models.Vision.ViT
 import TorchLeanExamples.Models.Operators.FNOBurgers
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Data.Image
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 import TorchLean.NN.Models.Diffusion.NoisePredictor
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.Mamba
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.Mamba
 import TorchLean.NN.Models.PPO
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.MaskedPatchReconstructor
-import TorchLean.NN.Models.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.UNet
 import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
 import TorchLean.NN.Text.Vocabulary
@@ -33,7 +33,7 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Activation.Kind
+open TorchLean
 open Shape (size)
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
@@ -164,7 +164,7 @@ A final layer normalization and a linear projection produce the logits
 $$`\operatorname{logits}\in\mathbb{R}^{B\times T\times V}.`
 
 Here $`\rho` is ReLU, following the lecture architecture, while the shared `Config` defaults to
-GELU; the configuration below sets `activation := relu`.
+GELU; the configuration below sets `activation := Op.relu`.
 
 The training target is the same token window shifted by one position, so cross entropy at position
 $`t` uses the character $`x_{t+1}`. The reusable GPT API can tie the output projection to the
@@ -172,7 +172,7 @@ embedding table, but CharGPT uses an independent output head, which has its own 
 the table below.
 
 The shared architecture is defined in
-{srcDir "TorchLean/NN/Models/CausalTransformer"}[TorchLean/NN/Models/CausalTransformer/].
+{srcDir "TorchLeanExamples/Zoo/CausalTransformer"}[TorchLeanExamples/Zoo/CausalTransformer/].
 CharGPT's corpus split, configuration presets, evaluation loop, generation and checkpoint handling
 are in {src "TorchLeanExamples/Models/Sequence/CharGPT.lean"}[
 TorchLeanExamples/Models/Sequence/CharGPT.lean].
@@ -193,8 +193,8 @@ def dpSmoke : nn.CausalTransformer.Config :=
   { sequenceLength := 16, vocabularySize := 65
     headCount := 4, headWidth := 8
     feedForwardWidth := 128, layerCount := 2
-    activation := relu
-    parameterInit? := some (.normal 0.0 0.02) }
+    activation := Op.relu
+    parameterInit? := some (Init.Scheme.normal 0.0 0.02) }
 ```
 
 The model width isn't a field. It is `headCount * headWidth`, here four heads of width eight give
@@ -751,11 +751,12 @@ separately, a complex multiplication is assembled from four real matrix products
 $$`(a+bi)(c+di)=(ac-bd)+(ad+bc)i,`
 
 and the inverse transform recombines them, so the whole layer is expressed with real tensor
-operations. With the default `spectralPath := .automatic` it transforms each spatial axis in turn:
-CUDA execution uses LibTorch FFT operations, while CPU execution and typed graphs evaluate the
-rules `Tensor.rfft` and `Tensor.irfft` along each axis. With `spectralPath := .denseReference` each
-axis is instead multiplied by the dense DFT matrices of `nn.functional.rfft` and
-`nn.functional.irfft`. Both choices use the same state shapes and learned weights.
+operations. With the default `spectralPath := automatic` it transforms
+each spatial axis in turn: CUDA execution uses LibTorch FFT operations, while CPU execution and
+typed graphs evaluate the rules `Tensor.rfft` and `Tensor.irfft` along each axis. With
+`spectralPath := denseReference` each axis is instead multiplied by the
+dense DFT matrices of `nn.functional.rfft` and `nn.functional.irfft`. Both choices use the same
+state shapes and learned weights.
 
 For a grid with axis lengths $`n_1,\ldots,n_d`, the phase is
 

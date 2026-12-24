@@ -1,6 +1,6 @@
 import VersoManual
-import TorchLean.NN.Lipschitz.Network
-import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
+import TorchLean.NN.Robustness.Network
+import TorchLean.Verify.Roundoff.NF.EndToEnd
 -- The experiments narrow finite native inputs to binary32 and widen their results for display.
 -- Import the scalar API directly, separately from the reduction proofs.
 import FloatLib

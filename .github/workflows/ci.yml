@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: ["main"]
   workflow_dispatch:
+    inputs:
+      rust_bridge:
+        description: "Also build the optional Rust bridge (languages/rust), which fetches and builds Aeneas"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,14 +46,18 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       # The dependencies' sources and builds, with the C objects of Mathlib that the executables
-      # link, which the Mathlib cache does not hold.
+      # link, which the Mathlib cache does not hold. Without a save for the same toolchain and
+      # manifest, the latest for the same toolchain: Lake checks out the manifest's revisions and
+      # rebuilds what they change.
       - name: Restore dependencies
         id: packages
         uses: actions/cache/restore@v4
         with:
           path: .lake/packages
-          key: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+          key: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
       # TorchLean's own build, which `scripts/lake.sh` keeps outside the checkout.
       - name: Restore TorchLean build
@@ -56,8 +65,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/torchlean/build
-          key: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+          key: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
 
       - name: Mark the restored builds
         run: touch "$RUNNER_TEMP/restored"
@@ -75,6 +86,9 @@ jobs:
 
       - name: Run the lint
         run: scripts/lake.sh lint
+
+      - name: Run the options check on a library that builds on TorchLean
+        run: TORCHLEAN_PACKAGE_ROOT="$PWD/scripts/checks/options-downstream" scripts/lake.sh build Downstream
 
       # Runs on main save the builds, also after a failed step, and pull requests start from them.
       # The dependencies are saved only when this run built some of them.
@@ -100,3 +114,63 @@ jobs:
         with:
           path: ~/.cache/torchlean/build
           key: ${{ steps.build.outputs.cache-primary-key }}
+
+  # The optional Rust bridge, on a manual run only: it fetches Aeneas at the pinned revision and builds
+  # it from source, then the bridge and its tests on TorchLean's CPU build, then its axiom check, and
+  # the crate that checks a run computed in Rust, with its example certified by TorchLean's checker.
+  rust_bridge:
+    name: Rust bridge
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_bridge }}
+    runs-on: ubuntu-24.04
+    env:
+      TORCHLEAN_BUILD_PROFILE: cpu
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install elan
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Restore dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: .lake/packages
+          key: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+
+      - name: Restore TorchLean build
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/torchlean/build
+          key: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+
+      - name: Get Mathlib cache
+        run: |
+          scripts/lake.sh exe cache get || true
+          rm -f ~/.cache/mathlib/*.ltar || true
+
+      - name: Build the bridge and its tests
+        run: TORCHLEAN_PACKAGE_ROOT="$PWD/languages/rust" scripts/lake.sh build TorchLeanRust TorchLeanRustTest
+
+      - name: Check the bridge's axioms
+        run: TORCHLEAN_PACKAGE_ROOT="$PWD/languages/rust" scripts/lake.sh env lean "$PWD/languages/rust/scripts/Axioms.lean"
+
+      - name: Check a run computed in Rust
+        run: |
+          scripts/lake.sh build torchlean_check
+          cd languages/rust/check
+          cargo test
+          cargo run -- "$GITHUB_WORKSPACE/.lake/build/bin/torchlean_check" capture.json

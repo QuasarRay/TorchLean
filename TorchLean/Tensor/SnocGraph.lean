@@ -14,8 +14,9 @@ public import TorchLean.Tensor.SnocList
 `TorchLean.SnocGraph Node Γ ss` is an SSA graph over the inputs `Γ`: nodes appended in topological
 order, the node appended after the values `ss` reading the context `Γ ++ ss`. The node family
 `Node` is a parameter, so one graph type serves every kind of node: the executable nodes of
-`TorchLean.Tape.GraphData`, the prepared nodes and values of `TorchLean.Tape.SavedGraph` and the
-runtime-approximation nodes of `TorchLean.RuntimeApprox`.
+`TorchLean.Tape.GraphData`, the prepared nodes and values of `TorchLean.Tape.SavedGraph`, the
+runtime-approximation nodes of `TorchLean.RuntimeApprox`, and the registered operators and constants
+of `TorchLean.IR.OpGraph`, indexed by the output ports of each node.
 
 The index `ss` is a `TorchLean.SnocList`, so appending a node is one `snoc` that shares the index
 before it, and a graph of `k` nodes holds `k` cells of index. Contexts stay lists: a node after `ss`

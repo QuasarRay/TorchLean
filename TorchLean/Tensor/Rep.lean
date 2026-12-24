@@ -216,6 +216,23 @@ theorem mk_eq_ofFlatFn {α : Type u} [storage : Storage α] {s : Shape}
   apply storage.toArray_injective
   rw [hData, Storage.toArray_ofFn]
 
+/--
+`ofFlatFn` for entries that each take about `work` scalar steps, such as the folds of a contraction:
+where the tensor takes more than `2 ^ 18` steps, tasks of about that many steps each compute its
+entries at once (`Storage.ofFnTasks`). It is `ofFlatFn values` at every `work`
+(`ofFlatFnTasks_eq_ofFlatFn`).
+-/
+@[specialize]
+def ofFlatFnTasks {α : Type u} [storage : Storage α] {s : Shape} (work : Nat)
+    (values : Fin (Shape.size s) → α) : Tensor α s where
+  buffer := Storage.ofFnTasks (2 ^ 18 / (work + 1) + 1) values (Nat.succ_pos _)
+  size_eq := by rw [Storage.ofFnTasks_eq_ofFn, Storage.size_ofFn]
+
+/-- The tasks build the tensor of `ofFlatFn`. -/
+theorem ofFlatFnTasks_eq_ofFlatFn {α : Type u} [storage : Storage α] {s : Shape} (work : Nat)
+    (values : Fin (Shape.size s) → α) : ofFlatFnTasks work values = ofFlatFn values := by
+  simp only [ofFlatFnTasks, ofFlatFn, Storage.ofFnTasks_eq_ofFn]
+
 end Tensor
 
 namespace Native

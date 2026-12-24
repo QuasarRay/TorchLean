@@ -10,10 +10,10 @@ public import TorchLean.Verify.CROWN.FlatBox.Affine.Real
 public import TorchLean.Verify.CROWN.FlatBox.Backward.Real
 public import TorchLean.Verify.CROWN.Op.Directed
 public import TorchLean.Verify.CROWN.Op.ExecCROWN
-public import TorchLean.Tensor.AdjacentSwap.Adjoint
+public import TorchLean.Tensor.Movement.AdjacentSwap.Adjoint
 public import TorchLean.Tensor.Reduce.Fibers
 public import TorchLean.NN.Op.Select
-import TorchLean.NN.Conv.Index
+import TorchLean.Verify.CROWN.Conv.Index
 
 /-!
 # Soundness of the backward sweep on operator graphs
@@ -371,29 +371,29 @@ the constants the lookup returns and say nothing when it fails. -/
 def Equation (G : IR.Graph) (P : IR.Payload α) (dims : Nat → Nat) (v : Nat → Nat → ℝ)
     (id : Nat) : IR.Operator → List IR.Ref → Prop
   | ⟨_, _, .detach⟩, [r] => CopyEquation dims v id r.node
-  | ⟨_, _, .reshape _⟩, [r] => CopyEquation dims v id r.node
-  | ⟨_, _, .add⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· + ·)
-  | ⟨_, _, .sub⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· - ·)
-  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m)⟩, [rW, rb, rx] =>
+  | ⟨_, _, .reshape _ .scalar⟩, [r] => CopyEquation dims v id r.node
+  | ⟨_, _, .add .scalar⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· + ·)
+  | ⟨_, _, .sub .scalar⟩, [r₁, r₂] => BinaryEquation dims v id r₁.node r₂.node (· - ·)
+  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m) .leftFold⟩, [rW, rb, rx] =>
       ∀ W b, constAt? G P rW (.value [m, n]) = some W → constAt? G P rb (.value [m]) = some b →
         LinearEquation dims v id rx.node L.size W b
-  | ⟨_, _, .reduce (s := s) .sum axes keepdim _⟩, [r] =>
+  | ⟨_, _, .reduce (s := s) .sum axes keepdim _ .leftFold⟩, [r] =>
       dims r.node = s.size ∧ ∀ x : Tensor ℝ s, (∀ c, x c = v r.node (Coord.linearize c).val) →
         ∀ c, v id (Coord.linearize c).val = (Tensor.reduce .sum x axes keepdim) c
-  | ⟨_, _, .slice (s := s) axes starts stops steps hv⟩, [r] =>
+  | ⟨_, _, .slice (s := s) axes starts stops steps hv .scalar⟩, [r] =>
       dims r.node = s.size ∧ ∀ x : Tensor ℝ s, (∀ c, x c = v r.node (Coord.linearize c).val) →
         ∀ c, v id (Coord.linearize c).val = (Tensor.slice x axes starts stops steps hv) c
-  | ⟨_, _, .cat (s := s) dim sizes⟩, refs =>
+  | ⟨_, _, .cat (s := s) dim sizes .scalar⟩, refs =>
       refs.length = sizes.length →
         ∀ (j : Fin (catLayout s dim.val sizes).lengths.length)
           (i : Fin ((catLayout s dim.val sizes).parentShape j).size),
           v id ((catLayout s dim.val sizes).flatEquiv ⟨j, i⟩).val =
             v (refs.map (·.node)).toArray[j.val]! i.val
-  | ⟨_, _, .permute (s := s) σ out hout⟩, [r] =>
+  | ⟨_, _, .permute (s := s) σ out hout .scalar⟩, [r] =>
       dims r.node = s.size ∧ ∀ x : Tensor ℝ s, (∀ c, x c = v r.node (Coord.linearize c).val) →
         ∀ c, v id (Coord.linearize c).val = Tensor.permute x σ out hout c
   | ⟨_, _, .conv (k := k) cd stride padLow padHigh dilation groups (x := xs) (y := ys) hlead hx
-      hy valid⟩, [rK, rb, rx] =>
+      hy valid .leftFold⟩, [rK, rb, rx] =>
       ∀ K b, constAt? G P rK (.value k) = some K →
         constAt? G P rb (.value [k.extent (cd.kernel ⟨0, by omega⟩)]) = some b →
           dims rx.node = xs.size ∧ dims id = ys.size ∧
@@ -1567,7 +1567,10 @@ theorem affineRule_sound [Op.Capabilities α] (dir : BoundDirection)
   -- against the node's box (`consumeAt_sound`), and a failing rule keeps the invariant.
   obtain ⟨ins, outs, op⟩ := o
   cases op <;> (try cases ‹Op.Element›) <;> (try cases ‹Op.NumericElement›)
-  case linear =>
+  case linear L n m order =>
+    cases order
+    case pairwise | blocked | ofTree | split | stride | halving | reverse | grid =>
+      exact consumeAt_sound hG h ha
     rcases l with _ | ⟨rW, _ | ⟨rb, _ | ⟨rx, _ | ⟨r₄, l⟩⟩⟩⟩
     all_goals try exact consumeAt_sound hG h ha
     unfold affineRule
@@ -1640,7 +1643,10 @@ theorem affineRule_sound [Op.Capabilities α] (dir : BoundDirection)
     split
     · next aX hX => exact permute_sound h hk (hpar _ (by simp)) hout hop.1 hop.2 ha hX
     · exact Or.inl rfl
-  case conv s k' r cd stride padLow padHigh dilation groups lead xs ys hlead hx hy valid =>
+  case conv s k' r cd stride padLow padHigh dilation groups lead xs ys hlead hx hy valid order =>
+    cases order
+    case pairwise | blocked | ofTree | split | stride | halving | reverse | grid =>
+      exact consumeAt_sound hG h ha
     rcases l with _ | ⟨rK, _ | ⟨rb, _ | ⟨rx, _ | ⟨r₄, l⟩⟩⟩⟩
     all_goals try exact consumeAt_sound hG h ha
     unfold affineRule

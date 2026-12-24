@@ -14,7 +14,7 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Transcendentals.Erf
 # The error function of binary values
 
 `configuredBinaryErf` is the `Erf` instance of every configured binary format: FloatLib's
-`Model.erf x .nearest`, lifted to configured values through the format's codec
+`Model.erf x Model.IEEERoundingMode.nearest`, lifted to configured values through the format's codec
 (`ExecFloat.ModelCodec.liftUnary`). With it `Op.erf` and the exact GELU `Op.gelu .none` have rules
 at every configured format, and so at every binary element type of the IR's reference runtime
 (`TorchLean.IR.Reference.capabilities`). `floatErf` and `float32Erf` are the same function at Lean's

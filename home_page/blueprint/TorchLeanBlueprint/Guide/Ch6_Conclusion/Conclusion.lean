@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -29,7 +29,7 @@ import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 import TorchLean.NN.Data.Image
 import TorchLean.Tensor.Context.Real
-import TorchLean.NN.Gradients.Activation
+import TorchLean.NN.FDeriv.Activation
 import FloatLib
 import FloatLib.Floats.Formats.Flocq.Theory.Error.Directed
 import TorchLean.Verify.CROWN
@@ -139,7 +139,7 @@ The statements behind each area live in these source directories:
   * what to inspect
 *
   * `TorchLean/NN/Op`, `TorchLean/NN/Tape`, `TorchLean/NN/FDeriv`, `TorchLean/NN/RL`,
-    `TorchLean/Verify/RuntimeApprox`, and `TorchLean/NN/Gradients`
+    `TorchLean/Verify/Roundoff`, and `TorchLean/NN/FDeriv`
   * operator certificates, autograd soundness, RL, runtime approximation and rounding-error bounds,
     analytic gradients
 *

@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.LibTorch.Activation
+public import TorchLean.CUDA.LibTorch.Pointwise
 public import TorchLean.NN.LibTorch.Indexing
 public import TorchLean.CUDA.LibTorch.ConvPool
 public import TorchLean.CUDA.LibTorch.ConvWindows
@@ -21,6 +22,7 @@ public import TorchLean.Tensor.Op.Table.Rule
 public import TorchLean.Tensor.Op.Run
 public import TorchLean.NN.LibTorch.OpKernel
 public import TorchLean.NN.LibTorch.Product
+public import TorchLean.NN.LibTorch.Region
 public import TorchLean.NN.LibTorch.Layout
 public import TorchLean.NN.LibTorch.DataEntry
 
@@ -49,8 +51,10 @@ and their nodes keep the flagged ones.
 
 The entries of data and the adapters of every entry are in `TorchLean.NN.LibTorch.DataEntry`.
 A frozen, index, Boolean or integer argument is a tape node or host data (`Tape.Args`), and a
-Boolean output is a node holding a buffer of `1` and `0` in its operands' dtype (`SomeBuffer.bool`),
-with no gradient, whose parents are the operand nodes. Every entry lists the nodes it reads at
+Boolean output is a node holding a buffer of `1` and `0` in its operands' dtype
+(`SomeBuffer.contents`), with no gradient, whose parents are the operand nodes. The index output of
+`sort` and `topk` is an index node, whole numbers in binary64, which an entry that reads indices
+reads back to the host (`OpKernel.onHostIndices`). Every entry lists the nodes it reads at
 frozen, index, Boolean and integer ports among the parents of the nodes it returns, after their own
 (`OpKernel.withReads`); those parents carry no gradient. The comparisons `eq ne lt le gt ge`, the
 predicates `isNaN isInf isFinite` and the Boolean operators `logicalNot logicalAnd logicalOr
@@ -65,8 +69,7 @@ read back by `Tape.hostParents`). An operator whose ports are all frozen, index,
 data and that has no device entry (the integer and bitwise operators, `argmax`, `argmin`, the index
 codecs, the comparisons of integer words, the data movements of words and those Boolean movements
 whose scalar form has no entry) runs through `OpKernel.dataOnly?`, which computes it on the host
-with its own rule and returns host data, since index and integer data have no device form here (the
-buffers hold floating-point formats only).
+with its own rule and returns host data.
 
 The backward closures return fresh gradient buffers, which the tape's gradient accumulator owns.
 A temporary buffer is freed with its last reference.
@@ -235,9 +238,8 @@ private def select {s : Shape} : OpKernel [.bool s, .value s, .value s] [.value 
     let (holds, made) ← Tape.requireMask t condition x.dtype
     pure <| Tape.node t name { shape := s, buffer := Buffer.select holds x y } #[xId, yId]
       (workspace := if made then #[SomeBuffer.ofWorkspace holds] else #[]) fun g flags =>
-        let zero := Thunk.mk fun _ => Buffer.zerosLike g
-        pure <| Tape.pick flags #[(0, s, fun _ => Buffer.select holds g zero.get),
-          (1, s, fun _ => Buffer.select holds zero.get g)]
+        pure <| Tape.pick flags #[(0, s, fun _ => Buffer.mask g holds),
+          (1, s, fun _ => Pointwise.Fused.maskZero.run #[g, holds])]
 
 private def relu {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (primitiveContract "relu" elementwise
@@ -246,41 +248,31 @@ private def relu {s : Shape} : OpKernel [.value s] [.value s] :=
       .backend .notApplicable) fun t name (x, ()) =>
     Tape.unary t name x s s Buffer.relu Buffer.reluBackward
 
-/-- Exponential from the vendor math library. The pullback recomputes `exp x` as a temporary. -/
+/-- Exponential from the vendor math library. The pullback `dLdy * exp x` recomputes `exp x` in
+its one launch (`Pointwise.Fused.expBackward`). -/
 private def exp {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "exp" elementwise .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s s Buffer.exp fun x dLdy =>
-      let ex := Buffer.exp x
-      Buffer.mul dLdy ex
+    Tape.unary t name x s s Buffer.exp fun x dLdy => Pointwise.Fused.expBackward.run #[x, dLdy]
 
 /-- Sine, with angles measured in radians, from the vendor math library. -/
 private def sin {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "sin" empty .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s s Buffer.sin fun x dLdy =>
-      let derivative := Buffer.cos x
-      Buffer.mul derivative dLdy
+    Tape.unary t name x s s Buffer.sin fun x dLdy => Pointwise.Fused.sinBackward.run #[x, dLdy]
 
 /-- Cosine, with angles measured in radians, from the vendor math library. -/
 private def cos {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "cos" empty .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s s Buffer.cos fun x dLdy =>
-      let sine := Buffer.sin x
-      let derivative := Buffer.scale sine (-1.0)
-      Buffer.mul derivative dLdy
+    Tape.unary t name x s s Buffer.cos fun x dLdy => Pointwise.Fused.cosBackward.run #[x, dLdy]
 
 /-- The hyperbolic sine from the vendor math library. -/
 private def sinh {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "sinh" elementwise .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s s Buffer.sinh fun x dLdy =>
-      let derivative := Buffer.cosh x
-      Buffer.mul derivative dLdy
+    Tape.unary t name x s s Buffer.sinh fun x dLdy => Pointwise.Fused.sinhBackward.run #[x, dLdy]
 
 /-- The hyperbolic cosine from the vendor math library. -/
 private def cosh {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "cosh" elementwise .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s s Buffer.cosh fun x dLdy =>
-      let derivative := Buffer.sinh x
-      Buffer.mul derivative dLdy
+    Tape.unary t name x s s Buffer.cosh fun x dLdy => Pointwise.Fused.coshBackward.run #[x, dLdy]
 
 /-- The natural logarithm from the vendor math library, with IEEE 754 values outside the positive
 reals (`-inf` at zero, NaN below it). -/
@@ -291,29 +283,18 @@ private def log {s : Shape} : OpKernel [.value s] [.value s] :=
 private def reciprocal {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (pointwiseContract "inv" elementwise .torchLeanTape) fun t name (x, ()) =>
     Tape.unary t name x s s Buffer.reciprocal fun x dLdy =>
-      let negative := Buffer.neg dLdy
-      let quotient := Buffer.div negative x
-      Buffer.div quotient x
+      Pointwise.Fused.reciprocalBackward.run #[x, dLdy]
 
 /-- The smooth logarithm surrogate `log (softplus x + ε)` for an `ε` that stays positive after
-conversion to the input dtype. Nothing here checks that condition. -/
+conversion to the input dtype. Nothing here checks that condition. In binary32 and binary64 the
+value and the pullback `g * (sigmoid x / (softplus x + ε))` are one launch each
+(`Pointwise.Fused.safeLog`, `safeLogBackward`). -/
 private def safeLogSoftplus {s : Shape} : OpKernel [.value s, .frozen []] [.value s] :=
-  ofResult (pointwiseContract "safe_log" elementwise .torchLeanTape) fun t name (x, ε, ()) => do
+  ofResult (vendorMathContract "safe_log" elementwise .torchLeanTape) fun t name (x, ε, ()) => do
     let ε := ε.item
-    let n ← SomeBuffer.numelU32 s
-    Tape.unary t name x s s
-      (fun x =>
-        let epsBuf := Buffer.fullLike x ε n
-        let sp := Buffer.softplus x n
-        let denom := Buffer.add sp epsBuf
-        Buffer.log denom)
-      fun x dLdy =>
-        let epsBuf := Buffer.fullLike x ε n
-        let sp := Buffer.softplus x n
-        let denom := Buffer.add sp epsBuf
-        let sig := Buffer.sigmoid x
-        let dlog := Buffer.div sig denom
-        Buffer.mul dLdy dlog
+    let _ ← SomeBuffer.numelU32 s
+    Tape.unary t name x s s (fun x => Pointwise.Fused.safeLog.run #[x] #[ε])
+      fun x dLdy => Pointwise.Fused.safeLogBackward.run #[x, dLdy] #[ε]
 
 /-- Sigmoid with the native input-based pullback, both from the vendor math library's
 exponential. -/
@@ -375,16 +356,15 @@ private def gelu {s : Shape} (approximate : GELUApproximation) : OpKernel [.valu
 /-- The error function from the vendor math library (`Buffer.erf`, ATen's `erf`, not FloatLib's
 `Model.erf` of the CPU rule, correctly rounded where `Model.erfCertified` holds), with
 `Tensor.erfBackward`'s pullback `2 / √π * exp (-(x * x)) * g`, its constant computed in the dtype
-(`DType.constant`). -/
+(`DType.constant`), one launch on native buffers (`Pointwise.Fused.erfBackward`). -/
 private def erf {s : Shape} : OpKernel [.value s] [.value s] :=
   ofResult (vendorMathContract "erf" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
       fun t name (x, ()) =>
     Tape.unary t name x s s Buffer.erf fun x dLdy =>
-      let d := Buffer.dtype x
-      let c := Buffer.fullLike x
-        (d.constant (2 / Float32.sqrt (FloatLib.Numerics.MathFunctions.pi : Float32))
-          (2 / Float.sqrt (FloatLib.Numerics.MathFunctions.pi : Float)))
-      Buffer.mul (Buffer.mul c (Buffer.exp (Buffer.neg (Buffer.mul x x)))) dLdy
+      let c := (Buffer.dtype x).constant
+        (2 / Float32.sqrt (FloatLib.Numerics.MathFunctions.pi : Float32))
+        (2 / Float.sqrt (FloatLib.Numerics.MathFunctions.pi : Float))
+      Pointwise.Fused.erfBackward.run #[x, dLdy] #[c]
 
 /-- The power `x ^ y` (`Buffer.pow`, the dtype's C `pow` through ATen), with the ordinary
 pullbacks of the CPU rule without its range recovery: `(y * x ^ (y - 1)) * g` to the base, `0 * g`
@@ -397,7 +377,7 @@ private def powBase (x y g : Buffer) : Buffer :=
 
 /-- The power with a frozen exponent: `powBase`'s pullback to the base. -/
 private def powFrozen {s : Shape} : OpKernel [.value s, .frozen s] [.value s] :=
-  ofResult (vendorMathContract "pow" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
+  ofResult (vendorMathContract "pow" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun t name (x, y, ()) => do
     let xb ← Tape.requireValue t x s
     let yb := Buffer.ofFloatArray (y.to FloatArray) (Buffer.dtype xb)
@@ -406,7 +386,7 @@ private def powFrozen {s : Shape} : OpKernel [.value s, .frozen s] [.value s] :=
 /-- The power with a live exponent: `powBase`'s pullback to the base and
 `g * (x ^ y * log x)` to the exponent, `g * 0` where `x` is zero and `y` is not negative. -/
 private def powLive {s : Shape} : OpKernel [.value s, .value s] [.value s] :=
-  ofResult (vendorMathContract "pow" (full "TorchLeanTest.CUDA.Layout") .torchLeanTape)
+  ofResult (vendorMathContract "pow" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun t name (x, y, ()) =>
     Tape.binary t name x y s s s Buffer.pow powBase fun x y g =>
       let zero := Buffer.zerosLike x
@@ -436,9 +416,9 @@ def castUploadValue (dtype : DType) (n : Nat) : Float :=
     odd.toFloat.scaleB dropped
 
 /-- The cast of index or integer entries to the scalar (`Op.cast (.index _)`, `Op.cast (.integer
-_ _)`), whose port holds host data, which has no device form here (`Tape.hostData`): the values
-`read` computes on the host for the session's dtype, uploaded in that dtype as a node without
-parents and without a gradient. -/
+_ _)`), whose port holds host data here (`Tape.hostData`): the values `read` computes on the host
+for the session's dtype, uploaded in that dtype as a node without parents and without a
+gradient. -/
 private def castData {s : Shape} (source : Op.CastSource)
     (read : DType → Tape.Args (Tensor Float ·) [source.port s] → Result FloatArray) :
     OpKernel [source.port s] [.value s] where
@@ -484,98 +464,92 @@ private def castHost {s : Shape} (source : Op.CastSource) (data : ∀ {β : Type
             if k < 0 then -v else v))
     | .bool, _ => throw "a Boolean cast has its own entry"
 
-/-- Softplus at the frozen `beta` without a threshold (`Op.softplus .smooth`), in the branches of
+/-- Softplus at the frozen `beta` without a threshold (`Op.softplus smooth`), in the branches of
 `Activation.softplusWith`: at `y = x * beta` (`Buffer.scale`) and `t = log1p (exp (-|y|)) / beta`,
 with the vendor math library's `exp` and `log1p` and one IEEE division by `beta` in the dtype, it is
 `x + t` where `y > 0` and `t` elsewhere, a NaN `y` included. Its pullback multiplies by the CUDA
 sigmoid of `y`, which calls the vendor `exp`, or by `+0` where `beta` rounds to zero in the dtype
-(`DType.round`), as `1e-50` does in binary32, where the rule's slope is `0`. The linear tail runs on
-its generated entry (`LibTorch.OpKernel.generated`). -/
+(`DType.round`), as `1e-50` does in binary32, where the rule's slope is `0`. In binary32 and
+binary64 the value and the pullback are one launch each (`Pointwise.Fused.softplusSmooth` and
+`softplusSmoothBackward`). The linear tail runs on its generated entry
+(`LibTorch.OpKernel.generated`). -/
 private def softplus {s : Shape} : OpKernel [.value s, .frozen []] [.value s] :=
   ofResult (vendorMathContract "softplus" elementwise .torchLeanTape) fun t name (x, beta, ()) => do
     let n ← SomeBuffer.numelU32 s
     let beta := beta.item
-    Tape.unary t name x s s
-      (fun x =>
-        let y := Buffer.scale x beta
-        let tail := Buffer.div (Buffer.log1p (Buffer.exp (Buffer.neg (Buffer.abs y))))
-          (Buffer.fullLike x beta n)
-        Buffer.select (Buffer.gt y (Buffer.fullLike x 0.0 n)) (Buffer.add x tail) tail)
-      fun x dLdy => Buffer.mul dLdy <|
-        if (Buffer.dtype x).round beta == 0 then Buffer.fullLike x 0.0 n
-        else Buffer.sigmoid (Buffer.scale x beta)
+    Tape.unary t name x s s (fun x => Pointwise.Fused.softplusSmooth.run #[x] #[beta])
+      fun x dLdy =>
+        if (Buffer.dtype x).round beta == 0 then Buffer.mul dLdy (Buffer.fullLike x 0.0 n)
+        else Pointwise.Fused.softplusSmoothBackward.run #[x, dLdy] #[beta]
 
 /-- The binary cross-entropy of logits `x` against a target `y`, unreduced, as
 `Tensor.binaryCrossEntropyWithLogits`: `y softplus (-x) + (1 - y) softplus x`, each term selected
 to zero where its weight is zero (`Buffer.mask`, which also discards a NaN product there). The
 pullbacks are `g ((1 - y) σ(x) - y σ(-x))` and `-(x g)`. The softplus and the sigmoids are the
-vendor math library's. -/
+vendor math library's. In binary32 and binary64 the value and each pullback are one launch
+(`Pointwise.Fused.bceLogits`, `bceLogitsBackward`, `negatedProduct`). -/
 private def binaryCrossEntropyWithLogits {s : Shape} :
     OpKernel [.value s, .value s] [.value s] :=
   ofResult (vendorMathContract "binary_cross_entropy_with_logits"
-      (full "TorchLeanTest.CUDA.LogisticRegression") .torchLeanTape) fun t name (x, y, ()) => do
-    let n ← SomeBuffer.numelU32 s
-    Tape.binary t name x y s s s
-      (fun x y =>
-        let ones := Buffer.fullLike x 1.0 n
-        let complement := Buffer.sub ones y
-        let negX := Buffer.neg x
-        let spNeg := Buffer.softplus negX n
-        let spPos := Buffer.softplus x n
-        let weightedNeg := Buffer.mul y spNeg
-        let weightedPos := Buffer.mul complement spPos
-        let keptNeg := Buffer.mask weightedNeg y
-        let keptPos := Buffer.mask weightedPos complement
-        Buffer.add keptNeg keptPos)
-      (fun x y dLdy =>
-        let ones := Buffer.fullLike x 1.0 n
-        let complement := Buffer.sub ones y
-        let negX := Buffer.neg x
-        let sigPos := Buffer.sigmoid x
-        let sigNeg := Buffer.sigmoid negX
-        let towardOne := Buffer.mul complement sigPos
-        let towardZero := Buffer.mul y sigNeg
-        let slope := Buffer.sub towardOne towardZero
-        Buffer.mul slope dLdy)
-      fun x _y dLdy => Buffer.neg (Buffer.mul x dLdy)
+      (full "TorchLeanTest.CUDA.Parity") .torchLeanTape) fun t name (x, y, ()) => do
+    let _ ← SomeBuffer.numelU32 s
+    Tape.binary t name x y s s s (fun x y => Pointwise.Fused.bceLogits.run #[x, y])
+      (fun x y dLdy => Pointwise.Fused.bceLogitsBackward.run #[x, y, dLdy])
+      fun x _y dLdy => Pointwise.Fused.negatedProduct.run #[x, dLdy]
 
 /-! ## Normalization, softmax, losses and the affine layer -/
 
-/-- Weighted logits cross-entropy along `dim` with its two native pullbacks, the mean over the
-fibers along `dim` at `.mean` and their sum at `.sum`. -/
+/-- Weighted logits cross-entropy along `dim` with its two pullbacks, the mean over the fibers
+along `dim` at `.mean` and their sum at `.sum`. On native binary32 and binary64 buffers four
+generated kernels compute the rule's formulas in its order (`Tensor.crossEntropy .logits` and its
+pullbacks, every sum from `+0` in row-major order, the device's `exp`, `log1p` and `expm1`, the
+inner sum's `log1p` unscaled): two for the loss, whose statistics of each fiber the node keeps as
+its workspace where a parent requires a gradient, and two for both pullbacks, which start from them
+(`Families.crossEntropyLoss?`, `Families.crossEntropyPullbacks?`). Elsewhere ATen's composition
+runs, which keeps the log-probabilities and the normalizer and pivot value of each fiber
+(`Buffer.crossEntropyBackward`). -/
 private def crossEntropy {s : Shape} (dim : Fin s.rank) (reduction : Loss.Reduction) :
     OpKernel [.value s, .value s] [.value .scalar] :=
   ofResult (primitiveContract "cross_entropy" empty
       "Weighted log-probabilities retain original logits for overflow reconstruction."
       "TorchLean selects both pullbacks; ATen evaluates their numerical formulas."
-      .backend .implementationDefined) fun t name (logits, target, ()) => do
+      .backend .implementationDefined) fun t name (logitsId, targetId, ()) => do
     Tape.validateU32Dimensions "cross_entropy" s.toArray
     let some axis32 := Bytes.toUInt32? dim.val | throw SomeBuffer.tooLarge
     let mean := reduction == .mean
+    let logits ← Tape.requireValue t logitsId s
+    let target ← Tape.requireValue t targetId s
+    unless Buffer.storedFormat logits == Buffer.storedFormat target do
+      throw "autograd: binary operands have different dtypes"
     if mean then
-      checkDivCount "cross_entropy" (Buffer.dtype (← Tape.requireValue t logits s))
-        (s.size / s.extent dim)
-    Tape.binaryWith t name logits target s s Shape.scalar
-      (fun logits target => Buffer.crossEntropy logits target s.toArray axis32 mean)
-      fun logits target seed flags =>
-        let (dLogits, dTarget) := Buffer.crossEntropyBackward logits target seed s.toArray
-          axis32 mean (Tape.mask flags)
-        Tape.keep flags #[(0, s, dLogits), (1, s, dTarget)]
-
-/-- `Context.orFinite` at each entry of two buffers of one length and dtype: the entry of `a` where
-it is finite, else that of `b` where that is finite, else that of `a`, each copied. An entry times
-zero is a NaN exactly where the entry is not finite, and `Buffer.select` reads a NaN condition as
-nonzero. -/
-private def orFiniteEach (a b : Buffer) : Buffer :=
-  Buffer.select (Buffer.scale a 0.0) (Buffer.select (Buffer.scale b 0.0) a b) a
+      checkDivCount "cross_entropy" (Buffer.dtype logits) (s.size / s.extent dim)
+    let keep := Tape.needsGrad t logitsId || Tape.needsGrad t targetId
+    let rows := Families.RowShape.along s.toArray dim.val
+    match Families.crossEntropyLoss? logits target rows mean with
+    | some (loss, stats) =>
+      pure <| Tape.node t name { shape := Shape.scalar, buffer := loss } #[logitsId, targetId]
+        (workspace := if keep then stats.map SomeBuffer.ofWorkspace else #[]) fun seed flags =>
+          match Families.crossEntropyPullbacks? logits target seed stats rows mean with
+          | some (dLogits, dTarget) => pure (Tape.keep flags #[(0, s, dLogits), (1, s, dTarget)])
+          | none => throw "autograd: cross_entropy: the pullback's operands are not the forward's"
+    | none =>
+    let (loss, logProbabilities, normalizers, pivots) :=
+      Buffer.crossEntropy logits target s.toArray axis32 mean keep
+    pure <| Tape.node t name { shape := Shape.scalar, buffer := loss } #[logitsId, targetId]
+      (workspace := if keep then
+        #[logProbabilities, normalizers, pivots].map SomeBuffer.ofWorkspace else #[])
+      fun seed flags =>
+        let (dLogits, dTarget) := Buffer.crossEntropyBackward logits target seed logProbabilities
+          normalizers pivots s.toArray axis32 mean (Tape.mask flags)
+        pure (Tape.keep flags #[(0, s, dLogits), (1, s, dTarget)])
 
 /-- The layer normalization node of a `(seqLen, embedDim)` buffer over its last axis. The native
 primitive evaluates the forward formula, with the fallback of `Normalization.normalizedRows` in a
-row whose scale is not finite and the output from the normalized input it keeps, and TorchLean's
-pullback. The node keeps the normalized input and the inverse standard deviation for the pullback,
-so both passes use the caller's epsilon. The primitive takes positive extents only: with no rows or
-no columns the node returns the empty output, an empty input gradient and zero scale and bias
-gradients, as `TorchLean.LayerNorm.backward` does, without calling it. -/
+row whose scale is not finite and the output from the normalized input it keeps. The pullback is
+`Buffer.layerNormBackward`. The node keeps the normalized input and the inverse standard deviation
+for the pullback, so both passes use the caller's epsilon. Both take positive extents only: with no
+rows or no columns the node returns the empty output, an empty input gradient and zero scale and
+bias gradients, as `TorchLean.LayerNorm.backward` does, without calling them. -/
 private def layerNormNode (seqLen embedDim : Nat) (t : Tape SomeBuffer) (name : String)
     (xId gammaId betaId : Nat) (epsilon : Float) : Result (Node SomeBuffer) := do
   let some rows32 := Bytes.toUInt32? seqLen | throw SomeBuffer.tooLarge
@@ -607,22 +581,23 @@ private def layerNormContract : Backend.KernelContract :=
     "layer_norm"
     empty
     "LayerNorm follows the per-row normalization contract."
-    "LayerNorm VJP calls the native backward primitive."
-    .backend .implementationDefined
+    "LayerNorm VJP composes LibTorch's sums with the generated kernel of the row differential."
+    .torchLeanTape .implementationDefined
   { c with
     valueNote.qualification :=
       "rows normalized in binary64 in the steps of `TorchLean.Normalization.normalizedRows` with \
         ATen's row sums, " ++
-        "and binary32 results rounded once before the binary32 affine map, so not bit-exact to " ++
+        "and results narrower than binary64 rounded once before the affine map in their format, " ++
+        "so not bit-exact to " ++
         "the Lean reference, which is the specification" }
 
 /-- Layer normalization of `x`, the axes `lead` followed by the axes `normalized`, over the axes of
 `normalized`, as `Op.layerNorm`'s rule reads it: the input viewed as the `(seqLen, embedDim)`
 matrix, the scale and bias viewed as `[embedDim]` vectors, the matrix node, and the view back. A
 view at its own shape is left out, so a matrix input with vector parameters has none. Each row runs
-the steps of `Normalization.normalizedRows` in binary64 with ATen's row sums. A binary32 row's
-normalized values and inverse standard deviation are rounded once to binary32 before the binary32
-affine map, so the words can differ from the rule's. -/
+the steps of `Normalization.normalizedRows` in binary64 with ATen's row sums. The normalized values
+and inverse standard deviation of a row narrower than binary64 are rounded once to its format before
+the affine map in it, so the words can differ from the rule's. -/
 private def layerNorm {seqLen embedDim : Nat} {normalized x : Shape} :
     OpKernel [.value x, .value normalized, .value normalized, .frozen []] [.value x] :=
   ofRecording layerNormContract fun name (xId, gammaId, betaId, epsilon, ()) => do
@@ -684,8 +659,8 @@ private def batchNormNode (s : Shape) (dim : Fin s.rank) (t : Tape SomeBuffer) (
           pure <| Tape.pick flags #[(0, s, fun _ => Buffer.zerosLike g 0),
             (1, vector, fun _ => Buffer.zerosLike gamma rows32),
             (2, vector, fun _ => Buffer.zerosLike gamma rows32)]
-    let spread := fun v =>
-      Buffer.broadcastTo v #[channels] #[outer.toNat, channels, inner.toNat] #[0, 1, 0]
+    let spread := fun (op : Buffer.BroadcastOp) a v =>
+      Buffer.broadcastBinary op a v #[channels] #[outer.toNat, channels, inner.toNat] #[0, 1, 0]
     let epsVec := Buffer.fullLike x epsilon rows32
     let root := Buffer.sqrt (Buffer.abs epsVec) .clampNegative
     -- The row flags (NaN where a centered entry is not finite), the normalized input, `1 / std`
@@ -696,7 +671,7 @@ private def batchNormNode (s : Shape) (dim : Fin s.rank) (t : Tape SomeBuffer) (
     -- finite makes them give NaNs too.
     let (xHat, invStd) := Buffer.batchNormRescaled x flag xHat invStd root outer rows32 inner
       (epsilon.toBits >>> 63 == 1)
-    let y := Buffer.add (Buffer.mul xHat (spread gamma)) (spread beta)
+    let y := spread .add (spread .mul xHat gamma) beta
     pure <| Tape.node t name { shape := s, buffer := y } #[xId, gammaId, betaId]
       (workspace := #[xHat, invStd].map SomeBuffer.ofWorkspace) fun g flags =>
         -- As `BatchNorm.normalizedBackward`: invStd * ((dXhat - m1) - xHat * m2), with m1 and m2
@@ -714,8 +689,8 @@ private def batchNorm {s : Shape} (dim : Fin s.rank) :
     Recording.append (batchNormNode s dim · name x gamma beta epsilon.item)
 
 /-- Batch normalization along `dim` with frozen running statistics
-(`Tensor.batchNorm x dim gamma beta (.running mean var) epsilon`), with each channel vector
-broadcast along `dim`. The denominator of a channel is `BatchNorm.runningStd`: the IEEE root
+(`Tensor.batchNorm x dim gamma beta (BatchNorm.Stats.running mean var) epsilon`), with each channel
+vector broadcast along `dim`. The denominator of a channel is `BatchNorm.runningStd`: the IEEE root
 `sqrt (var + epsilon)` (`Buffer.sqrt`), or, where the sum is not finite, `h + h` for the root `h`
 of `var / 4 + epsilon / 4`, where that is finite. The normalized input is
 `BatchNorm.runningNormalized`: `(x - mean) / denominator`, or, where that is not finite, the same
@@ -725,9 +700,10 @@ at those entries on the device, so no flag is read on the host. The result is th
 times `gamma` plus `beta`. A statistic that is a tape node (the running buffers of a layer) is
 read on the device, converted to the input's dtype where it has another one, and host data is
 uploaded in that dtype (`OpKernel.operand`), so no statistic goes through the host; epsilon is
-read on the host (`Tape.hostScalar`). Neither the statistics nor epsilon receive a gradient. The
-node keeps the normalized input and the broadcast `gamma` and denominator for the pullback. A
-failed read or upload is the entry's error. -/
+read on the host (`Tape.hostScalar`). Neither the statistics nor epsilon receive a gradient. Every
+operation on a channel vector reads it in place (`Buffer.broadcastBinary`, `batchNormHalved`). The
+node keeps the normalized input and the denominator for the pullback. A failed read or upload is the
+entry's error. -/
 private def batchNormRunning {s : Shape} (dim : Fin s.rank) :
     OpKernel [.value s, .value [s.extent dim], .value [s.extent dim], .frozen [s.extent dim],
       .frozen [s.extent dim], .frozen []] [.value s] where
@@ -755,25 +731,25 @@ private def batchNormRunning {s : Shape} (dim : Fin s.rank) :
         let inDims := #[channels]
         let outDims := s.toArray
         let axisMap := Broadcast.axisMap (s := [channels]) (t := s) fun _ => dim
-        let spread := fun v => Buffer.broadcastTo v inDims outDims axisMap
+        let some inner := Bytes.toUInt32? (s.drop (dim.val + 1)).prod
+          | throw (IO.userError SomeBuffer.tooLarge)
         let epsVec := Buffer.fullLike x epsilon channels32
         let quarter := fun v => Buffer.divCount v 4
         let sum := Buffer.add varBuf epsVec
         let root := Buffer.sqrt (Buffer.add (quarter varBuf) (quarter epsVec))
         -- An entry times zero is a NaN exactly where the entry is not finite, so the quartered
         -- root replaces only the root of a sum that is not finite.
-        let denominator := orFiniteEach (Buffer.sqrt sum)
-          (Buffer.select (Buffer.scale sum 0.0) (Buffer.add root root) (Buffer.sqrt sum))
-        let denominatorB := spread denominator
-        let meanB := spread meanBuf
-        let xHat := Buffer.batchNormHalved (Buffer.div (Buffer.sub x meanB) denominatorB) x meanB
-          denominatorB
-        let gammaB := spread gamma
-        let y := Buffer.add (Buffer.mul xHat gammaB) (spread beta)
+        let denominator := Pointwise.Fused.orFinite.run #[Buffer.sqrt sum,
+          Buffer.select (Buffer.scale sum 0.0) (Buffer.add root root) (Buffer.sqrt sum)]
+        let apply := fun (op : Buffer.BroadcastOp) a v =>
+          Buffer.broadcastBinary op a v inDims outDims axisMap
+        let xHat := Buffer.batchNormHalved (apply .div (apply .sub x meanBuf) denominator) x meanBuf
+          denominator inner
+        let y := apply .add (apply .mul xHat gamma) beta
         pure <| .ok <| Tape.node t name { shape := s, buffer := y } #[xId, gammaId, betaId]
-          (workspace := #[xHat, gammaB, denominatorB].map SomeBuffer.ofWorkspace) fun g flags =>
+          (workspace := #[xHat, denominator].map SomeBuffer.ofWorkspace) fun g flags =>
             pure <| Tape.pick flags #[
-              (0, s, fun _ => Buffer.div (Buffer.mul g gammaB) denominatorB),
+              (0, s, fun _ => apply .div (apply .mul g gamma) denominator),
               (1, [channels], fun _ =>
                 Buffer.broadcastToBackward (Buffer.mul g xHat) inDims outDims axisMap),
               (2, [channels], fun _ => Buffer.broadcastToBackward g inDims outDims axisMap)]
@@ -829,7 +805,7 @@ Empty tensors are copied.
 
 /-- Softmax along `dim` with the pivoted pullback. -/
 private def softmax {s : Shape} (dim : Fin s.rank) : OpKernel [.value s] [.value s] :=
-  ofResult (primitiveContract "softmax" (full "TorchLeanTest.CUDA.Softmax")
+  ofResult (primitiveContract "softmax" (full "TorchLeanTest.CUDA.Parity")
       "Softmax kernels follow the row/axis normalization contract."
       "Softmax VJPs are checked through runtime autograd tests."
       .torchLeanTape .implementationDefined) fun t name (x, ()) =>
@@ -838,7 +814,7 @@ private def softmax {s : Shape} (dim : Fin s.rank) : OpKernel [.value s] [.value
 
 /-- Stable log-softmax along `dim`. -/
 private def logSoftmax {s : Shape} (dim : Fin s.rank) : OpKernel [.value s] [.value s] :=
-  ofResult (primitiveContract "log_softmax" (full "TorchLeanTest.CUDA.Softmax")
+  ofResult (primitiveContract "log_softmax" (full "TorchLeanTest.CUDA.Parity")
       "Log-softmax kernels follow the stable row/axis normalization contract."
       "Log-softmax VJPs are checked through runtime autograd tests."
       .torchLeanTape .implementationDefined) fun t name (x, ()) =>
@@ -851,7 +827,7 @@ the saved output, with the upstream values of a row that allows no entry suppres
 gradient is zero. -/
 private def maskedSoftmax {s : Shape} (dim : Fin s.rank) :
     OpKernel [.value s, .bool s] [.value s] :=
-  ofResult (primitiveContract "masked_softmax" (full "TorchLeanTest.CUDA.Softmax")
+  ofResult (primitiveContract "masked_softmax" (full "TorchLeanTest.CUDA.Parity")
       "Masked softmax kernels follow the hard-masked row normalization contract."
       "Masked softmax VJPs are checked against Tensor.maskedSoftmaxBackward."
       .torchLeanTape .implementationDefined) fun t name (xId, mask, ()) =>
@@ -861,8 +837,8 @@ private def maskedSoftmax {s : Shape} (dim : Fin s.rank) :
         -- A row that allows no entry has zero probabilities, so a zero sum.
         let matrix := #[rows.toNat, cols.toNat]
         let active := Buffer.reduceSumAxis y matrix 1
-        let activeColumns := Buffer.broadcastTo active #[rows.toNat] matrix #[1, 0]
-        Buffer.softmaxByRowBackward y (Buffer.mask gradient activeColumns) rows cols)
+        let kept := Buffer.broadcastBinary .mask gradient active #[rows.toNat] matrix #[1, 0]
+        Buffer.softmaxByRowBackward y kept rows cols)
       (mask := some mask)
 
 /-- `Op.linear` at the leading shape `lead`: the affine map `W x + b` of every row `x` of the input
@@ -904,7 +880,7 @@ private def linear {lead : Shape} {inDim outDim : Nat} :
     let bBuf ← Tape.requireValue t bId [outDim]
     let xBuf ← Tape.requireValue t xId (lead ++ [inDim])
     let xw := Buffer.bmm reproducible xBuf wBuf one32 rows32 in32 out32 (transposeB := 1)
-    let yBuf := Buffer.add xw (Buffer.broadcastTo bBuf #[outDim] rows #[0, 1])
+    let yBuf := Buffer.broadcastBinary .add xw bBuf #[outDim] rows #[0, 1]
     pure <| Tape.node t name { shape := lead ++ [outDim], buffer := yBuf } #[wId, bId, xId]
       fun g flags => pure <| Tape.pick flags #[
         (0, [outDim, inDim], fun _ =>
@@ -943,7 +919,7 @@ private def mseLoss {s : Shape} (reduction : Loss.Reduction) :
         -- `Tensor.mseLossBackward` times the seed, made once for the parts that read it.
         let dYhat := Thunk.mk fun _ =>
           let slope := if mean then Buffer.mseSlope diff count else Buffer.add diff diff
-          Buffer.mul slope (broadcastScalarToShape g s)
+          Buffer.broadcastBinary .mul slope g #[] s.toArray (Array.replicate s.rank 0)
         pure <| Tape.pick flags #[(0, s, fun _ => dYhat.get),
           (1, s, fun _ => Buffer.scale dYhat.get (-1.0))]
 
@@ -981,7 +957,9 @@ private def huberLoss {s : Shape} (reduction : Loss.Reduction) :
           #[predictionId] (workspace := #[diff].map SomeBuffer.ofWorkspace) fun g _ =>
             let slope := Buffer.huberSlope diff threshold
             let scaled := if mean then Buffer.divCount slope count else slope
-            pure #[(0, { shape := s, buffer := Buffer.mul scaled (broadcastScalarToShape g s) })]
+            let gradient :=
+              Buffer.broadcastBinary .mul scaled g #[] s.toArray (Array.replicate s.rank 0)
+            pure #[(0, { shape := s, buffer := gradient })]
       catch e => pure (.error (toString e))
       pure (appendValue t node)
   contract? := primitiveContract "huber_loss" (full "TorchLeanTest.CUDA.Trainer")
@@ -1127,8 +1105,8 @@ private abbrev PoolCall (β : Type) :=
 /-- A pool's native call on an input buffer of shape `s`: `call k x` is `k x` applied to the
 metadata of `g` (its strides and dilations `windowed`) and the channel count, after checking the
 spatial rank, the kernel and stride, each array against the `UInt32` ABI and the output size. -/
-private def poolCall {s : Shape} (opName : String) (out : Shape) (g : PoolGeometry) :
-    Result ((Buffer → PoolCall Buffer) → Buffer → Buffer) := do
+private def poolCall {β : Type} {s : Shape} (opName : String) (out : Shape) (g : PoolGeometry) :
+    Result ((Buffer → PoolCall β) → Buffer → β) := do
   let lead := s.rank - g.kernel.length
   checkSpatial opName g.kernel.length g.kernel g.stride
   let some inC32 := Bytes.toUInt32? (s.take lead).prod | throw SomeBuffer.tooLarge
@@ -1154,6 +1132,38 @@ private def poolCall {s : Shape} (opName : String) (out : Shape) (g : PoolGeomet
     let dx := call (fun x => backward x g) xBuf
     pure #[(0, { shape := s, buffer := dx })]
 
+/-- The max-pooling node. Where its input requires a gradient, the forward keeps the cell each
+window selects as the node's workspace, and the pullback sends each window's cotangent to that
+cell, so the pool does not run again. On native binary32 and binary64 buffers one generated kernel
+pools and selects (`Families.maxPool?`) and one pulls back (`Families.maxPoolBackward?`), the
+windows of each input cell in row-major order from `+0`; elsewhere ATen's composition runs
+(`Buffer.maxPool`, `Buffer.maxPoolBackward`). -/
+@[inline] private def maxPoolNode {s : Shape} (out : Shape) (g : PoolGeometry)
+    (t : Tape SomeBuffer) (name : String) (xId : Nat) : Result (Node SomeBuffer) := do
+  let forward ← poolCall (s := s) (β := Buffer × Buffer) "max_pool" out g
+  let backward ← poolCall (s := s) (β := Buffer) "max_pool" out g
+  let xBuf ← Tape.requireValue t xId s
+  let keep := Tape.needsGrad t xId
+  let lead := s.rank - g.kernel.length
+  let geometry := (← poolCall (s := s) (β := Option Families.PoolShape) "max_pool" out g)
+    (fun _ inSpatial kernel stride padding _ dilation _ inC => Families.PoolShape.ofAxes
+      inC.toNat inSpatial (out.drop lead).toArray kernel stride padding dilation) xBuf
+  if let some shape := geometry then
+    if let some (value, high, low) := Families.maxPool? xBuf shape then
+      let output ← SomeBuffer.validate { shape := out, buffer := value }
+      return Tape.node t name output #[xId]
+        (workspace := if keep then #[high, low].map SomeBuffer.ofWorkspace else #[]) fun dy _ =>
+          match Families.maxPoolBackward? dy high low shape with
+          | some dx => pure #[(0, { shape := s, buffer := dx })]
+          | none => throw "autograd: max_pool: the cotangent is not the output's"
+  let (value, selection) := forward (fun x inSpatial kernel stride padding padHigh dilation mode
+    inC => Buffer.maxPool x inSpatial kernel stride padding padHigh dilation mode inC keep) xBuf
+  let output ← SomeBuffer.validate { shape := out, buffer := value }
+  pure <| Tape.node t name output #[xId]
+    (workspace := if keep then #[SomeBuffer.ofWorkspace selection] else #[]) fun dy _ =>
+      let dx := backward (fun x => Buffer.maxPoolBackward x selection dy) xBuf
+      pure #[(0, { shape := s, buffer := dx })]
+
 /-- Max pooling with any window, ceil mode or not, that skips padded cells and keeps each window's
 first maximum in row-major order, ordering `0` above `-0` as `Tensor.pool .max` does, or its last
 NaN if it has one. -/
@@ -1161,10 +1171,9 @@ private def maxPool {s : Shape} (window : Shape.Window s.rank) (ceilMode : Bool)
     OpKernel [.value s] [.value (s.pool window ceilMode)] :=
   ofResult (primitiveContract "max_pool" (forwardOnly "TorchLeanTest.CUDA.Graph")
       "LibTorch CUDA `max_pool` follows the channel-first runtime contract."
-      "LibTorch CUDA `max_pool` VJP calls the native backward primitive."
+      "LibTorch CUDA `max_pool` VJP sends each window's cotangent to the cell the forward selected."
       .backend .implementationDefined) fun t name (x, ()) =>
-    poolNode (s := s) (s.pool window ceilMode) "max_pool" (poolGeometry window ceilMode)
-      Buffer.maxPool Buffer.maxPoolBackward t name x
+    maxPoolNode (s := s) (s.pool window ceilMode) (poolGeometry window ceilMode) t name x
 
 /-- Average pooling with any window, ceil mode or not, dividing each window sum by its cells in the
 padded input when `countIncludePad` (PyTorch's `count_include_pad`), by its input cells
@@ -1670,93 +1679,98 @@ private def multiheadAttention {batch : Shape} {n numHeads dModel headDim : Nat}
 
 /-! ## Reductions, concatenation and slicing -/
 
-/-- The sum over every axis by the flat native sum, which with deterministic algorithms enabled is
-the tree of `LibTorch.reduceSumTree`. The pullback broadcasts the scalar cotangent. -/
-private def reduceSumAll {s : Shape} (dims : List (Fin s.rank)) :
-    OpKernel [.value s] [.value (s.reduce dims false)] :=
-  ofResult (reductionContract "reduce_sum" elementwise .torchLeanTape) fun t name (x, ()) =>
-    Tape.unary t name x s (s.reduce dims false) Buffer.reduceSum
-      fun _x dLdy => broadcastScalarToShape dLdy s
+/-- The fibers of a reduction of `s` over `dims` as the middle axis of an `(outer, extent, inner)`
+view: the adjacent swaps that bring the buffer to that view, and its three extents. The fibers and
+the entries of each are in the row-major order of their axes (`Shape.otherAxes`,
+`Shape.sortedAxes`), as `Tensor.reduce` reads them. Reduced axes that follow each other are such a
+view of the buffer itself, with no swap; others are first moved behind the kept ones. -/
+private def reducedView (s : Shape) (dims : List (Fin s.rank)) :
+    Result (List Buffer.SwapStep × Nat × Nat × Nat) := do
+  let reduced := s.sortedAxes dims
+  let extent := (s.selectAxes dims).size
+  let first := (reduced.head?.map (·.val)).getD s.rank
+  if reduced.map (·.val) == List.range' first reduced.length then
+    pure ([], (s.take first).prod, extent, (s.drop (first + reduced.length)).prod)
+  else
+    let kept := s.otherAxes dims
+    let steps ← Buffer.checkedSwapSteps s.rank (swapDepths ((kept ++ reduced).map (·.val)))
+    pure (steps, Shape.size (kept.map s.extent), extent, 1)
 
-/-- The sum over one axis by the native axis sum. The pullback broadcasts the cotangent back. -/
-private def reduceSumAxis {s : Shape} (axis : Fin s.rank) :
-    OpKernel [.value s] [.value (s.reduce [axis] false)] :=
-  ofResult (reduceSumAll (s := s) [axis]).contract? fun t name (x, ()) => do
-    let some axis32 := Bytes.toUInt32? axis.val | throw SomeBuffer.tooLarge
-    let dims := s.toArray
-    Tape.unary t name x s (s.reduce [axis] false) (fun x => Buffer.reduceSumAxis x dims axis32)
-      fun _x dLdy =>
-        let (inDims, outDims, axisMap) := Broadcast.afterSumArgs s axis.val
-        Buffer.broadcastTo dLdy inDims outDims axisMap
-
-/-- The maximum (`largest`) or minimum over one axis, `Op.reduce .max` / `.min` in every order,
-with the axis kept or not: `Buffer.extremumAxis` on the `(outer, extent, inner)` view of the
-input, the IEEE 754-2019 `maximum` / `minimum` fold (associative and commutative, so every order
-gives it). The pullback is `Buffer.extremumAxisBackward`, `Tensor.reduceBackward`: the cotangent
-split evenly among the entries equal to the extremum. `Op.reduce`'s type makes the axis
-nonempty. -/
-private def extremumAxis {s : Shape} (axis : Fin s.rank) (keepdim largest : Bool) :
-    OpKernel [.value s] [.value (s.reduce [axis] keepdim)] :=
+/-- The maximum (`largest`) or minimum over the axes `dims`, `Op.reduce .max` / `.min`, with the
+axes kept or not: `Buffer.extremumAxis` on the fibers of `reducedView`, the IEEE 754-2019 `maximum`
+/ `minimum` fold in ATen's order. In every order it is the same value up to the payload of a NaN, as
+the two operations are associative and commutative up to it, so the entry takes any order. The
+pullback is `Buffer.extremumAxisBackward`, `Tensor.reduceBackward`: the cotangent split evenly among
+the entries equal to the extremum. `Op.reduce`'s type makes the fibers nonempty. -/
+private def extremum {s : Shape} (dims : List (Fin s.rank)) (keepdim largest : Bool) :
+    OpKernel [.value s] [.value (s.reduce dims keepdim)] :=
   ofResult (reductionContract (if largest then "reduce_max" else "reduce_min") elementwise
       .backend) fun t name (x, ()) => do
-    let some outer := Bytes.toUInt32? (s.take axis.val).prod | throw SomeBuffer.tooLarge
-    let some extent := Bytes.toUInt32? (s.extent axis) | throw SomeBuffer.tooLarge
-    let some inner := Bytes.toUInt32? (s.drop (axis.val + 1)).prod | throw SomeBuffer.tooLarge
+    let (steps, outer, extent, inner) ← reducedView s dims
+    let some outer := Bytes.toUInt32? outer | throw SomeBuffer.tooLarge
+    let some extent := Bytes.toUInt32? extent | throw SomeBuffer.tooLarge
+    let some inner := Bytes.toUInt32? inner | throw SomeBuffer.tooLarge
     if extent == 0 then
       throw "autograd: cuda: reduce: a maximum or minimum needs a nonempty axis"
-    Tape.unary t name x s (s.reduce [axis] keepdim)
-      (fun x => Buffer.extremumAxis x outer extent inner largest)
-      fun x dLdy => Buffer.extremumAxisBackward x dLdy outer extent inner largest
+    let moved := (s.otherAxes dims ++ s.sortedAxes dims).map s.extent
+    Tape.unary t name x s (s.reduce dims keepdim)
+      (fun x => Buffer.extremumAxis (Buffer.applySwaps x s steps) outer extent inner largest)
+      fun x dLdy => Buffer.applySwaps
+        (Buffer.extremumAxisBackward (Buffer.applySwaps x s steps) dLdy outer extent inner largest)
+        moved steps.reverse
 
-/-- The contract of the `mean` and `meanAll` entries. -/
-private def meanContract : Backend.KernelContract :=
-  reductionContract "reduce_mean" (forwardOnly "TorchLeanTest.CUDA.Stress")
-    .torchLeanTape
-
-/-- The mean over one axis: the native axis sum divided once by the axis extent (by one for an
-empty axis, as `Op.mean` divides an empty fiber by one), and each entry of the broadcast cotangent
-divided once by the same count. -/
-private def mean {s : Shape} (axis : Fin s.rank) :
-    OpKernel [.value s] [.value (s.reduce [axis] false)] :=
-  ofResult meanContract fun t name (x, ()) => do
-    let some axis32 := Bytes.toUInt32? axis.val | throw SomeBuffer.tooLarge
-    let dims := s.toArray
-    let extent := s.extent axis
-    let divisor := if extent = 0 then 1 else extent
-    checkDivCount "mean" (Buffer.dtype (← Tape.requireValue t x s)) divisor
-    let count := divisor.toUInt64
-    Tape.unary t name x s (s.reduce [axis] false)
-      (fun x =>
-        let sum := Buffer.reduceSumAxis x dims axis32
-        Buffer.divCount sum count)
-      fun _x dLdy =>
-        let (inDims, outDims, axisMap) := Broadcast.afterSumArgs s axis.val
-        let dLdx := Buffer.broadcastTo dLdy inDims outDims axisMap
-        Buffer.divCount dLdx count
-
-/-- The mean over every axis: the flat native sum divided once by the element count, by one for an
-empty tensor (`Buffer.reduceMean`), and each entry of the broadcast scalar cotangent divided once
-by the same count. -/
-private def meanAll {s : Shape} (dims : List (Fin s.rank)) :
-    OpKernel [.value s] [.value (s.reduce dims false)] :=
-  ofResult meanContract fun t name (x, ()) => do
-    checkDivCount "mean" (Buffer.dtype (← Tape.requireValue t x s)) (Tensor.meanDenominator s)
-    Tape.unary t name x s (s.reduce dims false) Buffer.reduceMean
-      fun _x dLdy =>
-        let dLdx := broadcastScalarToShape dLdy s
-        Buffer.divCount dLdx (Tensor.meanDenominator s).toUInt64
+/-- The sum, or with `mean` the mean, over the axes `dims`, kept or not, in the order `order`, on
+the fibers of `reducedView`. In the left fold each sum is ATen's, in its implementation-defined
+order: the flat sum when no axis is kept, which with deterministic algorithms enabled is the tree of
+`LibTorch.reduceSumTree`, and otherwise the sum along the fiber, which with them is the fold in
+order. In every other order the sums are `fiberSums?`'s, whose combinations are each one of the
+order's tree, so each has the bits of the rule's. A mean divides each sum once by its count
+(`Buffer.divCount`), one for an empty fiber. The pullback broadcasts the cotangent back, for a mean
+the cotangent divided once by the count. -/
+private def sum {s : Shape} (dims : List (Fin s.rank)) (keepdim mean : Bool)
+    (order : Tensor.ReduceOrder) : Option (OpKernel [.value s] [.value (s.reduce dims keepdim)]) :=
+  let kept := s.otherAxes dims
+  let label := if mean then "reduce_mean" else "reduce_sum"
+  let (sums?, contract) : Option FiberSums × Backend.KernelContract := match order with
+    | .leftFold =>
+      (some fun x shape axis => some <|
+          if kept.isEmpty then Buffer.reduceSum x else Buffer.reduceSumAxis x shape axis.toUInt32,
+        reductionContract label
+          (if mean then forwardOnly "TorchLeanTest.CUDA.Stress" else elementwise) .torchLeanTape)
+    | order =>
+      (fiberSums? order, primitiveContract label (full "TorchLeanTest.CUDA.Parity")
+        "Each fiber's sum combines its entries from +0 in the operator's order."
+        "The VJP broadcasts the cotangent back, divided once by the count for a mean."
+        .torchLeanTape (.fixed order))
+  sums?.map fun sums => ofResult contract fun t name (xId, ()) => do
+    let x ← Tape.requireValue t xId s
+    let (steps, outer, extent, inner) ← reducedView s dims
+    let count := Tensor.meanDenominator (s.selectAxes dims)
+    if mean then checkDivCount name (Buffer.dtype x) count
+    let out := s.reduce dims keepdim
+    let y ← if Shape.size s == 0 then
+        pure (Buffer.zerosLike x (← SomeBuffer.numelU32 out))
+      else match sums (Buffer.applySwaps x s steps) #[outer, extent, inner] 1 with
+        | some y => pure y
+        | none => throw s!"autograd: cuda: {name}: a reduction in the order {repr order} \
+            runs on native buffers"
+    let y := if mean then Buffer.divCount y count.toUInt64 else y
+    pure <| Tape.node t name { shape := out, buffer := y } #[xId] fun g _ =>
+      let g := if mean then Buffer.divCount g count.toUInt64 else g
+      let dx := Buffer.broadcastTo g (kept.map s.extent).toArray s.toArray
+        ((List.finRange s.rank).map fun d => if d ∈ kept then kept.idxOf d + 1 else 0).toArray
+      pure #[(0, { shape := s, buffer := dx })]
 
 /-- Two inputs concatenated along `dim`. Each input's pullback is its block of the cotangent. Along
 the first axis this is one native concatenation, which also runs buffers of a configured scalar
-format. Along another axis each input is read as the matrix whose rows are the coordinates before
-`dim` and transposed, the transposes are concatenated and the result is transposed back; the
-pullback transposes the cotangent, cuts it and transposes the blocks back. The transposes read
-native values, so that path takes native binary32 and binary64 buffers only and rejects a buffer of
-a configured scalar format. -/
+format. Along another axis it is one launch of ATen's `cat` along the middle axis of the inputs'
+`(rows, extent, inner)` layouts (`Buffer.concatAxis`), and each pullback one strided read of its
+block (`Buffer.stridedSlice`), all copies; that path takes native buffers only and rejects a buffer
+of a configured scalar format. -/
 private def cat {s : Shape} (dim : Fin s.rank) (n m : Nat) :
     OpKernel [.value (s.set dim n), .value (s.set dim m)]
       [.value (s.set dim [n, m].sum)] :=
-  ofResult (viewContract "concat" (full "TorchLeanTest.CUDA.Graph") .torchLeanTape)
+  ofResult (viewContract "concat" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       (configuredFormats := dim.val == 0) fun t name (a, b, ()) => do
     let rows : Nat := Shape.size (s.take dim.val)
     let inner : Nat := Shape.size (s.drop (dim.val + 1))
@@ -1775,18 +1789,15 @@ private def cat {s : Shape} (dim : Fin s.rank) (n m : Nat) :
         if (Buffer.format? stored.buffer).isSome then
           throw "autograd: configured GPU arithmetic does not support `cat` along an axis other \
             than the first; use CPU"
-      let transpose (x : Buffer) (r c : Nat) : Buffer := Buffer.swapAdjacentAtDepth x #[r, c] 0
-      Tape.binaryWith t name a b (s.set dim n) (s.set dim m) (s.set dim [n, m].sum)
-        (fun a b =>
-          let aT := transpose a rows (n * inner)
-          let bT := transpose b rows (m * inner)
-          transpose (concat aT bT) ((n + m) * inner) rows)
-        fun _a _b dLdy flags =>
-          -- The transposed cotangent, made once for the blocks that read it.
-          let moved := Thunk.mk fun _ => transpose dLdy rows ((n + m) * inner)
-          Tape.pick flags #[
-            (0, s.set dim n, fun _ => transpose (first moved.get) (n * inner) rows),
-            (1, s.set dim m, fun _ => transpose (second moved.get) (m * inner) rows)]
+      let some rows32 := Bytes.toUInt32? rows | throw SomeBuffer.tooLarge
+      let some inner32 := Bytes.toUInt32? inner | throw SomeBuffer.tooLarge
+      let block (g : Buffer) (offset count : Nat) : Buffer :=
+        if count = 0 then Buffer.zerosLike g 0 else
+          Buffer.stridedSlice g #[rows, n + m, inner] #[0, offset, 0] #[1, 1, 1]
+            #[rows, count, inner]
+      Tape.binary t name a b (s.set dim n) (s.set dim m) (s.set dim [n, m].sum)
+        (fun a b => Buffer.concatAxis #[a, b] #[n, m] rows32 inner32)
+        (fun _a _b dLdy => block dLdy 0 n) fun _a _b dLdy => block dLdy n m
 
 /-- The entries `start .. stop - 1` along the first axis of `s` as one node of shape `out`. The
 pullback pads the cotangent with zeros on both sides. -/
@@ -1814,12 +1825,11 @@ pullback pads the cotangent with zeros on both sides. -/
         let leftPadded := Buffer.concat left dLdy start32 len32
         Buffer.concat leftPadded right midLen32 right32
 
-/-- The entries `start .. stop - 1` along `d`, none when `stop ≤ start`. Along the first axis this
-is one node, which also runs buffers of a configured scalar format. Along another axis it is three
-nodes: adjacent swaps move the axis to the front, the slice cuts it there and the reverse swaps
-move it back, with pullbacks that move and pad the cotangent exactly. The swaps read native values,
-so that path takes native binary32 and binary64 buffers only and rejects a buffer of a configured
-scalar format before the first swap. -/
+/-- The entries `start .. stop - 1` along `d`, none when `stop ≤ start`, as one node. Along the
+first axis it is a run of the flat buffer, which also runs buffers of a configured scalar format.
+Along another axis it is one strided read (`stridedNode`, `Buffer.stridedSlice`), whose pullback
+writes the cotangent at the positions it read into zeros, copies with the bits of the rule's; that
+path takes native buffers only and rejects a buffer of a configured scalar format. -/
 private def slice {s : Shape} (d : Fin s.rank) (start stop : Nat) :
     OpKernel [.value s] [.value (s.slice [d] [start] [stop] [1])] :=
   ofRecording (viewContract "slice" (forwardOnly "TorchLeanTest.CUDA.Graph") .torchLeanTape)
@@ -1832,20 +1842,8 @@ private def slice {s : Shape} (d : Fin s.rank) (start stop : Nat) :
         if (Buffer.format? stored.buffer).isSome then
           throw "autograd: configured GPU arithmetic does not support `slice` along an axis other \
             than the first; use CPU"
-      let depths := Buffer.moveAxisToFrontDepths d.val
-      let front : Shape := .dim (s.extent d) (s.eraseIdx d)
-      let cut : Shape := .dim (stop - start) (s.eraseIdx d)
-      unless depths.foldl Shape.swapAdjacentAtDepth s == front &&
-          depths.reverse.foldl Shape.swapAdjacentAtDepth cut == out do
-        throw "autograd: cuda: slice: swap schedule does not produce the output shape"
-      let steps ← liftExcept (Buffer.checkedSwapSteps s.rank depths)
-      let moved ← Recording.append (Tape.unary · "permute" x s front
-        (fun x => Buffer.applySwaps x s steps)
-        fun _x dLdy => Buffer.applySwaps dLdy front steps.reverse)
-      let sliced ← Recording.append (sliceFront front cut start stop · name moved)
-      Recording.append (Tape.unary · "permute" sliced cut out
-        (fun x => Buffer.applySwaps x cut steps.reverse)
-        fun _x dLdy => Buffer.applySwaps dLdy out steps)
+      let starts := ((List.finRange s.rank).map fun a => if a = d then start else 0).toArray
+      Recording.append (stridedNode s out starts (Array.replicate s.rank 1) · name x)
 
 /-! ## Gather, one index along an axis, embedding, reversal, and scatter
 
@@ -1854,32 +1852,30 @@ The positions a gather reads and a scatter writes are an outer sum
 `gatherBases[k / size r] + gatherRests[k % size r]`. The gather and scatter entries compute the
 `size t` numbers of the index entries and the `size r` numbers of the remaining axes on the host and
 the device forms the positions (`Buffer.gatherOuter`, `Buffer.scatterAddOuter`), so no position per
-output entry is computed or uploaded. The native side uploads the two vectors as staged host
-arrays and reads no index on the host, so a replay region records these calls and re-stages the
-vectors of every call (`LibTorch.Replay`). The entry of `indexAt` moves the axis to the front and
-slices one row (`Buffer.slice`), the entry of `embedding` reads one table row per index as the outer
-sum of the row starts and the columns, and the entry of `flip` reverses on the device
-(`Buffer.flip`). -/
+output entry is computed or uploaded. The native side keeps the two vectors of unchanged index data
+on the device, with the grouping of a scatter's updates by position, and a replay region records
+these calls with the vectors as inputs (`LibTorch.Replay`). The entry of `indexAt` moves the axis to
+the front and slices one row (`Buffer.slice`), the entry of `embedding` reads one table row per
+index as the outer sum of the row starts and the columns, and the entry of `flip` reverses on the
+device (`Buffer.flip`). -/
 
 /-- The contract of the `gather`, `indexAt` and `embedding` entries. -/
 private def gatherContract : Backend.KernelContract :=
   primitiveContract
     "gather"
-    (full "TorchLeanTest.CUDA.Indexing")
+    (full "TorchLeanTest.CUDA.Parity")
     "Each output entry copies the operand entry at its index tuple and batch coordinates."
     ("Op.gather's and Op.embedding's VJPs add output gradients into zeros at the read " ++
       "positions, including repeated positions; Op.indexAt's copies its cotangent into the " ++
       "selected slice, +0 elsewhere.")
-    .torchLeanTape .implementationDefined
+    .torchLeanTape (.fixed .leftFold)
 
 /-- Gather as one node: output entry `k` copies the entry of `x` at the position the rule reads,
 `gatherBases[k / size r] + gatherRests[k % size r]` for the remaining axes `r`
 (`Shape.GatherValid.linearize_source_outer`), formed on the device from the two vectors
 (`Buffer.gatherOuter`). The pullback adds the cotangent into zeros at those positions with the
-native scatter-add in output order. With deterministic reductions the native scatter-add is an
-ordered fold (an assumption about the native implementation in `csrc/libtorch/torchlean.cpp` that
-ATen does not guarantee), so on finite `Float32` values the pullback has the bits of the rule's.
-Without deterministic reductions, repeated positions add in an implementation-defined order. -/
+native scatter-add, which folds repeated positions in output order in every mode, so the pullback
+has the bits of the rule's. -/
 private def gather {s t : Shape} (dims : List (Fin s.rank))
     (batchDims : List (Fin s.rank × Fin t.rank)) (_h : Shape.GatherValid s t dims batchDims) :
     OpKernel [.value s, .index (dims.map s.extent) t]
@@ -1901,10 +1897,8 @@ private def gather {s t : Shape} (dims : List (Fin s.rank))
 row-major order of the indices, as the outer sum of the row starts `id * dim`, read from the index
 tensor's storage, and the columns `0, ..., dim - 1` (`Buffer.gatherOuter`, whole rows). The
 pullback adds each cotangent row into a zero table at its index's row with the native scatter-add,
-in the same order. With deterministic reductions (the same assumption about the native
-implementation as `gather`'s pullback) that is the ordered fold of `Tensor.embeddingBackward`, so on
-finite `Float32` values the pullback has the bits of the rule's. Without deterministic reductions,
-repeated indices add in an implementation-defined order. -/
+which folds repeated indices in the same order in every mode: the ordered fold of
+`Tensor.embeddingBackward`, so the pullback has the bits of the rule's. -/
 private def embedding {num dim : Nat} {t : Shape} :
     OpKernel [.value [num, dim], .index [num] t] [.value (t ++ [dim])] :=
   ofResult gatherContract fun tape name (weight, indices, ()) => do
@@ -1930,7 +1924,7 @@ coordinate of `Tensor.flip_apply`. The read coordinate is an involution (`Tensor
 the pullback, the cotangent flipped along the same axes, is the same reversal of the cotangent.
 Both are copies, so values and gradients have the bits of the rule's. -/
 private def flip {s : Shape} (dims : List (Fin s.rank)) : OpKernel [.value s] [.value s] :=
-  ofResult (viewContract "flip" (full "TorchLeanTest.CUDA.Indexing") .torchLeanTape)
+  ofResult (viewContract "flip" (full "TorchLeanTest.CUDA.Parity") .torchLeanTape)
       fun tape name (x, ()) => do
     let _ ← SomeBuffer.numelU32 s
     let shape := s.toArray
@@ -1975,19 +1969,16 @@ private def indexAt {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) 
 position the gather with no batch pairs reads (`Shape.GatherValid.linearize_source_outer` for the
 gather of the rule's update pullback `Tensor.scatterBackwardUpdates`), formed on the device from
 the outer-sum vectors, the bases read from the index storage (`Shape.scatterBases`, which is
-`Shape.gatherBases` by `Shape.scatterBases_eq`), by the native scatter-add in update order
-(`Buffer.scatterAddOuter`). With
-deterministic reductions that is an ordered fold from the entry of `base` (the same assumption about
-the native implementation as `gather`'s pullback), so on finite `Float32` values the result has the
-bits of the rule's. Without deterministic reductions, repeated positions add in an
-implementation-defined order. The pullback copies the cotangent to `base` and reads it at the
-landing positions for the updates. -/
+`Shape.gatherBases` by `Shape.scatterBases_eq`), by the native scatter-add
+(`Buffer.scatterAddOuter`), which folds the updates of a position in update order from the entry of
+`base` in every mode, so the result has the bits of the rule's. The pullback copies the cotangent
+to `base` and reads it at the landing positions for the updates. -/
 private def scatterSum {s t : Shape} (dims : List (Fin s.rank)) (_h : dims.Nodup) :
     OpKernel [.value s, .index (dims.map s.extent) t, .value (t ++ s.eraseAxes dims)] [.value s] :=
-  ofResult (primitiveContract "scatter_add" (full "TorchLeanTest.CUDA.Indexing")
+  ofResult (primitiveContract "scatter_add" (full "TorchLeanTest.CUDA.Parity")
       "Indexed source values accumulate into the base tensor, including repeated indices."
       "The VJP gathers output gradients at the source indices and preserves the base gradient."
-      .torchLeanTape .implementationDefined) fun tape name (base, indices, updates, ()) => do
+      .torchLeanTape (.fixed .leftFold)) fun tape name (base, indices, updates, ()) => do
     let updateShape := t ++ s.eraseAxes dims
     let entries ← SomeBuffer.numelU32 s
     let _ ← SomeBuffer.numelU32 updateShape
@@ -2004,10 +1995,9 @@ private def scatterSum {s t : Shape} (dims : List (Fin s.rank)) (_h : dims.Nodup
 /-- The maximum or minimum scatter that includes the base as one node: each update entry is folded
 into the entry of `base` it lands on (the positions of `scatterSum`, formed on the device from the
 outer-sum vectors) by IEEE 754-2019's maximum (`maximum` true) or minimum, `Context.maximum` and
-`Context.minimum` of the entry and the update (`Buffer.scatterExtremumOuter`). With deterministic
-reductions each entry folds its updates in update order from its base entry, the rule's order, so
-the result has the bits of the rule's; without them the device folds the updates in an
-implementation-defined order, which changes only the payload of a NaN result. The pullback is the
+`Context.minimum` of the entry and the update (`Buffer.scatterExtremumOuter`). Each entry folds its
+updates in update order from its base entry in every mode, the rule's order, so the result has the
+bits of the rule's. The pullback is the
 rule's even split (`Tensor.scatterExtremumBackward` with the base included): the base entry and the
 updates that tie the output entry share its cotangent, divided once by their count, on the device
 (`Buffer.scatterExtremumOuterBackward`). -/
@@ -2015,11 +2005,11 @@ private def scatterExtremum {s t : Shape} (maximum : Bool) (dims : List (Fin s.r
     (_h : dims.Nodup) :
     OpKernel [.value s, .index (dims.map s.extent) t, .value (t ++ s.eraseAxes dims)] [.value s] :=
   ofResult (primitiveContract (if maximum then "scatter_amax" else "scatter_amin")
-      (full "TorchLeanTest.CUDA.Indexing")
+      (full "TorchLeanTest.CUDA.Parity")
       "Indexed source values fold into the base tensor by the IEEE maximum or minimum."
       ("The VJP splits each output gradient evenly among the base entry and the updates that " ++
         "tie the output, as Tensor.scatterExtremumBackward.")
-      .torchLeanTape .implementationDefined) fun tape name (baseId, indices, updatesId, ()) => do
+      .torchLeanTape (.fixed .leftFold)) fun tape name (baseId, indices, updatesId, ()) => do
     let updateShape := t ++ s.eraseAxes dims
     let entries ← SomeBuffer.numelU32 s
     let _ ← SomeBuffer.numelU32 updateShape
@@ -2078,7 +2068,7 @@ private def selectiveScan {s : Shape} (dim : Fin s.rank) (sharedA sharedB : Bool
     OpKernel [.value (Tensor.scanCoefficientShape s dim sharedA),
       .value (Tensor.scanCoefficientShape s dim sharedB), .value s, .value (s.eraseIdx dim)]
       [.value s] :=
-  ofResult (primitiveContract "selective_scan" (full "TorchLeanTest.CUDA.SelectiveScan")
+  ofResult (primitiveContract "selective_scan" (full "TorchLeanTest.CUDA.Parity")
       "Shared and token-dependent coefficients follow the diagonal recurrence contract."
       ("Reverse recurrence differentiates coefficients, inputs, and the initial state; shared " ++
         "coefficient cotangents are added from `+0` in increasing time.")
@@ -2155,8 +2145,8 @@ private def straightThrough {s : Shape} : OpKernel [.value s, .detached s] [.val
 parent receives no contribution. Buffers of a configured scalar format are rejected. -/
 private def topkMask {s : Shape} (k : Nat) : OpKernel [.detached s] [.value s] :=
   ofResult (forwardOnlyContract "top_k_mask" (forwardOnly "TorchLeanTest.CUDA.MoE")
-      ("The kernel compares every pair of entries in a row and counts, so the mask is exact and " ++
-        "equals `TorchLean.MoE.topkMaskInnermost`, ties to the lower index.")) fun t name
+      ("The kernel marks the first k positions of a stable sort of each row, so the mask is " ++
+        "exact and equals `TorchLean.MoE.topkMaskInnermost`, ties to the lower index.")) fun t name
           (xId, ()) => do
     if let some stored := t.getValue? xId then
       if (Buffer.format? stored.buffer).isSome then
@@ -2169,6 +2159,55 @@ private def topkMask {s : Shape} (k : Nat) : OpKernel [.detached s] [.value s] :
         pure (Buffer.topkMaskByRow x rows cols (Nat.min k cols.toNat).toUInt32)
     pure <| Tape.node t name { shape := s, buffer := mask } #[xId] (detached := [0])
       fun _ _ => pure #[]
+
+/-! ## Sorting along an axis -/
+
+/-- The first `k` positions of the stable sort along `dim` in `Tensor.sort`'s order (`descending`
+for decreasing), of shape `out`, as a value node of the sorted entries and an index node of the
+index along `dim` each came from (`Buffer.sortAxis`, in the `(outer, n, inner)` layout of `s`), both
+on the device. The pullback copies each cotangent entry to the source index of its value and gives
+`+0` elsewhere (`Buffer.sortAxisBackward`), as `Tensor.sortBackward` and `Tensor.topkBackward` write
+it. Values, indices and gradients are copies, so they are the rule's. -/
+private def sortPrefix {s : Shape} (label : String) (out : Shape) (k : Nat) (dim : Fin s.rank)
+    (descending : Bool) : OpKernel [.value s] [.value out, .index [s.extent dim] out] where
+  record t name _ args := do
+    let (xId, ()) := args
+    let sorted : Result (Node SomeBuffer × Buffer) := do
+      let x ← Tape.requireValue t xId s
+      let _ ← SomeBuffer.numelU32 s
+      if (Buffer.format? x).isSome then
+        throw s!"autograd: configured GPU arithmetic does not support `{name}`; use CPU"
+      let rows := Families.RowShape.along s.toArray dim.val
+      let (outer, n, inner) := (rows.outer.toUInt32, rows.cols.toUInt32, rows.inner.toUInt32)
+      let (values, order) := Buffer.sortAxis x outer n inner k.toUInt32 descending
+      pure (Tape.node t name { shape := out, buffer := values } #[xId] fun g _ => pure #[(0,
+        { shape := s
+          buffer := Buffer.sortAxisBackward g order outer k.toUInt32 inner n })], order)
+    match sorted with
+    | .error message => pure (t, .error message)
+    | .ok (node, order) =>
+      let (t, id) := t.addNode node
+      let (t, indices) := t.addNode
+        (Node.data { shape := out, buffer := order, contents := .index } (some name) #[xId])
+      pure (t, .ok (id, .ref indices, ()))
+  contract? := some <| primitiveContract label (full "TorchLeanTest.CUDA.Parity")
+    ("The values are the input's entries in the stable order of Tensor.sort, NaN the largest " ++
+      "and ties in index order, and the indices the positions they came from, kept on the device.")
+    "The VJP copies each cotangent entry to the source index of its value, +0 elsewhere."
+    .torchLeanTape .notApplicable
+
+/-- The stable sort along `dim` (`Op.sort dim descending` at the scalar element): every position of
+the order (`sortPrefix`). -/
+private def sort {s : Shape} (dim : Fin s.rank) (descending : Bool) :
+    OpKernel [.value s] [.value s, .index [s.extent dim] s] :=
+  sortPrefix "sort" s (s.extent dim) dim descending
+
+/-- The `k` largest entries along `dim`, or with `largest = false` the `k` smallest (`Op.topk`):
+the first `k` positions of the stable sort (`sortPrefix`). -/
+private def topk {s : Shape} (k : Nat) (dim : Fin s.rank) (largest : Bool) :
+    OpKernel [.value s]
+      [.value (s.slice [dim] [0] [k] [1]), .index [s.extent dim] (s.slice [dim] [0] [k] [1])] :=
+  sortPrefix "topk" (s.slice [dim] [0] [k] [1]) k dim largest
 
 /-- A random node without parents or gradient: `draw` allocates its buffer in the session's native
 dtype from the checked element count, and a failed dtype read or draw returns the tape with its
@@ -2229,24 +2268,32 @@ private def dropout {s : Shape} : OpKernel [.value s, .detached s, .frozen []] [
 
 end OpKernel
 
-/-- The entries of the table by operator, `none` for an operator without one. -/
+/-- The entries of the table by operator, `none` for an operator without one. Every arm writes the
+orders of its operator's order sites, the left fold, or passes the order to an entry that computes
+in it: LibTorch runs its own reductions, so an operator at another order has no entry and stays off
+the device, unless the entry computes in that order, and the lint's dispatch check
+(`TorchLean.Dispatch.check`) fails on an arm that would take every order without reading it. The
+cumulative sums and products run every order `blocked w` and the left fold in generated kernels
+(`OpKernel.scanWidth?`), and the sums and means over one axis or every axis and the matrix
+products every order (`OpKernel.fiberSums?`), the left fold of a sum, a mean and a product by
+ATen's entries. -/
 private def OpKernel.table? {ins outs : List Port} (op : Op ins outs) :
     Option (OpKernel ins outs) :=
   match op with
-  | .add => some OpKernel.add
-  | .sub => some OpKernel.sub
-  | .mul => some OpKernel.mul
+  | .add .scalar => some OpKernel.add
+  | .sub .scalar => some OpKernel.sub
+  | .mul .scalar => some OpKernel.mul
   | .square => some OpKernel.square
-  | .div .none => some OpKernel.div
+  | .div .none .scalar => some OpKernel.div
   | .mulDiv => some OpKernel.mulDiv
   | .mulDivTangent => some OpKernel.mulDivTangent
-  | .neg => some OpKernel.neg
+  | .neg .scalar => some OpKernel.neg
   | .scale => some OpKernel.scale
   | .abs => some OpKernel.abs
   | .sqrt policy => some (OpKernel.sqrt policy)
   | .clamp .both .frozen .interior => some OpKernel.clamp
   | .nanToNum => some OpKernel.nanToNum
-  | .maximum => some OpKernel.maximum
+  | .maximum .scalar => some OpKernel.maximum
   | @Op.select _ .scalar => some OpKernel.select
   | .eq .scalar => some (OpKernel.compare "eq" Buffer.eq)
   | .ne .scalar => some (OpKernel.compare "ne" Buffer.ne)
@@ -2261,7 +2308,7 @@ private def OpKernel.table? {ins outs : List Port} (op : Op ins outs) :
   | .logicalAnd => some (OpKernel.logical "logical_and" Buffer.mul)
   | .logicalOr => some (OpKernel.logical "logical_or" Buffer.maximum)
   | .logicalXor => some (OpKernel.logical "logical_xor" Buffer.ne)
-  | .minimum => some OpKernel.minimum
+  | .minimum .scalar => some OpKernel.minimum
   | .relu => some OpKernel.relu
   | .exp => some OpKernel.exp
   | .sin => some OpKernel.sin
@@ -2283,35 +2330,40 @@ private def OpKernel.table? {ins outs : List Port} (op : Op ins outs) :
       some (OpKernel.castHost (.integer signed width) (Tape.hostData "cast"))
   | .softplus .smooth => some OpKernel.softplus
   | .binaryCrossEntropyWithLogits => some OpKernel.binaryCrossEntropyWithLogits
-  | .crossEntropy dim reduction .logits => some (OpKernel.crossEntropy dim reduction)
-  | @Op.layerNorm seqLen embedDim _ normalized x _ _ _ =>
+  | .crossEntropy dim reduction .logits .leftFold .leftFold =>
+      some (OpKernel.crossEntropy dim reduction)
+  | @Op.layerNorm seqLen embedDim _ normalized x _ _ _ .leftFold .leftFold =>
       some (OpKernel.layerNorm (seqLen := seqLen) (embedDim := embedDim) (normalized := normalized)
         (x := x))
-  | .batchNorm dim => some (OpKernel.batchNorm dim)
+  | .batchNorm dim .leftFold .leftFold => some (OpKernel.batchNorm dim)
   | .batchNormRunning dim => some (OpKernel.batchNormRunning dim)
-  | .softmax dim => some (OpKernel.softmax dim)
-  | .logSoftmax dim => some (OpKernel.logSoftmax dim)
-  | .maskedSoftmax dim => some (OpKernel.maskedSoftmax dim)
-  | @Op.linear lead _ _ => some (OpKernel.linear (lead := lead))
-  | .mseLoss reduction => some (OpKernel.mseLoss reduction)
-  | .huberLoss reduction => some (OpKernel.huberLoss reduction)
-  | .attentionFromScores masking weighting =>
+  | .softmax dim .leftFold => some (OpKernel.softmax dim)
+  | .logSoftmax dim .leftFold => some (OpKernel.logSoftmax dim)
+  | .maskedSoftmax dim .leftFold => some (OpKernel.maskedSoftmax dim)
+  | @Op.linear lead _ _ .leftFold => some (OpKernel.linear (lead := lead))
+  | .mseLoss reduction .leftFold => some (OpKernel.mseLoss reduction)
+  | .huberLoss reduction .leftFold => some (OpKernel.huberLoss reduction)
+  | .attentionFromScores masking weighting .leftFold .leftFold =>
     some (OpKernel.attentionFromScores masking weighting)
-  | .scaledDotProductAttention masking .twoPass => some (OpKernel.scaledDotProductAttention masking)
-  | .multiheadAttention h1 masking => some (OpKernel.multiheadAttention h1 masking)
-  | .reshape _ => some OpKernel.reshape
+  | .scaledDotProductAttention masking .twoPass .leftFold .leftFold .leftFold =>
+      some (OpKernel.scaledDotProductAttention masking)
+  | .multiheadAttention h1 masking .leftFold .leftFold .leftFold .leftFold =>
+      some (OpKernel.multiheadAttention h1 masking)
+  | .reshape _ .scalar => some OpKernel.reshape
   | .detach => some OpKernel.detach
   | .straightThrough => some OpKernel.straightThrough
-  | .gather dims batchDims h => some (OpKernel.gather dims batchDims h)
+  | .gather dims batchDims h .scalar => some (OpKernel.gather dims batchDims h)
   | .indexAt dim index => some (OpKernel.indexAt dim index)
-  | .flip dims => some (OpKernel.flip dims)
+  | .flip dims .scalar => some (OpKernel.flip dims)
   | .embedding => some OpKernel.embedding
-  | .scatter .replace dims h => some (OpKernel.scatterReplace dims h)
-  | .scatter (.reduce .sum true) dims h => some (OpKernel.scatterSum dims h)
-  | .scatter (.reduce .max true) dims h => some (OpKernel.scatterExtremum true dims h)
-  | .scatter (.reduce .min true) dims h => some (OpKernel.scatterExtremum false dims h)
-  | .distillLoss dim reduction => some (OpKernel.distillLoss dim reduction)
+  | .scatter .replace dims h .scalar => some (OpKernel.scatterReplace dims h)
+  | .scatter (.reduce .sum true) dims h .scalar => some (OpKernel.scatterSum dims h)
+  | .scatter (.reduce .max true) dims h .scalar => some (OpKernel.scatterExtremum true dims h)
+  | .scatter (.reduce .min true) dims h .scalar => some (OpKernel.scatterExtremum false dims h)
+  | .distillLoss dim reduction .leftFold .leftFold => some (OpKernel.distillLoss dim reduction)
   | @Op.topkMask s dim k => if dim.val + 1 == s.rank then some (OpKernel.topkMask k) else none
+  | .sort dim descending .scalar => some (OpKernel.sort dim descending)
+  | .topk k dim _ largest => some (OpKernel.topk k dim largest)
   | .rand key => some (OpKernel.rand key)
   | .bernoulli key => some (OpKernel.bernoulli key)
   | .dropout => some OpKernel.dropout
@@ -2325,39 +2377,35 @@ private def OpKernel.table? {ins outs : List Port} (op : Op ins outs) :
   | @Op.selectiveScan s dim sharedA sharedB =>
       if s.rank == 2 && dim.val == 0 then some (OpKernel.selectiveScan dim sharedA sharedB)
       else none
-  | .reduce .max [axis] keepdim _ _ => some (OpKernel.extremumAxis axis keepdim true)
-  | .reduce .min [axis] keepdim _ _ => some (OpKernel.extremumAxis axis keepdim false)
-  | @Op.reduce s .sum dims false _ .leftFold =>
-      if dims.map (·.val) == List.range s.rank then some (OpKernel.reduceSumAll dims)
-      else match dims with
-        | [axis] => some (OpKernel.reduceSumAxis axis)
-        | _ => none
-  | @Op.mean s dims false .leftFold =>
-      if dims.map (·.val) == List.range s.rank then some (OpKernel.meanAll dims)
-      else match dims with
-        | [axis] => some (OpKernel.mean axis)
-        | _ => none
-  | .cumsum dim .leftFold => some (OpKernel.cumsum dim)
-  | .cat dim [n, m] => some (OpKernel.cat dim n m)
-  | .cat dim sizes => some (OpKernel.concat dim sizes)
-  | .slice [d] [start] [stop] [1] _ => some (OpKernel.slice d start stop)
-  | .slice dims starts stops steps _ => some (OpKernel.strided dims starts stops steps)
-  | .pad low high interior => some (OpKernel.pad low high interior)
-  | .contract dims batchDims _ _ => some (OpKernel.contraction dims batchDims)
-  | .permute perm out _ => some (OpKernel.permute perm out)
+  | .reduce .max dims keepdim _ _ => some (OpKernel.extremum dims keepdim true)
+  | .reduce .min dims keepdim _ _ => some (OpKernel.extremum dims keepdim false)
+  | .reduce .sum dims keepdim _ order => OpKernel.sum dims keepdim false order
+  | .mean dims keepdim order => OpKernel.sum dims keepdim true order
+  | .cumsum dim order => (OpKernel.scanWidth? order).map (OpKernel.cumsum dim order)
+  | .cumprod dim order => (OpKernel.scanWidth? order).map (OpKernel.cumprod dim order)
+  | .cat dim [n, m] .scalar => some (OpKernel.cat dim n m)
+  | .cat dim sizes .scalar => some (OpKernel.concat dim sizes)
+  | .slice [d] [start] [stop] [1] _ .scalar => some (OpKernel.slice d start stop)
+  | .slice dims starts stops steps _ .scalar => some (OpKernel.strided dims starts stops steps)
+  | .pad low high interior .scalar => some (OpKernel.pad low high interior)
+  | .contract dims batchDims _ .leftFold => some (OpKernel.contraction dims batchDims)
+  | .permute perm out _ .scalar => some (OpKernel.permute perm out)
   | .broadcast dims _ .scalar => some (OpKernel.broadcast dims)
-  | .matmul lv rv _ _ broadcastA broadcastB => some (OpKernel.matmul lv rv broadcastA broadcastB)
-  | .scaledMatmul lv rv _ _ broadcastA broadcastB =>
+  | .matmul lv rv _ _ broadcastA broadcastB .leftFold =>
+      some (OpKernel.matmul lv rv broadcastA broadcastB)
+  | .matmul lv rv _ _ broadcastA broadcastB order =>
+      (OpKernel.fiberSums? order).map fun _ => OpKernel.matmul lv rv broadcastA broadcastB order
+  | .scaledMatmul lv rv _ _ broadcastA broadcastB .leftFold =>
       some (OpKernel.scaledMatmul lv rv broadcastA broadcastB)
-  | .pool .max window ceilMode _ => some (OpKernel.maxPool window ceilMode)
-  | .pool (.avg countIncludePad) window ceilMode =>
+  | .pool .max window ceilMode .leftFold => some (OpKernel.maxPool window ceilMode)
+  | .pool (.avg countIncludePad) window ceilMode .leftFold =>
       some (OpKernel.avgPool window ceilMode countIncludePad)
   | .smoothMaxPool window ceilMode => some (OpKernel.smoothMaxPool window ceilMode)
-  | @Op.conv _ _ _ dims stride padLow padHigh dilation groups _ x y _ _ _ _ =>
+  | @Op.conv _ _ _ dims stride padLow padHigh dilation groups _ x y _ _ _ _ .leftFold =>
       if OpKernel.isConvSupported dims then
         some (OpKernel.convLeading dims stride padLow padHigh dilation groups x y)
       else none
-  | .convTranspose dims stride padLow padHigh outputPadding dilation groups =>
+  | .convTranspose dims stride padLow padHigh outputPadding dilation groups .leftFold =>
       if OpKernel.supportsConvTranspose dims groups then
         some (OpKernel.convTranspose dims stride padLow padHigh outputPadding dilation groups)
       else none
@@ -2376,24 +2424,25 @@ Boolean nodes (`Op.scalarForm?`, `OpKernel.onBool`), so the mask stays on the de
 operator with only data ports and no entry of its own, `OpKernel.dataOnly?`. The comparisons,
 predicates and Boolean operators at the scalar element run on the device and keep their output on
 the tape (`OpKernel.booleanEntry`). Every entry lists the nodes it reads at frozen, index, Boolean
-and integer ports among the parents of its outputs (`OpKernel.withReads`) and records with the
-device of its first parent with a value selected. -/
+and integer ports among the parents of its outputs (`OpKernel.withReads`), reads its index nodes
+back to the host (`OpKernel.onHostIndices`) and records with the device of its first parent with a
+value selected. -/
 def OpKernel.ofOp {ins outs : List Port} (op : Op ins outs) : Option (OpKernel ins outs) :=
-  Option.map (fun k => k.withReads.onParentDevice) <|
+  Option.map (fun k => k.onHostIndices.withReads.onParentDevice) <|
     (OpKernel.table? op).orElse fun _ =>
       ((Op.scalarForm? op).bind OpKernel.ofScalarForm).orElse fun _ => OpKernel.dataOnly? op
 
-/-- The LibTorch CUDA implementation table as the planner sees it: the capsule of each entry's
-contract for its operator, under provider `libTorch` on device `cuda`. -/
-def implementation : Backend.Implementation :=
-  Backend.Implementation.ofContracts "libtorch" .libTorch .cuda fun op =>
+/-- The LibTorch implementation table of `device` as the planner sees it: the capsule of each
+entry's contract for its operator, under provider `libTorch`. -/
+def implementation (device : Backend.Device) : Backend.Implementation :=
+  Backend.Implementation.ofContracts s!"libtorch.{device.cliName}" .libTorch device fun op =>
     (OpKernel.ofOp op).bind (·.contract?)
 
-/-- `implementation` is the LibTorch CUDA table named `libtorch`, of provider `libTorch` on
-device `cuda`. -/
-theorem implementation_name :
-    implementation.name = "libtorch" ∧ implementation.provider = .libTorch ∧
-      implementation.device = .cuda :=
+/-- `implementation device` is the table named `libtorch.` and the device's name, of provider
+`libTorch` on `device`. -/
+theorem implementation_name (device : Backend.Device) :
+    (implementation device).name = s!"libtorch.{device.cliName}" ∧
+      (implementation device).provider = .libTorch ∧ (implementation device).device = device :=
   ⟨rfl, rfl, rfl⟩
 
 namespace Tape

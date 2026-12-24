@@ -63,18 +63,20 @@ inductive RangeRule where
   | hull (parents : Array Nat)
   /-- The hull of the enclosure of `parent` and zero. -/
   | hullZero (parent : Nat)
-  /-- `sumLeftRange count` of the enclosure of `parent`: a left fold adding `count` entries. -/
-  | sumLeft (parent count : Nat)
-  /-- `meanLeftRange count` of the enclosure of `parent`: the left-fold mean of `count` entries. -/
-  | meanLeft (parent count : Nat)
-  /-- `sumLeftRange innerDim` of the interval product of the enclosures of `left` and `right`. -/
+  /-- `sumRange order count` of the enclosure of `parent`: a sum of `count` entries in `order`. -/
+  | sum (parent count : Nat) (order : Tensor.ReduceOrder)
+  /-- `meanRange order count` of the enclosure of `parent`: the mean of `count` entries summed in
+  `order`. -/
+  | mean (parent count : Nat) (order : Tensor.ReduceOrder)
+  /-- `sumRange leftFold innerDim` of the interval product of the enclosures of `left` and
+  `right`. -/
   | matmulLeft (left right innerDim : Nat)
   /-- `scaledContractionRange? innerDim` of the enclosures of `left`, `right` and `scale`. -/
   | scaledMatmul (left right scale innerDim : Nat)
-  /-- The hull over `cells` of `sumLeftRange` of the enclosure of `parent`: the windows of a sum
-  pool by their numbers of input cells, padding adding zero. -/
+  /-- The hull over `cells` of `sumRange leftFold` of the enclosure of `parent`: the windows of a
+  sum pool by their numbers of input cells, padding adding zero. -/
   | windowSums (parent : Nat) (cells : Array Nat)
-  /-- The hull over `windows` of `sumLeftRange cells` of the enclosure of `parent` divided by
+  /-- The hull over `windows` of `sumRange leftFold cells` of the enclosure of `parent` divided by
   `divisor` (`divNatRange`): the windows of an average pool by their numbers of input cells and
   their positive divisors. -/
   | windowMeans (parent : Nat) (windows : Array (Nat × Nat))
@@ -266,10 +268,11 @@ def divNatRange (count : Nat) (range : Interval Value) : Interval Value :=
   let divisor := if count = 0 then 1 else count
   ⟨divNatDirected true divisor range.lo, divNatDirected false divisor range.hi⟩
 
-/-- Left-fold mean range over `count` entries: `sumLeftRange count range` divided by the natural
-`count` (`divNatRange`). The range of an empty fiber is the point `+0`. -/
-def meanLeftRange (count : Nat) (range : Interval Value) : Interval Value :=
-  divNatRange count (sumLeftRange count range)
+/-- Mean range over `count` entries summed in `order`: `sumRange order count range` divided by the
+natural `count` (`divNatRange`). The range of an empty fiber is the point `+0`. -/
+def meanRange (order : Tensor.ReduceOrder) (count : Nat) (range : Interval Value) :
+    Interval Value :=
+  divNatRange count (sumRange order count range)
 
 /-- The squares of the values of `residual`. The interval product treats the two factors as
 independent although they are the same value, and the proved ReLU transfer restores the
@@ -294,9 +297,9 @@ The range is the hull of the ranges of the schedules that can run: the division 
 sum's range is finite, and otherwise the terms too, with the division on a sum below the largest
 finite value when the residuals are finite, and none when they are finite and the sum overflows. -/
 def mseMeanRange (count : Nat) (residual : Interval Value) : Interval Value :=
-  let total := sumLeftRange count (squareRange residual)
+  let total := sumRange .leftFold count (squareRange residual)
   if Binary.isFinite total.hi then divNatRange count total else
-    let terms := sumLeftRange count
+    let terms := sumRange .leftFold count
       (Binary.Interval.relu (Binary.Interval.mul residual (divNatRange count residual)))
     if !(Binary.isFinite residual.lo && Binary.isFinite residual.hi) then
       Binary.Interval.hull (divNatRange count total) terms
@@ -393,6 +396,19 @@ def arityError (transferName : String) (id : Nat) (node : Node) (expected : Stri
   s!"range transfer {transferName}: node {id} ({node.tag}) " ++
     s!"expected {expected}, got {count} input(s)"
 
+/-- The diagnostic of a left-fold range transfer at a node it does not cover: an operator that adds
+in an order other than the left fold at one of its order sites (`Op.orders`), which no transfer
+covers, or else one without the inputs of its operation (`arityError`). -/
+def leftFoldError (transferName : String) (id : Nat) (node : Node) (expected : String) : String :=
+  match node with
+  | .op ⟨_, _, op⟩ _ =>
+    match op.orders.find? (·.2 != .leftFold) with
+    | some (site, _) =>
+      s!"range transfer {transferName}: node {id} ({node.tag}) adds its {site} in an order " ++
+        "other than the left fold, which the transfer does not cover"
+    | none => arityError transferName id node expected
+  | _ => arityError transferName id node expected
+
 /-- Shared transfer for one-input operations whose output keeps the input enclosure. -/
 def preserveTransfer (transferName : String) (context : RangeContext α) (id : Nat) :
     Node → Except String (RangeTransferResult format storage code)
@@ -451,7 +467,7 @@ def windowHull {β : Type} (windows : Array β) (range : β → Interval Value) 
 selects an input entry, or gives zero for a window of padding only, so it keeps the input
 enclosure, joined with zero when some window has no input cell. A sum adds its window from zero in
 the left fold, padding adding zero, so a window of `cells` input cells lies in
-`sumLeftRange cells`. An average divides that sum by the window's divisor, and a window whose
+`sumRange leftFold cells`. An average divides that sum by the window's divisor, and a window whose
 divisor is zero, which gives NaN, is rejected. -/
 def poolTransfer : RangeTransfer α := fun context id node =>
   match node with
@@ -469,14 +485,14 @@ def poolTransfer : RangeTransfer α := fun context id node =>
             pure (.preserve r.node, input)
       | .sum =>
           let cells := windows.map (·.1)
-          pure (.windowSums r.node cells, windowHull cells (sumLeftRange · input))
+          pure (.windowSums r.node cells, windowHull cells (sumRange .leftFold · input))
       | .avg _ => do
           if windows.any (·.2 == 0) then
             throw s!"numerical certificate: node {id} has an average pooling window with no cell \
               to divide by"
           pure (.windowMeans r.node windows,
             windowHull windows fun (cells, divisor) =>
-              divNatRange divisor (sumLeftRange cells input))
+              divNatRange divisor (sumRange .leftFold cells input))
   | _ => throw (arityError "pooling" id node "one input")
 
 /-- Reciprocal transfer, which rejects an input range that contains zero. -/
@@ -489,21 +505,24 @@ def reciprocalTransfer : RangeTransfer α := fun context id node =>
       pure (.inv r.node, Binary.Interval.inv enclosure)
   | _ => throw (arityError "reciprocal" id node "one input")
 
-/-- Sum (`Op.reduce .sum`) and mean (`Op.mean`) transfer in the left fold over any dimensions: each
-output entry folds the entries of its fiber, whose count is the product of the extents of the listed
-dimensions. The mean of an empty fiber is the point `+0` (`meanLeftRange`), as `Tensor.mean` gives;
-an average pool over an empty window divides by zero instead, and `poolTransfer` rejects it. -/
+/-- Sum (`Op.reduce .sum`) and mean (`Op.mean`) transfer in the operator's order over any
+dimensions: each output entry folds the entries of its fiber, whose count is the product of the
+extents of the listed dimensions, from `+0` in that order (`sumRange`), the left fold, the grid of
+the CUDA sum or any other. The mean of an empty fiber is the point `+0` (`meanRange`), as
+`Tensor.mean` gives; an average pool over an empty window divides by zero instead, and
+`poolTransfer` rejects it. -/
 def reductionTransfer (mean : Bool) : RangeTransfer α := fun context id node => do
-  let (r, count) <- match node, mean with
-    | .op ⟨_, _, @Op.reduce s .sum dims _ _ .leftFold⟩ #[r], false =>
-        pure (r, (s.selectAxes dims).size)
-    | .op ⟨_, _, @Op.mean s dims _ .leftFold⟩ #[r], true => pure (r, (s.selectAxes dims).size)
-    | _, _ => throw s!"numerical certificate: node {id} is not a fixed-left reduction"
+  let (r, count, order) <- match node, mean with
+    | .op ⟨_, _, @Op.reduce s .sum dims _ _ order⟩ #[r], false =>
+        pure (r, (s.selectAxes dims).size, order)
+    | .op ⟨_, _, @Op.mean s dims _ order⟩ #[r], true =>
+        pure (r, (s.selectAxes dims).size, order)
+    | _, _ => throw s!"numerical certificate: node {id} is not a sum or a mean"
   let input <- parentRange context.ranges r
   if mean then
-    pure (.meanLeft r.node count, meanLeftRange count input)
+    pure (.mean r.node count order, meanRange order count input)
   else
-    pure (.sumLeft r.node count, sumLeftRange count input)
+    pure (.sum r.node count order, sumRange order count input)
 
 /-- Matrix multiplication transfer in the left fold, using the selected fixed-left accumulation
 schedule over the operator's inner extent. -/
@@ -513,11 +532,11 @@ def matmulTransfer : RangeTransfer α := fun context id node =>
       let a <- parentRange context.ranges left
       let b <- parentRange context.ranges right
       let product := Binary.Interval.mul a b
-      pure (.matmulLeft left.node right.node n, sumLeftRange n product)
-  | _ => throw (arityError "matrix multiplication" id node "two inputs")
+      pure (.matmulLeft left.node right.node n, sumRange .leftFold n product)
+  | _ => throw (leftFoldError "matrix multiplication" id node "two inputs")
 
 /-- Grouped contractions in the left fold, under the reference's checked fixed-left-or-exact policy
-(`fixedOrExact .leftFold`, which `rangeTransfer?` requires). -/
+(`fixedOrExact leftFold`, which `rangeTransfer?` requires). -/
 def scaledMatmulTransfer : RangeTransfer α := fun context id node =>
   match node with
   | .op ⟨_, _, @Op.scaledMatmul _ _ _ _ n _ _ _ _ _ _ _ .leftFold⟩ #[left, right, scale] => do
@@ -527,14 +546,14 @@ def scaledMatmulTransfer : RangeTransfer α := fun context id node =>
       let some enclosure := scaledContractionRange? n a b c
         | throw s!"numerical certificate: node {id}: no finite scaled contraction enclosure"
       pure (.scaledMatmul left.node right.node scale.node n, enclosure)
-  | _ => throw (arityError "scaled matrix contraction" id node "three inputs")
+  | _ => throw (leftFoldError "scaled matrix contraction" id node "three inputs")
 
 /-- Squared-error transfer: at the mean the range of both schedules of `Tensor.mseLoss`
 (`mseMeanRange`), at the sum the left-fold sum of the squares (`squareRange`), and the point `+0`
 for an empty input. -/
 def mseLossTransfer : RangeTransfer α := fun context id node =>
   match node with
-  | .op ⟨_, _, @Op.mseLoss s reduction⟩ #[prediction, target] => do
+  | .op ⟨_, _, @Op.mseLoss s reduction .leftFold⟩ #[prediction, target] => do
       let y <- parentRange context.ranges prediction
       let t <- parentRange context.ranges target
       let residual := Binary.Interval.sub y t
@@ -543,9 +562,9 @@ def mseLossTransfer : RangeTransfer α := fun context id node =>
         if count = 0 then zeroRange
         else match reduction with
           | .mean => mseMeanRange count residual
-          | .sum => sumLeftRange count (squareRange residual)
+          | .sum => sumRange .leftFold count (squareRange residual)
       pure (.mseLeft prediction.node target.node count reduction, enclosure)
-  | _ => throw (arityError "squared error" id node "two inputs")
+  | _ => throw (leftFoldError "squared error" id node "two inputs")
 
 /-- LayerNorm transfer (`Op.layerNorm`) over its `normalizedSize` normalized entries, with weight,
 bias and epsilon inputs, by the steps of `normalizedEntry` in the left fold. Each entry less the
@@ -561,13 +580,13 @@ whose stabilized variance may be negative. A finite range, which the range trace
 the fallback. -/
 def layerNormTransfer : RangeTransfer α := fun context id node =>
   match node with
-  | .op ⟨_, _, @Op.layerNorm _ normalizedSize _ _ _ _ _ _⟩
+  | .op ⟨_, _, @Op.layerNorm _ normalizedSize _ _ _ _ _ _ .leftFold .leftFold⟩
       #[parent, weight, bias, epsilon] => do
       let input <- parentRange context.ranges parent
       let gamma <- parentRange context.ranges weight
       let beta <- parentRange context.ranges bias
       let eps <- parentRange context.ranges epsilon
-      let centered := Binary.Interval.sub input (meanLeftRange normalizedSize input)
+      let centered := Binary.Interval.sub input (meanRange .leftFold normalizedSize input)
       unless Binary.isFinite centered.lo && Binary.isFinite centered.hi do
         throw s!"numerical certificate: node {id} layer_norm centered range is not finite"
       let scale := maximumRange (Binary.Interval.abs centered)
@@ -575,8 +594,8 @@ def layerNormTransfer : RangeTransfer α := fun context id node =>
       if Binary.Interval.containsZero scale then
         throw s!"numerical certificate: node {id} layer_norm scale may be zero"
       let scaled := meetSignedUnit (Binary.Interval.div centered scale)
-      let deviation := Binary.Interval.sub scaled (meanLeftRange normalizedSize scaled)
-      let variance := meanLeftRange normalizedSize (squareRange deviation)
+      let deviation := Binary.Interval.sub scaled (meanRange .leftFold normalizedSize scaled)
+      let variance := meanRange .leftFold normalizedSize (squareRange deviation)
       let stabilized := Binary.Interval.add variance
         (Binary.Interval.div (Binary.Interval.div eps scale) scale)
       unless isNonnegativeEndpoint stabilized.lo && isNonnegativeEndpoint stabilized.hi do
@@ -587,16 +606,16 @@ def layerNormTransfer : RangeTransfer α := fun context id node =>
       pure (.layerNormLeft parent.node weight.node bias.node epsilon.node normalizedSize,
         Binary.Interval.add (Binary.Interval.mul (Binary.Interval.div scaled denominator) gamma)
           beta)
-  | _ => throw (arityError "layer normalization" id node "four inputs")
+  | _ => throw (leftFoldError "layer normalization" id node "four inputs")
 
 /-- Softmax transfer: exact-real outputs lie in the unit interval along every axis
 (`softmax_tensorEnclosed`). Along an empty axis the output has no entry. -/
 def softmaxTransfer : RangeTransfer α := fun context id node =>
   match node with
-  | .op ⟨_, _, .softmax dim⟩ #[r] => do
+  | .op ⟨_, _, .softmax dim .leftFold⟩ #[r] => do
       let _ <- parentNodeRange context.ranges r
       pure (.softmaxUnit r.node dim.val, unitInterval)
-  | _ => throw (arityError "softmax" id node "one input")
+  | _ => throw (leftFoldError "softmax" id node "one input")
 
 /-- ReLU interval transfer. -/
 def reluTransfer : RangeTransfer α := fun context id node =>
@@ -655,8 +674,8 @@ structure TransferEntry where
 /-- The range transfer of a node, read off its constructor of `TorchLean.Op` with its reduction
 and order: the source transfer for a graph input, a constant and the random draws `rand` and
 `bernoulli`, one transfer per supported operator, grouped by operation semantics and never by
-architecture, and `none` for an operator without one. A sum or mean in an order other than the
-left fold, a product reduction and other operators have none. Coverage, source ownership,
+architecture, and `none` for an operator without one. An operator that adds in an order other
+than the left fold, a product reduction and other operators have none. Coverage, source ownership,
 the policy guard and propagation all read this one registry. -/
 def rangeTransfer? : Node → Option TransferEntry
   | .input .. | .const _ => some { transfer := sourceTransfer, source := true }
@@ -678,22 +697,22 @@ def rangeTransfer? : Node → Option TransferEntry
   | .op ⟨_, _, .maximum ..⟩ _ => some { transfer := hullTransfer "maximum" }
   | .op ⟨_, _, .minimum ..⟩ _ => some { transfer := hullTransfer "minimum" }
   | .op ⟨_, _, .cat ..⟩ _ => some { transfer := hullTransfer "cat" }
-  | .op ⟨_, _, .reduce .sum (order := .leftFold) ..⟩ _ =>
-      some { transfer := reductionTransfer false, reduction := some (.fixed .leftFold) }
+  | .op ⟨_, _, .reduce .sum (order := order) ..⟩ _ =>
+      some { transfer := reductionTransfer false, reduction := some (.fixed order) }
   -- A maximum or minimum of a nonempty fiber is one of its entries, in every order.
   | .op ⟨_, _, .reduce .max ..⟩ _ | .op ⟨_, _, .reduce .min ..⟩ _ =>
       some { transfer := preserveTransfer "reduce" }
-  | .op ⟨_, _, .mean (order := .leftFold) ..⟩ _ =>
-      some { transfer := reductionTransfer true, reduction := some (.fixed .leftFold) }
+  | .op ⟨_, _, .mean (order := order) ..⟩ _ =>
+      some { transfer := reductionTransfer true, reduction := some (.fixed order) }
   | .op ⟨_, _, .matmul (order := .leftFold) ..⟩ _ =>
       some { transfer := matmulTransfer, reduction := some (.fixed .leftFold) }
   | .op ⟨_, _, .scaledMatmul (order := .leftFold) ..⟩ _ =>
       some { transfer := scaledMatmulTransfer, reduction := some (.fixedOrExact .leftFold) }
-  | .op ⟨_, _, .mseLoss ..⟩ _ =>
+  | .op ⟨_, _, .mseLoss (order := .leftFold) ..⟩ _ =>
       some { transfer := mseLossTransfer, reduction := some (.fixed .leftFold) }
-  | .op ⟨_, _, .layerNorm ..⟩ _ =>
+  | .op ⟨_, _, .layerNorm (mean := .leftFold) (variance := .leftFold) ..⟩ _ =>
       some { transfer := layerNormTransfer, reduction := some (.fixed .leftFold) }
-  | .op ⟨_, _, .softmax ..⟩ _ => some { transfer := softmaxTransfer }
+  | .op ⟨_, _, .softmax (denominator := .leftFold) ..⟩ _ => some { transfer := softmaxTransfer }
   | .op ⟨_, _, .relu ..⟩ _ => some { transfer := reluTransfer }
   | .op ⟨_, _, .silu ..⟩ _ => some { transfer := siluTransfer }
   | .op ⟨_, _, .abs ..⟩ _ => some { transfer := absTransfer }

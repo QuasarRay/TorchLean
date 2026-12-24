@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 
 /-!
 # Shape-Erased Tensors

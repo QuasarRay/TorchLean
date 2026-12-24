@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
+public import TorchLean.Verify.Roundoff.Analysis.Rules.Autograd -- shake: keep
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Activation

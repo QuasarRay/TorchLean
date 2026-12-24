@@ -1,19 +1,22 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.Tensor.Einops.Elab.Einsum
+import TorchLean.Tensor.Einops.Elab.Pack
+import TorchLean.Tensor.Einops.Elab.Transform
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +24,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -42,6 +45,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Shape (size)
 open FloatLib.Floats (ExecFloat)
 
@@ -522,9 +526,12 @@ The dot product is defined as exactly this composite, `Tensor.sum (a * b) order`
 ```
 
 The shape `s` is arbitrary, so `Tensor.dot` is the sum of entrywise products over all coordinates
-and applies to matrices and higher-rank tensors as well as vectors. The result is a scalar `α`,
-not a `Tensor α []`. The last argument is the reduction order: the left fold by default, and
-`weights.dot features (order := .pairwise)` sums the products in a balanced tree instead.
+and applies to matrices and higher-rank tensors as well as vectors. The result is a scalar `α`, not
+a `Tensor α []`. The last argument is the reduction order: the left fold by default, and
+`weights.dot features (order := Tensor.ReduceOrder.pairwise)` sums the products in a balanced tree
+instead. Sums and means inside a model default to `Tensor.ReduceOrder.cudaTree`, a tree that a GPU
+can add in parallel. Over 4,099 entries its depth in the error bound is 13, where the left fold's is
+4,098.
 
 The same three computations in PyTorch {Informal.citep pytorch2019}[]:
 
@@ -705,11 +712,11 @@ every leading axis:
 ```lean
 def activations : Tensor Float [2, 4, 3] :=
   Tensor.zeros [2, 4, 3]
-def projection : Tensor Float [5, 3] :=
+def weight : Tensor Float [5, 3] :=
   Tensor.zeros [5, 3]
 def offset : Tensor Float [5] := Tensor.zeros [5]
 
-def projected := (activations.linear projection offset).relu
+def projected := (activations.linear weight offset).relu
 ```
 
 ```lean (name := projectedType)
@@ -814,7 +821,7 @@ def right : Tensor Float [3, 4] :=
 def transposed :=
   rearrange matrix "row column -> column row"
 
-def tiled :=
+def repeated :=
   expand matrix "row column -> batch row column"
     with batch := 3
 
@@ -870,7 +877,7 @@ The inferred types of all the definitions above:
   * `Tensor Float [3, 2]`
   * `column row` selects the input dimensions in the order $`3,2`
 *
-  * `tiled`
+  * `repeated`
   * `Tensor Float [3, 2, 3]`
   * the supplied `batch := 3` is inserted before `row column`
 *
@@ -937,7 +944,7 @@ the data where fewer tokens remain. `Tensor.window` takes the output length, the
 an explicit padding value, and its result type has the requested length:
 
 ```lean
-def context : Tensor Nat [4] :=
+def lastFour : Tensor Nat [4] :=
   Tensor.window ([10, 20, 30, 40, 50] : Tensor Nat [5])
     4 1 0
 
@@ -946,7 +953,7 @@ def padded : Tensor Nat [4] :=
 ```
 
 ```lean (name := contextEval)
-#eval context
+#eval lastFour
 ```
 ```leanOutput contextEval
 [20, 30, 40, 50]
@@ -1029,10 +1036,12 @@ The element types used in this guide are:
 
 Shape, arithmetic semantics and device representation are three separate choices. A trainer's
 `arithmetic` field selects the executable element type at which the model is instantiated: at the
-default binary32 precision, `arithmetic := .native` instantiates it at Lean's native `Float32`, and
-it does not reinterpret an already constructed `Tensor Float [4, 2]`. Device storage is a further
-backend contract: the CUDA path stores native `Float32` model values as contiguous binary32 data.
-Keeping the three apart means that a shape annotation never decides numerical behavior.
+default binary32 precision, `arithmetic := native` instantiates it at Lean's native `Float32` and
+`arithmetic := ieee` at FloatLib's software binary32, and neither reinterprets an already
+constructed `Tensor Float [4, 2]`. Device storage
+is a further backend contract: the CUDA path stores native `Float32` model values as contiguous
+binary32 data. Keeping the three apart means that a shape annotation never decides numerical
+behavior.
 
 Proofs instantiate tensors over `ℝ` or `TorchLean.Rounded format` directly. Both are
 noncomputable, so neither is a runtime option. The generic runtime can execute complex scalar
@@ -1045,13 +1054,13 @@ binary32:
 
 ```lean
 -- Each decimal is rounded into binary32 directly.
-def binary32 : Tensor (ExecFloat.Binary 8 23) [3] :=
+def rounded32 : Tensor (ExecFloat.Binary 8 23) [3] :=
   [0.1, 0.2, 0.3]
 ```
 
 ```lean (name := binary32Eval)
 -- Decode the bit patterns explicitly.
-#eval binary32.toArray.map ExecFloat.Binary.toBits32
+#eval rounded32.toArray.map ExecFloat.Binary.toBits32
 ```
 ```leanOutput binary32Eval
 #[1036831949, 1045220557, 1050253722]
@@ -1146,7 +1155,7 @@ update ({src "TorchLean/NN/Sequential/Training.lean"}[`NN/Sequential/Training.le
 
 This workflow uses typed CPU operations, and `nn.sgdStep` needs the import
 `TorchLean.NN.Sequential.Training`. A supervised loop can import `TorchLean.NN.Trainer.Session`
-and call `trainer.open (.cpu TensorBinary128) (initialState? := some state)`, which keeps typed
+and call `trainer.open TensorBinary128 (initialState? := some state)`, which keeps typed
 samples, losses, predictions and exact model-state checkpoints on the CPU. The
 {ref "training-from-scratch"}[training chapter] checks that session interface on an affine model.
 Inputs and the initial state have to be constructed in the chosen type: widening a stored `Float`

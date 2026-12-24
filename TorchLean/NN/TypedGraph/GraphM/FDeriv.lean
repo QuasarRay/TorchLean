@@ -19,11 +19,11 @@ A typed graph that `GraphM` records has two kinds of node: `GraphM.constNode` fo
 of an operator whose rule carries a derivative certificate at the values it reads has its pullback
 there (`GraphM.opNode_hasPullbackAt`): its forward map has a derivative whose adjoint is its VJP
 (`Tape.NodeData.HasPullbackAt`). The chain rule for the reverse pass
-(`Tape.GraphData.HasPullbackAt.evalVec`) composes the node pullbacks: where every node has its
-pullback at the context it is evaluated in, the reverse pass of the graph is the adjoint of the
-derivative of its evaluation (`Tape.GraphData.HasPullbackAt.backpropVec_eq_fderiv`), and that of a
-lowered graph the adjoint of the derivative of its output
-(`TypedGraph.vjp_eq_fderiv_of_hasPullbackAt`).
+(`Tape.GraphData.HasPullbackAt.evalVec`, in `TorchLean.NN.Tape.RealGraph.FDeriv`) composes the node
+pullbacks: where every node has its pullback at the context it is evaluated in, the reverse pass of
+the graph is the adjoint of the derivative of its evaluation
+(`Tape.GraphData.HasPullbackAt.backpropVec_eq_fderiv`), and that of a lowered graph the adjoint of
+the derivative of its output (`TypedGraph.vjp_eq_fderiv_of_hasPullbackAt`).
 
 The certificate `Op.Rule.HasPullbackAt rule units xs` states, at the input values `xs`, that the
 rule's forward map as a function of its value inputs (`Op.Rule.valueMap`), flattened over the shapes
@@ -474,97 +474,6 @@ theorem Op.Rule.HasPullbackAt.of_cert_nested {s₀ : Shape} (Γ : List Shape) {q
       rw [CtxVec.nestedL2CLM_toVec, Tensor.NestedL2.ofPack_toPack,
         Tensor.NestedL2.inner_ofTangents hq])
 
-/-! ### Pullbacks of graphs -/
-
-/-- The inner product against a cast context is the inner product against the context cast back. -/
-theorem CtxVec.inner_cast {Γ₁ Γ₂ : List Shape} (h : Γ₁ = Γ₂) (u : CtxVec Γ₁) (w : CtxVec Γ₂) :
-    inner ℝ (CtxVec.cast h u) w = inner ℝ u (CtxVec.cast h.symm w) := by
-  subst h
-  rfl
-
-/-- `snoc (unsnoc w) = w`. -/
-theorem CtxVec.snoc_unsnoc {Γ : List Shape} {τ : Shape} (w : CtxVec (Γ ++ [τ])) :
-    CtxVec.snoc (CtxVec.unsnoc w).1 (CtxVec.unsnoc w).2 = w := by
-  rw [CtxVec.snoc, CtxVec.unsnoc, Prod.mk.eta, ContinuousLinearEquiv.symm_apply_apply,
-    ← finCongr_symm (Tape.contextSize_snoc Γ τ), ← LinearIsometryEquiv.piLpCongrLeft_symm,
-    LinearIsometryEquiv.symm_apply_apply]
-
-/-- The inner product against an appended context is the sum of the inner products against its
-prefix and its last block. -/
-theorem CtxVec.inner_snoc {Γ : List Shape} {τ : Shape} (a : CtxVec Γ) (b : Vec (Shape.size τ))
-    (w : CtxVec (Γ ++ [τ])) :
-    inner ℝ (CtxVec.snoc a b) w =
-      inner ℝ a (CtxVec.unsnoc w).1 + inner ℝ b (CtxVec.unsnoc w).2 := by
-  conv_lhs => rw [← CtxVec.snoc_unsnoc w]
-  rw [CtxVec.snoc, CtxVec.snoc, LinearIsometryEquiv.inner_map_map, Vec.inner_append]
-
-namespace Tape
-
-/-- At the environment `d`, the node's vectorized forward map has at `xV` a derivative whose
-adjoint is its vectorized VJP there. -/
-def NodeData.HasPullbackAt {Δ : Type} {Γ : List Shape} {τ : Shape} (node : NodeData ℝ Δ Γ τ)
-    (d : Δ) (xV : CtxVec Γ) : Prop :=
-  ∃ D, TorchLean.HasPullbackAt (node.forwardVec d) D (node.vjpVec d xV) xV
-
-/-- At the environment `d`, every node of the graph has its pullback (`NodeData.HasPullbackAt`) at
-the context it reads when the graph is evaluated from `xV`. -/
-def GraphData.HasPullbackAt {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
-    (g : GraphData ℝ Δ Γ ss) (d : Δ)
-    (xV : CtxVec Γ) : Prop :=
-  g.All fun previous node => node.HasPullbackAt d (GraphData.evalVec previous d xV)
-
-namespace GraphData
-
-variable {Δ : Type} {Γ : List Shape}
-
-/-- The chain rule for the reverse pass: where every node has its pullback, the evaluation of the
-graph has at `xV` a derivative whose adjoint is the reverse pass. -/
-theorem HasPullbackAt.evalVec {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ} {xV : CtxVec Γ}
-    (h : g.HasPullbackAt d xV) :
-    ∃ D, TorchLean.HasPullbackAt (g.evalVec d) D (g.backpropVec d xV) xV := by
-  induction g with
-  | nil =>
-      let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ []) :=
-        (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize
-          (List.append_nil Γ).symm))).toContinuousLinearEquiv.toContinuousLinearMap
-      refine ⟨D, ⟨?_, fun u δ => ?_⟩⟩
-      · change HasFDerivAt D D xV
-        exact D.hasFDerivAt
-      · change inner ℝ (CtxVec.cast (List.append_nil Γ).symm u) δ = _
-        exact CtxVec.inner_cast _ u δ
-  | @snoc ss τ g node ih =>
-      obtain ⟨Dg, hDg⟩ := ih h.1
-      obtain ⟨Dn, hDn⟩ := h.2
-      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss.snoc τ)) :=
-        (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize
-          (SnocList.append_toList_snoc Γ ss τ)))).toContinuousLinearEquiv.toContinuousLinearMap
-      refine ⟨Dcast ∘L CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘L Dg.prod (Dn ∘L Dg), ⟨?_,
-        fun u δ => ?_⟩⟩
-      · change HasFDerivAt (Dcast ∘ CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘
-          fun x => (g.evalVec d x, node.forwardVec d (g.evalVec d x))) _ xV
-        exact Dcast.hasFDerivAt.comp xV (CtxVec.snocCLM.hasFDerivAt.comp xV
-          (hDg.hasFDerivAt.prodMk (hDn.hasFDerivAt.comp xV hDg.hasFDerivAt)))
-      · show inner ℝ (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ)
-            (CtxVec.snoc (Dg u) (Dn (Dg u)))) δ =
-          inner ℝ u (g.backpropVec d xV
-            ((CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).1 +
-              node.vjpVec d (g.evalVec d xV)
-                (CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).2))
-        rw [CtxVec.inner_cast, CtxVec.inner_snoc, hDn.inner_eq, ← inner_add_right, hDg.inner_eq]
-
-/-- Where every node has its pullback, the reverse pass of the graph at `xV` is the adjoint of the
-derivative of its evaluation. -/
-theorem HasPullbackAt.backpropVec_eq_fderiv {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
-    {xV : CtxVec Γ} (h : g.HasPullbackAt d xV) (seedV : CtxVec (Γ ++ ss)) :
-    g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
-  obtain ⟨D, hD⟩ := h.evalVec
-  rw [hD.hasFDerivAt.fderiv]
-  exact hD.eq_adjoint seedV
-
-end GraphData
-
-end Tape
-
 namespace TypedGraph.GraphM
 
 open Tape
@@ -832,42 +741,8 @@ theorem apply {ins rest : List Port} {s : Shape} (op : Op ins (.value s :: rest)
         ∀ ctx d, rule.HasPullbackAt units (ResolvedArgs.read (.ofPack ctx) d ins xs)) :
     KeepsSmooth (GraphM.apply (Γ := Γ) op args) := by
   intro st v st' h hrun
-  cases hcheck : op.check with
-  | error e =>
-      simp only [GraphM.apply, Op.checkedRule, hcheck, liftM, monadLift, MonadLift.monadLift,
-        StateT.run] at hrun
-      cases hrun
-  | ok u =>
-  cases hspec : @Op.rule? ℝ _ _ supported.caps _ _ op with
-  | none =>
-      simp only [GraphM.apply, Op.checkedRule, hcheck, hspec, liftM, monadLift,
-        MonadLift.monadLift, StateT.run, MonadExcept.throw, throwThe, MonadExceptOf.throw] at hrun
-      cases hrun
-  | some rule =>
+  obtain ⟨rule, jvp, units, xs, -, hspec, -, hargs, rfl, rfl⟩ := apply_run_ok op args hrun
   obtain ⟨halias, hcert⟩ := hop rule hspec
-  have hrule : ∀ missing, @Op.checkedRule ℝ _ _ supported.caps _ _ op missing = .ok rule :=
-    fun _ => by unfold Op.checkedRule; rw [hcheck, hspec]; rfl
-  cases hjvp : rule.jvp? with
-  | none =>
-      simp only [GraphM.apply, hrule, hjvp, liftM, monadLift, MonadLift.monadLift, StateT.run,
-        Bind.bind, StateT.bind, StateT.lift, Except.bind, Pure.pure, Except.pure,
-        MonadExcept.throw, throwThe, MonadExceptOf.throw] at hrun
-      cases hrun
-  | some jvp =>
-  cases hunits : unitTangents? (α := ℝ) rest with
-  | none =>
-      simp only [GraphM.apply, hrule, hjvp, hunits, liftM, monadLift, MonadLift.monadLift,
-        StateT.run, Bind.bind, StateT.bind, StateT.lift, Except.bind, Pure.pure, Except.pure,
-        MonadExcept.throw, throwThe, MonadExceptOf.throw] at hrun
-      cases hrun
-  | some units =>
-  cases hargs : resolve st.shapes ins args with
-  | error e =>
-      simp only [apply_eq_push op args hcheck hspec hjvp hunits, push_run, hargs, Except.map,
-        reduceCtorEq] at hrun
-  | ok xs =>
-  rw [apply_run op args st hcheck hspec hjvp hunits hargs] at hrun
-  cases hrun
   have hc := hcert units st.nodeShapes xs (Subsingleton.elim st.shapes (.ofContext _ _) ▸ hargs)
   have hal : Tape.aliasOf rule (ResolvedArgs.ids ins xs) = none := by
     simp only [Tape.aliasOf, halias, Option.bind_none]
@@ -921,7 +796,7 @@ theorem TypedGraph.vjp_eq_fderiv_of_hasPullbackAt {Δ : Type} {Γ : List Shape}
 
 open TypedGraph.GraphM in
 /-- Every graph lowered from a builder that keeps smoothness is smooth. -/
-private theorem TypedGraph.GraphM.KeepsSmooth.lower_smooth {Δ : Type} {Γ : List Shape} {τ : Shape}
+theorem TypedGraph.GraphM.KeepsSmooth.lower_smooth {Δ : Type} {Γ : List Shape} {τ : Shape}
     {build : TypedGraph.GraphM.WithData ℝ Δ Γ (TypedGraph.GraphM.Var τ)}
     (hbuild : KeepsSmooth build) {graph : TypedGraph ℝ Γ τ Δ}
     (hlower : TypedGraph.lower build = .ok graph) : graph.nodes.Smooth := by

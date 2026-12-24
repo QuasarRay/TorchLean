@@ -58,7 +58,7 @@ def packOfFn {β : Type} [Storage β] (entry : Nat → Nat → β) : (ss : List 
 /-- The binary64 bit patterns of every entry of a pack, each widened by
 `TensorTransfer.readFloatTensor`, tensor after tensor, row-major (`TensorPack.bits` of the widened
 values). -/
-def packBits {α : Type} [Storage α] [TensorTransfer α] {ss : List Shape}
+def packBits {α : Type} [Storage α] [Context α] [TensorTransfer α] {ss : List Shape}
     (values : TensorPack α ss) : IO (Array UInt64) := do
   pure (TensorPack.bits (← Pack.mapM (fun x => TensorTransfer.readFloatTensor x) values))
 

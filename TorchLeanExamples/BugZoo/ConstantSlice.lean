@@ -38,13 +38,15 @@ statistics on a constant slice is outside their scope.
 
 namespace TorchLeanExamples.BugZoo.ConstantSlice
 open TorchLean
+open TorchLean.Options.Words
 
 /-- Batch normalization along `dim` of the tensor with every entry `x`, with running mean `x`,
 running variance zero, scale `gamma` and bias `beta` in every channel, has every entry `beta`. -/
 theorem normalize_const {s : Shape} (dim : Fin s.rank)
     (x gamma beta epsilon : ℝ) :
     Tensor.batchNorm (Tensor.full s x) dim (Tensor.full _ gamma) (Tensor.full _ beta)
-        (.running (Tensor.full _ x) (Tensor.full _ 0)) epsilon = Tensor.full s beta := by
+        (BatchNorm.Stats.running (Tensor.full _ x) (Tensor.full _ 0)) epsilon = Tensor.full s
+          beta := by
   rw [BatchNorm.normalize_scalar]
   simp
 

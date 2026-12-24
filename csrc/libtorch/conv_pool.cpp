@@ -286,9 +286,9 @@ static Tensor transposed_convolution_forward(
 
 // The kernel (bit 0 of `need`), bias (bit 1) and input (bit 2) gradients of a batch, as one ATen
 // call: the kernel and bias gradients are summed over the samples by ATen's reductions. An
-// unrequested one is an empty buffer, and ATen's output mask computes only the requested ones. Outside the symmetric case the output gradient
-// is placed back at `padLow` on zeros of the extended extent, and its first `full` cells are the
-// gradient of the unpadded product.
+// unrequested one is an empty buffer, and ATen's output mask computes only the requested ones.
+// Outside the symmetric case the output gradient is placed back at `padLow` on zeros of the
+// extended extent, and its first `full` cells are the gradient of the unpadded product.
 static Gradients transposed_convolution_backward(
     const Tensor& input, const Tensor& kernel, const Tensor& gradient, const TransposedGeometry& g,
     int64_t samples, int64_t in_channels, int64_t out_channels, int64_t groups, uint32_t need) {
@@ -330,8 +330,8 @@ static Gradients transposed_convolution_backward(
           want_input ? std::get<0>(result) : no_entries(input)};
 }
 
-// The arguments of ATen's pools, which pad both sides alike: `Geometry::symmetric`, and for an
-// average unit dilation (`aten_pool`).
+// The arguments of ATen's pools at a geometry of both sides padded alike and unit dilation
+// (`aten_pool`).
 struct PoolArguments {
   Shape kernel, stride, padding, dilation, explicit_padding;
   explicit PoolArguments(const Geometry& g, bool average = false)
@@ -368,6 +368,11 @@ struct PoolArguments {
   }
 };
 
+// Whether ATen's pools take the geometry: both sides padded alike and unit dilation. A dilated
+// window can hold padding only (two entries, kernel 2, padding 1 and dilation 3), where ATen's
+// maximum is `-inf` and `Tensor.pool`'s is `0`; ATen's averages take no dilation.
+static bool aten_pool(const Geometry& g) { return g.symmetric() && g.unit_dilation(); }
+
 static std::tuple<Tensor, Tensor> max_pool_with_indices(
     const Tensor& x, const Geometry& g) {
   const PoolArguments args(g);
@@ -397,11 +402,11 @@ static std::tuple<Tensor, Tensor> max_pool_with_indices(
           where(take, positive_index, index)};
 }
 
-// Whether ATen's average pools take the geometry: both sides padded alike, unit dilation, and
-// not a small 3-D input that `PoolArguments` pads explicitly in ceil mode or without counted
-// padding, where explicit zeros would change ATen's ceil-mode rule or its divisor.
+// Whether ATen's average pools take the geometry: `aten_pool`, and not a small 3-D input that
+// `PoolArguments` pads explicitly in ceil mode or without counted padding, where explicit zeros
+// would change ATen's ceil-mode rule or its divisor.
 static bool aten_average(const Geometry& g) {
-  if (!g.symmetric() || !g.unit_dilation()) return false;
+  if (!aten_pool(g)) return false;
   if (g.input.size() == 3 && (g.ceil || !g.include_pad))
     for (size_t axis = 0; axis < 3; ++axis)
       if (g.input[axis] < g.kernel[axis]) return false;
@@ -409,7 +414,7 @@ static bool aten_average(const Geometry& g) {
 }
 
 // The pools ATen does not take (padding that differs between the two sides of an axis, and a
-// dilated average) run one step per kernel offset in row-major order over strided views. A window
+// dilation) run one step per kernel offset in row-major order over strided views. A window
 // sum therefore adds its input cells to zero in `Tensor.poolSum`'s order (a padding cell adds `+0`
 // to a sum that is never `-0`, which changes nothing), and a maximum folds `pool.isWinner` in
 // `Tensor.poolSelect`'s order. The pullbacks run the offsets in reverse: the windows that hold an
@@ -490,8 +495,11 @@ static std::tuple<Tensor, Tensor> window_maximum(const Tensor& x, const Geometry
   return {best, chosen};
 }
 
-static Tensor window_maximum_backward(const Tensor& x, const Tensor& grad, const Geometry& g) {
-  const auto chosen = std::get<1>(window_maximum(x, g));
+// The pullback of `window_maximum` through the kernel offsets `chosen` it selected: each input cell
+// receives the cotangents of the windows that selected it, the offsets in reverse, so in row-major
+// output order, from zero.
+static Tensor window_maximum_backward(const Tensor& x, const Tensor& chosen, const Tensor& grad,
+                                      const Geometry& g) {
   const auto dx = aten<"zeros_like">(x);
   for (size_t k = g.kernel_volume; k-- > 0;) {
     const Window window(g.input, g.output, g, k);
@@ -503,21 +511,39 @@ static Tensor window_maximum_backward(const Tensor& x, const Tensor& grad, const
   return dx;
 }
 
-static Tensor max_pool_forward(const Tensor& input, const Geometry& g, int64_t channels) {
-  if (channels == 0 || g.output_volume == 0)
-    return aten<"empty.memory_format">({0}, options(input));
+// The maximum of every window, and with `keep` the cell each selects, the pullback's workspace:
+// ATen's index of the cell in its channel's plane at a geometry it takes (`aten_pool`,
+// `max_pool_with_indices`), and elsewhere its kernel offset, `-1` for a window of padding only
+// (`window_maximum`). A buffer holds floating-point formats only, so the selection is returned as
+// binary64 numbers, which hold every index below `2 ^ 53` exactly; without `keep` it is empty.
+static std::tuple<Tensor, Tensor> max_pool_forward(const Tensor& input, const Geometry& g,
+                                                   int64_t channels, bool keep) {
+  if (channels == 0 || g.output_volume == 0) {
+    const auto none = aten<"empty.memory_format">({0}, options(input));
+    return {none, aten<"empty.memory_format">({0}, options(input).dtype(kDouble))};
+  }
   const auto x = torchlean::reshape(input, with_channels(channels, g.input));
-  return std::get<0>(g.symmetric() ? max_pool_with_indices(x, g) : window_maximum(x, g));
+  const auto [value, selected] = aten_pool(g) ? max_pool_with_indices(x, g) : window_maximum(x, g);
+  return {value, keep ? aten<"to.dtype">(selected, kDouble)
+                      : aten<"empty.memory_format">({0}, options(input).dtype(kDouble))};
 }
 
-static Tensor max_pool_backward(
-    const Tensor& input, const Tensor& gradient, const Geometry& g, int64_t channels) {
+// The pullback of `max_pool_forward` from its selection, which the node keeps: the cotangent of
+// each window goes to the cell it selected, through ATen's pool pullback with the indices at a
+// geometry it takes (`aten_pool`), and through `window_maximum_backward` elsewhere. Its words are
+// those of the pullback that pools again to find the cells.
+static Tensor max_pool_backward(const Tensor& input, const Tensor& selection,
+                                const Tensor& gradient, const Geometry& g, int64_t channels) {
   if (gradient.numel() == 0) return aten<"zeros_like">(input);
+  require(selection.numel() == gradient.numel() && selection.scalar_type() == kDouble,
+          "max pool pullback: the selection is not the forward's");
   const auto x = torchlean::reshape(input, with_channels(channels, g.input));
   const auto grad = torchlean::reshape(gradient, with_channels(channels, g.output));
-  if (!g.symmetric()) return window_maximum_backward(x, grad, g);
+  const auto selected = aten<"to.dtype">(
+      torchlean::reshape(selection, with_channels(channels, g.output)), kLong);
+  if (!aten_pool(g)) return window_maximum_backward(x, selected, grad, g);
   const PoolArguments args(g);
-  const auto indices = args.batched(std::get<1>(max_pool_with_indices(x, g)), g);
+  const auto indices = args.batched(selected, g);
   const auto dy = args.batched(grad, g), source = args.batched(x, g);
   const auto result = g.input.size() == 3
       ? aten<"max_pool3d_with_indices_backward">(
@@ -533,15 +559,17 @@ static Tensor avg_pool_forward(const Tensor& input, const Geometry& g, int64_t c
   const auto x = torchlean::reshape(input, with_channels(channels, g.input));
   if (!aten_average(g)) return window_average(x, g);
   const PoolArguments args(g, true);
-  auto source = args.batched(x, g);
-  if (!args.explicit_padding.empty())
-    source = zero_pad(source, args.explicit_padding);
-  const auto result = g.input.size() == 3
-      ? aten<"avg_pool3d">(source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
-                           std::nullopt)
-      : aten<"avg_pool2d">(source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
-                           std::nullopt);
-  return args.unbatched(result, g);
+  return through_binary32(x, [&](const Tensor& values) {
+    auto source = args.batched(values, g);
+    if (!args.explicit_padding.empty())
+      source = zero_pad(source, args.explicit_padding);
+    const auto result = g.input.size() == 3
+        ? aten<"avg_pool3d">(source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
+                             std::nullopt)
+        : aten<"avg_pool2d">(source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
+                             std::nullopt);
+    return args.unbatched(result, g);
+  });
 }
 
 static Tensor avg_pool_backward(
@@ -556,34 +584,29 @@ static Tensor avg_pool_backward(
   if (!args.explicit_padding.empty())
     for (size_t axis = 0; axis < g.input.size(); ++axis)
       input_shape[axis + 1] += 2 * g.padding[axis];
-  const auto source =
-      args.batched(aten<"empty.memory_format">(input_shape, options(grad)), g);
-  const auto dy = args.batched(grad, g);
-  auto result = g.input.size() == 3
-      ? aten<"avg_pool3d_backward">(
-            dy, source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
-            std::nullopt)
-      : aten<"avg_pool2d_backward">(
-            dy, source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
-            std::nullopt);
-  if (!args.explicit_padding.empty())
-    for (size_t axis = 0; axis < g.input.size(); ++axis)
-      result = aten<"narrow">(result, axis + 2, g.padding[axis], g.input[axis]);
-  return args.unbatched(result, g);
+  return through_binary32(grad, [&](const Tensor& cotangent) {
+    const auto source =
+        args.batched(aten<"empty.memory_format">(input_shape, options(cotangent)), g);
+    const auto dy = args.batched(cotangent, g);
+    auto result = g.input.size() == 3
+        ? aten<"avg_pool3d_backward">(
+              dy, source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
+              std::nullopt)
+        : aten<"avg_pool2d_backward">(
+              dy, source, args.kernel, args.stride, args.padding, g.ceil, g.include_pad,
+              std::nullopt);
+    if (!args.explicit_padding.empty())
+      for (size_t axis = 0; axis < g.input.size(); ++axis)
+        result = aten<"narrow">(result, axis + 2, g.padding[axis], g.input[axis]);
+    return args.unbatched(result, g);
+  });
 }
 
-// Widen before subtraction, not before scaling each operand. The latter loses nearby
-// differences, and a narrow subtraction can overflow for finite inputs of opposite signs.
+// `exp (beta * (v - shift))`, each operation rounded in the dtype, as `Tensor.smoothMaxPoolSum`
+// computes it.
 static Tensor smooth_pool_exp(const Tensor& values, const Tensor& shift, double beta) {
-  const auto dtype = values.scalar_type();
-  if (dtype == kHalf || dtype == kBFloat16 || dtype == kFloat) {
-    const auto difference =
-        sub(aten<"to.dtype">(values, kDouble), aten<"to.dtype">(shift, kDouble));
-    return aten<"to.dtype">(
-        aten<"exp">(aten<"mul.Tensor">(difference, scalar_for(difference, beta))), dtype);
-  }
   const auto difference = sub(values, shift);
-  return aten<"exp">(aten<"mul.Tensor">(difference, scalar_for(difference, beta)));
+  return math_function<"exp">(aten<"mul.Tensor">(difference, scalar_for(difference, beta)));
 }
 
 // The window pivots (maxima for positive beta, minima otherwise) and the sums of exponentials
@@ -626,8 +649,9 @@ static Tensor smooth_pool_forward(
   // ATen's CUDA division by a CPU scalar multiplies by the scalar's rounded reciprocal, which
   // overflows at a subnormal `beta` such as binary32 `2^-149`, so a window whose sum is 1 would
   // give `0 * inf`, NaN. A device tensor divisor divides once, as `Tensor.smoothMaxPool` does.
-  return add(std::get<0>(statistics), aten<"div.Tensor">(aten<"log">(std::get<1>(statistics)),
-                                                      scalar_tensor(b, options(x))));
+  return add(std::get<0>(statistics),
+             aten<"div.Tensor">(math_function<"log">(std::get<1>(statistics)),
+                                scalar_tensor(b, options(x))));
 }
 
 static Tensor smooth_pool_backward(
@@ -710,11 +734,15 @@ enum class Pool { maximum, average, smooth };
 // padding cells (PyTorch's `count_include_pad`).
 constexpr uint32_t kCeilMode = 1, kIncludePad = 2;
 
+// A pool's export: the forward of `input`, or with `backward` the pullback of `gradient`. A max
+// pool's forward returns its value and, with `keep`, its selection (`max_pool_forward`), and its
+// pullback reads the selection `selection`.
 static lean_obj_res pooling_ffi(
     b_lean_obj_arg input, b_lean_obj_arg gradient, double beta,
     b_lean_obj_arg spatial, b_lean_obj_arg kernel, b_lean_obj_arg stride, b_lean_obj_arg padding,
     b_lean_obj_arg padding_high, b_lean_obj_arg dilation, uint32_t mode,
-    uint32_t channels, Pool pool, bool backward) {
+    uint32_t channels, Pool pool, bool backward, b_lean_obj_arg selection = nullptr,
+    bool keep = false) {
   return invoke([&]() -> lean_obj_res {
     for (auto object : {padding_high, dilation})
       require(lean_is_array(object), "torchlean conv/pool: expected shape arrays");
@@ -729,11 +757,15 @@ static lean_obj_res pooling_ffi(
       const auto& grad = checked_tensor(gradient, with_channels(channels, g.output));
       if (pool == Pool::average) return box(avg_pool_backward(grad, g, channels));
       const auto& x = checked_tensor(input, with_channels(channels, g.input));
-      return box(pool == Pool::maximum ? max_pool_backward(x, grad, g, channels)
-                                      : smooth_pool_backward(x, grad, g, channels, beta));
+      if (pool == Pool::maximum)
+        return box(max_pool_backward(x, tensor(selection), grad, g, channels));
+      return box(smooth_pool_backward(x, grad, g, channels, beta));
     }
     const auto& x = checked_tensor(input, with_channels(channels, g.input));
-    if (pool == Pool::maximum) return box(max_pool_forward(x, g, channels));
+    if (pool == Pool::maximum) {
+      auto [value, selected] = max_pool_forward(x, g, channels, keep);
+      return product(std::move(value), std::move(selected));
+    }
     if (pool == Pool::average) return box(avg_pool_forward(x, g, channels));
     return box(smooth_pool_forward(x, g, channels, beta));
   });
@@ -1070,23 +1102,23 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_convtranspose_bwd(
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_fwd(
     b_lean_obj_arg input, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
     b_lean_obj_arg stride, b_lean_obj_arg padding, b_lean_obj_arg padding_high,
-    b_lean_obj_arg dilation, uint32_t mode, uint32_t channels) {
+    b_lean_obj_arg dilation, uint32_t mode, uint32_t channels, uint8_t keep) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_maxpool_fwd, input, spatial, kernel, stride, padding,
-                       padding_high, dilation, mode, channels);
+                       padding_high, dilation, mode, channels, keep);
   return torchlean::conv_pool::pooling_ffi(
       input, nullptr, 0, spatial, kernel, stride, padding, padding_high, dilation, mode, channels,
-      torchlean::conv_pool::Pool::maximum, false);
+      torchlean::conv_pool::Pool::maximum, false, nullptr, keep != 0);
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_maxpool_bwd(
-    b_lean_obj_arg input, b_lean_obj_arg gradient, b_lean_obj_arg spatial, b_lean_obj_arg kernel,
-    b_lean_obj_arg stride, b_lean_obj_arg padding, b_lean_obj_arg padding_high,
-    b_lean_obj_arg dilation, uint32_t mode, uint32_t channels) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_maxpool_bwd, input, gradient, spatial, kernel, stride,
-                       padding, padding_high, dilation, mode, channels);
+    b_lean_obj_arg input, b_lean_obj_arg selection, b_lean_obj_arg gradient,
+    b_lean_obj_arg spatial, b_lean_obj_arg kernel, b_lean_obj_arg stride, b_lean_obj_arg padding,
+    b_lean_obj_arg padding_high, b_lean_obj_arg dilation, uint32_t mode, uint32_t channels) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_maxpool_bwd, input, selection, gradient, spatial, kernel,
+                       stride, padding, padding_high, dilation, mode, channels);
   return torchlean::conv_pool::pooling_ffi(
       input, gradient, 0, spatial, kernel, stride, padding, padding_high, dilation, mode,
-      channels, torchlean::conv_pool::Pool::maximum, true);
+      channels, torchlean::conv_pool::Pool::maximum, true, selection);
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_avgpool_fwd(

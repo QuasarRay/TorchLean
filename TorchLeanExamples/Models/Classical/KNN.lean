@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.KNN
+public import TorchLeanExamples.Zoo.KNN
 public import TorchLean.Tensor.Literal
 
 /-!
@@ -14,7 +14,7 @@ public import TorchLean.Tensor.Literal
 
 The classifier of the guide's API chapter: four labelled points in the plane, two blue ones at
 `(0, 0)` and `(0, 1)` and two orange ones at `(3, 3)` and `(3, 4)`, classified by the vote of three
-neighbors. The guide prints `apiKnn` and evaluates it, and `TorchLeanTest.Models.KNN` checks the
+neighbors. The guide prints `apiKnn` and evaluates it, and the private test suite checks the
 same labels and the vote share.
 -/
 

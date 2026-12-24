@@ -9,9 +9,9 @@ module
 public import TorchLean.Verify.Certificate.AbCROWNLeaf
 public import TorchLean.Verify.Certificate.CROWNQuery.JSON
 public import TorchLeanExamples.Verification.Geometry3D.CLI
-public import TorchLean.Verify.Capture
 public import TorchLean.NN.CLI.Parser
-public import TorchLean.NN.IR.Table
+public import TorchLean.Verify.Check.Run
+public import TorchLeanExamples.Verification.BranchCertificate
 public import TorchLeanExamples.Verification.IBPCert.MLP
 public import TorchLeanExamples.Verification.PINN.CLI
 public import TorchLeanExamples.Verification.PINN.Certificate
@@ -31,9 +31,10 @@ public import TorchLeanExamples.Verification.Lyapunov.AllInLean
 Unified verification CLI registry.
 
 The repository exposes several verification entry points: an IBP certificate check for a small
-MLP, PINN certificate recomputation, exact CROWN output queries, consistency checks for converted
-α,β-CROWN leaf artifacts, ODE enclosure checks, and model-to-IR bound propagation workflows. One
-dispatcher runs them all, each as `scripts/lake.sh exe verify -- <tool> [args...]`.
+MLP, PINN certificate recomputation, exact CROWN output queries, exact checks of VNN-LIB properties
+from branch-and-bound proofs, consistency checks for converted α,β-CROWN leaf artifacts, ODE
+enclosure checks, and model-to-IR bound propagation workflows. One dispatcher runs them all, each as
+`scripts/lake.sh exe verify -- <tool> [args...]`.
 
 References (background on the verifier families exposed here):
 
@@ -112,17 +113,8 @@ def printReport (report : Certificate.Report) : IO Unit := do
 def abcrownLeafSample : String :=
   "TorchLeanExamples/Verification/AbCROWN/sample_abcrown_leaf_artifact_v0_1.json"
 
-/-- Run `Capture.check` on the capture document at `path` with `requests`, `types` if none, and
-the NaN policy `bitwise`, print its JSON report and fail unless every check passed. -/
-def checkIR (path : String) (requests : List String) (bitwise : Bool) : IO Unit := do
-  let artifact ← Json.readFile path
-  let requests := if requests.isEmpty then #["types"] else requests.toArray
-  let report := Capture.check artifact requests bitwise
-  IO.println report.compress
-  unless (← IO.ofExcept ((← IO.ofExcept (report.getObjVal? "ok")).getBool?)) do
-    throw (IO.userError "one or more IR checks failed; see the JSON report")
-
-/-- The registered verification tools, in the order `list` shows them and `all` runs them. -/
+/-- The registered verification tools, in the order `list` shows them and `all` runs them, with
+`ir` the checker's command line (`TorchLean.Check.run`). -/
 def tools : List Tool :=
   let ibpCertPath := "TorchLeanExamples/Verification/IBPCert/mlp_cert.json"
   [
@@ -135,16 +127,7 @@ def tools : List Tool :=
   , { name := "ir"
       description := "typed graph checks and optional binary sample comparison (JSON report)"
       includeInAll := false
-      run := fun
-        | "--op-table" :: args => do
-            let path :: names@(_ :: _) := args
-              | throw (IO.userError "usage: verify ir --op-table <table.json> <dtype>...")
-            IO.FS.writeFile path ((← IO.ofExcept (IR.opTableOfNames names)).compress)
-        | [] | ["--bitwise"] => throw <| IO.userError <| "\n".intercalate [
-            "usage: verify ir [--bitwise] <document.json> [types|execute|compare]...",
-            "       verify ir --op-table <table.json> <dtype>..."]
-        | "--bitwise" :: path :: requests => checkIR path requests true
-        | path :: requests => checkIR path requests false }
+      run := TorchLean.Check.run }
   , { name := "camera-box3d-cert"
       description := "3D camera-box projection certificate check"
       defaultArg := some Geometry3D.CLI.defaultCertPath
@@ -184,6 +167,10 @@ def tools : List Tool :=
         match getPathOrDefault args abcrownLeafSample with
         | .ok path => printReport (← Certificate.AbCROWNLeaf.check path)
         | .error e => throw <| IO.userError s!"{e}\n\n{usage}" }
+  , { name := "certificate"
+      description := "exact check of a VNN-LIB property of an imported ONNX network from a \
+        branch-and-bound proof, over the reals and in binary32"
+      run := BranchCertificate.main }
   , { name := "crown-query"
       description := "exact rational CROWN output query (crown_query_v1) with a soundness theorem"
       includeInAll := false
@@ -247,13 +234,9 @@ def tools : List Tool :=
         Lyapunov.AllInLean.main args }
   ]
 
-/-- Look up a tool by its command-line name. -/
-def findTool? (name : String) : Option Tool :=
-  tools.find? (fun t => t.name = name)
-
 /--
-Dispatch a unified verification command. A leading `--` is dropped, and so is one right after the
-tool name.
+Dispatch a unified verification command over `tools`. A leading `--` is dropped, and so is one
+right after the tool name.
 
 - no arguments, `list`, `--help` or `-h`: print the usage and the tool list
 - `all`: run every tool with `includeInAll = true`, passing it no arguments
@@ -284,7 +267,7 @@ def dispatch (args : List String) : IO Unit := do
         match rest with
         | "--" :: more => more
         | _ => rest
-      match findTool? toolName with
+      match tools.find? (·.name = toolName) with
       | none =>
           throw <| IO.userError s!"Unknown tool: {toolName}\n\n{help}"
       | some t =>

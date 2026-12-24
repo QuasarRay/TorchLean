@@ -52,15 +52,15 @@ The gradients stay on the device, and `backwardDenseAll` downloads all of them o
 The trainers do not use this sweep: they run `LibTorch.Tape.backwardSparse`, which keeps only the
 gradients of the parameter leaves (`paramGradsCUDA` and the eager gradient readback).
 -/
-def backwardDenseAllCUDA {α : Type} [Storage α] [TensorTransfer α]
+def backwardDenseAllCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α)
   {sh : Shape} (out : TensorRef α sh) (seed : Tensor α sh) :
   IO (Array LibTorch.SomeBuffer) := do
   s.validateTensorRef out
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: backwardDenseAllCUDA called on non-CUDA eager session"
   let t ← s.cudaTape
-  let seedAny ← TensorTransfer.toSomeBuffer (α := α) (s := sh) seed
+  let seedAny ← s.options.withRuntime <| TensorTransfer.toSomeBuffer (α := α) (s := sh) seed
     (dtype? := s.options.computeDType?)
   IO.ofExcept <|
     Tape.backwardDenseAll (t := t) (outId := out.id) (seed := seedAny)
@@ -75,7 +75,7 @@ with `scale ≠ 1`, the product of the seed and `scale` is formed in binary64 an
 loss's dtype (the compute dtype of a mixed-precision session), on the loss value's device
 (`Buffer.fullLikeIO`); with the default seed `1` and a power-of-two scale the product is exact, so
 that conversion is the only rounding. The default seed of a session without a compute dtype and
-with `scale = 1` is uploaded on the selected device.
+with `scale = 1` is uploaded to the session's device.
 
 The sweep is the engine's `LibTorch.Tape.backwardSparse`. It walks node ids in reverse and runs a
 node's VJP only once that node has received a cotangent. Every activation cotangent is retired as
@@ -86,20 +86,20 @@ that `Tape.totalize` gives the dense sweeps. The map therefore has one entry per
 leaf, and the optimizer update that consumes it stays on the device. While the session has a sweep
 visitor (`Session.State.sweepVisitor`), the sweep runs it before each pullback.
 -/
-def paramGradsCUDA {α : Type} [Storage α] [TensorTransfer α]
+def paramGradsCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α)
-    [One α]
     (loss : TensorRef α Shape.scalar) (seed : α := 1) (scale : Float := 1) :
     IO LibTorch.Tape.SparseGradMap := do
   s.validateTensorRef loss
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: paramGradsCUDA called on non-CUDA eager session"
   let t ← s.cudaTape
   let params ← s.paramsByLeaf.get
   if loss.id ≥ t.nodes.size then
     throw <| IO.userError "torch: scalar CUDA backward seed id out of bounds"
   let seedAny ← if s.options.computeDType?.isNone && scale == 1 then
-      TensorTransfer.toSomeBuffer (α := α) (s := Shape.scalar) (Tensor.scalar seed)
+      s.options.withRuntime <|
+        TensorTransfer.toSomeBuffer (α := α) (s := Shape.scalar) (Tensor.scalar seed)
     else do
       let lossValue ← IO.ofExcept <|
         LibTorch.Tape.requireValue (t := t) (id := loss.id) (s := Shape.scalar)
@@ -136,14 +136,16 @@ otherwise it is `Tape.backwardDenseAll`.
 `Tape.backwardDenseAllAround_run'` says, of a state model of such spans, that the two return the
 same gradients and errors.
 -/
-def backwardDenseAll {α : Type} [Storage α] [TensorTransfer α]
-    (s : Session α) [Add α] [Zero α]
+def backwardDenseAll {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    (s : Session α)
   {sh : Shape} (out : TensorRef α sh) (seed : Tensor α sh) :
   IO (Array (SomeTensor α)) := do
   s.validateTensorRef out
-  if s.options.isCUDA then
+  if s.options.usesLibTorch then
     let gradsDev ← backwardDenseAllCUDA (α := α) s (sh := sh) out seed
-    gradsDev.mapM (fun g => TensorTransfer.ofSomeBuffer (α := α) g)
+    gradsDev.mapM fun g =>
+      if g.contents = .value then TensorTransfer.ofSomeBuffer (α := α) g
+      else pure (SomeTensor.ofTensor (Tensor.full g.shape (0 : α)))
   else
     let t ← s.cpuTape
     let seed := Tape.Value.ofTensor seed
@@ -280,7 +282,7 @@ unchanged. A moment replaced in the state is not released explicitly: reference 
 once nothing holds it, so a history saved before the update (`OptimizerState.save`) keeps the
 moments it holds.
 -/
-def applyAdamUpdateCUDA {α : Type} [Storage α]
+def applyAdamUpdateCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α) (operation : String)
     (configRef : IO.Ref (Option CUDAAdamConfig)) (stateRef : IO.Ref CUDAAdamState)
     (config : CUDAAdamConfig) (lrF : Float) (decay : Option Float)
@@ -292,13 +294,13 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
   let oneMinusBeta2 := 1.0 - beta2F
   let t0 ← s.cudaTape
   let params ← s.paramsByLeaf.get
-  let mut state ← stateRef.get
+  let state ← stateRef.get
   checkOptimizerInputs operation t0 params grads (some state)
   let groups ← parameterStorages s
   checkSharedAdamState groups state
   let currentValues ← groups.mapM ParameterStorage.cudaValue
   bindAdamConfig configRef config
-  state ← withStorageGradients groups grads fun gradients => do
+  withStorageGradients groups grads fun gradients => do
     for (group, gradient) in groups.zip gradients do
       unless gradient.shape == group.parameter.shape do
         throw <| IO.userError s!"torch: internal grad shape mismatch during {operation}"
@@ -329,32 +331,24 @@ def applyAdamUpdateCUDA {α : Type} [Storage α]
       ⟨secondPowers.map config.correctionDenominator⟩ epsF decay (-lrF)
     unless results.size == groups.size do
       throw <| IO.userError s!"torch: internal update count mismatch during {operation}"
-    let mut state := state
     for (group, st, (updated, m', v'), firstPower, secondPower) in
         groups.zip (histories.zip (results.zip (firstPowers.zip secondPowers))) do
       group.parameter.setCUDA { shape := group.parameter.shape, buffer := updated }
-      state := state.insert group.id
+      stateRef.modify (·.insert group.id
         { firstMoment := m', secondMoment := v', stepCount := st.stepCount + 1, firstPower
-          secondPower }
-      stateRef.set state
-    pure state
-  for (id, _) in state.toList do
-    if params.contains id then
-      pure ()
-    else
-      state := state.erase id
-  stateRef.set state
+          secondPower })
+  stateRef.modify (·.filter fun id _ => params.contains id)
 
 /-- Apply Adam using an already-computed sparse CUDA gradient map, with torch's coupled weight
 decay `λ` at `coupledWeightDecay = some λ` (`torch.optim.Adam(weight_decay=λ)`): the step reads
 the gradient `g + p * λ` of each parameter `p`, as the host update of `optim.Optimizer.adam`
 does. -/
-def adamStepCUDA {α : Type} [Storage α] [TensorTransfer α]
+def adamStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α)
     (configRef : IO.Ref (Option CUDAAdamConfig)) (stateRef : IO.Ref CUDAAdamState)
     (lr beta1 beta2 eps : α)
     (grads : LibTorch.Tape.SparseGradMap) (coupledWeightDecay : Option α := none) : IO Unit := do
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: adamStepCUDA called on non-CUDA eager session"
   let lrF ← TensorTransfer.toFloat (α := α) lr
   let beta1F ← TensorTransfer.toFloat (α := α) beta1
@@ -375,12 +369,12 @@ Apply AdamW from a sparse CUDA gradient map.
 Training passes a sparse map, so each activation gradient is released as soon as its contributions
 have been propagated.
 -/
-def adamWStepCUDA {α : Type} [Storage α] [TensorTransfer α]
+def adamWStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α)
     (configRef : IO.Ref (Option CUDAAdamConfig)) (stateRef : IO.Ref CUDAAdamState)
     (lr weightDecay beta1 beta2 eps : α)
     (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: adamWStepCUDA called on non-CUDA eager session"
   let lrF ← TensorTransfer.toFloat (α := α) lr
   let wdF ← TensorTransfer.toFloat (α := α) weightDecay
@@ -503,7 +497,7 @@ def entrywiseStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (stateRef : IO.Ref CUDAEntrywiseState) (rule : optim.Lanes.Rule α LibTorch.Buffer)
     (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
   let operation := s!"CUDA {rule.name}"
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError s!"torch: {operation} called on a non-CUDA eager session"
   let some flatten := TensorTransfer.toFloatArray? (α := α)
     | throw <| IO.userError s!"torch: {operation}: this scalar has no native dtype"
@@ -542,23 +536,21 @@ def entrywiseStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
         throw <| IO.userError s!"torch: internal grad shape mismatch during {operation}"
     entrywiseBatches operation lanes rule currentValues (gradients.map (·.buffer)) states
   -- Every batch has been computed: the parameters and their state change together.
-  let mut state := state
+  let mut entries := #[]
   for (group, update) in groups.zip updates do
     let some (value, tensors) := update
       | throw <| IO.userError s!"torch: internal missing update during {operation}"
     group.parameter.setCUDA { shape := group.parameter.shape, buffer := value }
-    state := state.insert group.id tensors
-  for (id, _) in state.toList do
-    unless params.contains id do
-      state := state.erase id
+    entries := entries.push (group.id, tensors)
   configRef.set (some expected)
-  stateRef.set state
+  stateRef.modify fun state =>
+    (state.insertMany entries).filter fun id _ => params.contains id
 
 /-- Momentum buffers of CUDA Muon, by parameter leaf. -/
 abbrev CUDAMuonState := Std.HashMap Nat LibTorch.Buffer
 
 /-- A scalar read back from the device, as the trainer's scalar. -/
-def scalarOfFloat {α : Type} [Storage α] [TensorTransfer α] (x : Float) : IO α := do
+def scalarOfFloat {α : Type} [Storage α] [Context α] [TensorTransfer α] (x : Float) : IO α := do
   pure (← TensorTransfer.ofFloatTensor (α := α) (s := []) (Tensor.scalar x)).item
 
 /--
@@ -574,7 +566,7 @@ The coefficients and `ε` are the configuration's values in `α`, converted with
 `TensorTransfer.toFloat`. With the reproducible product, an `x` of binary16, bfloat16 or encoded
 words is an error before anything runs (`LibTorch.checkReproducibleProduct`).
 -/
-def newtonSchulzCUDA {α : Type} [Storage α] [TensorTransfer α]
+def newtonSchulzCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (config : optim.Muon.NewtonSchulz.Config α) (x : LibTorch.Buffer) (m n : ℕ) :
     IO LibTorch.Buffer := do
   let reproducible ← LibTorch.getReproducibleMatmul
@@ -594,7 +586,7 @@ def newtonSchulzCUDA {α : Type} [Storage α] [TensorTransfer α]
     LibTorch.Buffer.add (LibTorch.Buffer.scale gram b)
       (LibTorch.Buffer.scale
         (LibTorch.Buffer.bmm reproducible gram gram 1 k k k) c)
-  let mut y := LibTorch.Buffer.mul x (LibTorch.Buffer.broadcastTo factor #[1] #[size] #[1])
+  let mut y := LibTorch.Buffer.broadcastBinary .mul x factor #[1] #[size] #[1]
   for _ in [0:config.steps] do
     let ay := LibTorch.Buffer.scale y a
     if m ≤ n then
@@ -620,7 +612,7 @@ def muonStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α) (stateRef : IO.Ref CUDAMuonState)
     (lr momentum : α) (nesterov : Bool) (config : optim.Muon.NewtonSchulz.Config α)
     (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: muonStepAllCUDAMap called on non-CUDA eager session"
   let lrF ← TensorTransfer.toFloat (α := α) lr
   let momentumF ← TensorTransfer.toFloat (α := α) momentum
@@ -630,13 +622,13 @@ def muonStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
   checkOptimizerInputs "CUDA Muon" t0 params grads
   let groups ← parameterStorages s
   let currentValues ← groups.mapM ParameterStorage.cudaValue
-  let mut state ← stateRef.get
   for (group, currentValue) in groups.zip currentValues do
     let p := group.parameter
+    let previous? := (← stateRef.get).get? group.id
     let next ← withCUDAStorageGradient group grads fun gAny => do
       if _hs : gAny.shape = p.shape then
         let pBuf := currentValue.buffer
-        let previous ← match state.get? group.id with
+        let previous ← match previous? with
           | some b => pure (LibTorch.Buffer.onDeviceOf pBuf b)
           | none => LibTorch.Buffer.zerosLikeIO pBuf
         -- `optim.Optimizer.updateMomentumBuffer`: `b μ + g`.
@@ -658,9 +650,8 @@ def muonStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
         pure buffer
       else
         throw <| IO.userError "torch: internal grad shape mismatch during CUDA Muon"
-    state := state.insert group.id next
     -- With the parameter: a later group can fail.
-    stateRef.set state
+    stateRef.modify (·.insert group.id next)
 
 /-- SOAP state of one CUDA parameter (`TorchLean.optim.SOAP.State`): the moments in the basis,
 Shampoo's statistics and their bases for a matrix parameter, and the step count with its
@@ -712,7 +703,7 @@ basis`, by the reproducible product when `reproducible`. The estimates are summe
 `α`, as the specification does, by `Buffer.eigenOrder`, which reads nothing on the host; `α` must
 be binary32 or binary64 (`TensorTransfer.dtype?`), as every scalar whose buffers the QR
 factorization takes is. Returns the new basis and the order, as a device buffer of indices. -/
-def soapRefreshCUDA {α : Type} [Storage α] [TensorTransfer α] (reproducible : Bool)
+def soapRefreshCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α] (reproducible : Bool)
     (statistic basis : Buffer) (k : ℕ) : IO (Buffer × Buffer) := do
   let ku := k.toUInt32
   let product := Buffer.bmm reproducible statistic basis 1 ku ku ku
@@ -747,7 +738,7 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (s : Session α) (stateRef : IO.Ref CUDASOAPState)
     (lr beta1 beta2 eps weightDecay shampooBeta : α) (preconditionFrequency : ℕ)
     (grads : LibTorch.Tape.SparseGradMap) : IO Unit := do
-  if !s.options.isCUDA then
+  if !s.options.usesLibTorch then
     throw <| IO.userError "torch: soapStepAllCUDAMap called on non-CUDA eager session"
   let lrF ← TensorTransfer.toFloat (α := α) lr
   let beta1F ← TensorTransfer.toFloat (α := α) beta1
@@ -765,9 +756,9 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
   checkOptimizerInputs "CUDA SOAP" t0 params grads
   let groups ← parameterStorages s
   let currentValues ← groups.mapM ParameterStorage.cudaValue
-  let mut state ← stateRef.get
   for (group, currentValue) in groups.zip currentValues do
     let p := group.parameter
+    let previous? := (← stateRef.get).get? group.id
     -- With the parameter's device selected, the statistics and bases made for it are made there.
     let next ← withCUDAStorageGradient group grads fun gAny =>
         LibTorch.withDevice currentValue.buffer.device do
@@ -824,7 +815,7 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
                   (LibTorch.Buffer.bmm reproducible g g 1 nu mu nu 1 0)
                   keepShampoo)) }
           | _, _, _ => st
-        match state.get? group.id with
+        match previous? with
         | none =>
           -- The first step records the statistics and the first bases, and leaves `p` alone.
           let zeros ← LibTorch.Buffer.zerosLikeIO pBuf size
@@ -885,9 +876,8 @@ def soapStepCUDA {α : Type} [Storage α] [Context α] [TensorTransfer α]
           pure next
       else
         throw <| IO.userError "torch: internal grad shape mismatch during CUDA SOAP"
-    state := state.insert group.id next
     -- With the parameter: a later group can fail.
-    stateRef.set state
+    stateRef.modify (·.insert group.id next)
 
 /-- The history the device optimizers keep between steps for the parameters of one session:
 Adam's and AdamW's configuration and moments, Muon's momentum buffers, SOAP's state, and the rule

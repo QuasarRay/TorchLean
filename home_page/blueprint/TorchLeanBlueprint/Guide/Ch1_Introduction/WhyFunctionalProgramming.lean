@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,7 +37,8 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device
+open TorchLean
+open TorchLean.Options.Words
 open Shape (size)
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
@@ -187,7 +188,7 @@ For a two-layer MLP:
 def wfMlp : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 4,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 4 1
   ]
 
@@ -235,7 +236,7 @@ state of the first model:
 def wfWide : nn.Sequential [2] [1] :=
   nn.build 2026 <| nn.Sequential![
     nn.linear 2 6,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 6 1
   ]
 
@@ -277,7 +278,7 @@ fail to elaborate:
 def wfBroken : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 4,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 6 1
   ]
 ```
@@ -450,11 +451,11 @@ The `seed` of a trainer configuration is used only when the model still needs in
 -- ignores it.
 def wfFromBuilder :=
   Trainer.create wfMlp
-    { objective := .mse, seed := 2026 }
+    { objective := mse, seed := 2026 }
 
 def wfFromValue :=
   Trainer.create wfInit
-    { objective := .mse, seed := 999 }
+    { objective := mse, seed := 999 }
 
 example : Tensor Float [2] → IO (Tensor Float [1]) :=
   wfFromBuilder.predict
@@ -587,7 +588,7 @@ optimizer state has no dtype of its own: the update runs in the precision of the
 `optim.MomentumSGD.update` takes its state as an argument and is polymorphic in the scalar type, so
 one definition can be instantiated over $`\mathbb{R}`, where the recurrence above holds exactly,
 and over a rounded arithmetic that models machine execution. `NF.MomentumSGD.contract` in
-{src "TorchLean/Verify/RuntimeApprox/NF/Optimizers.lean"}[`NF/Optimizers.lean`] sets both
+{src "TorchLean/Verify/Roundoff/NF/Optimizers.lean"}[`NF/Optimizers.lean`] sets both
 `updateExact` and `updateRuntime` to `optim.MomentumSGD.update`, with the exact state over
 $`\mathbb{R}` and the runtime state over the rounded type. Its `update_sound` field proves that
 one step preserves the approximation relation: if the state, parameters and gradients are within
@@ -785,7 +786,7 @@ def wfDrop : nn.Sequential [4] [4] :=
 
 #eval do
   let m ← nn.Module.instantiate wfDrop
-    { backend := .maintained cpu }
+    { backend := cpu }
   m.eval
   let a ← m.forward [1.0, 1.0, 1.0, 1.0]
   m.train
@@ -795,7 +796,7 @@ def wfDrop : nn.Sequential [4] [4] :=
 ```
 ```leanOutput wfDropout (whitespace := lax)
 eval  = [1.000000, 1.000000, 1.000000, 1.000000]
-train = [0.000000, 2.000000, 0.000000, 2.000000]
+train = [2.000000, 0.000000, 2.000000, 0.000000]
 ```
 
 Evaluation leaves the four ones unchanged. Training keeps two entries and doubles them. This mask
@@ -918,4 +919,4 @@ against throughout is {Informal.citet pytorch2019}[].
   {src "TorchLean/NN/Sequential.lean"}[`Sequential`],
   {src "TorchLean/NN/Optimizer/Update.lean"}[`optim`],
   {src "TorchLean/NN/Optimizer/TensorOptimizer.lean"}[`optim.TensorOptimizer`], and
-  {src "TorchLean/Verify/RuntimeApprox/OptimizerContract.lean"}[`optim.Contract`].
+  {src "TorchLean/Verify/Roundoff/OptimizerContract.lean"}[`optim.Contract`].

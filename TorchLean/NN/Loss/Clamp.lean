@@ -8,7 +8,7 @@ module
 
 public import TorchLean.Tensor.Layers.Loss.Axis
 public import TorchLean.Tensor.Context.Real
-import TorchLean.NN.Gradients.Activation
+import TorchLean.NN.FDeriv.Activation
 
 /-!
 # Clamped probability losses over the reals

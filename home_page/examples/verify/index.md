@@ -28,13 +28,15 @@ automatic differentiation intact.
 From the TorchLean repository root, install the Python package and build the checker:
 
 ```bash
-python -m pip install -e python
-scripts/lake.sh build verify
+python -m pip install -e languages/python
+scripts/lake.sh build torchlean_check
 ```
 
-The optional Python binding in `python/native` calls the same checker inside Python. Once it's
-installed, `compile` and `verify` select it automatically, and a `checker=` argument selects an
-executable instead.
+With CPython 3.14 or later, Lean and a C compiler, the install also builds the checker into the
+package as an [optional
+extension](https://github.com/lean-dojo/TorchLean/blob/main/languages/python/README.md#installing).
+`compile` and `verify` then call it inside Python, and a `checker=` argument selects an executable
+instead.
 
 ## Capturing a function
 
@@ -123,7 +125,7 @@ Each requested check has its own result:
 | Request | A successful result means |
 | --- | --- |
 | `types` | The typed artifact passes the shared dependency, arity, and shape checks, operand/result types, explicit casts, and the program interface are consistent, and every lowered value has the element type and shape that PyTorch or JAX recorded in the capture (`declared_types`). |
-| `execute` | CPU reference execution completed for the supplied arguments, and `report["outputs"]` holds every result. |
+| `execute` | The reference execution completed for the supplied arguments, and `report["outputs"]` holds every result. |
 | `compare` | Its output types, shapes, and complete binary words match the supplied reference for those arguments. Two NaN results match whatever their sign and payload, which the IR leaves unspecified; with `bitwise=True`, their words are compared too. |
 
 After an execution, `report["outputs"]` holds each result with its `element_type`, `dtype`, `shape`
@@ -318,7 +320,7 @@ report = torchlean.verify(square, x, export="Proofs/Square.lean")
 
 The generated module embeds the capture document and defines `Square.program`, the typed program of
 its artifact. `Square.artifact_decoded` proves that `Square.artifact` is the decoding of that
-document's artifact, and `Square.program_checked` proves `Program.check .reference`, the program's
+document's artifact, and `Square.program_checked` proves `Program.check` at the reference runtime (`IR.Program.Machine.reference`), the program's
 dependency, shape, type and interface checks. Both proofs go through Lean's kernel. Opening the
 file in Lean, or running `scripts/lake.sh env lean Proofs/Square.lean`, checks them (export itself
 writes the file without launching a compiler). A proof project that imports `Proofs.Square` can
@@ -356,9 +358,9 @@ imported computation.
 
 ## Selecting the checker
 
-The Python API uses the locally built `verify` executable and never builds it. `TORCHLEAN_VERIFY`
-sets an executable path, as does `checker="/path/to/verify"`. A complete command can also be given
-as an argument list:
+The Python API uses the checker built in the checkout, `torchlean_check` (or `verify` where only that
+is built), and never builds it. `TORCHLEAN_VERIFY` sets the path of a `verify` executable, as does
+`checker="/path/to/verify"`. A complete command can also be given as an argument list:
 
 ```python
 artifact = square.torchlean.artifact

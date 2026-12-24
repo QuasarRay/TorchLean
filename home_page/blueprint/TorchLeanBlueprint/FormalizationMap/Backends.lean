@@ -9,8 +9,8 @@ import TorchLean.NN.PyTorch.Export.IR
 import TorchLean.NN.IR.Loaded
 import TorchLean.NN.PyTorch.Import.State
 import TorchLean.NN.Loss
-import TorchLean.NN.Ops.Pure
-import TorchLean.NN.Ops.Tensor
+import TorchLean.NN.Program.Ops.Pure
+import TorchLean.NN.Program.Ops.Tensor
 import TorchLean.NN.Session.Random
 import TorchLean.NN.ScalarTrainer.Loss
 import TorchLean.Tensor.Op.Pointwise.Real
@@ -52,7 +52,7 @@ builds its capsule for one operator.
 
 :::definition "backend_numerical_policy" (parent := "backend_selection") (lean := "TorchLean.Backend.NumericalPolicy")
 A capsule's numerical policy is its reduction order: `fixed order` for a `Tensor.ReduceOrder`, with
-`fixed .leftFold` the left fold used by the canonical tensor semantics, `fixedOrExact order` for
+`fixed leftFold` the left fold used by the canonical tensor semantics, `fixedOrExact order` for
 that order unless the checked arithmetic selects exact replay, `implementationDefined` for native
 and library accumulations, or `notApplicable`. Numerical certificates read this field so that a
 range trace computed for the left fold isn't reused for an implementation-defined schedule.
@@ -216,8 +216,8 @@ Checked import of captured PyTorch graph artifacts and state dicts, and the oper
 A registered operator (`TorchLean.Op`) is written to an artifact as its codec record:
 `TorchLean.Op.encode` gives the operator's tag and its implicit shapes and attributes, and
 `TorchLean.Op.decode` reads a record back into an operator and rejects a malformed record. The
-PyTorch, JAX and ONNX captures of `python/torchlean` write the same records, with the record
-version and the operator codes of the op table `TorchLean.IR.opTable`.
+PyTorch, JAX and ONNX captures of `languages/python/torchlean` write the same records, with the
+record version and the operator codes of the op table `TorchLean.IR.opTable`.
 :::
 
 :::theorem "pytorch_op_wire_round_trip" (parent := "external_graph_bridges") (lean := "TorchLean.Op.decode_encode")
@@ -247,9 +247,9 @@ an artifact is refused.
 :::
 
 :::theorem "pytorch_graph_import_well_shaped" (parent := "external_graph_bridges") (lean := "TorchLean.IR.load_ok")
-`IR.load_ok`: if {uses "pytorch_graph_import"}[the loader] returns `.ok (p, P)` for a document,
-then `p.check .reference = .ok ()` (the structural check `TorchLean.IR.Program.check` under the
-reference runtime) and `P.check p = .ok ()` (`TorchLean.IR.Program.Payload.check`).
+`IR.load_ok`: if {uses "pytorch_graph_import"}[the loader] returns `.ok (p, P)` for a document, then
+`p.check IR.Program.Machine.reference = .ok ()` (the structural check `TorchLean.IR.Program.check`
+under the reference runtime) and `P.check p = .ok ()` (`TorchLean.IR.Program.Payload.check`).
 
 Downstream code can therefore rely on the shape equations of an accepted program. Numerical
 agreement with the captured Python model is not part of the statement: it also requires a correct
@@ -278,7 +278,8 @@ value.
 :::
 
 :::definition "pytorch_state_import" (parent := "external_graph_bridges") (lean := "TorchLean.PyTorch.readState")
-The state importer reads a `torchlean.state` document, which `python/torchlean/state.py` writes
+The state importer reads a `torchlean.state` document, which `languages/python/torchlean/state.py`
+writes
 from a module's `state_dict()`, against a signature: a list of PyTorch names, each with a shape and
 a scalar type, such as the float32 weights and the int64 counter of a batch norm. Tensor `i` comes
 from the entry under the `i`-th name. The entries must be exactly the names, which must not repeat,

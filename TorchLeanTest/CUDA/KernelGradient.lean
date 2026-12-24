@@ -10,6 +10,7 @@ public import TorchLean.CUDA.Kernel.Gradient
 public import TorchLean.NN.Kernel.Tensor
 public import TorchLean.Tensor.Literal
 public import TorchLeanTest.Harness
+public import TorchLeanTest.Harness.Runtime
 import TorchLean.CUDA.Kernel.Elab
 
 /-!
@@ -33,8 +34,10 @@ that product is `-0`, since the gradient adds the zero terms of the other output
 finite: an infinite or NaN partial derivative makes every gradient entry NaN, as the kernel README
 explains. On small integers every operation of the matrix-vector product and of the row products
 is exact, and so are their tangents and gradients (`Wᵀ cot` and `cot vᵀ` for the product with a
-vector, `cot` times the product of the other entries of the row for the row products). On CUDA
-every derivative kernel has the bits of the CPU run.
+vector, `cot` times the product of the other entries of the row for the row products). The tangents
+of the absolute value and the square root are the CPU tape's rules, `Context.sign x * dx` and
+`dx / (2 |sqrt x|)`, at signed zeros and infinities too. On CUDA every derivative kernel has the
+bits of the CPU run.
 -/
 
 @[expose] public section
@@ -42,7 +45,7 @@ every derivative kernel has the bits of the CPU run.
 namespace TorchLeanTest.CUDA.KernelGradient
 open TorchLean
 
-open Backend.Device TorchLean.Tensor
+open TorchLean.Tensor
 open scoped Kernel
 
 /-- A scalar format of the checks: its name, its conversions from and to binary64, and its bits. -/
@@ -133,7 +136,7 @@ def runOn (format : CheckFormat α) (label : String) (comparisons : IO.Ref (Arra
     IO (Tensor α [n]) := do
   let expected ← program.run inputs [n]
   comparisons.modify (·.push do
-    let actual ← program.run inputs [n] (device := .cuda)
+    let actual ← program.run inputs [n] (device := (← Harness.Runtime.device))
     for i in List.finRange n do
       unless format.toBits actual[i] == format.toBits expected[i] do
         throw <| IO.userError s!"{label} ({format.name})[{i}]: CUDA bits \
@@ -269,6 +272,26 @@ def checkRowProducts (format : CheckFormat α) (program : Kernel.Program α)
         throw <| IO.userError s!"row product gradient[{r}, {c}] ({format.name}): \
           {gradient[a]}, expected {f cot[r] * others c}"
 
+/-- The tangents of the entrywise absolute value and square root in binary64 are the rules of the
+CPU tape's pullbacks of `abs` and `sqrt`, `Context.sign x * dx` and `dx / (2 |sqrt x|)`: `-0` at
+`-0` for the first and `+inf` at either zero for the second. -/
+def checkFunctions (comparisons : IO.Ref (Array (IO Unit))) : IO Unit := do
+  let direction : Tensor Float [8] := Tensor.ofFn fun _ => 1.5
+  let absolute : Kernel.Program Float := Program.of (fun (x : Float) => x.abs)
+  let root : Kernel.Program Float := Program.of (fun (x : Float) => x.sqrt)
+  let xs : Tensor Float [8] := [-0.0, 0, 1, -1, 4, 1 / 0, -1 / 0, 0.25]
+  let ys : Tensor Float [8] := [-0.0, 0, 1, 4, 1 / 0, 0.25, 2, 9]
+  let abs ← runOn .binary64 "abs tangent" comparisons (absolute.tangent 1)
+    (.cons xs (.cons direction .nil)) 8
+  let sqrt ← runOn .binary64 "sqrt tangent" comparisons (root.tangent 1)
+    (.cons ys (.cons direction .nil)) 8
+  for i in List.finRange 8 do
+    let x := xs[i]
+    let sign : Float := if x > 0 then 1 else if x < 0 then -1 else x
+    unless abs[i].toBits == (sign * 1.5).toBits &&
+        sqrt[i].toBits == (1.5 / (2 * ys[i].sqrt.abs)).toBits do
+      throw <| IO.userError s!"abs or sqrt tangent at {i}: {abs[i]}, {sqrt[i]}"
+
 /-- Run the derivative checks in binary32 and in binary64 on the CPU, and give the CUDA check that
 compares the GPU runs with the bits of the CPU runs. -/
 def run : IO (List (IO Unit)) := do
@@ -291,7 +314,8 @@ def run : IO (List (IO Unit)) := do
   checkQuotient .binary64 quotient64 comparisons
   checkMatVec .binary64 matVec64 comparisons
   checkRowProducts .binary64 rowProducts64 comparisons
-  IO.println "tangent and gradient kernels: derivatives, pairing, exact sums: ok"
+  checkFunctions comparisons
+  IO.println "tangent and gradient kernels: derivatives, pairing, exact sums, abs and sqrt: ok"
   pure [do
     for comparison in ← comparisons.get do
       comparison

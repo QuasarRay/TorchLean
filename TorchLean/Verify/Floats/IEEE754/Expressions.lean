@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.Floats.IEEE754
-public import TorchLean.Verify.RuntimeApprox.Tolerance
+public import TorchLean.Verify.Roundoff.Tolerance
 
 /-!
 # Scalar expression refinement

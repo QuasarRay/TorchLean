@@ -33,6 +33,7 @@ open TorchLean.Tensor
 
 namespace TorchLeanExamples.Verification.Lyapunov
 open TorchLean
+open TorchLean.Options.Words
 
 /-- State dimension for the 2D Lyapunov example. -/
 abbrev xDim : Nat := 2
@@ -96,13 +97,13 @@ def controllerOutput
     (x : Ops.Ref (m := m) (α := β) xShape)
     (scaleU : β) : m (Ops.Ref (m := m) (α := β) []) := do
   let uPre ← Ops.apply (m := m) (α := β)
-      (.linear (lead := []) (inDim := xDim) (outDim := uDim)) (wC, bC, x, ())
-  let uT ← Ops.apply (m := m) (α := β) (.tanh (s := uShape)) (uPre, ())
-  let uVec ← Ops.apply (m := m) (α := β) (.scale (s := uShape))
+      (Op.linear (lead := []) (inDim := xDim) (outDim := uDim)) (wC, bC, x, ())
+  let uT ← Ops.apply (m := m) (α := β) (Op.tanh (s := uShape)) (uPre, ())
+  let uVec ← Ops.apply (m := m) (α := β) (Op.scale (s := uShape))
       (uT, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar scaleU)),
         ())
   Ops.apply (m := m) (α := β)
-      (.indexAt (s := [uDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨0, by decide⟩) (uVec, ())
+      (indexAt (s := [uDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨0, by decide⟩) (uVec, ())
 
 /-- Evaluate the Lyapunov network together with its analytic gradient in the state coordinates. -/
 @[noinline, nospecialize]
@@ -121,46 +122,46 @@ def valueAndGradient
     m (Ops.Ref (m := m) (α := β) [] ×
       Ops.Ref (m := m) (α := β) xShape) := do
   let z1 ← Ops.apply (m := m) (α := β)
-      (.linear (lead := []) (inDim := xDim) (outDim := width)) (w1, b1, x, ())
-  let h1 ← Ops.apply (m := m) (α := β) (.tanh (s := [width])) (z1, ())
+      (Op.linear (lead := []) (inDim := xDim) (outDim := width)) (w1, b1, x, ())
+  let h1 ← Ops.apply (m := m) (α := β) (Op.tanh (s := [width])) (z1, ())
   let sVec ← Ops.apply (m := m) (α := β)
-      (.linear (lead := []) (inDim := width) (outDim := 1)) (w2, b2, h1, ())
+      (Op.linear (lead := []) (inDim := width) (outDim := 1)) (w2, b2, h1, ())
   let s0 : Ops.Ref (m := m) (α := β) [] ←
-    Ops.apply (m := m) (α := β) (.reshape (s := [1]) (t := []) (by
+    Ops.apply (m := m) (α := β) (Op.reshape (s := [1]) (t := []) (by
       simp)) (sVec, ())
-  let V ← Ops.apply (m := m) (α := β) (.mul (s := [])) (s0, s0, ())
+  let V ← Ops.apply (m := m) (α := β) (Op.mul (s := [])) (s0, s0, ())
 
   let w2Row : Ops.Ref (m := m) (α := β) [width] ←
     Ops.apply (m := m) (α := β)
-        (.reshape (s := [1, width]) (t := [width]) (by
+        (Op.reshape (s := [1, width]) (t := [width]) (by
       simp)) (w2, ())
-  let h1Sq ← Ops.apply (m := m) (α := β) (.mul (s := [width])) (h1, h1, ())
+  let h1Sq ← Ops.apply (m := m) (α := β) (Op.mul (s := [width])) (h1, h1, ())
   let oneW ← Ops.apply (m := m) (α := β)
-      (.broadcast (s := []) (t := [width]) (Shape.scalar_canBroadcastTo [width]).dims
+      (Op.broadcast (s := []) (t := [width]) (Shape.scalar_canBroadcastTo [width]).dims
         (Shape.scalar_canBroadcastTo [width]).broadcastDims) (oneS, ())
-  let dh ← Ops.apply (m := m) (α := β) (.sub (s := [width])) (oneW, h1Sq, ())
-  let gHidden ← Ops.apply (m := m) (α := β) (.mul (s := [width]))
+  let dh ← Ops.apply (m := m) (α := β) (Op.sub (s := [width])) (oneW, h1Sq, ())
+  let gHidden ← Ops.apply (m := m) (α := β) (Op.mul (s := [width]))
       (w2Row, dh, ())
   let gHiddenM ← Ops.apply (m := m) (α := β)
-      (.reshape (s := [width]) (t := [width, 1]) (by
+      (Op.reshape (s := [width]) (t := [width, 1]) (by
       simp)) (gHidden, ())
   let w1T ← Ops.apply (m := m) (α := β)
-      (.permute (s := [width, xDim]) (Shape.adjacentSwap [width, xDim] 0)
+      (Op.permute (s := [width, xDim]) (Shape.adjacentSwap [width, xDim] 0)
         (Shape.swapAdjacentAtDepth [width, xDim] 0) (by tensor_shape)) (w1, ())
   let dsM ← Ops.apply (m := m) (α := β)
-      (.matmul (batchA := []) (batchB := []) (batch := []) (m := xDim) (n := width) (p := 1) false
+      (Op.matmul (batchA := []) (batchB := []) (batch := []) (m := xDim) (n := width) (p := 1) false
         false (fun h => nomatch h) (fun h => nomatch h) Shape.BroadcastTo.proof
         Shape.BroadcastTo.proof) (w1T, gHiddenM, ())
   let ds ← Ops.apply (m := m) (α := β)
-      (.reshape (s := [xDim, 1]) (t := xShape) (by
+      (Op.reshape (s := [xDim, 1]) (t := xShape) (by
       simp [xShape])) (dsM, ())
   let k : Ops.Ref (m := m) (α := β) [] ←
-    Ops.apply (m := m) (α := β) (.scale (s := []))
+    Ops.apply (m := m) (α := β) (Op.scale (s := []))
         (s0, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar two)), ())
   let kV ← Ops.apply (m := m) (α := β)
-      (.broadcast (s := []) (t := xShape) (Shape.scalar_canBroadcastTo xShape).dims
+      (Op.broadcast (s := []) (t := xShape) (Shape.scalar_canBroadcastTo xShape).dims
         (Shape.scalar_canBroadcastTo xShape).broadcastDims) (k, ())
-  let gradV ← Ops.apply (m := m) (α := β) (.mul (s := xShape)) (kV, ds, ())
+  let gradV ← Ops.apply (m := m) (α := β) (Op.mul (s := xShape)) (kV, ds, ())
   pure (V, gradV)
 
 /-- Evaluate the closed-loop van der Pol-like dynamics at `x`. -/
@@ -173,25 +174,25 @@ def closedLoopDynamics
     (u0 oneS : Ops.Ref (m := m) (α := β) [])
     (mu one : β) : m (Ops.Ref (m := m) (α := β) xShape) := do
   let x1 ← Ops.apply (m := m) (α := β)
-      (.indexAt (s := [xDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨0, by decide⟩) (x, ())
+      (indexAt (s := [xDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨0, by decide⟩) (x, ())
   let x2 ← Ops.apply (m := m) (α := β)
-      (.indexAt (s := [xDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨1, by decide⟩) (x, ())
-  let x1Sq0 ← Ops.apply (m := m) (α := β) (.mul (s := [])) (x1, x1, ())
-  let oneMinus ← Ops.apply (m := m) (α := β) (.sub (s := []))
+      (indexAt (s := [xDim]) ⟨0, Shape.AxisInBounds.proof⟩ ⟨1, by decide⟩) (x, ())
+  let x1Sq0 ← Ops.apply (m := m) (α := β) (Op.mul (s := [])) (x1, x1, ())
+  let oneMinus ← Ops.apply (m := m) (α := β) (Op.sub (s := []))
       (oneS, x1Sq0, ())
-  let term0 ← Ops.apply (m := m) (α := β) (.mul (s := [])) (oneMinus, x2, ())
-  let term ← Ops.apply (m := m) (α := β) (.scale (s := []))
+  let term0 ← Ops.apply (m := m) (α := β) (Op.mul (s := [])) (oneMinus, x2, ())
+  let term ← Ops.apply (m := m) (α := β) (Op.scale (s := []))
       (term0, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar mu)), ())
-  let negx1 ← Ops.apply (m := m) (α := β) (.scale (s := []))
+  let negx1 ← Ops.apply (m := m) (α := β) (Op.scale (s := []))
       (x1, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar (-one))),
         ())
-  let dx2pre ← Ops.apply (m := m) (α := β) (.add (s := [])) (negx1, term, ())
-  let dx2 ← Ops.apply (m := m) (α := β) (.add (s := [])) (dx2pre, u0, ())
+  let dx2pre ← Ops.apply (m := m) (α := β) (Op.add (s := [])) (negx1, term, ())
+  let dx2 ← Ops.apply (m := m) (α := β) (Op.add (s := [])) (dx2pre, u0, ())
   let x2V ← Ops.apply (m := m) (α := β)
-      (.reshape (s := []) (t := [1]) (by simp)) (x2, ())
+      (Op.reshape (s := []) (t := [1]) (by simp)) (x2, ())
   let dx2V ← Ops.apply (m := m) (α := β)
-      (.reshape (s := []) (t := [1]) (by simp)) (dx2, ())
-  Ops.apply (m := m) (α := β) (.cat (s := .dim 0 []) ⟨0, by simp⟩ [1, 1])
+      (Op.reshape (s := []) (t := [1]) (by simp)) (dx2, ())
+  Ops.apply (m := m) (α := β) (Op.cat (s := .dim 0 []) ⟨0, by simp⟩ [1, 1])
       (x2V, dx2V, ())
 
 /-- Sum the positivity and decrease penalties formed from `V`, `∇V` and the closed-loop dynamics. -/
@@ -204,24 +205,24 @@ def lossFromDynamics
     (V : Ops.Ref (m := m) (α := β) [])
     (gradV dynamics : Ops.Ref (m := m) (α := β) xShape)
     (cV cD : β) : m (Ops.Ref (m := m) (α := β) []) := do
-  let prod ← Ops.apply (m := m) (α := β) (.mul (s := xShape))
+  let prod ← Ops.apply (m := m) (α := β) (Op.mul (s := xShape))
       (gradV, dynamics, ())
   let Vdot ← nn.functional.sum (m := m) (α := β) prod
-  let xSqV ← Ops.apply (m := m) (α := β) (.mul (s := xShape)) (x, x, ())
+  let xSqV ← Ops.apply (m := m) (α := β) (Op.mul (s := xShape)) (x, x, ())
   let xSq ← nn.functional.sum (m := m) (α := β) xSqV
-  let posScaled ← Ops.apply (m := m) (α := β) (.scale (s := []))
+  let posScaled ← Ops.apply (m := m) (α := β) (Op.scale (s := []))
       (xSq, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar cV)), ())
-  let posExpr ← Ops.apply (m := m) (α := β) (.sub (s := []))
+  let posExpr ← Ops.apply (m := m) (α := β) (Op.sub (s := []))
       (posScaled, V, ())
-  let posPenalty ← Ops.apply (m := m) (α := β) (.relu (s := []))
+  let posPenalty ← Ops.apply (m := m) (α := β) (Op.relu (s := []))
       (posExpr, ())
-  let decScaled ← Ops.apply (m := m) (α := β) (.scale (s := []))
+  let decScaled ← Ops.apply (m := m) (α := β) (Op.scale (s := []))
       (V, .data (Ops.dataConst (m := m) (α := β) (Tensor.scalar cD)), ())
-  let decExpr ← Ops.apply (m := m) (α := β) (.add (s := []))
+  let decExpr ← Ops.apply (m := m) (α := β) (Op.add (s := []))
       (Vdot, decScaled, ())
-  let decPenalty ← Ops.apply (m := m) (α := β) (.relu (s := []))
+  let decPenalty ← Ops.apply (m := m) (α := β) (Op.relu (s := []))
       (decExpr, ())
-  Ops.apply (m := m) (α := β) (.add (s := [])) (posPenalty, decPenalty, ())
+  Ops.apply (m := m) (α := β) (Op.add (s := [])) (posPenalty, decPenalty, ())
 
 /-- The full training loss as a graph program: the positivity penalty plus the decrease penalty.
 Both Lean stages train on it, and IBP and CROWN bound it at the end.

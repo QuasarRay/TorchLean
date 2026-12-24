@@ -6,17 +6,17 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Einops.Check.ParseShape
-public import TorchLean.Tensor.Native.Construction
-public import TorchLean.Tensor.Einops.Lowering.Einsum
-public import TorchLean.Tensor.Einops.Lowering.Pack
-public import TorchLean.Tensor.Einops.Lowering.Reduce
-public import TorchLean.Tensor.Einops.Lowering.TransformFusion
+public import TorchLean.Tensor.Einops.Ops.Einsum
+public import TorchLean.Tensor.Einops.Ops.Pack
+public import TorchLean.Tensor.Einops.Ops.Transform
 
 /-!
-# The lowering table of `einops` and `einops?`
+# The programs of `einops` and `einops?`
 
-Each entry names a lowering, the number of its arguments, the positions of its runtime tensor
-inputs, its `einops?` family, its denotation and its correctness theorem. `einops?` reads the
+Each entry names a program the einops syntax elaborates to, the number of its arguments, the
+positions of its runtime tensor inputs, its `einops?` family, its denotation and its correctness
+theorem. The programs are those of the operator table (`TorchLean.Einops.OpTable`), and
+`Semantics.denoteEinsum`, which an einsum at a scalar in a higher universe runs. `einops?` reads the
 table to find, classify and report applications. `einops` reads it to recognize and rewrite them.
 -/
 
@@ -26,9 +26,9 @@ namespace TorchLean.Einops
 
 open Lean
 
-/-- A lowering that `einops` and `einops?` recognize, or the `parse_shape` metadata check. -/
+/-- A program that `einops` and `einops?` recognize, or the `parse_shape` metadata check. -/
 structure LoweringEntry where
-  /-- The lowering constant. -/
+  /-- The program constant. -/
   head : Name
   /-- The number of arguments of a complete application, implicit ones included. -/
   arity : Nat
@@ -36,18 +36,17 @@ structure LoweringEntry where
   tensorArguments : Array Nat
   /-- The family that `einops?` reports, absent outside the reported families. -/
   family? : Option String := none
-  /-- The semantics that `correctness` identifies the lowering with. -/
+  /-- The semantics that `correctness` identifies the program with. -/
   denotation : Name := .anonymous
   /-- Further semantic constants whose presence in a target shows the family. -/
   stages : Array Name := #[]
-  /-- The correctness theorem of the lowering, anonymous for the metadata check. -/
+  /-- The correctness theorem of the program, anonymous for the metadata check and for a
+  denotation. -/
   correctness : Name := .anonymous
-  /-- Correctness theorems for one final checked operation, keyed by its report label. -/
-  operationCorrectness : List (String × Name) := []
 
 namespace LoweringEntry
 
-/-- Whether an expression applies the lowering to exactly `arity` arguments. -/
+/-- Whether an expression applies the program to exactly `arity` arguments. -/
 def isApp (entry : LoweringEntry) (expression : Expr) : Bool :=
   expression.isAppOfArity entry.head entry.arity
 
@@ -63,108 +62,107 @@ end Report
 
 namespace LoweringEntry
 
-/-- The fused shape transformation, one source read per output entry. -/
-def transformFused : LoweringEntry where
-  head := ``Lowering.transformFused
-  arity := 10
-  tensorArguments := #[9]
-  correctness := ``Lowering.transformFused_eq_pull
-  operationCorrectness := [
-    ("rearrange", ``Lowering.transformFused_eq_rearrange),
-    ("expand", ``Lowering.transformFused_eq_expand)]
-
-/-- The rearrange lowering. -/
+/-- The rearrange program. -/
 def rearrange : LoweringEntry where
-  head := ``Lowering.rearrange
+  head := ``OpTable.rearrange
   arity := 4
   tensorArguments := #[3]
   family? := some "rearrange"
   denotation := ``Semantics.denoteRearrange
-  correctness := ``Lowering.rearrange_eq_denoteRearrange
+  correctness := ``OpTable.rearrange_eq_denoteRearrange
 
-/-- The expand lowering. -/
+/-- The expand program. -/
 def expand : LoweringEntry where
-  head := ``Lowering.expand
+  head := ``OpTable.expand
   arity := 4
   tensorArguments := #[3]
   family? := some "expand"
   denotation := ``Semantics.denoteExpand
-  correctness := ``Lowering.expand_eq_denoteExpand
+  correctness := ``OpTable.expand_eq_denoteExpand
 
-/-- The reduction lowering through an ordered fold with a finalizer. -/
-def reduceFold : LoweringEntry where
-  head := ``Lowering.reduceFold
-  arity := 12
-  tensorArguments := #[9]
-  family? := some "reduction"
-  denotation := ``Semantics.denoteOrderedReduce
-  correctness := ``Lowering.reduceFold_eq_denoteOrderedReduce
-
-/-- The reduction lowering through an ordered fold from the first value of each fiber. -/
-def reduceNonemptyFold : LoweringEntry where
-  head := ``Lowering.reduceNonemptyFold
+/-- The reduction on the table, `Tensor.reduce` with a `ReduceOp`. -/
+def reduce : LoweringEntry where
+  head := ``OpTable.reduce
   arity := 8
   tensorArguments := #[5]
   family? := some "reduction"
-  denotation := ``Semantics.denoteOrderedReduceNonempty
-  correctness := ``Lowering.reduceNonemptyFold_eq_denoteOrderedReduceNonempty
+  denotation := ``Semantics.denoteOrderedReduce
+  stages := #[``Semantics.denoteOrderedReduceNonempty]
+  correctness := ``OpTable.reduce_eq_denoteOrderedReduce
 
-/-- The reduction lowering through an aggregate of each fiber. -/
-def reduce : LoweringEntry where
-  head := ``Lowering.reduce
-  arity := 9
+/-- The mean on the table, `Tensor.mean`. -/
+def mean : LoweringEntry where
+  head := ``OpTable.mean
+  arity := 6
+  tensorArguments := #[4]
+  family? := some "reduction"
+  denotation := ``Semantics.denoteOrderedReduce
+  correctness := ``OpTable.mean_eq_denoteOrderedReduce
+
+/-- The fold over the fibers of a reduction, with a seed and a finalizer. -/
+def reduceFold : LoweringEntry where
+  head := ``OpTable.reduceFold
+  arity := 10
+  tensorArguments := #[9]
+  family? := some "reduction"
+  denotation := ``Semantics.denoteOrderedReduce
+  correctness := ``OpTable.reduceFold_eq_denoteOrderedReduce
+
+/-- The fold over nonempty fibers from the first entry of each. -/
+def reduceNonemptyFold : LoweringEntry where
+  head := ``OpTable.reduceNonemptyFold
+  arity := 6
+  tensorArguments := #[5]
+  family? := some "reduction"
+  denotation := ``Semantics.denoteOrderedReduceNonempty
+  correctness := ``OpTable.reduceNonemptyFold_eq_denoteOrderedReduceNonempty
+
+/-- The reduction by a multiset aggregate of each fiber. -/
+def reduceWith : LoweringEntry where
+  head := ``OpTable.reduceWith
+  arity := 7
   tensorArguments := #[6]
   family? := some "reduction"
   denotation := ``Semantics.denoteReduce
-  correctness := ``Lowering.reduce_eq_denoteReduce
+  correctness := ``OpTable.reduceWith_eq_denoteReduce
 
-/-- The reduction lowering through an aggregate of each nonempty fiber. -/
-def reduceNonempty : LoweringEntry where
-  head := ``Lowering.reduceNonempty
-  arity := 10
-  tensorArguments := #[7]
-  family? := some "reduction"
-  denotation := ``Semantics.denoteReduceNonempty
-  correctness := ``Lowering.reduceNonempty_eq_denoteReduceNonempty
-
-/-- The einsum lowering through a generated kernel. -/
-def einsumKernel : LoweringEntry where
-  head := ``Lowering.einsumKernel
-  arity := 12
+/-- The einsum on the table, its reduction order last. Its correctness theorem and its report are
+those of the left fold, the order the `einsum` elaborator writes; the report reads no other
+order. -/
+def einsum : LoweringEntry where
+  head := ``OpTable.Einsum.einsum
+  arity := 9
   tensorArguments := #[7]
   family? := some "einsum"
   denotation := ``Semantics.denoteEinsum
   stages := #[``Semantics.einsumProduct]
-  correctness := ``Lowering.einsumKernel_eq_denoteEinsum
+  correctness := ``OpTable.Einsum.einsum_eq_denoteEinsum
 
-/-- The fused einsum lowering, its reduction order last. Its correctness theorem and its report are
-those of the left fold, the order the `einsum` elaborator writes; the report reads no other
-order. -/
-def einsum : LoweringEntry where
-  head := ``Lowering.einsum
-  arity := 9
+/-- The einsum denotation, which an einsum at a scalar in a higher universe runs. -/
+def einsumDenotation : LoweringEntry where
+  head := ``Semantics.denoteEinsum
+  arity := 8
   tensorArguments := #[7]
   family? := some "einsum"
   denotation := ``Semantics.denoteEinsum
-  correctness := ``Lowering.einsum_eq_denoteEinsum
 
-/-- The pack lowering. -/
+/-- The pack program. -/
 def pack : LoweringEntry where
-  head := ``Lowering.pack
+  head := ``OpTable.pack
   arity := 4
   tensorArguments := #[3]
   family? := some "pack/unpack"
   denotation := ``Semantics.denotePack
-  correctness := ``Lowering.pack_eq_denotePack
+  correctness := ``OpTable.pack_eq_denotePack
 
-/-- The unpack lowering. -/
+/-- The unpack program. -/
 def unpack : LoweringEntry where
-  head := ``Lowering.unpack
+  head := ``OpTable.unpack
   arity := 4
   tensorArguments := #[3]
   family? := some "pack/unpack"
   denotation := ``Semantics.denoteUnpack
-  correctness := ``Lowering.unpack_eq_denoteUnpack
+  correctness := ``OpTable.unpack_eq_denoteUnpack
 
 /-- The `parse_shape` metadata check, which has no tensor input. -/
 def parseShape : LoweringEntry where
@@ -172,20 +170,13 @@ def parseShape : LoweringEntry where
   arity := 2
   tensorArguments := #[]
 
-/-- The native kernel wrapper around a reference program, which `einops?` looks through. -/
-def nativeTensorKernel : LoweringEntry where
-  head := ``Native.tensorKernel
-  arity := 8
-  tensorArguments := #[3]
-  correctness := ``Native.tensorKernel_eq_reference
-
 end LoweringEntry
 
 /-- The applications that `einops?` reports, with each family contiguous and in report order. -/
 def reportedLowerings : Array LoweringEntry := #[
-  LoweringEntry.transformFused, LoweringEntry.rearrange, LoweringEntry.expand,
-  LoweringEntry.reduceFold, LoweringEntry.reduceNonemptyFold, LoweringEntry.reduce,
-  LoweringEntry.reduceNonempty, LoweringEntry.einsumKernel, LoweringEntry.einsum,
-  LoweringEntry.pack, LoweringEntry.unpack, LoweringEntry.parseShape]
+  LoweringEntry.rearrange, LoweringEntry.expand, LoweringEntry.reduce, LoweringEntry.mean,
+  LoweringEntry.reduceFold, LoweringEntry.reduceNonemptyFold, LoweringEntry.reduceWith,
+  LoweringEntry.einsum, LoweringEntry.einsumDenotation, LoweringEntry.pack, LoweringEntry.unpack,
+  LoweringEntry.parseShape]
 
 end TorchLean.Einops

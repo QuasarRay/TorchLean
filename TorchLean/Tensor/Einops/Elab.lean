@@ -15,7 +15,6 @@ public meta import TorchLean.Tensor.Datatype
 public meta import TorchLean.Tensor.Einops.Check.Einsum
 public meta import TorchLean.Tensor.Einops.Check.Pack
 public meta import TorchLean.Tensor.Einops.Check.Transform
-public meta import TorchLean.Tensor.Native.Construction
 public meta import TorchLean.Tensor.Einops.Elab.Syntax
 public meta import Lean.Elab.Tactic -- shake: keep
 meta import Mathlib.Tactic.Positivity -- shake: keep
@@ -25,7 +24,6 @@ public import TorchLean.Tensor.Einops.Semantics.Transform.RearrangeExpand -- sha
 public import TorchLean.Tensor.Einops.Semantics.Transform.Reduction -- shake: keep
 import Mathlib.Tactic.FinCases
 import TorchLean.Tensor.Datatype
-import TorchLean.Tensor.Native.Construction
 import TorchLean.Tensor.Einops.Elab.Syntax
 
 /-!
@@ -265,11 +263,20 @@ def sealCertificate (proposition certificate : Expr) : MetaM Expr := do
     (zetaDelta := true) (kind? := theoremKind)
 
 /--
-Close a generated value over its free locals in a compiled auxiliary definition named from `stem`.
-Let-bound locals stay parameters (`zetaDelta := false`), so the caller computes each one once.
+Seal a checked plan with no free or meta variable in a compiled auxiliary definition, reducible so
+that `whnfR` and the reports read through it. The term then names one constant, so compiled code
+reads the plan, and the arithmetic of its program over it, from closed terms computed once when the
+program starts, wherever the term sits. A plan over free variables (symbolic shapes) stays as it
+is.
 -/
-def sealAuxDefinition (stem : Name) (value : Expr) : TermElabM Expr := do
-  mkAuxDefinitionFor (← mkAuxName stem) value (zetaDelta := false)
+def sealPlan (checked : Expr) : TermElabM Expr := do
+  let checked ← instantiateMVars checked
+  if checked.hasFVar || checked.hasMVar then
+    return checked
+  let name ← mkAuxName `_einops_plan
+  let sealed ← mkAuxDefinitionFor name checked
+  setReducibleAttribute name
+  return sealed
 
 /--
 Build a proof-valued structure from its parameters, the fields already proved, and `decide`
@@ -428,22 +435,6 @@ def natSumExpr : List Expr → MetaM Expr
       rest.foldlM (init := first) fun total summand =>
         mkAppM ``Nat.add #[total, summand]
 
-/--
-Build index `index` of `Fin count` as `Fin.succ` applied `index` times to the zero of
-`Fin (count - index)`.
-
-`Fin.cases` consumes this successor form and unfolding `Fin.foldl` produces it, so generated
-terms stay definitionally transparent to proof tactics, which a modular `OfNat` numeral does not.
--/
-def finIndexExpr (count index : Nat) : MetaM Expr := do
-  unless index < count do
-    throwError "internal error: index {index} is outside count {count}"
-  let remainingType ← mkAppM ``Fin #[mkNatLit (count - index)]
-  let mut value ← mkNumeral remainingType 0
-  for _ in [:index] do
-    value ← mkAppM ``Fin.succ #[value]
-  return value
-
 /-- Resolve a list of logical axes to their symbolic length expressions. -/
 def axisExpressions (assignments : List (AxisId × Expr))
     (axes : List AxisId) : MetaM (List Expr) := do
@@ -564,8 +555,8 @@ def castTensorToCompactShape (result targetShape : Expr) :
   mkAppM ``TorchLean.Tensor.castShape #[result, shapeAgreement]
 
 /--
-The tensor type at the compact shape expression of a public operation, where the generated kernel
-computes an internal list-shaped dimension expression.
+The tensor type at the compact shape expression of a public operation, where the elaborated
+program computes an internal list-shaped dimension expression.
 -/
 def publicTensorType (scalarType shape storage : Expr) : MetaM Expr := do
   let tensorConstant := Lean.mkConst ``TorchLean.Tensor [← getDecLevel scalarType]
@@ -727,12 +718,6 @@ private instance : Inhabited CommonScalarInput where
     conversion := Inhabited.default
   }
 
-/-- Whether an operand is a `let`-bound local, which the consumer receives staged. -/
-private def isLetVariable (tensor : Expr) : MetaM Bool := do
-  match tensor with
-  | .fvar fvarId => return (← fvarId.getDecl).isLet
-  | _ => return false
-
 /-- The coercion used when an operand is already at the common scalar type. -/
 private def identityConversion (scalarType : Expr) : MetaM Expr :=
   withLocalDeclD `value scalarType fun value =>
@@ -755,7 +740,7 @@ Homogeneous families keep their original tensors and storage.
 -/
 def elaborateCommonScalarFamily (operation member : String)
     (tensorSyntax : Array (TSyntax `term)) :
-    TermElabM (List Expr × List (List Expr) × Expr × Expr × List Bool) := do
+    TermElabM (List Expr × List (List Expr) × Expr × Expr) := do
   let mut inputs : Array CommonScalarInput := #[]
   for tensorIndex in [:tensorSyntax.size] do
     let currentSyntax := tensorSyntax[tensorIndex]!
@@ -782,8 +767,7 @@ def elaborateCommonScalarFamily (operation member : String)
   if homogeneous then
     pure
       (inputs.toList.map (·.tensor), inputs.toList.map (·.dimensions),
-        first.scalarType, first.storage,
-        ← inputs.toList.mapM fun input => isLetVariable input.tensor)
+        first.scalarType, first.storage)
   else
     let mut commonType := first.scalarType
     for inputIndex in [1:inputs.size] do
@@ -850,7 +834,6 @@ def elaborateCommonScalarFamily (operation member : String)
             but no `Storage` instance is available for that type"
     let commonLevel ← getDecLevel commonType
     let mut convertedTensors : List Expr := []
-    let mut stagedConversions : List Bool := []
     for input in inputs do
       let identity ← identityConversion input.scalarType
       let conversionIsIdentity ←
@@ -861,7 +844,6 @@ def elaborateCommonScalarFamily (operation member : String)
         withTransparency .reducible <| isDefEq input.storage commonStorage
       if conversionIsIdentity && scalarUnchanged && storageUnchanged then
         convertedTensors := convertedTensors.concat input.tensor
-        stagedConversions := stagedConversions.concat (← isLetVariable input.tensor)
       else
         let sourceLevel ← getDecLevel input.scalarType
         let shape ← shapeExpr input.dimensions
@@ -870,52 +852,22 @@ def elaborateCommonScalarFamily (operation member : String)
             input.scalarType, input.storage, commonType, commonStorage, shape,
             input.conversion, input.tensor]
         convertedTensors := convertedTensors.concat converted
-        stagedConversions := stagedConversions.concat true
     pure
       (convertedTensors, inputs.toList.map (·.dimensions), commonType,
-        commonStorage, stagedConversions)
+        commonStorage)
 
 /--
-Elaborate a common-scalar tensor family and share every required conversion
-around the generated consumer.
-
-The continuation receives local tensor variables in place of repeated conversion expressions. Each
-conversion, and each `let`-bound operand, goes through `Native.stage`, whose no-inline boundary
-keeps it out of every downstream scalar read. By `Native.stage_eq`, staging leaves the value
-unchanged.
+Elaborate a common-scalar tensor family and pass the converted tensors, the operands' dimensions,
+the common scalar type and its storage to `body`.
 -/
 def withCommonScalarFamily (operation member : String)
     (tensorSyntax : Array (TSyntax `term))
     (body :
       List Expr → List (List Expr) → Expr → Expr → TermElabM Expr) :
     TermElabM Expr := do
-  let (tensors, shapes, scalarType, storage, stagedConversions) ←
+  let (tensors, shapes, scalarType, storage) ←
     elaborateCommonScalarFamily operation member tensorSyntax
-  unless stagedConversions.any id do
-    return ← body tensors shapes scalarType storage
-  let rec
-    /-- Stage converted tensors in source order before entering the consumer. -/
-    visit (remaining : List Expr) (remainingStages : List Bool) (index : Nat)
-        (bound : List Expr) : TermElabM Expr := do
-      match remaining, remainingStages with
-      | [], [] => body bound shapes scalarType storage
-      | tensor :: remaining, shouldStage :: remainingStages =>
-          unless shouldStage do
-            return ←
-              visit remaining remainingStages (index + 1)
-                (bound.concat tensor)
-          let name := Name.mkSimple s!"converted{member.capitalize}{index}"
-          withLocalDeclD name (← inferType tensor) fun localTensor => do
-            let result ←
-              visit remaining remainingStages (index + 1)
-                (bound.concat localTensor)
-            let consumer ← mkLambdaFVars #[localTensor] result
-            mkAppM ``Native.stage #[tensor, consumer]
-      | _, _ =>
-          throwError
-            "internal error: `{operation}` promotion staging metadata is \
-              misaligned"
-  visit tensors stagedConversions 0 []
+  body tensors shapes scalarType storage
 
 end
 

@@ -30,13 +30,13 @@ open TorchLean.Reveal in
 #reveal_order Kernel.ofFn
     { implementation := "foldl", library := "lean", version := Lean.versionString,
       device := "cpu", dtype := "binary64" }
-    (float .binary64) (fun n x => (List.finRange n).foldl (· + x ·) 0)
+    (float Params.binary64) (fun n x => (List.finRange n).foldl (· + x ·) 0)
   at 1-16, 100 matches .leftFold
 ```
 
 In a `module` file, `#eval` runs its term as meta code, so the file imports the modules of the
-kernel and of `TorchLean.Reveal.Run` with `meta import` too, as `TorchLeanExamples.Reveal.Order`
-does for this example.
+kernel and of `TorchLean.Verify.Reveal.Run` with `meta import` too, as
+`TorchLeanExamples.Reveal.Order` does for this example.
 
 ## How it runs
 

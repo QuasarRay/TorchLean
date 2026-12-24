@@ -566,7 +566,7 @@ theorem denotes_source (format : Format) (arithmetic : Arithmetic format.Value)
     exact this w
   -- The statements' text semantics, piece by piece.
   have hInit := @Kernel.CUDA.Thread.denotes_lower format arithmetic read need.size .direct size load
-    hRead _ _ p.init Names.output 0 (Names.output_before 0)
+    false hRead _ _ p.init Names.output 0 (Names.output_before 0)
   have hInitBounds := Kernel.CUDA.Thread.lower_bounds p.init Names.output 0 (Names.output_before 0)
   simp only [StateT.run] at hSource ⊢
   rw [show lowerProgram p 0 = (lowerProgram p).run 0 from rfl, run_lowerProgram] at hSource ⊢
@@ -580,7 +580,7 @@ theorem denotes_source (format : Format) (arithmetic : Arithmetic format.Value)
     | zero => change n₁ < n₁ + 1; omega
     | succ v => cases v with | zero => trivial | succ v => nomatch v
   have hBody := @Kernel.CUDA.Thread.denotes_lower format arithmetic read need.size .direct size load
-    hRead _ _ p.stage.body (stageNames (.temporary n₁)) (n₁ + 1) hStageNames
+    false hRead _ _ p.stage.body (stageNames (.temporary n₁)) (n₁ + 1) hStageNames
   have hBodyBounds := Kernel.CUDA.Thread.lower_bounds p.stage.body
       (stageNames (.temporary n₁)) (n₁ + 1)
     hStageNames
@@ -590,7 +590,7 @@ theorem denotes_source (format : Format) (arithmetic : Arithmetic format.Value)
   dsimp only at hBody hBodyBounds hSource ⊢
   have hWritesText := @Kernel.CUDA.Thread.denotes_lowerMasked format arithmetic
       read need.size .direct
-    size load hRead _ _ (stageNames (.temporary n₁)) p.stage.mask p.stage.address
+    size load false hRead _ _ (stageNames (.temporary n₁)) p.stage.mask p.stage.address
     (List.finRange p.stage.writes) n₂ (fun v => Name.before_mono _ hBodyBounds.1 (hStageNames v))
   have hWritesBounds :=
       Kernel.CUDA.Thread.lowerMasked_bounds (stageNames (.temporary n₁)) p.stage.mask
@@ -615,7 +615,7 @@ theorem denotes_source (format : Format) (arithmetic : Arithmetic format.Value)
       (fun v => Name.before_mono _ (by omega) (hStageNames v))
   have hStep := fun shared => @Kernel.CUDA.Thread.denotes_lower format arithmetic
     (Kernel.Block.reader read need.size p.shared shared) (need.size + p.shared.length) .direct
-    (sharedSize size need.size p.shared) (sharedLoad load need.size shared)
+    (sharedSize size need.size p.shared) (sharedLoad load need.size shared) false
     (reader_eq read need.size p.shared size load shared hSizes hRead) _ _ p.step
     (Kernel.CUDA.Thread.pushNames p.state state (stageNames (.temporary n₁))) n₃ hStateNames
   have hStepBounds := Kernel.CUDA.Thread.lower_bounds p.step
@@ -627,7 +627,7 @@ theorem denotes_source (format : Format) (arithmetic : Arithmetic format.Value)
   dsimp only at hStep hStepBounds hSource ⊢
   have hStores := @Kernel.CUDA.Thread.denotes_lowerMasked format arithmetic read
       need.size .direct size
-    load hRead _ _ Names.output p.mask p.address (List.finRange p.slots) n₄
+    load false hRead _ _ Names.output p.mask p.address (List.finRange p.slots) n₄
     (Names.output_before n₄)
   simp only [StateT.run] at hStores hSource ⊢
   generalize (Kernel.CUDA.Thread.lowerMasked Names.output p.mask p.address (List.finRange p.slots))

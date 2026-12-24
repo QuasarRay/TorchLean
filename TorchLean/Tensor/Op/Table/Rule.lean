@@ -17,9 +17,10 @@ value-domain check and forward-mode rule. An operator that needs a capability th
 (`Rounding`, `Erf`, `InverseTrig`, `Cbrt`, `NextAfter`, `Bits` of the operator's width,
 `SpecialFunctions`, `Frexp`, `FMA` or `ComplexFunctions`) has no rule there. Every operator but
 `custom` has an equation lemma for one or more of its arms (`Op.rule?_relu`, ...), so a proof about
-one operator rewrites with that lemma or reduces that one arm, never the whole table. `Op.ruleAt?`
-is the same rule, neither inlined nor specialized, for code that asks for a rule at a concrete
-scalar type.
+one operator rewrites with that lemma or reduces that one arm, never the whole table. The table is
+compiled once, over every scalar type: `Op.rule?` is never specialized (`@[nospecialize]`), so code
+that asks for a rule at a concrete scalar type, as `Op.storageForward?` does at `Float`, calls the
+generic table instead of compiling a copy of its arms for that type.
 
 A forward-mode rule that rounds terms separately and then adds them (`mul`'s `dx y + x dy`,
 `div`'s) is a NaN where two terms overflow with opposite signs, though the exact tangent is finite:
@@ -36,7 +37,9 @@ checked entries build the node from the words that `Op.checkedIndexWords` return
 that `Op.wordIndices` decodes, so the components are listed and the words decoded once) and the
 zero-divisor check of the integer division and remainder (`Op.checkDivisors`).
 
-The equation lemmas of the arms are in one module per operator family:
+The equation lemmas of the arms are in one module per operator family, and `rule_lemmas`
+(`TorchLean.Tensor.Op.RuleLemmas`) reads the statement of each lemma that restates an arm from the
+arm itself:
 `TorchLean.Tensor.Op.Table.Elementwise`, `TorchLean.Tensor.Op.Table.Compare`,
 `TorchLean.Tensor.Op.Table.Word`, `TorchLean.Tensor.Op.Table.Reduce`,
 `TorchLean.Tensor.Op.Table.Movement`, `TorchLean.Tensor.Op.Table.Linear`,
@@ -262,7 +265,9 @@ variable {α : Type} [Storage α] [Context α]
 /-- The executable rule of each operator, or `none`. The result is `none` for `custom`, whose rule
 is the checked program of its node, and where the scalar lacks a capability the operator reads. It
 is also `none` for a `bitcast` with a scalar side whose words do not have `width` bits, an integer
-true division and a Boolean scatter other than a replacement. -/
+true division and a Boolean scatter other than a replacement. It is compiled once over every scalar
+type and never specialized. -/
+@[nospecialize]
 def Op.rule? [Op.Capabilities α] :
     {ins outs : List Port} → Op ins outs → Option (Op.Rule α ins outs)
   | _, _, .relu => some
@@ -313,28 +318,28 @@ def Op.rule? [Op.Capabilities α] :
       { forward := fun xs => (Tensor.cos xs.1, ())
         backward := fun xs g => (Tensor.neg (Tensor.sin xs.1) * g.1, ())
         jvp? := some fun xs dxs => (Tensor.neg (Tensor.sin xs.1) * dxs.1, ()) }
-  | _, _, .neg => some
+  | _, _, .neg .scalar => some
       { forward := fun xs => (Tensor.neg xs.1, ())
         backward := fun _ g => (Tensor.neg g.1, ())
         jvp? := some fun _ dxs => (Tensor.neg dxs.1, ()) }
   | _, _, .neg (.integer _ _) => some
       { forward := fun xs => (Tensor.map (- ·) xs.1, ())
         backward := fun _ _ => ((), ()) }
-  | _, _, .add => some
+  | _, _, .add .scalar => some
       { forward := fun xs => (xs.1 + xs.2.1, ())
         backward := fun _ g => (g.1, g.1, ())
         jvp? := some fun _ dxs => (dxs.1 + dxs.2.1, ()) }
   | _, _, .add (.integer _ _) => some
       { forward := fun xs => (Tensor.zipWith (· + ·) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .mul => some
+  | _, _, .mul .scalar => some
       { forward := fun xs => (xs.1 * xs.2.1, ())
         backward := fun xs g => (g.1 * xs.2.1, g.1 * xs.1, ())
         jvp? := some fun xs dxs => ((dxs.1 * xs.2.1) + (xs.1 * dxs.2.1), ()) }
   | _, _, .mul (.integer _ _) => some
       { forward := fun xs => (Tensor.zipWith (· * ·) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .maximum => some
+  | _, _, .maximum .scalar => some
       { forward := fun xs => (Tensor.maximum xs.1 xs.2.1, ())
         backward := fun xs g =>
           let half : α := Rat.cast (1 / 2 : Rat)
@@ -403,14 +408,14 @@ def Op.rule? [Op.Capabilities α] :
         backward := fun xs g =>
           ((Tensor.neg g.1 / xs.1) / xs.1, ())
         jvp? := some fun xs dxs => ((Tensor.neg dxs.1 / xs.1) / xs.1, ()) }
-  | _, _, .sub => some
+  | _, _, .sub .scalar => some
       { forward := fun xs => (xs.1 - xs.2.1, ())
         backward := fun _ g => (g.1, Tensor.neg g.1, ())
         jvp? := some fun _ dxs => (dxs.1 - dxs.2.1, ()) }
   | _, _, .sub (.integer _ _) => some
       { forward := fun xs => (Tensor.zipWith (· - ·) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .div .none => some
+  | _, _, .div .none .scalar => some
       { forward := fun xs => (xs.1 / xs.2.1, ())
         -- The pullback to the divisor is `Op.mulDiv`'s at `(x, 1, y)`, formed from `g`, `x` and
         -- `y` without the rounded `x / y`, which can over- or underflow where `-g x / y²` is
@@ -419,7 +424,7 @@ def Op.rule? [Op.Capabilities α] :
           (g.1 / xs.2.1, Tensor.neg (Tensor.mulDivSquare g.1 xs.1 (Tensor.full _ 1) xs.2.1), ())
         jvp? := some fun xs dxs =>
           (dxs.1 / xs.2.1 - Tensor.mulDivSquare dxs.2.1 xs.1 (Tensor.full _ 1) xs.2.1, ()) }
-  | _, _, .div .trunc => match Op.Capabilities.rounding? (α := α) with
+  | _, _, .div .trunc .scalar => match Op.Capabilities.rounding? (α := α) with
     | some instance_ => haveI := instance_; some
       -- The flooring division of the magnitudes corrects the rounded quotient with the exact
       -- remainder: `9` at `(1, 0.1)`, where the rounded quotient truncates to `10`.
@@ -430,7 +435,7 @@ def Op.rule? [Op.Capabilities α] :
           (Tensor.map (fun _ => (0 : α)) g.1, Tensor.map (fun _ => (0 : α)) g.1, ())
         jvp? := some fun _ dxs => (Tensor.map (fun _ => (0 : α)) dxs.1, ()) }
     | none => none
-  | _, _, .div .floor => match Op.Capabilities.rounding? (α := α) with
+  | _, _, .div .floor .scalar => match Op.Capabilities.rounding? (α := α) with
     | some instance_ => haveI := instance_; some
       { forward := fun xs => (Tensor.floorDivide xs.1 xs.2.1, ())
         backward := fun _ g =>
@@ -442,7 +447,7 @@ def Op.rule? [Op.Capabilities α] :
       { forward := fun xs => (Tensor.zipWith (Word.div roundingMode signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ())
         validate := fun xs => Op.checkDivisors "div" xs.2.1 }
-  | _, _, .minimum => some
+  | _, _, .minimum .scalar => some
       { forward := fun xs => (Tensor.minimum xs.1 xs.2.1, ())
         backward := fun xs g =>
           let half : α := Rat.cast (1 / 2 : Rat)
@@ -554,41 +559,46 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           let slope := xs.2.1.item
           (Tensor.map (fun x => Activation.leakyReLUDeriv x slope) xs.1 * dxs.1, ()) }
-  | _, _, .softmax dim => some
-      { forward := fun xs => (Tensor.softmax xs.1 dim, ())
+  | _, _, .softmax dim denominator => some
+      { forward := fun xs => (Tensor.softmax xs.1 dim none .twoPass denominator, ())
         backward := fun xs g => (Tensor.softmaxBackward xs.1 g.1 dim, ())
         jvp? := some fun xs dxs => (Tensor.softmaxBackward xs.1 dxs.1 dim, ()) }
-  | _, _, .logSoftmax dim => some
-      { forward := fun xs => (Tensor.logSoftmax xs.1 dim, ())
+  | _, _, .logSoftmax dim denominator => some
+      { forward := fun xs => (Tensor.logSoftmax xs.1 dim .oneLevel denominator, ())
         backward := fun xs g =>
           (Tensor.logSoftmaxBackward (Tensor.logSoftmax xs.1 dim) g.1 dim, ())
         prepare := fun xs flags =>
-          let y := Tensor.logSoftmax xs.1 dim
+          let y := Tensor.logSoftmax xs.1 dim .oneLevel denominator
+          -- The pullback reads the output of the left fold, which is `y` in the left fold.
+          let saved := match denominator with
+            | .leftFold => y
+            | _ => Tensor.logSoftmax xs.1 dim
           ⟨(y, ()), fun g =>
-            (if flags.1 then some (Tensor.logSoftmaxBackward y g.1 dim) else none, ())⟩
-        prepare_eq := by intros; rfl
+            (if flags.1 then some (Tensor.logSoftmaxBackward saved g.1 dim) else none, ())⟩
+        prepare_eq := by intros; cases denominator <;> rfl
         jvp? := some fun xs dxs =>
           (Tensor.logSoftmaxJVP (Tensor.logSoftmax xs.1 dim) dxs.1 dim, ()) }
-  | _, _, @Op.linear lead _ _ => some
+  | _, _, @Op.linear lead _ _ order => some
       { forward := fun xs =>
-          (Linear.batchForward lead { weight := xs.1, bias := xs.2.1 } xs.2.2.1, ())
+          (Linear.batchForward lead { weight := xs.1, bias := xs.2.1 } xs.2.2.1 order, ())
         backward := fun xs g =>
           (Linear.batchBackwardWeight lead xs.2.2.1 g.1, Linear.batchBackwardBias lead g.1,
             Linear.batchBackwardInput lead xs.1 g.1, ())
         prepare := fun xs flags =>
-          ⟨(Linear.batchForward lead { weight := xs.1, bias := xs.2.1 } xs.2.2.1, ()), fun g =>
+          ⟨(Linear.batchForward lead { weight := xs.1, bias := xs.2.1 } xs.2.2.1 order, ()),
+          fun g =>
           (if flags.1 then some (Linear.batchBackwardWeight lead xs.2.2.1 g.1) else none,
             if flags.2.1 then some (Linear.batchBackwardBias lead g.1) else none,
             if flags.2.2.1 then some (Linear.batchBackwardInput lead xs.1 g.1) else none, ())⟩
         prepare_eq := by intros; rfl
         jvp? := some fun xs dxs =>
-          (Linear.batchForward lead { weight := dxs.1, bias := dxs.2.1 } xs.2.2.1 +
-            Linear.batchForward lead { weight := xs.1, bias := Tensor.full _ (0 : α) } dxs.2.2.1,
-            ()) }
-  | _, _, .attentionFromScores masking .unweighted => some
+          (Linear.batchForward lead { weight := dxs.1, bias := dxs.2.1 } xs.2.2.1 order +
+            Linear.batchForward lead { weight := xs.1, bias := Tensor.full _ (0 : α) } dxs.2.2.1
+              order, ()) }
+  | _, _, .attentionFromScores masking .unweighted denominator values => some
       { forward := fun xs =>
-          (Attention.weightedValues (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1
-            none, ())
+          (Attention.weightedValues (Attention.weights xs.1 (Op.maskOf masking xs.2.2) denominator)
+            xs.2.1 none values, ())
         backward := fun xs g =>
           let gradients := Attention.weightedValuesBackward
             (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1 (Tensor.full _ 1) g.1
@@ -596,24 +606,29 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           (Attention.weightedValuesJVP (Attention.weights xs.1 (Op.maskOf masking xs.2.2)) xs.2.1
             (Tensor.full _ 1) dxs.1 dxs.2.1 (Tensor.zeros _), ()) }
-  | _, _, .attentionFromScores masking .weighted => some
+  | _, _, .attentionFromScores masking .weighted denominator values => some
       { forward := fun xs =>
-          (Attention.weightedValues (Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)) xs.2.1
-            (some xs.2.2.1), ())
+          (Attention.weightedValues
+            (Attention.weights xs.1 (Op.maskOf masking xs.2.2.2) denominator) xs.2.1
+            (some xs.2.2.1) values, ())
         backward := fun xs g =>
           let weights := Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)
           let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
           (ds, dv, dm, Op.maskTangents masking)
         prepare := fun xs flags =>
-          let weights := Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)
-          ⟨(Attention.weightedValues weights xs.2.1 (some xs.2.2.1), ()), fun g =>
-            let (ds, dv, dm) := Attention.weightedValuesBackward weights xs.2.1 xs.2.2.1 g.1
+          let weights := Attention.weights xs.1 (Op.maskOf masking xs.2.2.2) denominator
+          -- The pullback reads the weights of the left fold, which are `weights` in the left fold.
+          let saved := match denominator with
+            | .leftFold => weights
+            | _ => Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)
+          ⟨(Attention.weightedValues weights xs.2.1 (some xs.2.2.1) values, ()), fun g =>
+            let (ds, dv, dm) := Attention.weightedValuesBackward saved xs.2.1 xs.2.2.1 g.1
             Port.Tangents.select _ flags (ds, dv, dm, Op.maskTangents masking)⟩
-        prepare_eq := by intros; rfl
+        prepare_eq := by intros; cases denominator <;> rfl
         jvp? := some fun xs dxs =>
           (Attention.weightedValuesJVP (Attention.weights xs.1 (Op.maskOf masking xs.2.2.2)) xs.2.1
             xs.2.2.1 dxs.1 dxs.2.1 dxs.2.2.1, ()) }
-  | _, _, .sort dim descending => some
+  | _, _, .sort dim descending .scalar => some
       { forward := fun xs =>
           let sorted := Tensor.sort xs.1 dim descending
           (sorted.1, sorted.2, ())
@@ -641,7 +656,7 @@ def Op.rule? [Op.Capabilities α] :
               dxs.1 (Shape.Coord.update c dim ((Tensor.sort xs.1 dim largest).2 c)))
             [dim] [0] [k] [1]
             (by simpa using Shape.sliceValid_singleton s dim 0 k (by simpa using h)), (), ()) }
-  | _, _, .gather dims batchDims h => some
+  | _, _, .gather dims batchDims h .scalar => some
       { forward := fun xs =>
           (Tensor.gather xs.1 dims batchDims
               (Tensor.map (Port.IndexTuple.toAxisTuple _ dims) xs.2.1) _ h, ())
@@ -786,7 +801,7 @@ def Op.rule? [Op.Capabilities α] :
           ((Tensor.fmodBackward xs.1 xs.2.1 dxs.1).1 +
             (Tensor.fmodBackward xs.1 xs.2.1 dxs.2.1).2, ()) }
     | none => none
-  | _, _, .remainder => match Op.Capabilities.rounding? (α := α) with
+  | _, _, .remainder .scalar => match Op.Capabilities.rounding? (α := α) with
     | some instance_ => haveI := instance_; some
       { forward := fun xs => (Tensor.remainder xs.1 xs.2.1, ())
         backward := fun xs g =>
@@ -837,7 +852,7 @@ def Op.rule? [Op.Capabilities α] :
           (Tensor.nanToNum xs.1 xs.2.1.item xs.2.2.1.item xs.2.2.2.1.item, ())
         backward := fun xs g => (Tensor.nanToNumBackward xs.1 g.1, (), (), (), ())
         jvp? := some fun xs dxs => (Tensor.nanToNumBackward xs.1 dxs.1, ()) }
-  | _, _, .select => some
+  | _, _, .select .scalar => some
       { forward := fun xs => (Tensor.select xs.1 xs.2.1 xs.2.2.1, ())
         backward := fun xs g =>
           let (dx, dy) := Tensor.selectBackward xs.1 g.1
@@ -1022,8 +1037,8 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           (Tensor.ofCoordFn fun c =>
             dxs.1 (Shape.Coord.update c dim ((Tensor.cummin xs.1 dim order).2 c)), (), ()) }
-  | _, _, .mseLoss (s := s) reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.mseLoss xs.1 xs.2.1 reduction), ())
+  | _, _, .mseLoss (s := s) reduction order => some
+      { forward := fun xs => (Tensor.scalar (Tensor.mseLoss xs.1 xs.2.1 reduction order), ())
         backward := fun xs g =>
           let gradient := Tensor.scale (Tensor.mseLossBackward xs.1 xs.2.1 reduction)
             (Tensor.item g.1)
@@ -1031,45 +1046,46 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           (Tensor.scalar (Tensor.sum
             (Tensor.mseLossBackward xs.1 xs.2.1 reduction * (dxs.1 - dxs.2.1))), ()) }
-  | _, _, .l1Loss reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.l1Loss xs.1 xs.2.1 reduction), ())
+  | _, _, .l1Loss reduction order => some
+      { forward := fun xs => (Tensor.scalar (Tensor.l1Loss xs.1 xs.2.1 reduction order), ())
         backward := fun xs g =>
           (Tensor.scale (Tensor.l1LossBackward xs.1 xs.2.1 reduction) g.1.item, (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar (Tensor.dot (Tensor.l1LossBackward xs.1 xs.2.1 reduction) dxs.1), ()) }
-  | _, _, .huberLoss reduction => some
+  | _, _, .huberLoss reduction order => some
       { forward := fun xs =>
-          (Tensor.scalar (Tensor.huberLoss xs.1 xs.2.1 xs.2.2.1.item reduction), ())
+          (Tensor.scalar (Tensor.huberLoss xs.1 xs.2.1 xs.2.2.1.item reduction order), ())
         backward := fun xs g =>
             (Tensor.scale (Tensor.huberLossBackward xs.1 xs.2.1 xs.2.2.1.item reduction) g.1.item,
               (), (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar (Tensor.dot
             (Tensor.huberLossBackward xs.1 xs.2.1 xs.2.2.1.item reduction) dxs.1), ()) }
-  | _, _, .hingeLoss reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.hingeLoss xs.1 xs.2.1 reduction), ())
+  | _, _, .hingeLoss reduction order => some
+      { forward := fun xs => (Tensor.scalar (Tensor.hingeLoss xs.1 xs.2.1 reduction order), ())
         backward := fun xs g =>
           (Tensor.scale (Tensor.hingeLossBackward xs.1 xs.2.1 reduction) g.1.item, (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar (Tensor.dot (Tensor.hingeLossBackward xs.1 xs.2.1 reduction) dxs.1), ()) }
-  | _, _, .poissonNLLLoss reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.poissonNLLLoss xs.1 xs.2.1 reduction), ())
+  | _, _, .poissonNLLLoss reduction order => some
+      { forward := fun xs =>
+          (Tensor.scalar (Tensor.poissonNLLLoss xs.1 xs.2.1 reduction order), ())
         backward := fun xs g =>
           (Tensor.poissonNLLLossBackwardSeeded xs.1 xs.2.1 (Tensor.full _ g.1.item) reduction,
             (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar
             (Tensor.sum (Tensor.poissonNLLLossBackwardSeeded xs.1 xs.2.1 dxs.1 reduction)), ()) }
-  | _, _, .logCoshLoss reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.logCoshLoss xs.1 xs.2.1 reduction), ())
+  | _, _, .logCoshLoss reduction order => some
+      { forward := fun xs => (Tensor.scalar (Tensor.logCoshLoss xs.1 xs.2.1 reduction order), ())
         backward := fun xs g =>
           (Tensor.scale (Tensor.logCoshLossBackward xs.1 xs.2.1 reduction) g.1.item, (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar
             (Tensor.dot (Tensor.logCoshLossBackward xs.1 xs.2.1 reduction) dxs.1), ()) }
-  | _, _, .binaryCrossEntropy reduction => some
+  | _, _, .binaryCrossEntropy reduction order => some
       { forward := fun xs =>
-          (Tensor.scalar (Tensor.binaryCrossEntropy xs.1 xs.2.1 xs.2.2.1.item reduction), ())
+          (Tensor.scalar (Tensor.binaryCrossEntropy xs.1 xs.2.1 xs.2.2.1.item reduction order), ())
         backward := fun xs g =>
           (Tensor.binaryCrossEntropyBackwardSeeded xs.1 xs.2.1 (Tensor.full _ g.1.item)
               xs.2.2.1.item reduction, (), (), ())
@@ -1084,15 +1100,16 @@ def Op.rule? [Op.Capabilities α] :
           (dx, dy, ())
         jvp? := some fun xs dxs =>
           (Tensor.binaryCrossEntropyWithLogitsJvp xs.1 xs.2.1 dxs.1 dxs.2.1, ()) }
-  | _, _, .cosineLoss dims keepdim => some
-      { forward := fun xs => (Tensor.cosineLoss xs.1 xs.2.1 dims keepdim xs.2.2.1.item, ())
+  | _, _, .cosineLoss dims keepdim order => some
+      { forward := fun xs => (Tensor.cosineLoss xs.1 xs.2.1 dims keepdim xs.2.2.1.item order, ())
         backward := fun xs g =>
           (Tensor.cosineLossBackward xs.1 xs.2.1 dims keepdim xs.2.2.1.item g.1, (), (), ())
         jvp? := some fun xs dxs =>
           (Tensor.cosineLossJvp xs.1 xs.2.1 dxs.1 dims keepdim xs.2.2.1.item, ()) }
-  | _, _, .crossEntropy dim reduction .logits => some
+  | _, _, .crossEntropy dim reduction .logits denominator order => some
       { forward := fun xs =>
-          (Tensor.scalar (Tensor.crossEntropy .logits xs.1 xs.2.1 dim reduction), ())
+          (Tensor.scalar (Tensor.crossEntropy .logits xs.1 xs.2.1 dim reduction denominator order),
+            ())
         backward := fun xs g =>
           (Tensor.scale (Tensor.crossEntropyBackwardInput .logits xs.1 xs.2.1 dim reduction)
               g.1.item,
@@ -1101,10 +1118,11 @@ def Op.rule? [Op.Capabilities α] :
           (Tensor.scalar (Tensor.dot
               (Tensor.crossEntropyBackwardInput .logits xs.1 xs.2.1 dim reduction) dxs.1 +
             Tensor.crossEntropy .logits xs.1 dxs.2.1 dim reduction), ()) }
-  | _, _, .crossEntropy dim reduction .probabilities => some
+  | _, _, .crossEntropy dim reduction .probabilities denominator order => some
       { forward := fun xs =>
           (Tensor.scalar
-            (Tensor.crossEntropy (.probabilities xs.2.2.1.item) xs.1 xs.2.1 dim reduction), ())
+            (Tensor.crossEntropy (.probabilities xs.2.2.1.item) xs.1 xs.2.1 dim reduction
+              denominator order), ())
         backward := fun xs g =>
           (Tensor.crossEntropyBackwardInputSeeded xs.2.2.1.item xs.1 xs.2.1
               (Tensor.full _ g.1.item) dim reduction,
@@ -1117,14 +1135,15 @@ def Op.rule? [Op.Capabilities α] :
                 reduction) +
             Tensor.crossEntropy (.probabilities xs.2.2.1.item) xs.1 dxs.2.1 dim reduction),
             ()) }
-  | _, _, .distillLoss dim reduction => some
-      { forward := fun xs => (Tensor.scalar (Tensor.distillLoss dim xs.1 xs.2.1 reduction), ())
+  | _, _, .distillLoss dim reduction denominator order => some
+      { forward := fun xs =>
+          (Tensor.scalar (Tensor.distillLoss dim xs.1 xs.2.1 reduction denominator order), ())
         backward := fun xs g =>
           (Tensor.scale (Tensor.distillLossBackward dim xs.1 xs.2.1 reduction) g.1.item, (), ())
         jvp? := some fun xs dxs =>
           (Tensor.scalar
             (Tensor.dot (Tensor.distillLossBackward dim xs.1 xs.2.1 reduction) dxs.1), ()) }
-  | _, _, .reshape (s := s) (t := t) h => some
+  | _, _, .reshape (s := s) (t := t) h .scalar => some
       { forward := fun xs => (Tensor.reshape (source := s) xs.1 t h, ())
         backward := fun _ g => (Tensor.reshape (source := t) g.1 s h.symm, ())
         jvp? := some fun _ dxs => (Tensor.reshape (source := s) dxs.1 t h, ()) }
@@ -1132,7 +1151,7 @@ def Op.rule? [Op.Capabilities α] :
   | _, _, .reshape (s := s) (t := t) h (.integer _ _) => some
       { forward := fun xs => (Tensor.reshape (source := s) xs.1 t h, ())
         backward := fun _ _ => ((), ()) }
-  | _, _, .permute (s := s) perm out hout => some
+  | _, _, .permute (s := s) perm out hout .scalar => some
       { forward := fun xs => (Tensor.permute xs.1 perm out hout, ())
         backward := fun _ g =>
           (Tensor.permute g.1 (s.unpermute perm hout) s (s.permute_unpermute perm hout).symm, ())
@@ -1140,7 +1159,7 @@ def Op.rule? [Op.Capabilities α] :
   | _, _, .permute perm out hout .bool | _, _, .permute perm out hout (.integer _ _) => some
       { forward := fun xs => (Tensor.permute xs.1 perm out hout, ())
         backward := fun _ _ => ((), ()) }
-  | _, _, .broadcast dims h => some
+  | _, _, .broadcast dims h .scalar => some
       { forward := fun xs => (Tensor.broadcast xs.1 _ dims h, ())
         backward := fun _ g => (Tensor.broadcastBackward dims h g.1, ())
         jvp? := some fun _ dxs => (Tensor.broadcast dxs.1 _ dims h, ()) }
@@ -1206,12 +1225,13 @@ def Op.rule? [Op.Capabilities α] :
               (Tensor.reshape xs.2.1 _ (Shape.size_matmulRight hr _ _))
               (Tensor.reshape dxs.2.1 _ (Shape.size_matmulRight hr _ _)) xs.2.2.1.item)
             _ (Shape.size_matmulOut hl hr _).symm, ()) }
-  | _, _, .conv (s := s) (k := k) dims stride padLow padHigh dilation groups hlead hx hy valid =>
+  | _, _, .conv (s := s) (k := k) dims stride padLow padHigh dilation groups hlead hx hy valid
+      order =>
     some
       { forward := fun xs =>
           (Tensor.reshape
             (Tensor.conv (Tensor.reshape xs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx)) xs.1
-                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid (order := order) +
               Tensor.broadcast xs.2.1
                 (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1) (fun _ =>
                   dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨1, by omega⟩)
@@ -1236,7 +1256,7 @@ def Op.rule? [Op.Capabilities α] :
         prepare := fun xs flags =>
           ⟨(Tensor.reshape
             (Tensor.conv (Tensor.reshape xs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx)) xs.1
-                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+                dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid (order := order) +
               Tensor.broadcast xs.2.1
                 (s.conv k dims stride padLow padHigh (fun _ => 1) dilation 1) (fun _ =>
                   dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨1, by omega⟩)
@@ -1272,10 +1292,11 @@ def Op.rule? [Op.Capabilities α] :
               (dims.broadcastDims_conv stride padLow padHigh (fun _ => 1) dilation 1)
           (Tensor.reshape
             ((Tensor.conv (Tensor.reshape dxs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx)) xs.1
-                  dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+                  dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid (order := order) +
                 bias (Tensor.full _ (0 : α))) +
               (Tensor.conv (Tensor.reshape xs.2.2.1 _ (Shape.size_eq_of_expandAxis hlead hx))
-                  dxs.1 dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid +
+                  dxs.1 dims stride padLow padHigh (fun _ => 1) dilation groups 1 valid
+                  (order := order) +
                 bias dxs.2.1))
             _ (Shape.size_conv_expandAxis hlead hy), ()) }
   | _, _, .pool op window ceilMode order => some
@@ -1298,14 +1319,15 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           (Tensor.smoothMaxPoolJVP xs.2.1.item xs.1 dxs.1 window ceilMode, ()) }
   | _, _, .layerNorm (seqLen := seqLen) (embedDim := embedDim) (normalized := normalized) (x := x)
-      hlead hnormalized hx =>
+      hlead hnormalized hx meanOrder varianceOrder =>
     some
       { forward := fun xs =>
           (Tensor.reshape (Tensor.layerNorm (Tensor.reshape xs.1 [seqLen, embedDim]
               (Shape.size_eq_of_append hlead hnormalized hx)) [⟨1, Nat.one_lt_two⟩]
               (Tensor.reshape xs.2.1 [embedDim] (Shape.size_eq_vector hnormalized))
               (Tensor.reshape xs.2.2.1 [embedDim] (Shape.size_eq_vector hnormalized))
-              xs.2.2.2.1.item) x (Shape.size_eq_of_append hlead hnormalized hx).symm, ())
+              xs.2.2.2.1.item meanOrder varianceOrder) x
+            (Shape.size_eq_of_append hlead hnormalized hx).symm, ())
         backward := fun xs g =>
           let gradients := LayerNorm.backward
             (input := Tensor.reshape xs.1 [seqLen, embedDim]
@@ -1329,10 +1351,11 @@ def Op.rule? [Op.Capabilities α] :
             (dbeta := Tensor.reshape dxs.2.2.1 [embedDim] (Shape.size_eq_vector hnormalized))
             (epsilon := xs.2.2.2.1.item)) x (Shape.size_eq_of_append hlead hnormalized hx).symm,
             ()) }
-  | _, _, .batchNorm dim => some
+  | _, _, .batchNorm dim meanOrder varianceOrder => some
       { forward := fun xs =>
           (BatchNorm.ofChannelFirst dim (Tensor.batchNorm (BatchNorm.toChannelFirst xs.1 dim)
-            ⟨0, Nat.succ_pos _⟩ xs.2.1 xs.2.2.1 .batch xs.2.2.2.1.item), ())
+            ⟨0, Nat.succ_pos _⟩ xs.2.1 xs.2.2.1 .batch xs.2.2.2.1.item meanOrder varianceOrder),
+            ())
         backward := fun xs g =>
           let gradients := BatchNorm.backward (x := BatchNorm.toChannelFirst xs.1 dim)
             (gamma := xs.2.1) (gradOutput := BatchNorm.toChannelFirst g.1 dim)
@@ -1360,11 +1383,13 @@ def Op.rule? [Op.Capabilities α] :
               BatchNorm.runningNormalized xs.1 dim xs.2.2.2.1 xs.2.2.2.2.1 epsilon *
                 spread dxs.2.1) + spread dxs.2.2.1, ()) }
   | _, _, .multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-      (dModel := dModel) (headDim := headDim) _ masking => some
+      (dModel := dModel) (headDim := headDim) _ masking projections scores denominator values =>
+    some
       { forward := fun xs =>
           (Tensor.mapLeading batch (fun x => MultiheadAttention.forward
             (mha := ⟨xs.1, xs.2.1, xs.2.2.1, xs.2.2.2.1⟩) (query := x) (keyValue := x)
-            (mask := Op.maskOf masking xs.2.2.2.2.2))
+            (mask := Op.maskOf masking xs.2.2.2.2.2) (projectionOrder := projections)
+            (scoreOrder := scores) (denominatorOrder := denominator) (valueOrder := values))
             xs.2.2.2.2.1, ())
         backward := fun xs g =>
           let mha : MultiheadAttention α numHeads dModel headDim :=
@@ -1387,10 +1412,10 @@ def Op.rule? [Op.Capabilities α] :
               (dmha := ⟨dxs.1, dxs.2.1, dxs.2.2.1, dxs.2.2.2.1⟩) (x := x) (dx := dx)
               (mask := Op.maskOf masking xs.2.2.2.2.2)) xs.2.2.2.2.1 dxs.2.2.2.2.1, ()) }
   | _, _, .convTranspose (s := s) (k :=
-      k) dims stride padLow padHigh outputPadding dilation groups => some
+      k) dims stride padLow padHigh outputPadding dilation groups order => some
       { forward := fun xs =>
           ((Tensor.convTranspose xs.2.2.1 xs.1 dims stride padLow padHigh outputPadding
-              dilation groups) +
+              dilation groups order) +
             (Tensor.broadcast xs.2.1
                 (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)
                 (fun _ =>
@@ -1414,7 +1439,7 @@ def Op.rule? [Op.Capabilities α] :
               groups g.1, ())
         prepare := fun xs flags =>
           ⟨((Tensor.convTranspose xs.2.2.1 xs.1 dims stride padLow padHigh outputPadding
-              dilation groups) +
+              dilation groups order) +
             (Tensor.broadcast xs.2.1
                 (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)
                 (fun _ =>
@@ -1453,42 +1478,42 @@ def Op.rule? [Op.Capabilities α] :
                 by omega⟩)
               (dims.broadcastDims_convTranspose stride padLow padHigh outputPadding dilation groups)
           (((Tensor.convTranspose dxs.2.2.1 xs.1 dims stride padLow padHigh outputPadding
-                dilation groups) +
+                dilation groups order) +
               bias (Tensor.full _ (0 : α))) +
             ((Tensor.convTranspose xs.2.2.1 dxs.1 dims stride padLow padHigh outputPadding
-                dilation groups) +
+                dilation groups order) +
               bias dxs.2.1), ()) }
-  | _, _, .eq => some
+  | _, _, .eq .scalar => some
       { forward := fun xs => (Tensor.eq xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .eq (.integer _ _) => some
       { forward := fun xs => (Tensor.zipWith (fun x y => decide (x = y)) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .ne => some
+  | _, _, .ne .scalar => some
       { forward := fun xs => (Tensor.ne xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .ne (.integer _ _) => some
       { forward := fun xs => (Tensor.zipWith (fun x y => decide (x ≠ y)) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .lt => some
+  | _, _, .lt .scalar => some
       { forward := fun xs => (Tensor.lt xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .lt (.integer signed _) => some
       { forward := fun xs => (Tensor.zipWith (Word.isLess signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .le => some
+  | _, _, .le .scalar => some
       { forward := fun xs => (Tensor.le xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .le (.integer signed _) => some
       { forward := fun xs => (Tensor.zipWith (Word.isAtMost signed) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .gt => some
+  | _, _, .gt .scalar => some
       { forward := fun xs => (Tensor.gt xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .gt (.integer signed _) => some
       { forward := fun xs => (Tensor.zipWith (fun x y => Word.isLess signed y x) xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
-  | _, _, .ge => some
+  | _, _, .ge .scalar => some
       { forward := fun xs => (Tensor.ge xs.1 xs.2.1, ())
         backward := fun _ _ => ((), (), ()) }
   | _, _, .ge (.integer signed _) => some
@@ -1609,7 +1634,7 @@ def Op.rule? [Op.Capabilities α] :
   | _, _, .argmin dim keepdim h => some
       { forward := fun xs => (Tensor.argmin xs.1 dim keepdim h, ())
         backward := fun _ _ => ((), ()) }
-  | _, _, .flip dims => some
+  | _, _, .flip dims .scalar => some
       { forward := fun xs => (Tensor.flip xs.1 dims, ())
         backward := fun _ g => (Tensor.flip g.1 dims, ())
         jvp? := some fun _ dxs => (Tensor.flip dxs.1 dims, ()) }
@@ -1647,10 +1672,10 @@ def Op.rule? [Op.Capabilities α] :
         check := fun xs flags => (Op.wordIndices signed xs.1).map fun y =>
           ⟨(y, ()), fun _ => Port.Tangents.select _ flags ((), ())⟩
         check_eq := fun xs _ => Op.wordIndices_map h signed xs.1 _ }
-  | _, _, .scaledDotProductAttention masking schedule => some
+  | _, _, .scaledDotProductAttention masking schedule scores denominator values => some
       { forward := fun xs =>
           (Tensor.scaledDotProductAttention xs.1 xs.2.1 xs.2.2.1 xs.2.2.2.1.item
-              (Op.maskOf masking xs.2.2.2.2) none schedule, ())
+              (Op.maskOf masking xs.2.2.2.2) none schedule scores denominator values, ())
         backward := fun xs g =>
           let gradients :=
               Tensor.scaledDotProductAttentionBackward xs.1 xs.2.1 xs.2.2.1
@@ -1682,11 +1707,11 @@ def Op.rule? [Op.Capabilities α] :
         jvp? := some fun xs dxs =>
           (Tensor.contract dxs.1 xs.2.1 dims batchDims _ h rfl order +
             Tensor.contract xs.1 dxs.2.1 dims batchDims _ h rfl order, ()) }
-  | _, _, .maskedSoftmax dim => some
-      { forward := fun xs => (Tensor.softmax xs.1 dim (some xs.2.1), ())
+  | _, _, .maskedSoftmax dim denominator => some
+      { forward := fun xs => (Tensor.softmax xs.1 dim (some xs.2.1) .twoPass denominator, ())
         backward := fun xs g => (Tensor.maskedSoftmaxBackward xs.1 xs.2.1 g.1 dim, (), ())
         jvp? := some fun xs dxs => (Tensor.maskedSoftmaxBackward xs.1 xs.2.1 dxs.1 dim, ()) }
-  | _, _, .slice dims starts stops steps h => some
+  | _, _, .slice dims starts stops steps h .scalar => some
       { forward := fun xs => (Tensor.slice xs.1 dims starts stops steps h, ())
         backward := fun _ g => (Tensor.sliceBackward dims starts stops steps g.1, ())
         jvp? := some fun _ dxs => (Tensor.slice dxs.1 dims starts stops steps h, ()) }
@@ -1694,7 +1719,7 @@ def Op.rule? [Op.Capabilities α] :
   | _, _, .slice dims starts stops steps h (.integer _ _) => some
       { forward := fun xs => (Tensor.slice xs.1 dims starts stops steps h, ())
         backward := fun _ _ => ((), ()) }
-  | _, _, .pad (s := s) low high interior => some
+  | _, _, .pad (s := s) low high interior .scalar => some
       { forward := fun xs => (Tensor.pad xs.1 low high interior xs.2.1.item, ())
         backward := fun _ g =>
           (Tensor.padBackward low high interior g.1,
@@ -1718,7 +1743,7 @@ def Op.rule? [Op.Capabilities α] :
             (Tensor.slice dxs.1 [dim] [index.val] [index.val + 1] [1]
               (Shape.sliceValid_singleton _ dim index.val 1 index.isLt)) _
             (by rw [Shape.slice_singleton]; exact Shape.size_keepAxis _ dim), ()) }
-  | _, _, .cat dim sizes => some
+  | _, _, .cat dim sizes .scalar => some
       { forward := fun xs =>
           (Tensor.cat dim sizes.get (List.TProd.parts _ sizes xs) _ (by simp), ())
         backward := fun _ g => Op.catGrads dim g.1 0 sizes (by simp)
@@ -1728,7 +1753,7 @@ def Op.rule? [Op.Capabilities α] :
       { forward := fun xs =>
           (Tensor.cat dim sizes.get (List.TProd.parts _ sizes xs) _ (by simp), ())
         backward := fun _ _ => List.TProd.ofParts _ sizes fun _ => () }
-  | _, _, .scatter rule dims h => some
+  | _, _, .scatter rule dims h .scalar => some
       { forward := fun xs => (Op.scatterForward rule dims xs.1 xs.2.1 xs.2.2.1, ())
         backward := fun xs g =>
           let positions := Tensor.map (fun i => some (Port.IndexTuple.toAxisTuple _ dims i)) xs.2.1
@@ -1851,13 +1876,5 @@ def Op.rule? [Op.Capabilities α] :
             d.1.2 * u.1 + d.1.1 * u.2 + (d.2.2 * v.1 + d.2.1 * v.2))), ()) }
     | none => none
   | _, _, .custom .. => none
-
-/-- The rule of `op` at `α`, compiled once for every scalar type: it is neither inlined nor
-specialized, so code that asks for a rule at a concrete scalar type, as `Op.storageForward?` does at
-`Float`, calls the generic table instead of compiling a copy of its arms for that type. -/
-@[noinline, nospecialize]
-def Op.ruleAt? [Op.Capabilities α] {ins outs : List Port} (op : Op ins outs) :
-    Option (Op.Rule α ins outs) :=
-  op.rule?
 
 end TorchLean

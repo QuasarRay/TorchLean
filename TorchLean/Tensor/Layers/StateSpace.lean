@@ -39,7 +39,7 @@ coefficients shared over the steps the time-invariant one of its Algorithm 1. S4
 eq. (3) from `x_{-1} = 0`, and ours starts from `initial`. The discretization belongs to the
 caller: neither Mamba's zero-order hold, eq. (4), nor S4's bilinear rule is in the spec, and the
 readout `y_t = C h_t` of eq. (2b) isn't either. With `a = 0.5`, `b = 1`, `initial = 1` and inputs
-`2, 4, 0` the states are `2.5, 5.25, 2.625`, the values `TorchLeanTest/CUDA/SelectiveScan.lean`
+`2, 4, 0` the states are `2.5, 5.25, 2.625`, the values the private test suite
 expects from the CUDA kernel. The scan has no PyTorch test that we know of.
 
 References:

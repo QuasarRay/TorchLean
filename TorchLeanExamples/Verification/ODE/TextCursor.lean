@@ -101,8 +101,8 @@ def decimalBounds (sign integerText : String) (fraction : Option String)
     ExecFloat.Binary.toFloat (ExecFloat.Binary.ofModel
       (Model.Internal.Directed.roundRat FloatFormat.binary64 mode (sign == "-") numerator
         denominator) : FloatLib.Floats.Binary64)
-  let lo := bound .down
-  let hi := bound .up
+  let lo := bound Model.IEEERoundingMode.down
+  let hi := bound Model.IEEERoundingMode.up
   if !(lo.isFinite && hi.isFinite) then
     .error "number outside the finite binary64 range"
   pure ((lo, hi), cursor)

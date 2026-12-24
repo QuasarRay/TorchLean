@@ -23,27 +23,20 @@ open Lean Lean.Elab Tactic Meta
 
 /--
 Assemble the report of a checked plan with symbolic local dimensions from the sections the caller
-supplies. The correctness section names the theorem and states that the native program equals
-`denotation` for every valid checked plan.
+supplies: its types, the obligations its certificate discharges, the stages of its program and the
+theorem that proves the program equal to `denotation` for every valid checked plan.
 -/
 def symbolic (operation : String)
     (typeEntries : List (String × String))
-    (obligations logicalStages workEstimate : List String)
-    (nativeExecution correctnessTheorem denotation : String) : String :=
+    (obligations stages : List String)
+    (correctnessTheorem denotation : String) : String :=
   String.intercalate "\n" <|
     [s!"{operation} (symbolic checked plan)"] ++
       typeCheckSection typeEntries ++
       ["  Concrete shapes, axes, and lengths remain symbolic in the local \
           checked certificate."] ++
       formatSection "Discharged obligations" obligations ++
-      ["  Verified logical stages:"] ++
-      numberedStageLines 1 logicalStages ++
-      formatSection "Generated execution strategy" [nativeExecution] ++
-      formatSection "Shape-derived work estimate" workEstimate ++
-      formatSection "Correctness"
-        [s!"Theorem: {correctnessTheorem}.",
-         s!"Proven result: the native program equals {denotation} for every \
-            valid checked plan."] ++
-      performanceFooter
+      stageSection stages ++
+      correctnessSection correctnessTheorem denotation
 
 end TorchLean.Einops.Report

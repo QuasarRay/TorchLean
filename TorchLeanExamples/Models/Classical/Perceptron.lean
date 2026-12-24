@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.Perceptron
+public import TorchLeanExamples.Zoo.Perceptron
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -23,6 +23,9 @@ points of the plane labelled by the side of the line `x₁ + 2 x₂ = 1/2` they 
 
 namespace TorchLeanExamples.Models.Classical.Perceptron
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The 16 points `(i/2 - 1, j/2 - 1)` of a 4 × 4 grid, labelled `-1` above the line
 `x₁ + 2 x₂ = 1/2` and `1` below it, shifted from it by a margin `0.25` along `x₂`. -/
@@ -34,8 +37,8 @@ def samples : Array (Sample.Supervised Float [2] [1]) :=
     { input := Tensor.ofFn ![x₁, x₂ - 0.25 * label], target := Tensor.ofFn ![label] }
 
 /-- The perceptron criterion, the hinge loss at margin zero, as the trainer objective. -/
-def objective : autograd.Model.Loss [1] (.value [1]) :=
-  .custom "perceptron criterion" fun {_} _ _ => fun {_} _ _ => fun scores labels =>
+def objective : autograd.Model.Loss [1] (value [1]) :=
+  custom "perceptron criterion" fun {_} _ _ => fun {_} _ _ => fun scores labels =>
     Loss.hinge scores labels (margin := 0)
 
 /-- The trainer: `nn.perceptron 2`, SGD at rate `0.5`. -/

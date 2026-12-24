@@ -2,7 +2,7 @@ import VersoManual
 -- The executable examples use FloatLib directly. The imports below supply TorchLean's bounds.
 import FloatLib
 import TorchLean.Verify.Floats.Rounded
-import TorchLean.Verify.RuntimeApprox.NF.CROWN
+import TorchLean.Verify.Roundoff.NF.CROWN
 import TorchLean.Verify.LibTorch.Contract
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
@@ -20,8 +20,9 @@ open TorchLean.Roundoff TorchLean.NF
 open TorchLean
 
 -- The native arithmetic contract states agreement with a native provider as a hypothesis, and the
--- section on native execution quotes it directly.
-open LibTorch.Contract
+-- section on native execution quotes it directly. Its `reference` stays qualified, since
+-- `reference` is also the word of the reference machine.
+open LibTorch.Contract hiding reference
 
 -- Verso compares each `leanOutput` block against the real compiler message. Several signatures
 -- below print wider than this file's 100-column limit, so those blocks ask for
@@ -245,7 +246,7 @@ True
 Rounding `0.1` and `0.2` to 24 bits, adding exactly and rounding once more lands on the same grid
 point as rounding `0.3` itself. The coincidence depends on the precision.
 
-Changing precision therefore requires recomputing the relevant error budgets. Moving from `float32`
+Changing precision therefore requires recomputing the relevant error budgets. Moving from `binary32`
 to `bfloat16`, which has eight significand bits, reuses the generic format theory, but the
 binary32-specific bridges, constants and composed budgets need new specializations, and changing
 one exponent function doesn't establish a new native backend bridge.
@@ -644,9 +645,9 @@ three contributions to the accumulated error:
 The fold starts at an exact zero with budget `0`. The bias addition then contributes one more
 $`\varepsilon_x+\varepsilon_y+\mathtt{ulp}(x+y)/2` term, and `Tensor.maxAbs` reduces the
 per-coordinate tensor of bounds to one number for the layer. The definitions are in
-{src "TorchLean/Verify/RuntimeApprox/NF/Sum.lean"}[`productError` and `listSumBoundState`],
-{src "TorchLean/Verify/RuntimeApprox/NF/Linalg.lean"}[`dotBound`] and
-{src "TorchLean/Verify/RuntimeApprox/NF/Elementwise.lean"}[`addBoundTensor`].
+{src "TorchLean/Verify/Roundoff/NF/Sum.lean"}[`productError` and `listSumBoundState`],
+{src "TorchLean/Verify/Roundoff/NF/Linalg.lean"}[`dotBound`] and
+{src "TorchLean/Verify/Roundoff/NF/Elementwise.lean"}[`addBoundTensor`].
 
 Two consequences follow. The bound depends on the actual runtime weights and input, not only on
 their sizes, because `ulp` is evaluated at the intermediate values: a network whose activations lie

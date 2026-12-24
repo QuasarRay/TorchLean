@@ -33,21 +33,6 @@ theorem Shape.size_toList_flatten (shape : Shape) :
       Shape.size [shape.size] := by
   simp
 
-/-- A coordinate of the one-axis shape `[n]` linearizes to its index. -/
-theorem Shape.Coord.val_linearize_vector {n : Nat} (index : Fin n) :
-    (Shape.Coord.linearize
-      (s := [n]) (index, PUnit.unit)).val = index.val := by
-  have hRowMajor :=
-    Shape.Coord.linearize_cons_val
-      (s := []) index PUnit.unit
-  have hEmptyBound :
-      (Shape.Coord.linearize
-        (s := []) PUnit.unit).val < 1 :=
-    (Shape.Coord.linearize
-      (s := []) PUnit.unit).isLt
-  simp only [Shape.size_nil, Nat.one_mul] at hRowMajor
-  grind
-
 namespace Tensor
 section
 

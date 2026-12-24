@@ -5,10 +5,8 @@ Authors: TorchLean Team
 -/
 module
 
-public import TorchLean.Tensor.Einops.Elab.Transform.View
-public import TorchLean.Tensor.Einops.Lowering.Pack
+public import TorchLean.Tensor.Einops.Equivalence.Lowering
 public import TorchLean.Tensor.Einops.MixedRadix -- shake: keep
-public import TorchLean.Tensor.Einops.Lowering.Reduce -- shake: keep
 public meta import Mathlib.Util.SynthesizeUsing
 public meta import TorchLean.Tensor.Tactic.Einops.Table
 public meta import TorchLean.Tensor.Tactic.Init
@@ -19,14 +17,14 @@ public import TorchLean.Tensor.Tactic.Init
 /-!
 # Proof automation for verified tensor transformations
 
-`einops` closes tensor-layout goals with compiler-correctness theorems and general tensor laws.
-An equality between concrete rearrangements reduces to an equality of compact row-major index
-maps. Other goals use one e-graph over the `einops` lemma set, a deterministic simplification pass
-over `einops_simps`, and finally Mathlib's registered `grind` rules.
+`einops` closes tensor-layout goals with the correctness theorems of the einops programs on the
+operator table and general tensor laws. An equality between rearrangements and expands, composed in
+any way, reduces to an equality of compact row-major index maps. Other goals use one e-graph over
+the `einops` lemma set, a deterministic simplification pass over `einops_simps`, and finally
+Mathlib's registered `grind` rules.
 
 Every successful run produces an ordinary proof term checked by the kernel, with no native
-evaluation in the trust path. The e-graph rewrites proof terms only, and executable tensors run
-on the native `Array` lowerings.
+evaluation in the trust path.
 -/
 
 /-- If `size = bound * divisor`, then the digit `index / divisor` of an index below `size` is below
@@ -46,89 +44,51 @@ open Lean Elab Tactic Meta
 open TorchLean.Shape (Coord)
 
 /--
-Normalize an ordinary or fused rearrangement to one coordinate pullback.
+Normalize a rearrangement or an expand of the operator table, and the programs of its input, to one
+coordinate pullback.
 
-The returned equality certifies the normalization, so the tactic may compare
-the compact coordinate maps without trusting reflection.
+The returned equality certifies the normalization, so the tactic may compare the compact coordinate
+maps without trusting reflection.
 -/
 private partial def rearrangePullProgram? (expression : Expr) :
     MetaM (Option (Expr × Expr × Expr × Expr)) := do
   let expression := Tactic.instantiateOuterLets expression
-  if LoweringEntry.nativeTensorKernel.isApp expression then
-    let arguments := expression.getAppArgs
-    let some (coordinateMap, inputTensor, normalized, hReference) ←
-        rearrangePullProgram? arguments[3]!
-      | return none
-    let hNative ←
-      mkAppM LoweringEntry.nativeTensorKernel.correctness #[
-        arguments[3]!, arguments[4]!, arguments[5]!, arguments[6]!,
-        arguments[7]!]
-    let hNormalized ← mkAppM ``Eq.trans #[hNative, hReference]
-    return some
-      (coordinateMap, inputTensor, normalized, hNormalized)
-  else if LoweringEntry.rearrange.isApp expression then
-    let arguments := expression.getAppArgs
-    let checked := arguments[2]!
-    let inputTensor := arguments[3]!
-    let coordinateEquiv ←
-      mkAppM ``Transform.rearrangeEquiv #[checked]
-    let coordinateMap ← mkAppM ``Equiv.toFun #[coordinateEquiv]
-    let normalized ←
-      mkAppM ``Tensor.pull #[coordinateMap, inputTensor]
-    let correctness ←
-      mkAppM LoweringEntry.rearrange.correctness #[
-        checked, inputTensor]
-    let hNormalized ←
-      withTransparency .all <|
-        mkExpectedTypeHint correctness (← mkEq expression normalized)
-    if let some
-        (inputMap, sourceTensor, _, hInputNormalized) ←
-        rearrangePullProgram? inputTensor then
-      let combinedMap ←
-        mkAppM ``Function.comp #[inputMap, coordinateMap]
-      let combinedNormalized ←
-        mkAppM ``Tensor.pull #[combinedMap, sourceTensor]
-      let inputTensorType ← inferType inputTensor
-      let pullOuter ←
-        withLocalDeclD `intermediateTensor inputTensorType fun
-            intermediateTensor => do
-          let body ←
-            mkAppM ``Tensor.pull #[coordinateMap, intermediateTensor]
-          mkLambdaFVars #[intermediateTensor] body
-      let hInputPulled ←
-        mkAppM ``congrArg #[pullOuter, hInputNormalized]
-      let hComposed ←
-        mkAppM ``Tensor.pull_comp #[
-          inputMap, coordinateMap, sourceTensor]
-      let hNormalized ←
-        mkAppM ``Eq.trans #[
-          hNormalized,
-          ← mkAppM ``Eq.trans #[hInputPulled, hComposed]]
-      return some
-        (combinedMap, sourceTensor, combinedNormalized, hNormalized)
-    return some (coordinateMap, inputTensor, normalized, hNormalized)
-  else if LoweringEntry.transformFused.isApp expression then
-    let arguments := expression.getAppArgs
-    let checked := arguments[4]!
-    let hAxes := arguments[5]!
-    let inputMap := arguments[6]!
-    let inputTensor := arguments[9]!
-    let checkedMap ←
-      mkAppM ``Transform.inputOfOutput #[
-        checked, hAxes]
-    let coordinateMap ←
-      mkAppM ``Function.comp #[inputMap, checkedMap]
-    let normalized ←
-      mkAppM ``Tensor.pull #[coordinateMap, inputTensor]
-    let hNormalized ←
-      mkAppM LoweringEntry.transformFused.correctness #[
-        checked, hAxes, inputMap, arguments[7]!, arguments[8]!, inputTensor]
-    return some (coordinateMap, inputTensor, normalized, hNormalized)
-  else
-    return none
+  let step? : Option (LoweringEntry × Expr × Expr) ←
+    if LoweringEntry.rearrange.isApp expression then
+      let checked := expression.getAppArgs[2]!
+      pure (some (LoweringEntry.rearrange, checked,
+        ← mkAppM ``Equiv.toFun #[← mkAppM ``Transform.rearrangeEquiv #[checked]]))
+    else if LoweringEntry.expand.isApp expression then
+      let checked := expression.getAppArgs[2]!
+      pure (some (LoweringEntry.expand, checked,
+        ← mkAppM ``Transform.inputOfOutput #[checked,
+          ← mkAppM ``Transform.input_subset_of_expand #[checked]]))
+    else
+      pure none
+  let some (entry, checked, coordinateMap) := step?
+    | return none
+  let inputTensor := expression.getAppArgs[3]!
+  let normalized ← mkAppM ``Tensor.pull #[coordinateMap, inputTensor]
+  let correctness ← mkAppM entry.correctness #[checked, inputTensor]
+  let hNormalized ←
+    withTransparency .all <|
+      mkExpectedTypeHint correctness (← mkEq expression normalized)
+  let some (inputMap, sourceTensor, _, hInputNormalized) ←
+      rearrangePullProgram? inputTensor
+    | return some (coordinateMap, inputTensor, normalized, hNormalized)
+  let combinedMap ← mkAppM ``Function.comp #[inputMap, coordinateMap]
+  let combinedNormalized ← mkAppM ``Tensor.pull #[combinedMap, sourceTensor]
+  let inputTensorType ← inferType inputTensor
+  let pullOuter ←
+    withLocalDeclD `intermediateTensor inputTensorType fun intermediateTensor => do
+      let body ← mkAppM ``Tensor.pull #[coordinateMap, intermediateTensor]
+      mkLambdaFVars #[intermediateTensor] body
+  let hInputPulled ← mkAppM ``congrArg #[pullOuter, hInputNormalized]
+  let hComposed ← mkAppM ``Tensor.pull_comp #[inputMap, coordinateMap, sourceTensor]
+  let hNormalized ←
+    mkAppM ``Eq.trans #[hNormalized, ← mkAppM ``Eq.trans #[hInputPulled, hComposed]]
+  return some (combinedMap, sourceTensor, combinedNormalized, hNormalized)
 
--- Reuse the elaborator's checked input and output shape view.
-open Einops.Elab (checkedTransformShapes)
 
 /--
 Recover the scalar type, the static shape and the physical storage of a native tensor
@@ -147,8 +107,8 @@ private def repArguments (inputTensor : Expr) : MetaM (Expr × Expr × Expr) := 
 /--
 Normalize a tensor to the identity coordinate pullback.
 
-With it the fused rearrangement prover can compare an optimized inverse chain with its original
-tensor by the same row-major map criterion.
+With it the pullback prover can compare a chain of rearrangements that undo each other with its
+original tensor by the same row-major map criterion.
 -/
 private def identityPullProgram (inputTensor : Expr) :
     MetaM (Expr × Expr × Expr × Expr) := do
@@ -181,8 +141,7 @@ private def checkedRearrangementFunction? (function : Expr) :
   some coordinateEquiv.getAppArgs[0]!
 
 /--
-Recognize the general checked output-to-input projection used by fused
-rearrange and expand kernels.
+Recognize the checked output-to-input projection of an expand, or of a rearrange written as one.
 -/
 private def checkedProjectionFunction? (function : Expr) :
     Option (Expr × Expr) := do
@@ -738,13 +697,13 @@ private def closeWithLinearIndex (goal : MVarId) (target : Expr)
   replaceMainGoal []
 
 /--
-Close an equality involving a fused rearrangement by comparing its complete
-output-to-source map with the map on the other side.
+Close an equality between rearrangements and expands by comparing the complete output-to-source map
+of one side with the map on the other side.
 
-The arithmetic certificate goes to `Tensor.pull_eq_of_linearIndex_eq`, and the lowering-correctness
-equalities of both sides carry the result back to the original goal.
+The arithmetic certificate goes to `Tensor.pull_eq_of_linearIndex_eq`, and the correctness
+equalities of the programs on both sides carry the result back to the original goal.
 -/
-private def closeFusedPullbacks : TacticM Bool :=
+private def closePullbacks : TacticM Bool :=
   withMainContext do
     let goal ← getMainGoal
     let target :=
@@ -802,13 +761,13 @@ private def closeFusedPullbacks : TacticM Bool :=
     goal.assign (← mkExpectedTypeHint certificate target)
     unless ← goal.isAssigned do
       throwError
-        "internal error: the fused rearrangement certificate did not close its goal"
+        "internal error: the pullback certificate did not close its goal"
     replaceMainGoal []
     return true
 
 /--
-Whether a target mentions a constant from `Tensor`, `Semantics` or `Lowering`, the terms that
-the `einops` theorem set handles.
+Whether a target mentions a constant from `Tensor`, `Semantics`, `OpTable` or `Lowering`, the terms
+that the `einops` theorem set handles.
 
 The guard keeps the final `grind` passes from acting as a general hypothesis-closing tactic on
 unrelated propositions.
@@ -819,6 +778,7 @@ private def containsTensorTerm (target : Expr) : Bool :=
     | .const name _ =>
         (`TorchLean.Tensor).isPrefixOf name ||
           (`TorchLean.Einops.Semantics).isPrefixOf name ||
+          (`TorchLean.Einops.OpTable).isPrefixOf name ||
           (`TorchLean.Einops.Lowering).isPrefixOf name ||
           (`TorchLean.Einops.Pack).isPrefixOf name ||
           name == `TorchLean.Shape.Coord.reshapeEquiv ||
@@ -833,7 +793,7 @@ private def containsUnpackTerm (target : Expr) : Bool :=
       headName? == some LoweringEntry.unpack.denotation).isSome
 
 /--
-Close a tensor-layout identity with the einops compiler-correctness theorems, the library's
+Close a tensor-layout identity with the correctness theorems of the einops programs, the library's
 tensor algebra and the registered `grind` rules.
 -/
 syntax (name := einopsStx) "einops" : tactic
@@ -845,31 +805,26 @@ elab_rules : tactic
           only [id, TorchLean.Tensor.castShape])
       if (← getGoals).isEmpty then
         return
-      unless ← closeFusedPullbacks do
+      unless ← closePullbacks do
         let normalizeUnpack ← withMainContext do
           containsUnpackTerm <$> instantiateMVars (← getMainTarget)
         if normalizeUnpack then
           evalTactic <| ←
             `(tactic|
               try simp only [
-                $(mkIdent LoweringEntry.nativeTensorKernel.correctness):term,
-                Lowering.unpack_pack,
-                Lowering.pack_unpack,
+                OpTable.unpack_pack,
+                OpTable.pack_unpack,
                 Fin.cases_zero,
                 Fin.cases_succ,
                 true_and,
                 and_true])
-        else
-          evalTactic <| ←
-            `(tactic|
-              try rw [$(mkIdent LoweringEntry.nativeTensorKernel.correctness):term])
         if (← getGoals).isEmpty then
           return
         withMainContext do
           let target ← instantiateMVars (← getMainTarget)
           unless containsTensorTerm target do
             throwError
-              "`einops` found no tensor, semantic operation, or lowering in the target"
+              "`einops` found no tensor, semantic operation, or einops program in the target"
         evalTactic <| ←
           `(tactic|
           solve

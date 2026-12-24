@@ -8,10 +8,10 @@ module
 
 public import TorchLeanExamples.Bench.Step.Harness
 public import TorchLeanExamples.Bench.Step.Synthetic
-public import TorchLean.NN.Models.CNN
-public import TorchLean.NN.Models.CausalTransformer
-public import TorchLean.NN.Models.Recurrent
-public import TorchLean.NN.Models.ViT
+public import TorchLeanExamples.Zoo.CNN
+public import TorchLeanExamples.Zoo.CausalTransformer
+public import TorchLeanExamples.Zoo.Recurrent
+public import TorchLeanExamples.Zoo.ViT
 public import TorchLean.NN.CLI.Training.Command
 
 /-!
@@ -47,7 +47,10 @@ reads their one-hot rows as class weights (`Target.value`), the same loss.
 @[expose] public section
 
 open TorchLean
+open TorchLean.Options.Words
 open scoped TorchLean.nn.Sequential
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 namespace TorchLeanExamples.Bench.Step.Speed
 
@@ -127,9 +130,9 @@ def positive (flag : String) (n : Nat) : IO (PLift (0 < n)) :=
 def mlpModel (batch input width : Nat) : nn.Builder (nn.Sequential [batch, input] [batch, 1]) :=
   nn.Sequential![
     nn.linear input width (batchShape := [batch]),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear width width (batchShape := [batch]),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear width 1 (batchShape := [batch])
   ]
 
@@ -142,8 +145,8 @@ def mlp (o : Options) : IO Unit := do
       field "input" (toString o.input), field "width" (toString o.width)]
     (Trainer.create (mlpModel o.batch o.input o.width)
       { o.runtime with
-        objective := .mse, optimizer := sgd o,
-        backend := .maintained .cuda, replay := o.protocol.replay })
+        objective := mse, optimizer := sgd o,
+        backend := cuda, replay := o.protocol.replay })
     (single (classes := none) sample)
 
 /-! ## Convolutional network -/
@@ -169,16 +172,16 @@ def cnn (o : Options) : IO Unit := do
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.cnn config [o.batch])
         { o.runtime with
-          objective := .crossEntropy 1, optimizer := sgd o,
-          backend := .maintained .cuda, replay := o.protocol.replay })
+          objective := crossEntropy 1, optimizer := sgd o,
+          backend := cuda, replay := o.protocol.replay })
       (single (classes := none)
         { input, target := oneHotTensor (s := [o.batch, o.classes]) o.classes classLabel })
   else
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.cnn config [o.batch])
         { o.runtime with
-          target := .labels [o.batch] [] o.classes,
-          objective := .crossEntropy 1, optimizer := sgd o, backend := .maintained .cuda,
+          target := Target.labels [o.batch] [] o.classes,
+          objective := crossEntropy 1, optimizer := sgd o, backend := cuda,
           replay := o.protocol.replay })
       (single (classes := some o.classes)
         { input, target := labelTensor (s := [o.batch]) o.classes hClasses classLabel })
@@ -241,16 +244,16 @@ def transformer (o : Options) : IO Unit := do
     runWorkload o.protocol o.arch fields
       (Trainer.create (oneHotLM config [o.batch])
         { o.runtime with
-          objective := .crossEntropy 2, optimizer := sgd o,
-          backend := .maintained .cuda, replay := o.protocol.replay })
+          objective := crossEntropy 2, optimizer := sgd o,
+          backend := cuda, replay := o.protocol.replay })
       (single (classes := none)
         { input, target := oneHotTensor o.vocab (nextToken o.seq) })
   else
     runWorkload o.protocol o.arch fields
       (Trainer.create (oneHotLM config [o.batch])
         { o.runtime with
-          target := .labels [o.batch, o.seq] [] o.vocab,
-          objective := .crossEntropy 2, optimizer := sgd o, backend := .maintained .cuda,
+          target := Target.labels [o.batch, o.seq] [] o.vocab,
+          objective := crossEntropy 2, optimizer := sgd o, backend := cuda,
           replay := o.protocol.replay })
       (single (classes := some o.vocab)
         { input, target := labelTensor (s := [o.batch, o.seq]) o.vocab hVocab
@@ -286,16 +289,16 @@ def vit (o : Options) : IO Unit := do
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.vit config [o.batch])
         { o.runtime with
-          objective := .crossEntropy 1, optimizer := sgd o,
-          backend := .maintained .cuda, replay := o.protocol.replay })
+          objective := crossEntropy 1, optimizer := sgd o,
+          backend := cuda, replay := o.protocol.replay })
       (single (classes := none)
         { input, target := oneHotTensor (s := [o.batch, o.classes]) o.classes classLabel })
   else
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.vit config [o.batch])
         { o.runtime with
-          target := .labels [o.batch] [] o.classes,
-          objective := .crossEntropy 1, optimizer := sgd o, backend := .maintained .cuda,
+          target := Target.labels [o.batch] [] o.classes,
+          objective := crossEntropy 1, optimizer := sgd o, backend := cuda,
           replay := o.protocol.replay })
       (single (classes := some o.classes)
         { input, target := labelTensor (s := [o.batch]) o.classes hClasses classLabel })
@@ -321,16 +324,16 @@ def gru (o : Options) : IO Unit := do
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.Recurrent.gru config [o.batch])
         { o.runtime with
-          objective := .crossEntropy 2, optimizer := sgd o,
-          backend := .maintained .cuda, replay := o.protocol.replay })
+          objective := crossEntropy 2, optimizer := sgd o,
+          backend := cuda, replay := o.protocol.replay })
       (single (classes := none)
         { input, target := oneHotTensor o.classes classLabel })
   else
     runWorkload o.protocol o.arch fields
       (Trainer.create (nn.Recurrent.gru config [o.batch])
         { o.runtime with
-          target := .labels [o.batch, o.seq] [] o.classes,
-          objective := .crossEntropy 2, optimizer := sgd o, backend := .maintained .cuda,
+          target := Target.labels [o.batch, o.seq] [] o.classes,
+          objective := crossEntropy 2, optimizer := sgd o, backend := cuda,
           replay := o.protocol.replay })
       (single (classes := some o.classes)
         { input, target := labelTensor (s := [o.batch, o.seq]) o.classes hClasses classLabel })
@@ -349,6 +352,6 @@ def run (runtime : Session.Config) (o : Options) : IO Unit :=
 accepts nothing else. -/
 def main (args : List String) : IO UInt32 :=
   CLI.Training.runWithParser exeName args parse
-    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some .cuda })
+    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some cuda })
 
 end TorchLeanExamples.Bench.Step.Speed

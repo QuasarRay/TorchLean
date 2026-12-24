@@ -55,7 +55,6 @@ DECLARE_UNARY(tanh)
 DECLARE_UNARY(gelu)
 DECLARE_UNARY(silu)
 DECLARE_UNARY(reduce_sum)
-DECLARE_UNARY(reduce_mean)
 DECLARE_BINARY(max)
 DECLARE_BINARY(min)
 DECLARE_BINARY(fmax)
@@ -441,18 +440,15 @@ std::array<float, 3> adam_oracle(float p, float g, float m0, float v0, const Ada
       denom != 0 && std::isfinite(decayed) &&
       (!std::isfinite(normalized) || (m_hat != 0 &&
         std::abs(normalized) < std::numeric_limits<float>::min()))) {
-    if (update == 0) {
-      next = rounded_add(decayed, rounded_div(rounded_mul(m_hat, update), denom));
-    } else {
-      int me = 0, de = 0, se = 0;
-      const float mf = std::frexp(m_hat, &me), df = std::frexp(denom, &de);
-      const float sf = std::frexp(update, &se);
-      const float fraction = rounded_mul(rounded_div(mf, df), sf);
-      const int exponent = me - de + se;
-      const float scaled = std::ldexp(decayed, -exponent);
-      next = std::isfinite(scaled)
-          ? std::ldexp(rounded_add(scaled, fraction), exponent) : decayed;
-    }
+    // The update by whichever of `m_hat * update` and `update / denom` is a normal number.
+    const float product = rounded_mul(m_hat, update), ratio = rounded_div(update, denom);
+    const auto weighted = [&](float c) {
+      return !std::isnormal(product) && std::isnormal(ratio)
+          ? rounded_mul(m_hat, rounded_mul(ratio, c)) : rounded_div(rounded_mul(product, c), denom);
+    };
+    const float whole = weighted(1);
+    next = std::isfinite(whole) ? rounded_add(decayed, whole)
+        : rounded_mul(rounded_add(rounded_mul(decayed, 0.25f), weighted(0.25f)), 4);
   }
   return {next, m, v};
 }
@@ -807,16 +803,18 @@ void deterministic_reduction_regressions() {
     sum_case(capped, 0, "capped grid-stride accumulation precedes block tree");
 
     const Object mean_input(on_device({0x40e00000, 0, 0}));  // [7, 0, 0]
-    const Object mean(torchlean_cuda_buffer_reduce_mean(mean_input));
+    const Object mean_sum(torchlean_cuda_buffer_reduce_sum(mean_input));
+    const Object mean(torchlean_cuda_buffer_div_count(mean_sum, 3));
     equal_tensor(mean.tensor(), {0x40155555}, "mean divides the sum once by the count");
     equal_bits(to_bits(rounded_mul(7.0f, rounded_div(1.0f, 3.0f))), 0x40155556,
                "reciprocal-product negative control");
     const Object overflowing(on_device({0x7f7fffff, 0x7f7fffff}));
-    const Object overflow_mean(torchlean_cuda_buffer_reduce_mean(overflowing));
+    const Object overflow_sum(torchlean_cuda_buffer_reduce_sum(overflowing));
+    const Object overflow_mean(torchlean_cuda_buffer_div_count(overflow_sum, 2));
     equal_tensor(overflow_mean.tensor(), {0x7f800000}, "mean rounds sum before dividing");
     const Object empty(on_device({}));
-    const Object empty_mean(torchlean_cuda_buffer_reduce_mean(empty));
-    equal_tensor(empty_mean.tensor(), {0x00000000}, "empty mean is the zero sum");
+    const Object empty_sum(torchlean_cuda_buffer_reduce_sum(empty));
+    equal_tensor(empty_sum.tensor(), {0x00000000}, "an empty sum is zero");
   } catch (...) {
     restore_settings();
     throw;
@@ -1063,9 +1061,9 @@ struct Observer {
   ~Observer() { at::removeCallback(handle); }
 };
 
-// The ATen composition that `torchlean.cpp`'s `stable_sigmoid` and `activation_backward` run for
-// other operands, written here with ATen's operators: sigmoid's value and the slopes of sigmoid
-// and tanh at `x` times `g`, with the range repair of `Numeric.sigmoidTanhSlope`.
+// The operations of the kernels of sigmoid and of `activation_backward` in `torchlean.cpp`, written
+// with ATen's operators: sigmoid's value and the slopes of sigmoid and tanh at `x` times `g`, with
+// the range repair of `Numeric.sigmoidTanhSlope`.
 at::Tensor composed_sigmoid(const at::Tensor& x) {
   const auto z = at::exp(at::neg(at::abs(x)));
   const auto denominator = z + 1.0;
@@ -1074,8 +1072,9 @@ at::Tensor composed_sigmoid(const at::Tensor& x) {
 
 at::Tensor composed_slope(const at::Tensor& x, const at::Tensor& g, bool tanh) {
   const bool single = x.scalar_type() == at::kFloat;
-  const double least = single ? std::numeric_limits<float>::min()
-                              : std::numeric_limits<double>::min();
+  const double least = x.scalar_type() == at::kDouble ? std::numeric_limits<double>::min()
+                       : x.scalar_type() == at::kHalf ? 0x1p-14
+                                                      : std::numeric_limits<float>::min();
   const double inf = std::numeric_limits<double>::infinity();
   const auto magnitude = at::abs(x);
   const auto z = at::exp(at::neg(magnitude));
@@ -1129,21 +1128,21 @@ void same_words(const at::Tensor& actual, const at::Tensor& expected, const std:
   }
 }
 
-// Sigmoid's value and the sigmoid and tanh pullbacks of binary32 and binary64 CUDA buffers, which
-// the bridge computes in one kernel each with at most eight ATen calls, have the words of the ATen
-// composition at every pair of
-// a list of special inputs and gradients (zeros, subnormals, the least normals, values where the
-// slope underflows, infinities, NaN) and at 65536 seeded pairs, a quarter of the inputs and every
-// gradient with magnitudes across the format and the other inputs within 2^±8 (binary32) or
-// 2^±64 (binary64).
+// Sigmoid's value and the sigmoid and tanh pullbacks of CUDA buffers of the four dtypes, which the
+// bridge computes in one kernel each with at most eight ATen calls, have the words of the ATen
+// composition at every pair of a list of special inputs and gradients (zeros, subnormals, the least
+// normals, values where the slope underflows, infinities, NaN) and at 65536 seeded pairs, a quarter
+// of the inputs and every gradient with magnitudes across the format's exponents and the other
+// inputs within a sixteenth of them. Where both are NaN any NaN passes: IEEE 754 leaves the sign
+// and payload of a NaN times a NaN to the order of the operands.
 void fused_activation_regressions() {
   const std::vector<double> special{0.0, 1e-310, 1e-40, 1.1754943508222875e-38,
                                     2.2250738585072014e-308, 1e-8, 0.5, 1.0, 3.0, 20.0, 45.0,
                                     60.0, 89.0, 104.0, 120.0, 400.0, 709.0, 745.0, 800.0, 1e30,
                                     1e200, std::numeric_limits<double>::infinity(),
                                     std::numeric_limits<double>::quiet_NaN()};
-  for (const auto dtype : {at::kFloat, at::kDouble}) {
-    const bool single = dtype == at::kFloat;
+  for (const auto dtype : {at::kFloat, at::kDouble, at::kHalf, at::kBFloat16}) {
+    const double range = dtype == at::kDouble ? 1030.0 : dtype == at::kHalf ? 20.0 : 130.0;
     std::vector<double> xs, gs;
     for (const double a : special) {
       for (const double b : special) {
@@ -1156,8 +1155,7 @@ void fused_activation_regressions() {
       }
     }
     std::mt19937_64 random(20261213);
-    std::uniform_real_distribution<double> exponent(single ? -130.0 : -1030.0,
-                                                    single ? 130.0 : 1030.0);
+    std::uniform_real_distribution<double> exponent(-range, range);
     for (int i = 0; i < 65536; ++i) {
       xs.push_back((random() & 1 ? -1.0 : 1.0) *
                    std::exp2(exponent(random) / (i % 4 == 0 ? 1.0 : 16.0)));
@@ -1166,15 +1164,19 @@ void fused_activation_regressions() {
     const auto host = at::TensorOptions().dtype(at::kDouble).device(at::kCPU);
     const auto x = at::tensor(xs, host).to(dtype).to(at::kCUDA);
     const auto g = at::tensor(gs, host).to(dtype).to(at::kCUDA);
-    const std::string format = single ? "binary32" : "binary64";
+    const std::string format = c10::toString(dtype);
     const Object xo(x), go(g);
+    const auto same = [&](const at::Tensor& actual, const at::Tensor& expected,
+                          const std::string& label) {
+      const auto nan = at::logical_and(at::isnan(actual), at::isnan(expected));
+      same_words(actual, at::where(nan, actual, expected), label + format);
+    };
     const Object value(torchlean_cuda_buffer_sigmoid(xo));
-    same_words(value.tensor(), composed_sigmoid(x), "fused sigmoid in " + format);
+    same(value.tensor(), composed_sigmoid(x), "fused sigmoid in ");
     const Object sigmoid_slope(torchlean_cuda_buffer_sigmoid_bwd(xo, go));
-    same_words(sigmoid_slope.tensor(), composed_slope(x, g, false),
-               "fused sigmoid VJP in " + format);
+    same(sigmoid_slope.tensor(), composed_slope(x, g, false), "fused sigmoid VJP in ");
     const Object tanh_slope(torchlean_cuda_buffer_tanh_bwd(xo, go));
-    same_words(tanh_slope.tensor(), composed_slope(x, g, true), "fused tanh VJP in " + format);
+    same(tanh_slope.tensor(), composed_slope(x, g, true), "fused tanh VJP in ");
     // One kernel: the composition makes about forty ATen calls, the fused entry its two
     // `contiguous` calls and the allocation of its result.
     const Observer observer;
@@ -1225,7 +1227,8 @@ void running_mean_regressions() {
 }
 
 // mean_updates against mean_update of each pair alone, in strict bytes, with the number of ATen
-// calls of the batch. Returns the results.
+// calls of the batch and one kernel launch for each of the dtypes the buffers have. Returns the
+// results.
 std::pair<std::vector<at::Tensor>, size_t> mean_updates(const std::string& label,
                                                         const std::vector<at::Tensor>& means,
                                                         const std::vector<at::Tensor>& samples,
@@ -1237,10 +1240,18 @@ std::pair<std::vector<at::Tensor>, size_t> mean_updates(const std::string& label
     lean_array_set_core(mean_array, i, buffer_of(means[i]));
     lean_array_set_core(sample_array, i, buffer_of(samples[i]));
   }
+  size_t native = 0;
+  for (const auto dtype : {at::kFloat, at::kDouble, at::kHalf, at::kBFloat16})
+    native += std::any_of(means.begin(), means.end(), [&](const at::Tensor& m) {
+      return m.scalar_type() == dtype && m.numel() > 0;
+    });
+  const auto launched = torchlean::profiler::counts.launches;
   observed_ops = 0;
   observing_export = true;
   const Object results(torchlean_cuda_buffer_mean_updates(mean_array, sample_array, weight));
   observing_export = false;
+  check(torchlean::profiler::counts.launches - launched == native,
+        label + ": not one launch for each dtype");
   lean_dec(mean_array);
   lean_dec(sample_array);
   check(lean_array_size(results) == n, label + ": wrong count");
@@ -1257,9 +1268,10 @@ std::pair<std::vector<at::Tensor>, size_t> mean_updates(const std::string& label
 
 // In the four dtypes, the class words of a dtype against the same words reversed, cut into buffers
 // of several lengths, updated together from buffers of their own, from the parts of the last
-// result in its order (read where they are, with fewer ATen calls) and from those parts in the
-// reverse order. Then groups at the 2^24-byte cap, a buffer over it, an empty buffer, two dtypes
-// in one call, no buffers at all, and a lazily negated view of a part, which is not read in place.
+// result in its order and from those parts in the reverse order: one launch reads every buffer
+// where it is, with as many ATen calls either way. Then groups at the 2^24-byte cap, a buffer over
+// it, an empty buffer, two dtypes in one call, no buffers at all, and a lazily negated view of a
+// part.
 void mean_updates_regressions() {
   Observer observer;
   for (const auto dtype : {at::kFloat, at::kDouble, at::kHalf, at::kBFloat16}) {
@@ -1278,7 +1290,7 @@ void mean_updates_regressions() {
     }
     const auto [cold, cold_ops] = mean_updates(label, means, samples, 1.0 / 3.0);
     const auto [warm, warm_ops] = mean_updates(label, cold, samples, 0.25);
-    check(warm_ops < cold_ops, label + ": the parts of the last result were copied");
+    check(warm_ops == cold_ops, label + ": the parts of the last result were copied");
     (void)mean_updates(label, std::vector<at::Tensor>(warm.rbegin(), warm.rend()),
                        std::vector<at::Tensor>(samples.rbegin(), samples.rend()), 0.2);
   }
@@ -1294,7 +1306,7 @@ void mean_updates_regressions() {
   }
   const auto [cold, cold_ops] = mean_updates("mean_updates groups", means, samples, 1.0 / 3.0);
   const auto [warm, warm_ops] = mean_updates("mean_updates groups", cold, samples, 0.25);
-  check(warm_ops < cold_ops, "mean_updates groups: the parts of the last result were copied");
+  check(warm_ops == cold_ops, "mean_updates groups: the parts of the last result were copied");
   (void)mean_updates("mean_updates of none", {}, {}, 0.5);
   const auto ones = at::ones({256}, f32);
   (void)mean_updates("mean_updates negated view",
@@ -1372,7 +1384,6 @@ void no_autograd_regressions() {
     CHECK_UNARY(tanh)
     CHECK_UNARY(gelu)
     CHECK_UNARY(reduce_sum)
-    CHECK_UNARY(reduce_mean)
     CHECK_UNARY(isnan)
     CHECK_UNARY(isinf)
     CHECK_UNARY(isfinite)
@@ -1432,7 +1443,6 @@ void no_autograd_regressions() {
         check(get_setting(kCuDNNBenchmark) == 0,
               "strict determinism did not disable cuDNN benchmarking");
       run("other reduction mode: sum", [&] { return torchlean_cuda_buffer_reduce_sum(x); });
-      run("other reduction mode: mean", [&] { return torchlean_cuda_buffer_reduce_mean(x); });
     } catch (...) {
       restore_settings();
       throw;

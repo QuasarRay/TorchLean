@@ -286,7 +286,7 @@ graphs, and keeps the selected type through parameters, forward values, JVPs and
 `nn.sgdStep` takes a learning rate and a state gradient in the same type, which gives an explicit
 SGD loop for models without buffer effects. Frozen state is left unchanged, and a model that
 updates running statistics (BatchNorm, for example) is rejected by this entry point. A supervised
-loop uses the same state with `trainer.open (.cpu α) (initialState? := some state)`. That CPU
+loop uses the same state with `trainer.open α (initialState? := some state)`. That CPU
 session keeps `α` through samples, predictions, losses and exact model-state checkpoints, and its
 finished result is a snapshot independent of later session updates. The
 {ref "training-from-scratch"}[training chapter] checks one such update against an exact rational.
@@ -1287,7 +1287,7 @@ interval doesn't by itself supply a graph certificate for that format.
 The tensor arguments live in TorchLean. `TorchLean.Verify.Floats.Rounded` selects the
 gradual-underflow grid of a binary format. The `NF` bounds carry rounding errors through tensor
 operations on any such grid, binary32's included, up to whole networks in
-`TorchLean.Verify.RuntimeApprox.NF.MLP` and `TorchLean.Verify.RuntimeApprox.NF.CROWN`. The
+`TorchLean.Verify.Roundoff.NF.MLP` and `TorchLean.Verify.Roundoff.NF.CROWN`. The
 reduction-tree modules account for accumulation order, and `Tensor.map` applies FloatLib's
 real-scale or rational quantizer at every coordinate.
 

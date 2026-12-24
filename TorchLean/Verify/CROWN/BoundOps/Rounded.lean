@@ -21,7 +21,7 @@ real operation or transfer, with lower endpoints rounded down and upper endpoint
 grid of the format.
 
 Because `Rounded format` holds a real number, the arithmetic instances are `noncomputable` and
-serve proofs only. At `Rounded .binary32` they let a proof state soundness for float32 semantics
+serve proofs only. At `Rounded .binary32` they let a proof state soundness for binary32 semantics
 without mentioning Lean's `Float`.
 
 `Rounded format` has the precision and gradual underflow of the format with an unbounded exponent:

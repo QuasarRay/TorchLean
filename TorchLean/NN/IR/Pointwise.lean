@@ -203,11 +203,11 @@ def tiesKeyword : Tensor.ClampTies → Option (String × String)
   | .split => some ("ties", "split")
 
 /-- The entry of a clamp at one bound with the tie rule `ties` (`Tensor.ClampTies`), the IEEE
-754-2019 maximum (`bounds = .below`, `clamp_min`) or minimum (`.above`, `clamp_max`) of the operand
-and a tensor bound: `Op.clamp bounds .tensor ties` at the scalar and `extremum` at an integer type.
-At `.closed` the seed goes to the operand where it is at or beyond the bound's side (`x ≥ lo`,
-`x ≤ hi`), at `.interior` where it is strictly inside, and at `.split` half of it at a tie; the
-bound receives the rest. Its keyword is `tiesKeyword ties`. -/
+754-2019 maximum (`bounds = below`, `clamp_min`) or minimum (`.above`, `clamp_max`) of the operand
+and a tensor bound: `Op.clamp bounds Op.ClampBound.tensor ties` at the scalar and `extremum` at an
+integer type. At `.closed` the seed goes to the operand where it is at or beyond the bound's side
+(`x ≥ lo`, `x ≤ hi`), at `.interior` where it is strictly inside, and at `.split` half of it at a
+tie; the bound receives the rest. Its keyword is `tiesKeyword ties`. -/
 def oneBound (name : String) (bounds : Op.ClampBounds) (extremum : Shape → Operator)
     (ties : Tensor.ClampTies) : Entry :=
   { name, arity := 2, keyword := tiesKeyword ties,
@@ -390,7 +390,7 @@ def entries : List Entry :=
   -- `Tensor.ClampTies` with its keyword (`Entry.tiesKeyword`). Which rule matches which
   -- framework, operator and PyTorch version is documented at `Tensor.ClampTies`; the captures
   -- pick it (`F.hardtanh` and `jax.lax.clamp` `interior`, `torch.clamp` by the captured PyTorch
-  -- version, `python/torchlean/_pointwise.py`).
+  -- version, `languages/python/torchlean/_pointwise.py`).
   Tensor.ClampTies.all.flatMap fun ties =>
     [.oneBound "clamp_min" .below (fun s => ⟨_, _, Op.maximum (s := s)⟩) ties,
       .oneBound "clamp_max" .above (fun s => ⟨_, _, Op.minimum (s := s)⟩) ties,

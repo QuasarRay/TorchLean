@@ -32,14 +32,12 @@ on those boxes and subdivides time until every box passes or a depth or width li
   with `t`, `u`, `pi`, division, `sin`, `cos`, `exp` and `log`.
 - `ArithParse.lean`: the arithmetic parser of `Parse.lean` and the PINN residual parser, for any
   expression type that gives its constructors and identifiers.
-- `ArithParseLanguage.lean`: four theorems about that parser: its fuel budget suffices, it reads
-  the printed text of a well-formed tree back as the tree's value, every value it gives is the
-  value of such a tree, and whitespace between tokens does not change its result.
 - `TextCursor.lean`: `TextCursor`, its bounded scans, `parseNat` and `parseFloatBounds`, which
   `ArithParse.lean` reads tokens with.
 - `Verify.lean`: the executable corridor checker behind `verify -- ode`.
 
-The certificates:
+The certificates, each with `"format": "torchlean.ode"` and `"version": 1`, without which, or with an
+unknown field, the command refuses a file:
 
 - `sample_ode_cert.json`: the example above. It passes with its pinned IEEE arithmetic.
 - `sin_cert.json`: the same zero function through a sine-activation network. It passes with

@@ -10,8 +10,9 @@ public import TorchLean.NN.IR.Eval
 public import TorchLean.Tensor.Op.Table.Elementwise
 public import TorchLean.Tensor.Op.Table.Linear
 
-/-! Operator-graph node equations for the vector linear/ReLU fragment, at any scalar. The input
-node equation is the evaluator's `IR.Node.eval_input`. -/
+/-! Operator-graph node equations for the vector linear/ReLU fragment, at any scalar: a value
+constant, `Op.linear` on a vector and `Op.relu`. The input node equation is the evaluator's
+`IR.Node.eval_input`. -/
 
 public section
 
@@ -19,6 +20,13 @@ namespace TorchLean.IR.Node
 open TorchLean.IR (Node Ref Payload)
 
 variable {α : Type} [Storage α] [Context α] [Op.Capabilities α]
+
+/-- A constant node whose payload constant is a value at its port returns that constant. -/
+theorem eval_const {s : Shape} {payload : Payload α} {inputs : List (ErasedValue α)}
+    {earlier : Array (List (ErasedValue α))} {id : Nat} {t : Tensor α s}
+    (h : payload.const? id = some ⟨.value s, t⟩) :
+    (Node.const (.value s)).eval payload inputs earlier id = .ok [⟨.value s, t⟩] := by
+  simp [Node.eval, h, Port.read_self, pure, Except.pure, bind, Except.bind]
 
 /-- A vector linear node whose references read `weights`, `bias` and `x` applies the affine map
 `weights · x + bias`. -/

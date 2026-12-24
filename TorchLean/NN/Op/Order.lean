@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Tactic.OpDeriv
-public import TorchLean.NN.FDeriv.Reindex
+public import TorchLean.NN.Op.Extremum
 public import TorchLean.NN.Op.Select
 public import TorchLean.Tensor.Op.Cert
 public import TorchLean.Tensor.Sort
@@ -25,12 +25,14 @@ routing at ties is on record. The index outputs are index ports and carry no gra
 
 Each value output reads its input along its own index output (`sort_fst_apply`, `topk_fst`,
 `cummax_fst_apply`). Where the comparisons that pick those indices are strict, they persist near
-the input, so the indices are locally constant and the forward agrees near the input with a fixed
-coordinate pullback (`hasPullbackAt_of_eventuallyEq_pull`). Its adjoint is the sum over the fibers
-of the read, and we show that the stored backward folds are that sum at every input
-(`sortBackward_eq_sumFibers`, `topkBackward_eq_sumFibers`, `cummaxBackward_eq_sumFibers`). For
-`topk` only the first `k` sorted positions are read, and ties placed after them leave the indices
-of those positions locally constant (`hasPullbackAt_topk`).
+the input, so the indices are locally constant, and the read along a locally constant selection
+has the read at the input as derivative and the sum over its fibers as pullback
+(`Tensor.hasPullbackAt_of_select`, in `TorchLean.NN.Op.Extremum`). We show that the stored backward
+folds are that sum at every input (`sortBackward_eq_sumFibers`, `topkBackward_eq_sumFibers`,
+`cummaxBackward_eq_sumFibers`). For `topk` only the first `k` sorted positions are read, and ties
+placed after them leave the indices of those positions locally constant (`hasPullbackAt_topk`).
+`cummax` and `cummin` are one statement, `hasPullbackAt_running`, over the order of the keys: the
+entries for `cummax` and the entries in `ℝᵒᵈ` for `cummin`.
 -/
 
 @[expose] public section
@@ -39,19 +41,6 @@ open scoped RealInnerProductSpace
 open Filter Topology
 
 namespace TorchLean
-
-namespace HasPullbackAt
-
-variable {E F : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E]
-  [NormedAddCommGroup F] [InnerProductSpace ℝ F] {f : E → F} {x : E}
-
-/-- A map that agrees near `x` with a continuous linear map `L` has derivative `L` at `x`, and
-every transpose `T` of `L` is its pullback there. -/
-theorem of_eventuallyEq_clm (L : E →L[ℝ] F) (T : F → E) (hT : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫)
-    (hf : f =ᶠ[𝓝 x] L) : HasPullbackAt f L T x :=
-  ⟨L.hasFDerivAt.congr_of_eventuallyEq hf, hT⟩
-
-end HasPullbackAt
 
 namespace Shape
 
@@ -78,25 +67,6 @@ end Shape.Coord
 namespace Tensor
 
 variable {s : Shape}
-
-/-! ## Locally constant reads -/
-
-/-- A map of real tensors that agrees near `x` with the coordinate pullback `Tensor.pull σ` has
-derivative `Tensor.pullCLM σ` at `x` and pullback `Tensor.sumFibers σ`. -/
-theorem hasPullbackAt_of_eventuallyEq_pull {t : Shape} {f : Tensor ℝ s → Tensor ℝ t}
-    {x : Tensor ℝ s} (σ : t.Coord → s.Coord) (hf : f =ᶠ[𝓝 x] Tensor.pull σ) :
-    HasPullbackAt f (Tensor.pullCLM σ) (Tensor.sumFibers σ) x :=
-  HasPullbackAt.of_eventuallyEq_clm _ _ (Tensor.inner_pull_sumFibers σ) hf
-
-/-- The inputs `y` such that `x a < x b` implies `y a < y b` for all coordinates `a` and `b` form a
-neighbourhood of `x`. -/
-theorem eventually_forall_lt_of_lt (x : Tensor ℝ s) :
-    ∀ᶠ y in 𝓝 x, ∀ a b : s.Coord, x a < x b → y a < y b := by
-  refine Filter.eventually_all.mpr fun a => Filter.eventually_all.mpr fun b => ?_
-  by_cases hab : x a < x b
-  · exact ((coordinateCLM a).continuous.continuousAt.eventually_lt
-      (coordinateCLM b).continuous.continuousAt hab).mono fun _ hy _ => hy
-  · exact Filter.Eventually.of_forall fun _ h => absurd h hab
 
 /-! ## Folds and fiber sums -/
 
@@ -220,12 +190,11 @@ theorem hasPullbackAt_sort (x : Tensor ℝ s) (dim : Fin s.rank) (descending : B
       x (Shape.Coord.update c dim i) ≠ x (Shape.Coord.update c dim j)) :
     HasPullbackAt (fun y : Tensor ℝ s => (sort y dim descending).1)
       (Tensor.pullCLM fun c => Shape.Coord.update c dim ((sort x dim descending).2 c))
-      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) x := by
-  refine hasPullbackAt_of_eventuallyEq_pull _ ?_
-  filter_upwards [eventually_update_lt_iff x dim hx] with y hy
-  refine Tensor.ext fun c => ?_
-  show (sort y dim descending).1 c = Tensor.pull _ y c
-  rw [sort_fst_apply, Tensor.pull_apply, sort_snd_eq_of_lt_iff x y dim descending hy]
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((sort x dim descending).2 c)) x :=
+  hasPullbackAt_of_select (fun y c => Shape.Coord.update c dim ((sort y dim descending).2 c))
+    (fun y => Tensor.ext fun c => by rw [sort_fst_apply, Tensor.pull_apply])
+    ((eventually_update_lt_iff x dim hx).mono fun y hy => by
+      rw [sort_snd_eq_of_lt_iff x y dim descending hy])
 
 end Sorting
 
@@ -233,81 +202,67 @@ end Sorting
 
 section Running
 
-/-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
-entry before `j` above `x j`, every other index of the prefix through `c` has an entry strictly
-below the entry at the index of `cummax` at `c`. -/
-private theorem lt_cummax_of_ne (x : Tensor ℝ s) (dim : Fin s.rank)
+/-- Let `σ y c` be an index of the prefix through `c` of the fiber along `dim` at which the key
+`key y` is largest on that prefix. At an input `x` where every tie `key x i = key x j` with `i < j`
+of a fiber has an entry before `j` with a larger key, every other index of the prefix has a key
+strictly below the one at `σ x c`. -/
+private theorem lt_key_of_ne {β : Type*} [LinearOrder β] (key : s.Coord → β) (dim : Fin s.rank)
+    (σ : s.Coord → Fin (s.extent dim)) (hσ : ∀ c, (σ c).val ≤ (Shape.Coord.get c dim).val)
+    (hle : ∀ c (l : Fin (s.extent dim)), l.val ≤ (Shape.Coord.get c dim).val →
+      key (Shape.Coord.update c dim l) ≤ key (Shape.Coord.update c dim (σ c)))
     (hx : ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i < j →
-      x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
-        ∃ l < j, x (Shape.Coord.update c dim j) < x (Shape.Coord.update c dim l))
+      key (Shape.Coord.update c dim i) = key (Shape.Coord.update c dim j) →
+        ∃ l < j, key (Shape.Coord.update c dim j) < key (Shape.Coord.update c dim l))
     (c : s.Coord) (i : Fin (s.extent dim)) (hi : i.val ≤ (Shape.Coord.get c dim).val)
-    (hne : i ≠ (cummax x dim).2 c) :
-    x (Shape.Coord.update c dim i) < x (Shape.Coord.update c dim ((cummax x dim).2 c)) := by
-  have hle : ∀ l : Fin (s.extent dim), l.val ≤ (Shape.Coord.get c dim).val →
-      x (Shape.Coord.update c dim l) ≤ x (Shape.Coord.update c dim ((cummax x dim).2 c)) := by
-    intro l hl
-    have h := le_cummax x dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) l hl
-    rw [cummax_fst_apply] at h
-    exact h
-  refine lt_of_le_of_ne (hle i hi) fun heq => ?_
+    (hne : i ≠ σ c) : key (Shape.Coord.update c dim i) < key (Shape.Coord.update c dim (σ c)) := by
+  refine lt_of_le_of_ne (hle c i hi) fun heq => ?_
   rcases lt_or_gt_of_ne hne with h | h
   · obtain ⟨l, hl, hlt⟩ := hx c i _ h heq
-    exact absurd hlt (not_lt.mpr (hle l (Nat.le_of_lt (Nat.lt_of_lt_of_le hl
-      (cummax_snd_le x dim c)))))
+    exact absurd hlt (not_lt.mpr (hle c l (Nat.le_of_lt (Nat.lt_of_lt_of_le hl (hσ c)))))
   · obtain ⟨l, hl, hlt⟩ := hx c _ i h heq.symm
-    exact absurd (heq.symm.trans_lt hlt) (not_lt.mpr (hle l (Nat.le_of_lt
+    exact absurd (heq.symm.trans_lt hlt) (not_lt.mpr (hle c l (Nat.le_of_lt
       (Nat.lt_of_lt_of_le hl hi))))
 
-/-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
-entry before `j` below `x j`, every other index of the prefix through `c` has an entry strictly
-above the entry at the index of `cummin` at `c`. -/
-private theorem cummin_lt_of_ne (x : Tensor ℝ s) (dim : Fin s.rank)
+/-- **Running extrema.** Let `f y` read `y` at the index `σ y c` of the prefix through `c` of the
+fiber along `dim`, where the key `key y` is largest on that prefix, and let the keys keep their
+strict comparisons near `x`. At an input `x` in which every tie `key x i = key x j` with `i < j`
+of a fiber has an entry before `j` with a larger key, `f` has the read along `σ x` as derivative
+and the fiber sum along it as pullback. The keys are the entries for `cummax` and the entries in
+`ℝᵒᵈ` for `cummin`. -/
+theorem hasPullbackAt_running {β : Type*} [LinearOrder β] (key : Tensor ℝ s → s.Coord → β)
+    (dim : Fin s.rank) {f : Tensor ℝ s → Tensor ℝ s} (σ : Tensor ℝ s → s.Coord → Fin (s.extent dim))
+    (hf : ∀ y c, f y c = y (Shape.Coord.update c dim (σ y c)))
+    (hσ : ∀ y c, (σ y c).val ≤ (Shape.Coord.get c dim).val)
+    (hle : ∀ y c (l : Fin (s.extent dim)), l.val ≤ (Shape.Coord.get c dim).val →
+      key y (Shape.Coord.update c dim l) ≤ key y (Shape.Coord.update c dim (σ y c)))
+    {x : Tensor ℝ s} (hkeep : ∀ᶠ y in 𝓝 x, ∀ a b, key x a < key x b → key y a < key y b)
     (hx : ∀ (c : s.Coord) (i j : Fin (s.extent dim)), i < j →
-      x (Shape.Coord.update c dim i) = x (Shape.Coord.update c dim j) →
-        ∃ l < j, x (Shape.Coord.update c dim l) < x (Shape.Coord.update c dim j))
-    (c : s.Coord) (i : Fin (s.extent dim)) (hi : i.val ≤ (Shape.Coord.get c dim).val)
-    (hne : i ≠ (cummin x dim).2 c) :
-    x (Shape.Coord.update c dim ((cummin x dim).2 c)) < x (Shape.Coord.update c dim i) := by
-  have hle : ∀ l : Fin (s.extent dim), l.val ≤ (Shape.Coord.get c dim).val →
-      x (Shape.Coord.update c dim ((cummin x dim).2 c)) ≤ x (Shape.Coord.update c dim l) := by
-    intro l hl
-    have h := cummin_le x dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) l hl
-    rw [cummin_fst_apply] at h
-    exact h
-  refine lt_of_le_of_ne (hle i hi) fun heq => ?_
-  rcases lt_or_gt_of_ne hne with h | h
-  · obtain ⟨l, hl, hlt⟩ := hx c i _ h heq.symm
-    exact absurd hlt (not_lt.mpr (hle l (Nat.le_of_lt (Nat.lt_of_lt_of_le hl
-      (cummin_snd_le x dim c)))))
-  · obtain ⟨l, hl, hlt⟩ := hx c _ i h heq
-    exact absurd (hlt.trans_eq heq.symm) (not_lt.mpr (hle l (Nat.le_of_lt
-      (Nat.lt_of_lt_of_le hl hi))))
+      key x (Shape.Coord.update c dim i) = key x (Shape.Coord.update c dim j) →
+        ∃ l < j, key x (Shape.Coord.update c dim j) < key x (Shape.Coord.update c dim l)) :
+    HasPullbackAt f (Tensor.pullCLM fun c => Shape.Coord.update c dim (σ x c))
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim (σ x c)) x :=
+  hasPullbackAt_of_select (fun y c => Shape.Coord.update c dim (σ y c))
+    (fun y => Tensor.ext fun c => by rw [hf, Tensor.pull_apply])
+    (hkeep.mono fun y hy => funext fun c => congrArg (Shape.Coord.update c dim)
+      (eq_of_forall_le_of_forall_lt (cand := fun i : Fin (s.extent dim) =>
+          i.val ≤ (Shape.Coord.get c dim).val)
+        (u := fun i => key y (Shape.Coord.update c dim i))
+        (v := fun i => key x (Shape.Coord.update c dim i)) (hσ y c) (hσ x c) (hle y c)
+        (fun i hi hne => lt_key_of_ne (key x) dim (σ x) (hσ x) (hle x) hx c i hi hne)
+        fun _ _ h => hy _ _ h))
 
-/-- A real tensor `y` whose entry at the index of `cummax x` at `c` is strictly above its other
-entries of the prefix through `c` has the same `cummax` index at `c`. -/
-private theorem cummax_snd_eq_of_lt (x y : Tensor ℝ s) (dim : Fin s.rank) (c : s.Coord)
-    (hy : ∀ i : Fin (s.extent dim), i.val ≤ (Shape.Coord.get c dim).val →
-      i ≠ (cummax x dim).2 c →
-        y (Shape.Coord.update c dim i) < y (Shape.Coord.update c dim ((cummax x dim).2 c))) :
-    (cummax y dim).2 c = (cummax x dim).2 c := by
-  by_contra hne
-  have h := le_cummax y dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl)
-    ((cummax x dim).2 c) (cummax_snd_le x dim c)
-  rw [cummax_fst_apply] at h
-  exact absurd (hy _ (cummax_snd_le y dim c) hne) (not_lt.mpr h)
-
-/-- A real tensor `y` whose entry at the index of `cummin x` at `c` is strictly below its other
-entries of the prefix through `c` has the same `cummin` index at `c`. -/
-private theorem cummin_snd_eq_of_lt (x y : Tensor ℝ s) (dim : Fin s.rank) (c : s.Coord)
-    (hy : ∀ i : Fin (s.extent dim), i.val ≤ (Shape.Coord.get c dim).val →
-      i ≠ (cummin x dim).2 c →
-        y (Shape.Coord.update c dim ((cummin x dim).2 c)) < y (Shape.Coord.update c dim i)) :
-    (cummin y dim).2 c = (cummin x dim).2 c := by
-  by_contra hne
-  have h := cummin_le y dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl)
-    ((cummin x dim).2 c) (cummin_snd_le x dim c)
-  rw [cummin_fst_apply] at h
-  exact absurd (hy _ (cummin_snd_le y dim c) hne) (not_lt.mpr h)
+/-- From zero, a left fold over the indices of the fiber of `c` along `dim` that adds the incoming
+gradient at each index `j` whose route `idx` lands on the index of `c` is the fiber sum along
+`c ↦ update c dim (idx c)` at `c`. The stored backwards of `cummax` and `cummin` are of this
+form. -/
+private theorem foldl_route_eq_sumFibers (dim : Fin s.rank) (idx : s.Coord → Fin (s.extent dim))
+    (g : Tensor ℝ s) (c : s.Coord) :
+    (List.finRange (s.extent dim)).foldl (fun acc j =>
+      if idx (Shape.Coord.update c dim j) = Shape.Coord.get c dim then
+        acc + g (Shape.Coord.update c dim j)
+      else acc) 0 = Tensor.sumFibers (fun c => Shape.Coord.update c dim (idx c)) g c := by
+  rw [Tensor.sumFibers, Tensor.get_ofCoordFn, sum_ite_update_eq]
+  exact foldl_finRange_add_ite_eq_sum _ _
 
 /-- Over the reals and in every order, `cummaxBackward` sums the incoming gradient over the
 fibers of the read of `cummax` in that order, the map
@@ -315,11 +270,9 @@ fibers of the read of `cummax` in that order, the map
 theorem cummaxBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank)
     (order : ReduceOrder := .leftFold) :
     cummaxBackward x g dim order =
-      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummax x dim order).2 c)) g := by
-  refine Tensor.ext fun c => ?_
-  rw [cummaxBackward_apply (order := order), Tensor.sumFibers, Tensor.get_ofCoordFn,
-    sum_ite_update_eq]
-  exact foldl_finRange_add_ite_eq_sum _ _
+      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummax x dim order).2 c)) g :=
+  Tensor.ext fun c => (cummaxBackward_apply x g dim c order).trans
+    (foldl_route_eq_sumFibers dim _ g c)
 
 /-- Over the reals and in every order, `cumminBackward` sums the incoming gradient over the
 fibers of the read of `cummin` in that order, the map
@@ -327,11 +280,9 @@ fibers of the read of `cummin` in that order, the map
 theorem cumminBackward_eq_sumFibers (x g : Tensor ℝ s) (dim : Fin s.rank)
     (order : ReduceOrder := .leftFold) :
     cumminBackward x g dim order =
-      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummin x dim order).2 c)) g := by
-  refine Tensor.ext fun c => ?_
-  rw [cumminBackward_apply (order := order), Tensor.sumFibers, Tensor.get_ofCoordFn,
-    sum_ite_update_eq]
-  exact foldl_finRange_add_ite_eq_sum _ _
+      Tensor.sumFibers (fun c => Shape.Coord.update c dim ((cummin x dim order).2 c)) g :=
+  Tensor.ext fun c => (cumminBackward_apply x g dim c order).trans
+    (foldl_route_eq_sumFibers dim _ g c)
 
 /-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
 entry before `j` above `x j`, the values of `cummax` agree near the input with the read along its
@@ -342,13 +293,11 @@ theorem hasPullbackAt_cummax (x : Tensor ℝ s) (dim : Fin s.rank)
         ∃ l < j, x (Shape.Coord.update c dim j) < x (Shape.Coord.update c dim l)) :
     HasPullbackAt (fun y : Tensor ℝ s => (cummax y dim).1)
       (Tensor.pullCLM fun c => Shape.Coord.update c dim ((cummax x dim).2 c))
-      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummax x dim).2 c)) x := by
-  refine hasPullbackAt_of_eventuallyEq_pull _ ?_
-  filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Tensor.ext fun c => ?_
-  show (cummax y dim).1 c = Tensor.pull _ y c
-  rw [cummax_fst_apply, Tensor.pull_apply, cummax_snd_eq_of_lt x y dim c fun i hi hne =>
-    hy _ _ (lt_cummax_of_ne x dim hx c i hi hne)]
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummax x dim).2 c)) x :=
+  hasPullbackAt_running (fun y => y) dim (fun y => (cummax y dim).2)
+    (fun y c => cummax_fst_apply y dim c) (fun y c => cummax_snd_le y dim c)
+    (fun y c l hl => (le_cummax y dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) l
+      hl).trans_eq (cummax_fst_apply y dim c)) (eventually_forall_lt_of_lt x) hx
 
 /-- At a real input in which every tie `x i = x j` with `i < j` of a fiber along `dim` has an
 entry before `j` below `x j`, the values of `cummin` agree near the input with the read along its
@@ -359,13 +308,12 @@ theorem hasPullbackAt_cummin (x : Tensor ℝ s) (dim : Fin s.rank)
         ∃ l < j, x (Shape.Coord.update c dim l) < x (Shape.Coord.update c dim j)) :
     HasPullbackAt (fun y : Tensor ℝ s => (cummin y dim).1)
       (Tensor.pullCLM fun c => Shape.Coord.update c dim ((cummin x dim).2 c))
-      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummin x dim).2 c)) x := by
-  refine hasPullbackAt_of_eventuallyEq_pull _ ?_
-  filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Tensor.ext fun c => ?_
-  show (cummin y dim).1 c = Tensor.pull _ y c
-  rw [cummin_fst_apply, Tensor.pull_apply, cummin_snd_eq_of_lt x y dim c fun i hi hne =>
-    hy _ _ (cummin_lt_of_ne x dim hx c i hi hne)]
+      (Tensor.sumFibers fun c => Shape.Coord.update c dim ((cummin x dim).2 c)) x :=
+  hasPullbackAt_running (fun y c => OrderDual.toDual (y c)) dim (fun y => (cummin y dim).2)
+    (fun y c => cummin_fst_apply y dim c) (fun y c => cummin_snd_le y dim c)
+    (fun y c l hl => (cummin_fst_apply y dim c).symm.trans_le (cummin_le y dim c id
+      (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) l hl))
+    ((eventually_forall_lt_of_lt x).mono fun _ hy a b h => hy b a h) hx
 
 end Running
 
@@ -409,8 +357,8 @@ theorem topk_snd_apply_eq_sort_snd {α : Type} [Storage α] [BEq α] [LT α]
 /-- If `σ` permutes `Fin n` so that a key `a` decreases along it, and every tie of `a` has at least
 `k` keys strictly above it, then below rank `k` the key at each rank is strictly above the keys at
 all later ranks. -/
-private theorem lt_of_le_card_filter {n : Nat} {σ : Fin n → Fin n} (hσ : Function.Injective σ)
-    {a : Fin n → ℝ} (ha : ∀ p q : Fin n, p ≤ q → a (σ q) ≤ a (σ p))
+private theorem lt_of_le_card_filter {β : Type*} [LinearOrder β] {n : Nat} {σ : Fin n → Fin n}
+    (hσ : Function.Injective σ) {a : Fin n → β} (ha : ∀ p q : Fin n, p ≤ q → a (σ q) ≤ a (σ p))
     (htie : ∀ i j, i ≠ j → a i = a j → k ≤ (Finset.univ.filter fun l => a i < a l).card)
     {p q : Fin n} (hp : p.val < k) (hpq : p < q) : a (σ q) < a (σ p) := by
   refine lt_of_le_of_ne (ha p q hpq.le) fun heq => ?_
@@ -429,8 +377,8 @@ private theorem lt_of_le_card_filter {n : Nat} {σ : Fin n → Fin n} (hσ : Fun
 /-- Let `σ` and `τ` permute `Fin n`, with a key `b` decreasing along `τ`. If below rank `k` the key
 `a` at each rank of `σ` is strictly above the keys at all later ranks, and `b` keeps every strict
 comparison of `a`, then `τ` agrees with `σ` below rank `k`. -/
-private theorem eq_of_lt_of_val_lt {n : Nat} {σ τ : Fin n → Fin n} (hσ : Function.Injective σ)
-    (hτ : Function.Injective τ) {a b : Fin n → ℝ}
+private theorem eq_of_lt_of_val_lt {β : Type*} [LinearOrder β] {n : Nat} {σ τ : Fin n → Fin n}
+    (hσ : Function.Injective σ) (hτ : Function.Injective τ) {a b : Fin n → β}
     (hb : ∀ p q : Fin n, p ≤ q → b (τ q) ≤ b (τ p))
     (hstrict : ∀ p q : Fin n, p.val < k → p < q → a (σ q) < a (σ p))
     (hab : ∀ i j, a i < a j → b i < b j) (p : Fin n) (hp : p.val < k) : τ p = σ p := by
@@ -448,6 +396,31 @@ private theorem eq_of_lt_of_val_lt {n : Nat} {σ τ : Fin n → Fin n} (hσ : Fu
     rw [hq, ← hr] at h1
     exact absurd (hb p r hpr) (not_le.mpr h1)
   · exact hq.symm
+
+/-- Let the view `v` of the reals order the entries so that `sort` with `largest` puts them in
+decreasing order of `v` (`id` when `largest`, `OrderDual.toDual` otherwise). At a real input in
+which every tie of the fiber through `c` along `dim` has at least `k` entries with a strictly larger
+view, every input `y` that keeps the strict comparisons of the views has the same `sort` indices at
+the positions below `k` of that fiber. -/
+private theorem sort_snd_eq_of_view {β : Type*} [LinearOrder β] (v : ℝ → β) (x y : Tensor ℝ s)
+    (largest : Bool) (c : s.Coord)
+    (hsorted : ∀ (z : Tensor ℝ s) (p q : Fin (s.extent dim)), p ≤ q →
+      v (z (Shape.Coord.update c dim ((sort z dim largest).2 (Shape.Coord.update c dim q)))) ≤
+        v (z (Shape.Coord.update c dim ((sort z dim largest).2 (Shape.Coord.update c dim p)))))
+    (htie : ∀ i j : Fin (s.extent dim), i ≠ j →
+      v (x (Shape.Coord.update c dim i)) = v (x (Shape.Coord.update c dim j)) →
+        k ≤ (Finset.univ.filter fun l =>
+          v (x (Shape.Coord.update c dim i)) < v (x (Shape.Coord.update c dim l))).card)
+    (hkeep : ∀ a b : s.Coord, v (x a) < v (x b) → v (y a) < v (y b))
+    (p : Fin (s.extent dim)) (hp : p.val < k) :
+    (sort y dim largest).2 (Shape.Coord.update c dim p) =
+      (sort x dim largest).2 (Shape.Coord.update c dim p) :=
+  eq_of_lt_of_val_lt (sort_snd_update_injective x dim largest c)
+    (sort_snd_update_injective y dim largest c) (a := fun i => v (x (Shape.Coord.update c dim i)))
+    (b := fun i => v (y (Shape.Coord.update c dim i))) (hsorted y)
+    (fun _ _ hp hpq => lt_of_le_card_filter (sort_snd_update_injective x dim largest c)
+      (a := fun i => v (x (Shape.Coord.update c dim i))) (hsorted x) htie hp hpq)
+    (fun _ _ => hkeep _ _) p hp
 
 /-- At a real input in which every tie of a fiber along `dim` has at least `k` entries strictly
 above it (strictly below it when `largest = false`), every input that keeps the strict comparisons
@@ -469,36 +442,18 @@ private theorem sort_snd_eq_of_val_lt (x y : Tensor ℝ s) (largest : Bool)
         (sort x dim largest).2 (Shape.Coord.update c dim p) := by
     cases largest with
     | true =>
-      have hx : ∀ p q : Fin (s.extent dim), p ≤ q →
-          x (Shape.Coord.update c dim ((sort x dim true).2 (Shape.Coord.update c dim q))) ≤
-            x (Shape.Coord.update c dim ((sort x dim true).2 (Shape.Coord.update c dim p))) :=
-        fun p q hpq => by
-          have h := le_sort_fst x dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq
-          simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq] using h
-      refine eq_of_lt_of_val_lt (sort_snd_update_injective x dim true c)
-        (sort_snd_update_injective y dim true c) (a := fun i => x (Shape.Coord.update c dim i))
-        (b := fun i => y (Shape.Coord.update c dim i)) (fun p q hpq => ?_)
-        (fun p q hp hpq => lt_of_le_card_filter (sort_snd_update_injective x dim true c)
-          (a := fun i => x (Shape.Coord.update c dim i)) hx (hlarge rfl c) hp hpq)
-        (fun i j => hy _ _)
-      have h := le_sort_fst y dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq
-      simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq] using h
+      exact sort_snd_eq_of_view id x y true c (fun z p q hpq => by
+        simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq] using
+          le_sort_fst z dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq)
+        (hlarge rfl c) hy
     | false =>
-      have hx : ∀ p q : Fin (s.extent dim), p ≤ q →
-          -x (Shape.Coord.update c dim ((sort x dim false).2 (Shape.Coord.update c dim q))) ≤
-            -x (Shape.Coord.update c dim ((sort x dim false).2 (Shape.Coord.update c dim p))) :=
-        fun p q hpq => by
-          have h := sort_fst_le x dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq
-          simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq, neg_le_neg_iff] using h
-      refine eq_of_lt_of_val_lt (sort_snd_update_injective x dim false c)
-        (sort_snd_update_injective y dim false c) (a := fun i => -x (Shape.Coord.update c dim i))
-        (b := fun i => -y (Shape.Coord.update c dim i)) (fun p q hpq => ?_)
-        (fun p q hp hpq => lt_of_le_card_filter (sort_snd_update_injective x dim false c)
-          (a := fun i => -x (Shape.Coord.update c dim i)) hx (fun i j hij heq => ?_) hp hpq)
-        (fun i j hij => neg_lt_neg (hy _ _ (neg_lt_neg_iff.mp hij)))
-      · have h := sort_fst_le y dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq
-        simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq, neg_le_neg_iff] using h
-      · simpa only [neg_lt_neg_iff] using hsmall rfl c i j hij (neg_inj.mp heq)
+      exact sort_snd_eq_of_view OrderDual.toDual x y false c (fun z p q hpq => by
+        simpa only [sort_fst_apply, Shape.Coord.update_update, id_eq,
+          OrderDual.toDual_le_toDual] using
+          sort_fst_le z dim c id (fun _ => beq_self_eq_true _) (fun _ _ => Iff.rfl) hpq)
+        (fun i j hij heq => by
+          simpa only [OrderDual.toDual_lt_toDual] using hsmall rfl c i j hij heq)
+        fun a b h => hy b a h
   simpa only [Shape.Coord.update_get] using key (Shape.Coord.get c dim) hc
 
 /-- Over the reals, `topkBackward` sums the incoming gradient over the fibers of the read of
@@ -552,14 +507,15 @@ theorem hasPullbackAt_topk (x : Tensor ℝ s) (k : Nat) (dim : Fin s.rank) (h : 
       (Tensor.pullCLM fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
         ((topk x k dim h largest).2 c))
       (Tensor.sumFibers fun c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c) dim
-        ((topk x k dim h largest).2 c)) x := by
-  refine hasPullbackAt_of_eventuallyEq_pull _ ?_
-  filter_upwards [eventually_forall_lt_of_lt x] with y hy
-  refine Tensor.ext fun c => ?_
-  show (topk y k dim h largest).1 c = Tensor.pull _ y c
-  rw [Tensor.pull_apply, topk_fst y k dim h largest (Shape.sliceValid_prefix h), slice_eq_pull,
-    Tensor.pull_apply, sort_fst_apply, sort_snd_eq_of_val_lt x y largest hlarge hsmall hy _
-      (val_get_sliceSource_lt _ c), topk_snd_apply_eq_sort_snd]
+        ((topk x k dim h largest).2 c)) x :=
+  hasPullbackAt_of_select (fun y c => Shape.Coord.update (sliceSource (Shape.sliceValid_prefix h) c)
+      dim ((topk y k dim h largest).2 c))
+    (fun y => Tensor.ext fun c => by
+      rw [Tensor.pull_apply, topk_fst y k dim h largest (Shape.sliceValid_prefix h), slice_eq_pull,
+        Tensor.pull_apply, sort_fst_apply, topk_snd_apply_eq_sort_snd])
+    ((eventually_forall_lt_of_lt x).mono fun y hy => funext fun c => by
+      rw [topk_snd_apply_eq_sort_snd, topk_snd_apply_eq_sort_snd,
+        sort_snd_eq_of_val_lt x y largest hlarge hsmall hy _ (val_get_sliceSource_lt _ c)])
 
 end TopK
 

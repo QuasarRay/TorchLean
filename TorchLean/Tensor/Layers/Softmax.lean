@@ -10,6 +10,7 @@ public import TorchLean.Tensor.Reduce.Backward
 public import TorchLean.Tensor.Layers.Activation
 public import TorchLean.Tensor.List
 public import TorchLean.Tensor.Rescale
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Softmax, log-softmax and log-sum-exp along any axes
@@ -31,9 +32,12 @@ running maximum `-∞`, a block of `-∞` scores would make the normalizer NaN, 
 `-∞` (`Softmax.onlineStart`), or at `-∞` when every allowed score is `-∞`. Over the reals the two
 schedules agree (`Tensor.softmax_online_eq`), and in floating point they can round differently.
 Online attention (`Softmax.onlineAttend`) keeps FlashAttention's replay, whose weighted sum is
-unnormalized until the end (`Softmax.onlineAttendReplay`), where its result is finite, and otherwise
-reruns it on the values divided by a power of two (`Context.rescale`), so a representable average
-of large values does not overflow.
+unnormalized until the end (`Softmax.onlineAttendReplay`), where its normalizer and weighted sum
+are finite, and otherwise reruns the pass with every weight divided by a power of two in both sums
+(`Context.rescaleBy`), which keeps their quotient. So neither a large normalizer, as of `65536`
+binary16 keys of equal score, nor a large weighted sum makes an average overflow that both sums
+represent at a smaller scale. The online softmax weights (`Softmax.onlineWeight`) rescale their
+normalizer and numerator the same way.
 Log-softmax keeps its strict-argmax pivot and `log1p` normalizer. Its `LogSoftmax.Normalizer`
 says how a fiber is normalized: `oneLevel`, the default, applies `TorchLean.LogSoftmax.vec`, and
 `twoLevel` applies `LogSoftmax.twoLevelVec`, which takes the two-level normalizer of Barron,
@@ -105,22 +109,27 @@ add the block's weights to the normalizer and their products with the values to 
 `round` is applied to each weight before the product and `roundSum` before the sum, as when the
 weights are stored in a narrower format for the matrix product: FlashAttention sums the unrounded
 weights (`roundSum = id`), and summing the stored ones (`roundSum = round`) keeps the weights of
-the two sums equal. -/
+the two sums equal. The block's weights are added from zero in the order `denominatorOrder` and its
+products in the order `valueOrder` (`Tensor.ReduceOrder.sumList`), in key order by default. -/
 def onlineStep {β : Type} [Context β]
-    (exp roundSum round : β → β) (state : β × β × β) (block : List (β × β)) : β × β × β :=
+    (exp roundSum round : β → β) (state : β × β × β) (block : List (β × β))
+    (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) : β × β × β :=
   let m := block.foldl (fun m e => Context.maximum m e.1) state.1
   let scale := exp (state.1 - m)
-  (m, scale * state.2.1 + block.foldl (fun l e => l + roundSum (exp (e.1 - m))) 0,
-    scale * state.2.2 + block.foldl (fun o e => o + round (exp (e.1 - m)) * e.2) 0)
+  (m, scale * state.2.1 + denominatorOrder.sumList (fun e => roundSum (exp (e.1 - m))) block,
+    scale * state.2.2 + valueOrder.sumList (fun e => round (exp (e.1 - m)) * e.2) block)
 
 /-- The online softmax average of one query and one value coordinate: fold the blocks of
-`(score, value)` pairs from the running maximum `start` and empty sums, then divide the weighted
-sum by the normalizer. In IEEE arithmetic it is NaN when `start = -∞`, the first block's scores are
-all `-∞` and `exp` maps NaN to NaN, since `-∞ - (-∞)` is NaN (IEEE 754-2019 invalid operation) and
-`onlineStep` then gives NaN sums. -/
+`(score, value)` pairs from the running maximum `start` and empty sums, each block's sums in the
+orders `denominatorOrder` and `valueOrder`, then divide the weighted sum by the normalizer. In IEEE
+arithmetic it is NaN when `start = -∞`, the first block's scores are all `-∞` and `exp` maps NaN to
+NaN, since `-∞ - (-∞)` is NaN (IEEE 754-2019 invalid operation) and `onlineStep` then gives NaN
+sums. -/
 def onlineAverage {β : Type} [Context β]
-    (exp roundSum round : β → β) (start : β) (blocks : List (List (β × β))) : β :=
-  let state := blocks.foldl (onlineStep exp roundSum round) (start, 0, 0)
+    (exp roundSum round : β → β) (start : β) (blocks : List (List (β × β)))
+    (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) : β :=
+  let state := blocks.foldl (fun state block =>
+    onlineStep exp roundSum round state block denominatorOrder valueOrder) (start, 0, 0)
   state.2.2 / state.2.1
 
 end TorchLean.Softmax
@@ -146,46 +155,115 @@ theorem onlineStart_of_isInf_eq_false {β : Type} [Context β] (first : β × β
     onlineStart first rest = first.1 := by
   simp [onlineStart, h]
 
+/-- The state of the online pass of one query and one value coordinate after every block of the
+allowed keys, from `onlineStart` and empty sums: the running maximum, the normalizer and the
+weighted sum, with `scale` applied to every weight in both sums (`onlineStep`) and each block's
+sums in the orders `denominatorOrder` and `valueOrder`; `(0, 0, 0)` when no key is allowed. At
+`scale = id` it is the state whose quotient `onlineAttendReplay` returns. -/
+def onlineState {n : Nat} (blocks : BlockPartition) (score value : Fin n → α)
+    (allowed : Fin n → Bool) (scale : α → α)
+    (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) : α × α × α :=
+  match onlineKeys score value allowed with
+  | [] => (0, 0, 0)
+  | first :: rest =>
+    (List.toChunks blocks.size (first :: rest)).foldl
+      (fun state block =>
+        onlineStep MathFunctions.exp scale scale state block denominatorOrder valueOrder)
+      (onlineStart first rest, 0, 0)
+
 /-- The online softmax weight of key `j`: one pass of `onlineStep` over the blocks of the allowed
-keys from `onlineStart` gives the maximum `M` and the normalizer `l`, and the weight is
-`exp (score j - M) / l` at an allowed key and `0` at a blocked one or when no key is allowed. -/
+keys from `onlineStart` gives the maximum `M` and the normalizer `l` (`onlineState` with the values
+`0`), each block's weights added in the order `order`, and the weight is `exp (score j - M) / l` at
+an allowed key where `l` is finite, and `0` at a blocked one or when no key is allowed. Where `l` is
+not finite, the first pass for `k = 1, ..., Nat.log2 n + 2` whose weights are all divided by `2 ^ k`
+and whose normalizer is finite gives `exp (score j - M)` divided by `2 ^ k` over that normalizer
+(`Context.rescaleBy`), and the unscaled quotient is kept when no normalizer is finite. -/
 def onlineWeight {n : Nat} (blocks : BlockPartition) (score : Fin n → α) (allowed : Fin n → Bool)
-    (j : Fin n) : α :=
+    (j : Fin n) (order : Tensor.ReduceOrder := .leftFold) : α :=
   match onlineKeys score (fun _ => 0) allowed with
   | [] => 0
-  | first :: rest =>
-    let state := (List.toChunks blocks.size (first :: rest)).foldl
-      (onlineStep MathFunctions.exp id id) (onlineStart first rest, 0, 0)
-    if allowed j then MathFunctions.exp (score j - state.1) / state.2.1 else 0
+  | _ :: _ =>
+    let state := onlineState blocks score (fun _ => 0) allowed id order
+    if allowed j then
+      let ratio := Context.rescaleBy (fun ratio : α × α => Context.isFinite ratio.2) n
+        (MathFunctions.exp (score j - state.1), state.2.1) fun k =>
+          (Algebraic.divNat (MathFunctions.exp (score j - state.1)) (2 ^ k),
+            (onlineState blocks score (fun _ => 0) allowed (Algebraic.divNat · (2 ^ k)) order).2.1)
+      ratio.1 / ratio.2
+    else 0
+
+omit [TorchLean.Storage α] in
+/-- At an allowed key whose online pass has a finite normalizer, the online softmax weight is
+`exp (score j - M) / l` of that pass (`onlineState` with the values `0`), in every order. -/
+theorem onlineWeight_eq_div {n : Nat} (blocks : BlockPartition) (score : Fin n → α)
+    (allowed : Fin n → Bool) {j : Fin n} (hj : allowed j = true)
+    {order : Tensor.ReduceOrder}
+    (h : Context.isFinite (onlineState blocks score (fun _ => 0) allowed id order).2.1 = true) :
+    onlineWeight blocks score allowed j order =
+      MathFunctions.exp (score j - (onlineState blocks score (fun _ => 0) allowed id order).1) /
+        (onlineState blocks score (fun _ => 0) allowed id order).2.1 := by
+  unfold onlineWeight
+  split
+  next hkeys =>
+    have hmem : (score j, (0 : α)) ∈ onlineKeys score (fun _ => 0) allowed := by
+      simp only [onlineKeys, List.mem_map, List.mem_filter, List.mem_finRange, true_and]
+      exact ⟨j, hj, rfl⟩
+    rw [hkeys] at hmem
+    cases hmem
+  next =>
+    simp only [hj, ↓reduceIte, Context.rescaleBy, h]
 
 /-- FlashAttention's replay of the online attention output of one query and one value
-coordinate: `onlineAverage` over the blocks of the allowed keys from `onlineStart`, and `0` when no
-key is allowed. Its weighted sum stays unnormalized until the end, so it can overflow where the
-average does not: two keys of score `0` and value `2 ^ 1023` in binary64 sum to `+∞` before the
-division by `2`. -/
+coordinate: `onlineAverage` over the blocks of the allowed keys from `onlineStart`, each block's
+sums in the orders `denominatorOrder` and `valueOrder`, and `0` when no key is allowed. Its weighted
+sum stays unnormalized until the end, so it can overflow where the average does not: two keys of
+score `0` and value `2 ^ 1023` in binary64 sum to `+∞` before the division by `2`. -/
 def onlineAttendReplay {n : Nat} (blocks : BlockPartition) (score value : Fin n → α)
-    (allowed : Fin n → Bool) : α :=
+    (allowed : Fin n → Bool) (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) : α :=
   match onlineKeys score value allowed with
   | [] => 0
   | first :: rest =>
     onlineAverage MathFunctions.exp id id (onlineStart first rest)
-      (List.toChunks blocks.size (first :: rest))
+      (List.toChunks blocks.size (first :: rest)) denominatorOrder valueOrder
 
-/-- The online attention output of one query and one value coordinate: `onlineAttendReplay` where
-it is finite, else the replay on the values divided by a power of two, multiplied back
-(`Context.rescale`). The scores and so the weights do not change. -/
+/-- The online attention output of one query and one value coordinate: the weighted sum over the
+normalizer of the replay (`onlineAttendReplay`) where both are finite (`Context.isFinite`).
+Otherwise the first pass, for `k = 1, ..., Nat.log2 n + 2`, whose weights are all divided by
+`2 ^ k` (`Algebraic.divNat`) in both sums and whose two sums are finite gives the quotient
+(`Context.rescaleBy`), and the replay's quotient is kept when none is. Each block's sums are added
+in the orders `denominatorOrder` and `valueOrder`, and `0` is the output when no key is allowed.
+Dividing both sums by `2 ^ k` keeps their ratio, and the scores, and so the running maximum, do not
+change; every weight is at most one there, so over the reals the normalizer of the last pass is at
+most `1 / 2`. -/
 def onlineAttend {n : Nat} (blocks : BlockPartition) (score value : Fin n → α)
-    (allowed : Fin n → Bool) : α :=
-  Context.rescale (onlineAttendReplay blocks score value allowed) value fun scaled c =>
-    onlineAttendReplay blocks score scaled allowed / c
+    (allowed : Fin n → Bool) (denominatorOrder valueOrder : Tensor.ReduceOrder := .leftFold) : α :=
+  match onlineKeys score value allowed with
+  | [] => 0
+  | _ :: _ =>
+    let state := Context.rescaleBy
+      (fun state : α × α × α => Context.isFinite state.2.1 && Context.isFinite state.2.2) n
+      (onlineState blocks score value allowed id denominatorOrder valueOrder) fun k =>
+        onlineState blocks score value allowed (Algebraic.divNat · (2 ^ k)) denominatorOrder
+          valueOrder
+    state.2.2 / state.2.1
 
 omit [TorchLean.Storage α] in
-/-- `onlineAttend` is `onlineAttendReplay` where that is finite. -/
+/-- `onlineAttend` is `onlineAttendReplay` where the replay's normalizer and weighted sum
+(`onlineState` at `scale = id`) are both finite, in every pair of orders. -/
 theorem onlineAttend_eq_replay {n : Nat} (blocks : BlockPartition) (score value : Fin n → α)
-    (allowed : Fin n → Bool)
-    (h : Context.isFinite (onlineAttendReplay blocks score value allowed) = true) :
-    onlineAttend blocks score value allowed = onlineAttendReplay blocks score value allowed :=
-  Context.rescale_eq_self _ _ h
+    (allowed : Fin n → Bool) {denominatorOrder valueOrder : Tensor.ReduceOrder}
+    (h : Context.isFinite
+        (onlineState blocks score value allowed id denominatorOrder valueOrder).2.1 = true ∧
+      Context.isFinite
+        (onlineState blocks score value allowed id denominatorOrder valueOrder).2.2 = true) :
+    onlineAttend blocks score value allowed denominatorOrder valueOrder =
+      onlineAttendReplay blocks score value allowed denominatorOrder valueOrder := by
+  unfold onlineAttend
+  split
+  next hkeys => simp [onlineAttendReplay, hkeys]
+  next first rest hkeys =>
+    rw [Context.rescaleBy_eq_self _ _ (by simp [h.1, h.2])]
+    simp [onlineState, onlineAttendReplay, onlineAverage, hkeys]
 
 end TorchLean.Softmax
 
@@ -206,23 +284,25 @@ def runnerUp {n : Nat} (t : Tensor α [n + 1]) (p : Fin (n + 1)) : Fin (n + 1) :
     (fun best j => if j ≠ p ∧ t.getScalar j > t.getScalar best then j else best)
     (if p = 0 then Fin.last n else 0)
 
-/-- `log1p` of the sum of the entries of `inner`. Where that is not finite, the first finite
-`log (c + Σ i, y i) - log c` for `k = 1, ..., Nat.log2 n + 2`, where `y` is the entries divided by
-`2 ^ k` and `c = 1 / 2 ^ k` (`Context.rescale`), or the unscaled value when none is finite. Over ℝ
-the two agree: `log (c * (1 + Σ i, x i)) - log c = log1p (Σ i, x i)` for `c > 0` and
-`1 + Σ i, x i > 0`. -/
-def log1pSum {n : Nat} (inner : Tensor α [n]) : α :=
-  Context.rescale (Context.log1p (Tensor.sum inner)) inner.getScalar fun y c =>
-    MathFunctions.log (c + Tensor.sum (Tensor.ofFn y)) - MathFunctions.log c
+/-- `log1p` of the sum of the entries of `inner`, added from zero in the order `order`. Where that
+is not finite, the first finite `log (c + Σ i, y i) - log c` for `k = 1, ..., Nat.log2 n + 2`, where
+`y` is the entries divided by `2 ^ k` and `c = 1 / 2 ^ k` (`Context.rescale`), its sum in the same
+order, or the unscaled value when none is finite. Over ℝ the two agree:
+`log (c * (1 + Σ i, x i)) - log c = log1p (Σ i, x i)` for `c > 0` and `1 + Σ i, x i > 0`. -/
+def log1pSum {n : Nat} (inner : Tensor α [n]) (order : ReduceOrder := .leftFold) : α :=
+  Context.rescale (Context.log1p (Tensor.sum inner order)) inner.getScalar fun y c =>
+    MathFunctions.log (c + Tensor.sum (Tensor.ofFn y) order) - MathFunctions.log c
 
 /-- Whether `twoLevelVec` takes the two-level normalizer at `t`. With the pivot
 `p = Softmax.pivot t` and the runner-up `q = runnerUp t p`, it holds when `q ≠ p`, neither `t p`
 nor `t q` is infinite, the computed tail `Σ_{j ≠ p} exp (t j - t p)` is zero, and the computed
 `exp s` of the log-sum-exp `s = (t q - t p) + log1p (Σ_{j ∉ {p, q}} exp (t j - t q))` of the
 other classes, its `log1p` of the sum taken by `log1pSum`, and every entry of the two-level result
-`(t i - t p) - log1p (exp s)` are finite (`Context.isFinite`: neither infinite nor NaN). The
-definition is irreducible, so the roundoff analysis keeps the test as one opaque branch guard. -/
-@[irreducible] def isTwoLevelCandidate {n : Nat} (t : Tensor α [n + 1]) : Bool :=
+`(t i - t p) - log1p (exp s)` are finite (`Context.isFinite`: neither infinite nor NaN), every sum
+in the order `order`. The definition is irreducible, so the roundoff analysis keeps the test as one
+opaque branch guard. -/
+@[irreducible] def isTwoLevelCandidate {n : Nat} (t : Tensor α [n + 1])
+    (order : ReduceOrder := .leftFold) : Bool :=
   let p : Fin (n + 1) := Softmax.pivot t
   let q := runnerUp t p
   let shifted := t - Tensor.full _ (t.getScalar p)
@@ -230,10 +310,10 @@ definition is irreducible, so the roundoff analysis keeps the test as one opaque
     if i = p then 0 else MathFunctions.exp (shifted.getScalar i)
   let inner : Tensor α [n + 1] := Tensor.ofFn fun i =>
     if i = p ∨ i = q then 0 else MathFunctions.exp (t.getScalar i - t.getScalar q)
-  let others := MathFunctions.exp (shifted.getScalar q + log1pSum inner)
+  let others := MathFunctions.exp (shifted.getScalar q + log1pSum inner order)
   let twoLevel := shifted - Tensor.full _ (Context.log1p others)
   decide (q ≠ p) && !Algebraic.isInf (t.getScalar p) && !Algebraic.isInf (t.getScalar q) &&
-    Tensor.sum tail == 0 && Context.isFinite others &&
+    Tensor.sum tail order == 0 && Context.isFinite others &&
     (List.finRange (n + 1)).all fun i => Context.isFinite (twoLevel.getScalar i)
 
 /-- Log-softmax of one fiber `t` with the two-level normalizer: `LogSoftmax.vec t` unless
@@ -242,20 +322,21 @@ definition is irreducible, so the roundoff analysis keeps the test as one opaque
 `s = (t q - t p) + log1p (Σ_{j ∉ {p, q}} exp (t j - t q))`, has its inner sum shifted by its
 largest entry `t q` and its `log1p` of that sum taken by `log1pSum`, and entry `i` is
 `(t i - t p) - log1p (exp s)`, the two-level normalizer of Barron, Gnanapragasam and Tschannen.
-Over ℝ both forms are the log-softmax (`LogSoftmax.twoLevelVec_real`). -/
-def twoLevelVec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
+Every sum adds in the order `order`. Over ℝ both forms are the log-softmax
+(`LogSoftmax.twoLevelVec_real`). -/
+def twoLevelVec {n : Nat} (t : Tensor α [n]) (order : ReduceOrder := .leftFold) : Tensor α [n] :=
   match n with
   | 0 => t
   | n + 1 =>
-      if isTwoLevelCandidate t then
+      if isTwoLevelCandidate t order then
         let p : Fin (n + 1) := Softmax.pivot t
         let q := runnerUp t p
         let shifted := t - Tensor.full _ (t.getScalar p)
         let inner : Tensor α [n + 1] := Tensor.ofFn fun i =>
           if i = p ∨ i = q then 0 else MathFunctions.exp (t.getScalar i - t.getScalar q)
-        let others := shifted.getScalar q + log1pSum inner
+        let others := shifted.getScalar q + log1pSum inner order
         shifted - Tensor.full _ (Context.log1p (MathFunctions.exp others))
-      else LogSoftmax.vec t
+      else LogSoftmax.vec t order
 
 /-- With two or more entries the runner-up differs from the index it leaves out. -/
 theorem runnerUp_ne {n : Nat} (t : Tensor α [n + 1]) (p : Fin (n + 1)) (hn : n ≠ 0) :
@@ -284,18 +365,18 @@ theorem runnerUp_ne {n : Nat} (t : Tensor α [n + 1]) (p : Fin (n + 1)) (hn : n 
       · rw [ite_eq_right h]
         exact hb
 
-/-- The two-level test implies that the runner-up differs from the pivot. -/
+/-- The two-level test implies that the runner-up differs from the pivot, in every order. -/
 theorem runnerUp_ne_of_isTwoLevelCandidate {n : Nat} {t : Tensor α [n + 1]}
-    (h : isTwoLevelCandidate t = true) :
+    {order : ReduceOrder} (h : isTwoLevelCandidate t order = true) :
     runnerUp t (Softmax.pivot t) ≠ Softmax.pivot t :=
   fun hq => by simp [isTwoLevelCandidate, hq] at h
 
-/-- For every scalar type and every length, an entry of `twoLevelVec t` is finite
-(`Context.isFinite`) wherever that entry of `LogSoftmax.vec t` is: on the two-level branch every
-entry is finite, and otherwise the two agree. -/
+/-- For every scalar type, every length and every order, an entry of `twoLevelVec t order` is
+finite (`Context.isFinite`) wherever that entry of `LogSoftmax.vec t order` is: on the two-level
+branch every entry is finite, and otherwise the two agree. -/
 theorem twoLevelVec_finite {n : Nat} (t : Tensor α [n + 1]) (i : Fin (n + 1))
-    (h : Context.isFinite ((LogSoftmax.vec t).getScalar i) = true) :
-    Context.isFinite ((twoLevelVec t).getScalar i) = true := by
+    {order : ReduceOrder} (h : Context.isFinite ((LogSoftmax.vec t order).getScalar i) = true) :
+    Context.isFinite ((twoLevelVec t order).getScalar i) = true := by
   simp only [twoLevelVec]
   split_ifs with htwo
   · unfold isTwoLevelCandidate at htwo
@@ -315,29 +396,35 @@ inductive Normalizer where
   | twoLevel
   deriving DecidableEq, Repr, Inhabited
 
-/-- The vector kernel of a normalizer: `LogSoftmax.vec` or `LogSoftmax.twoLevelVec`. -/
-def Normalizer.vec {n : Nat} : Normalizer → Tensor α [n] → Tensor α [n]
-  | .oneLevel => LogSoftmax.vec
-  | .twoLevel => LogSoftmax.twoLevelVec
+/-- The vector kernel of a normalizer, its sums in the order `order`: `LogSoftmax.vec` or
+`LogSoftmax.twoLevelVec`. -/
+def Normalizer.vec {n : Nat} : Normalizer → Tensor α [n] → (order : ReduceOrder := .leftFold) →
+    Tensor α [n]
+  | .oneLevel, t, order => LogSoftmax.vec t order
+  | .twoLevel, t, order => LogSoftmax.twoLevelVec t order
 
-@[simp] theorem Normalizer.vec_oneLevel {n : Nat} (t : Tensor α [n]) :
-    Normalizer.oneLevel.vec t = LogSoftmax.vec t := rfl
+@[simp] theorem Normalizer.vec_oneLevel {n : Nat} (t : Tensor α [n])
+    (order : ReduceOrder := .leftFold) :
+    Normalizer.oneLevel.vec t order = LogSoftmax.vec t order := rfl
 
-@[simp] theorem Normalizer.vec_twoLevel {n : Nat} (t : Tensor α [n]) :
-    Normalizer.twoLevel.vec t = LogSoftmax.twoLevelVec t := rfl
+@[simp] theorem Normalizer.vec_twoLevel {n : Nat} (t : Tensor α [n])
+    (order : ReduceOrder := .leftFold) :
+    Normalizer.twoLevel.vec t order = LogSoftmax.twoLevelVec t order := rfl
 
 /-- Log-softmax along the last axis with `normalizer`: `normalizer.vec` on every row (recurses
-over outer dimensions). -/
-def innermost {s : Shape} (x : Tensor α s) (normalizer : Normalizer := .oneLevel) : Tensor α s :=
-  Tensor.lastAxisMap 0 (fun _ => normalizer.vec) x
+over outer dimensions), its sums in the order `order`. -/
+def innermost {s : Shape} (x : Tensor α s) (normalizer : Normalizer := .oneLevel)
+    (order : ReduceOrder := .leftFold) : Tensor α s :=
+  Tensor.lastAxisMap 0 (fun _ t => normalizer.vec t order) x
 
-/-- Last-axis log-softmax at a coordinate: the kernel of the normalizer on the row through it, `0`
-on a scalar. -/
-theorem innermost_apply {s : Shape} (x : Tensor α s) (normalizer : Normalizer) (p : s.Coord) :
-    (innermost x normalizer) p =
+/-- Last-axis log-softmax at a coordinate, in every order: the kernel of the normalizer on the row
+through it, `0` on a scalar. -/
+theorem innermost_apply {s : Shape} (x : Tensor α s) (normalizer : Normalizer) (p : s.Coord)
+    (order : ReduceOrder := .leftFold) :
+    (innermost x normalizer order) p =
       if s = .scalar then 0
-      else (normalizer.vec (x.row p)).getScalar (Shape.Coord.getLast p) :=
-  Tensor.lastAxisMap_apply 0 (fun _ => normalizer.vec) x p
+      else (normalizer.vec (x.row p) order).getScalar (Shape.Coord.getLast p) :=
+  Tensor.lastAxisMap_apply 0 (fun _ t => normalizer.vec t order) x p
 
 end TorchLean.LogSoftmax
 
@@ -348,51 +435,56 @@ variable {α : Type} [Storage α] [Context α] {s : Shape}
 /-! ## Softmax -/
 
 /-- Softmax of `x` along `dim` by `schedule`, with the entries where `mask` is false given a zero
-numerator (weight zero where the allowed scores are finite): two-pass applies `Softmax.vec` to
-every fiber along `dim` with the fiber of the mask, and the online schedule
-`Softmax.onlineWeight`. -/
+numerator (weight zero where the allowed scores are finite), each denominator added in the order
+`order`: two-pass applies `Softmax.vec` to every fiber along `dim` with the fiber of the mask, and
+the online schedule `Softmax.onlineWeight`, which adds each block of the denominator in `order`. -/
 def softmax (x : Tensor α s) (dim : Fin s.rank) (mask : Option (Tensor Bool s) := none)
-    (schedule : Softmax.Schedule := .twoPass) : Tensor α s :=
+    (schedule : Softmax.Schedule := .twoPass) (order : ReduceOrder := .leftFold) : Tensor α s :=
   match schedule, mask with
-  | .twoPass, none => alongAxis dim (fun x => Softmax.innermost x) x
-  | .twoPass, some mask => alongAxis₂ dim (fun x mask => Softmax.innermost x (some mask)) x mask
+  | .twoPass, none => alongAxis dim (fun x => Softmax.innermost x none order) x
+  | .twoPass, some mask =>
+    alongAxis₂ dim (fun x mask => Softmax.innermost x (some mask) order) x mask
   | .online blocks, mask =>
     Tensor.ofCoordFn fun c =>
       Softmax.onlineWeight blocks (x.fiber dim c).getScalar
         (fun j => mask.elim true fun mask => (mask.fiber dim c).getScalar j)
-        (Shape.Coord.axisEquiv dim (shape := s) c).1
+        (Shape.Coord.axisEquiv dim (shape := s) c).1 order
 
-/-- An entry of `softmax x dim mask` is the vector softmax of the fibers of the scores and the mask
-through it, at its index along `dim`. -/
+/-- An entry of the two-pass `softmax x dim mask` in every order is the vector softmax of the
+fibers of the scores and the mask through it, at its index along `dim`. -/
 theorem softmax_apply (x : Tensor α s) (dim : Fin s.rank) (mask : Option (Tensor Bool s))
-    (c : s.Coord) :
-    (softmax x dim mask) c = (Softmax.vec (x.fiber dim c) (mask.map (·.fiber dim c))).getScalar
-      (Shape.Coord.axisEquiv dim (shape := s) c).1 := by
-  cases mask with
-  | none => exact alongAxis_apply (fun x => Softmax.innermost x) (fun _ => rfl) dim x c
-  | some mask =>
-      exact alongAxis₂_apply (fun x mask => Softmax.innermost x (some mask)) (fun _ _ => rfl)
-        dim x mask c
-
-/-- Along the last axis, `softmax x dim mask` is `Softmax.innermost`. -/
-theorem softmax_last (x : Tensor α s) (mask : Option (Tensor Bool s)) (h : s.rank - 1 < s.rank) :
-    softmax x ⟨s.rank - 1, h⟩ mask = Softmax.innermost x mask := by
+    (c : s.Coord) (order : ReduceOrder := .leftFold) :
+    (softmax x dim mask .twoPass order) c =
+      (Softmax.vec (x.fiber dim c) (mask.map (·.fiber dim c)) order).getScalar
+        (Shape.Coord.axisEquiv dim (shape := s) c).1 := by
   cases mask with
   | none =>
-      exact alongAxis_of_last _ (fun x => Softmax.innermost x) x
+      exact alongAxis_apply (fun x => Softmax.innermost x none order) (fun _ => rfl) dim x c
+  | some mask =>
+      exact alongAxis₂_apply (fun x mask => Softmax.innermost x (some mask) order)
+        (fun _ _ => rfl) dim x mask c
+
+/-- Along the last axis, the two-pass `softmax x dim mask` is `Softmax.innermost`, in every
+order. -/
+theorem softmax_last (x : Tensor α s) (mask : Option (Tensor Bool s)) (h : s.rank - 1 < s.rank)
+    (order : ReduceOrder := .leftFold) :
+    softmax x ⟨s.rank - 1, h⟩ mask .twoPass order = Softmax.innermost x mask order := by
+  cases mask with
+  | none =>
+      exact alongAxis_of_last _ (fun x => Softmax.innermost x none order) x
         (show s.rank - 1 + 1 = s.rank by omega)
   | some mask =>
-      exact alongAxis₂_of_last _ (fun x mask => Softmax.innermost x (some mask)) x mask
+      exact alongAxis₂_of_last _ (fun x mask => Softmax.innermost x (some mask) order) x mask
         (show s.rank - 1 + 1 = s.rank by omega)
 
-/-- An entry of the online softmax is `Softmax.onlineWeight` of the fiber through it, at
-its index along `dim`. -/
+/-- An entry of the online softmax in every order is `Softmax.onlineWeight` of the fiber through
+it, at its index along `dim`. -/
 theorem softmax_online_apply (x : Tensor α s) (dim : Fin s.rank) (mask : Option (Tensor Bool s))
-    (blocks : Softmax.BlockPartition) (c : s.Coord) :
-    (softmax x dim mask (.online blocks)) c =
+    (blocks : Softmax.BlockPartition) (c : s.Coord) (order : ReduceOrder := .leftFold) :
+    (softmax x dim mask (.online blocks) order) c =
       Softmax.onlineWeight blocks (x.fiber dim c).getScalar
         (fun j => mask.elim true fun mask => (mask.fiber dim c).getScalar j)
-        (Shape.Coord.axisEquiv dim (shape := s) c).1 :=
+        (Shape.Coord.axisEquiv dim (shape := s) c).1 order :=
   Tensor.get_ofCoordFn _ c
 
 /-- The softmax VJP along `dim` at the logits `x` and the upstream gradient `dY`: the centered row
@@ -456,22 +548,24 @@ theorem maskedSoftmaxBackward_apply (x : Tensor α s) (mask : Tensor Bool s) (dY
 
 /-- Log-softmax of `x` along `dim` with `normalizer`: `normalizer.vec` on every fiber along `dim`,
 `LogSoftmax.vec` by default and `LogSoftmax.twoLevelVec` with `.twoLevel`, computed by moving `dim`
-last, applying the last-axis kernel and moving it back. The definition matches on `normalizer`, so
-`#roundoff_coverage` analyzes one route per normalizer. -/
+last, applying the last-axis kernel and moving it back, every sum of the normalizer in the order
+`order`. The definition matches on `normalizer`, so `#roundoff_coverage` analyzes one route per
+normalizer. -/
 def logSoftmax (x : Tensor α s) (dim : Fin s.rank)
-    (normalizer : LogSoftmax.Normalizer := .oneLevel) : Tensor α s :=
+    (normalizer : LogSoftmax.Normalizer := .oneLevel) (order : ReduceOrder := .leftFold) :
+    Tensor α s :=
   match normalizer with
-  | .oneLevel => alongAxis dim (fun x => LogSoftmax.innermost x .oneLevel) x
-  | .twoLevel => alongAxis dim (fun x => LogSoftmax.innermost x .twoLevel) x
+  | .oneLevel => alongAxis dim (fun x => LogSoftmax.innermost x .oneLevel order) x
+  | .twoLevel => alongAxis dim (fun x => LogSoftmax.innermost x .twoLevel order) x
 
-/-- An entry of `logSoftmax x dim normalizer` is the kernel of the normalizer on the fiber through
-it, at its index along `dim`. -/
+/-- An entry of `logSoftmax x dim normalizer order` is the kernel of the normalizer on the fiber
+through it, at its index along `dim`, in every order. -/
 theorem logSoftmax_apply (x : Tensor α s) (dim : Fin s.rank)
-    (normalizer : LogSoftmax.Normalizer) (c : s.Coord) :
-    (logSoftmax x dim normalizer) c = (normalizer.vec (x.fiber dim c)).getScalar
+    (normalizer : LogSoftmax.Normalizer) (c : s.Coord) (order : ReduceOrder := .leftFold) :
+    (logSoftmax x dim normalizer order) c = (normalizer.vec (x.fiber dim c) order).getScalar
       (Shape.Coord.axisEquiv dim (shape := s) c).1 := by
   cases normalizer <;>
-    exact alongAxis_apply (fun x => LogSoftmax.innermost x _) (fun _ => rfl) dim x c
+    exact alongAxis_apply (fun x => LogSoftmax.innermost x _ order) (fun _ => rfl) dim x c
 
 
 /-- The log-softmax JVP along `dim` at the output `y`: the pivoted row JVP of
@@ -538,3 +632,6 @@ theorem logsumexp_apply (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : 
   Tensor.get_ofCoordFn _ o
 
 end TorchLean.Tensor
+
+plain_options TorchLean.LogSoftmax.Normalizer
+plain_options TorchLean.Softmax.Schedule

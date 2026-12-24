@@ -11,16 +11,18 @@ public import TorchLean.Tensor.Einops.Semantics.Transform.Reduction -- shake: ke
 /-!
 # Primitive lowering for rearrange
 
-A checked rearrange lowers to three tensor operations.
+A checked rearrange is three tensor operations.
 
 1. Reshape physical input groups into elementary input axes.
-2. Reindex those axes into output order by `AxisTuple.coordinatePermutationEquiv`, the axis
-   permutation through which einsum planning reorders contracted axes.
+2. Reindex those axes into output order by `AxisTuple.coordinatePermutationEquiv`.
 3. Reshape elementary output axes into physical output groups.
 
 The definitions take their axes, lengths, and validity proofs from the `Transform`.
 `rearrange_eq_denoteRearrange` proves that this three-stage tensor program equals the independent
-coordinate denotation for every scalar type and every valid checked rearrange.
+coordinate denotation for every scalar type and every valid checked rearrange. The syntax runs the
+same stages on the operator table (`OpTable.rearrange`, which `OpTable.rearrange_eq_lowering`
+proves equal to this program), so the index theorems of
+`TorchLean.Tensor.Einops.Equivalence.Lowering`, stated here, apply to it.
 -/
 
 @[expose] public section

@@ -18,7 +18,7 @@ public import FloatLib.Numerics.Enclosure.Interval.ElementaryProof
 `BoundOps.configured` builds the directed endpoint operations of a configured IEEE binary format
 from FloatLib's arithmetic rounded down and up. Binary32 registers it as its `BoundOps` instance, so
 IBP and CROWN code written against `BoundOps` runs on `α := ExecFloat.Binary 8 23` with outward
-rounding on the float32 grid, as long as the endpoints stay finite.
+rounding on the binary32 grid, as long as the endpoints stay finite.
 
 `NonlinearBoundOps.rational R` computes a rational enclosure of each transfer and rounds it outward
 with FloatLib's outward rounding `R`, for any format that `R` decodes.

@@ -29,6 +29,7 @@ layer configuration with `nn.Sequential.validate`.
 
 namespace TorchLeanExamples.Models.Operators.ComplexRegression
 open TorchLean
+open TorchLean.Options.Words
 
 /-- An ordinary linear builder, evaluated with complex scalar arithmetic. -/
 def affine : nn.Sequential [1] [1] := nn.build 0 (nn.linear 1 1)
@@ -45,7 +46,7 @@ def objective {α : Type} [Storage α] [Context α] [InverseTrig α]
   let inputs : Array (ComplexScalar α) := #[⟨1, 0⟩, ⟨0, 1⟩, ⟨-1, 0⟩, ⟨0, -1⟩]
   inputs.foldl (init := 0) fun loss z =>
     let prediction : Tensor (ComplexScalar α) [1] :=
-      nn.Sequential.forwardState (m := Id) affine .eval state (Tensor.full [1] z)
+      nn.Sequential.forwardState (m := Id) affine eval state (Tensor.full [1] z)
     let residual := prediction[0] - target% z
     loss + residual.normSq / 8
 
@@ -54,7 +55,7 @@ def predict {α : Type} [Storage α] [Context α] [InverseTrig α]
     (state : TensorPack (ComplexScalar α) (nn.Sequential.stateShapes affine))
     (z : ComplexScalar α) : ComplexScalar α :=
   let prediction : Tensor (ComplexScalar α) [1] :=
-    nn.Sequential.forwardState (m := Id) affine .eval state (Tensor.full [1] z)
+    nn.Sequential.forwardState (m := Id) affine eval state (Tensor.full [1] z)
   prediction[0]
 
 /-- `steps` SGD updates of both complex components from zero at the real learning rate `rate`. -/

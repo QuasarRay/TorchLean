@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.FDeriv.Pullback
-public import TorchLean.NN.Lipschitz.TensorNorm
+public import TorchLean.NN.Robustness.TensorNorm
 public import TorchLean.Tensor.Op.Table.Reduce
 public import TorchLean.NN.Op.Pointwise.Everywhere
 public import TorchLean.NN.Op.Pointwise.Domain

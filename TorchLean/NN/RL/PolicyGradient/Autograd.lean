@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Sequential
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Autograd Policy-Gradient Objectives
@@ -279,7 +280,8 @@ def PolicyGradient.Autograd.entropy
   let terms ← Ops.apply (m := m) (α := α) (.mul (s := s)) (weights, factors, ())
   let sumActions ←
       (Ops.Ref.cast (Shape.reduce_singleton s ⟨1, Shape.AxisInBounds.proof⟩) <$>
-        nn.functional.sum (m := m) (α := α) terms (some [⟨1, Shape.AxisInBounds.proof⟩]))
+        nn.functional.sum (m := m) (α := α) terms (some [⟨1, Shape.AxisInBounds.proof⟩])
+          (order := .leftFold))
   let entropyVec ← Ops.apply (m := m) (α := α)
       (.scale (s := .dim batch .scalar))
       (sumActions, .data
@@ -471,3 +473,5 @@ def objectiveDef
 end PPO.Autograd
 end RL
 end TorchLean
+
+plain_options TorchLean.RL.PolicyGradient.LogPolicy

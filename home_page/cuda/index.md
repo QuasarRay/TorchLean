@@ -21,12 +21,16 @@ An operation runs in one of four ways:
 | default | CPU | Lean code and TorchLean's portable C tensor runtime |
 | `-Kcuda=true` | NVIDIA GPU | an ATen operator of a CUDA build of torch, called through the LibTorch Stable ABI |
 | `-Krocm=true` | AMD GPU | an ATen operator of a ROCm build of torch, through the same adapters |
+| `-Klibtorch=true`, or a GPU build | CPU, with `--device libtorch` | the same ATen operator on CPU tensors, or the same generated kernel compiled by the C++ compiler |
 | either GPU build | NVIDIA or AMD GPU | a kernel generated from the operator's scalar rule, compiled at run time by NVRTC (NVIDIA) or hipRTC (AMD) |
 
-`-Kcuda=true` and `-Krocm=true` decide what Lake links. `--device cuda` (or `device := .cuda` in
+`-Kcuda=true` and `-Krocm=true` decide what Lake links. `--device cuda` (or `device := cuda` in
 Lean) asks the executable for the GPU, and an executable without a GPU backend rejects it instead
 of running on the CPU. ROCm's torch presents AMD GPUs as `cuda` devices, so the same flag selects
 an AMD GPU.
+
+LibTorch takes the device as a parameter, so the entries of the operator table are the same on every
+row that calls ATen.
 
 ## Build and Run
 
@@ -61,24 +65,40 @@ scripts/checks/cuda.sh sanitize --all-tools
 
 ## Operator Coverage
 
-The adapter calls ATen for elementwise arithmetic, reductions, matrix products, convolutions,
-pooling, shape operations and FFTs. Attention is composed in Lean from matrix products and softmax,
+The adapter calls ATen for elementwise arithmetic, matrix products, convolutions, shape operations
+and FFTs. Running sums, sorts, scatters and sums along an axis have
+[kernels of our own](#scans-sorts-and-sums). Attention is composed in Lean from matrix products and softmax,
 with its own local VJP, and spectral layers from FFT, frequency mixing and inverse FFT. The tape
 owns their saved buffers, and LibTorch supplies the numerical primitives without recording an
 autograd graph. Model examples select this path with `--device cuda`.
 
 Each registered operator with a GPU implementation has an entry in `LibTorch.OpKernel.ofOp`, through
 which the GPU tape records it. For some pointwise operators we also generate the kernel ourselves
-from the operator's scalar rule, at `Float32` and `Float`. `LibTorch.OpKernel.generated` covers
-`reciprocal`, `leakyReLU`, `elu`, `softplus` with its linear tail, `clamp`, `sign`, `safeInv`,
+from the operator's scalar rule, in binary64, binary32, binary16 and bfloat16 (`fma` in the first
+two only). `LibTorch.OpKernel.generated` covers
+`leakyReLU`, `elu`, `softplus` with its linear tail, `reciprocal`, `clamp`, `sign`, `rsqrt`, `safeInv`,
 `safeDiv`, `addcmul`, `addcdiv`, `lerp`, `fma` and the cast of a Boolean condition. ELU and
 softplus take their exponential and logarithm from the vendor's math library. A session uses ATen's
 entry where the backend [admits it](#admission-of-atens-kernels) and the generated one otherwise.
 
-The pointwise operators with neither entry are those whose rule needs something the kernel language
-lacks: a transcendental function (such as `erf`, `gelu` or `tan`), a square root (`rsqrt`,
-`hypot`), rounding to an integer (`floor`, `round`, `fmod`), or a NaN test or sign bit (`fmax`,
-`fmin`, `copysign`). `TorchLeanTest.CUDA.Generated` lists them with their reasons. A GPU session
+<figure class="media-slab">
+  <img src="{{ '/assets/media/figures/operators.svg' | relative_url }}" alt="The 161 operators of the table by family, and how many of them each route runs. The Lean loops run 159, all by their definitions except the two Fourier transforms, which are tested. LibTorch runs 108, 13 of them in some forms only, most of them tested against the definition and the others trusted. The generated kernels run 14, all tested. LibTorch runs every matrix product, reduction, normalization, attention, softmax, sort and data movement in at least some forms, 42 of the 67 elementwise operators and 9 of the 25 math functions." loading="lazy"/>
+  <figcaption>Figure 1. Which operators each route runs, and on what evidence. An operator whose forms
+  differ counts under the weaker evidence.</figcaption>
+</figure>
+
+Of the 161 operators, 118 have an entry in one of the two tables, and it's the same entry on the GPU and
+the CPU. Another 41 run on the Lean loops only. The last two run nowhere: `detach` has nothing to
+compute, and `special` has a rule over the reals but none in floating point. A form is an operator
+with one choice of its attributes, on the small shapes of our tests. Some LibTorch entries ask for a
+layout as well (an FFT takes a matrix, along its last axis and at that axis's length), and a session
+refuses the rest by name.
+
+The pointwise operators with neither entry mostly need something the kernel language lacks: a
+transcendental function (such as `tan` or `log2`), rounding to an integer (`floor`, `round`, `fmod`)
+or the sign bit of a NaN (`copysign`). For `fmax`, `fmin` and `smoothAbs` we just haven't written one.
+`TorchLeanTest.CUDA.Generated` lists them all with their reasons, and
+`TorchLeanTest.CUDA.Parity` compares every entry with the CPU session. A GPU session
 refuses an operator without an entry, such as `fmax`, instead of moving its tensors to the CPU, and
 the message names the tables that lack it and the kernels the backend refused. For `max`, `min` and
 `clamp`, the entries compute the IEEE 754-2019 maximum and minimum as the CPU tape does (a NaN
@@ -86,6 +106,47 @@ propagates and `-0` orders below `+0`), and their gradients follow the CPU rules
 
 Attention materializes the full score and probability matrices, so its memory use is quadratic in
 sequence length. It doesn't select a fused attention implementation.
+
+### Scans, sorts and sums
+
+Quite a few programs outside ML come down to a running sum, a sort, a scatter or a sum along an axis,
+and those are exactly the operations where a GPU is tempted to add in whatever order its threads
+arrive. We don't want that. In TorchLean the order of a sum is part of the program, so these operations
+have kernels of their own that keep it:
+
+- **Running sums** (`cumsum`). In the left fold every entry depends on the one before it, which
+  sounds hopeless on a GPU. We cut the fiber into parts and fold each part from 32 guesses of its
+  starting value at once, then walk over the parts and pick the guess that turned out to be right.
+  Joining them this way gives the fold in its declared order for *any* step function, by the theorem
+  `Tensor.ReduceOrder.fold_blocked_eq_of_chain`.
+- **Sorts** (`sort`, `topk`). A stable sort of integer keys that order the values as the rule does,
+  NaNs and signed zeros included.
+- **Scatters**. The updates of one position are grouped by a stable sort and added in order. There is
+  no atomic floating-point addition anywhere, so the words don't depend on thread timing.
+- **Sums and means** along any axes, or over the whole tensor. A sum in a grid order runs as one tree in
+  one kernel, up to 16 levels a launch, with the CPU's bits. Pairwise and blocked sums have kernels
+  too, and any other order runs as the tree you wrote, one thread per sum. Only the left fold goes to
+  ATen, which adds in an order of its own.
+
+All of them run in binary32, binary64 and the two 16-bit formats. A few cases are refused on the GPU
+for now, by name: a running sum in an order other than the left fold and `blocked w`, and any of these
+in a configured format such as binary128.
+
+<figure class="media-slab">
+  <img src="{{ '/assets/media/figures/kernels-scan-sort.svg' | relative_url }}" alt="Milliseconds against the number of entries on an A100, on log axes. At ten million entries the running sum takes 1.15 ms against PyTorch's 0.150 and the sort 2.63 against 1.75, with JAX, TensorFlow and CuPy between 0.22 and 0.53 and between 1.17 and 1.88. PageRank on a million nodes takes 4.79 ms against 1.59." loading="lazy"/>
+  <figcaption>Figure 2. Running sum, sort and PageRank on one A100 in binary32. The running sum keeps the left
+  fold, and the others add in an order of their own.</figcaption>
+</figure>
+
+Up to a million entries the sort is level with PyTorch's, and at ten million it takes 2.63 ms against
+1.75. CuPy has the fastest one, at 1.17 ms. The running sum of ten million entries takes 1.15 ms against
+0.150. That's the price of the left fold, since PyTorch adds in whichever order is fastest.
+[Performance]({{ '/performance/' | relative_url }}) has the other programs.
+
+On axis sums we're close to ATen, sometimes ahead and sometimes behind. The rows of a 1000 × 1000
+matrix take us 9.7 µs against 16.5, and one sum of 10⁷ entries takes 69 µs against 37. The kernels
+are trusted and not proved: `TorchLeanTest.CUDA` compares their words with the CPU's, and
+[the trust boundaries][trust-kernels] say what each one is trusted for.
 
 ### Lean computations and custom operators
 
@@ -132,6 +193,8 @@ minibatch and reads back the losses it logs.
   Where a channel's sum or squares overflow although its mean or variance does not, the two are
   computed again from the channel divided by its largest magnitude, in one kernel per update that
   decides every channel on the device and copies the channels whose statistics are finite.
+- **Adam in three kernels.** Adam runs as three generated kernels over every parameter of a dtype at
+  once. For the 148 parameter tensors of GPT-2 small a step takes 8.3 ms.
 - **Index data.** Gathers, scatters, embeddings and `indexAt` form their positions on the device
   from one entry per index and one per remaining axis, so labels, token ids and edge lists are
   uploaded as indices and never expanded on the host. The exception is a binary16 or bfloat16
@@ -145,7 +208,7 @@ minibatch and reads back the losses it logs.
 - **Gate activations.** Sigmoid's value and the sigmoid and tanh pullbacks are one kernel each on
   binary32 and binary64 buffers. Each runs the operations of the ATen composition it replaces
   (about forty kernels for a pullback) and writes the same words. A GRU training step at batch 32,
-  32 time steps and width 128 launches 3,012 kernels where it launched 8,612.
+  32 time steps and width 128 launches 3,012 kernels.
 - **Off-policy targets.** DDPG, TD3 and SAC compute their critic targets inside the critic's
   objective, from the target networks where they are, so an update on the device reads nothing
   back.
@@ -170,8 +233,8 @@ work unchanged.
 hipRTC compiles the generated kernels with `-ffp-contract=off`, keeps subnormals and uses correctly
 rounded division and square root, matching the NVRTC options. Before anything else runs,
 `scripts/amd/device_check.py` compiles a few kernels with hipRTC and compares them with the CPU. On
-the MI355X (gfx950, ROCm 7.2.4) they matched bit for bit: float32 sums, products, fused
-multiply-adds, division and square root with subnormals, float64 sums and division, and binary16
+the MI355X (gfx950, ROCm 7.2.4) they matched bit for bit: binary32 sums, products, fused
+multiply-adds, division and square root with subnormals, binary64 sums and division, and binary16
 and bfloat16 sums, products and quotients. HIP's `__fsqrt_rn` isn't correctly rounded there, so the
 kernels don't use it.
 
@@ -200,11 +263,13 @@ one, and otherwise fails to select a kernel, with the check and its finding in t
 backend with no run of its own takes the refusals of its runtime's runs and warns once that it has
 no checked run.
 
-Neither recorded run refuses anything. The A100 run (CUDA 13.0, torch 2.13.0) passed all 38 of its
-checks, and the MI355X run records its cross-entropy failure (above) without refusing the kernel,
-so sessions on NVIDIA and AMD GPUs keep ATen's entries. Of the CUDA builds we test, only CUDA 13.0
-with torch 2.13.0 has a recorded run. To check a new runtime, torch release or native entry, run
-the checks of `gpu_checks list` on it and record the run.
+The recorded runs refuse nothing. The CPU run (LibTorch's CPU device with torch 2.13.0) passed all
+19 of its checks and applies to `--device libtorch` sessions in every build. The A100 run (CUDA
+13.0, torch 2.13.0) passed all 38 of its checks, and the MI355X run records its cross-entropy
+failure (above) without refusing the kernel, so sessions on NVIDIA and AMD GPUs keep ATen's entries.
+Of the CUDA builds we test, only CUDA 13.0 with torch 2.13.0 has a recorded run. To check a new
+runtime, torch release or native entry, run the checks of `gpu_checks list` on it and record the
+run.
 
 ## Determinism
 
@@ -229,19 +294,21 @@ TORCHLEAN_CUDA_DETERMINISTIC_REDUCTIONS=1 \
 ```
 
 Deterministic execution doesn't establish bitwise agreement with a particular FloatLib reference
-or across torch releases and devices, and apart from the sum of a whole tensor and sums along an
-axis it fixes no particular order of addition.
+or across torch releases and devices. ATen still picks the order of its matrix products and of a sum
+in the left fold.
+
+A sum or mean in any other order is different. It follows the order you wrote, with or without
+deterministic algorithms, and gives the CPU's bits (any two NaNs count as equal). The sums and means of
+models use `ReduceOrder.cudaTree` by default, which is such a grid order. With deterministic
+algorithms the sum of a whole tensor follows that tree as well, and a left fold along an axis is one
+long chain of additions, as written. [Reduction
+order](https://github.com/lean-dojo/TorchLean/blob/main/docs/TENSOR.md#reduction-order) has the trees
+and what they do to the error bound.
 
 The largest entry of each row (`Buffer.reduceMaxByRow`, which softmax subtracts) ignores NaNs and
-counts `+0` above `-0`, so it's the same word whatever order the entries are compared in, with or
-without deterministic algorithms.
+counts `+0` above `-0`, so it's the same word whatever order the entries are compared in.
 
-With deterministic algorithms, the sum of a whole tensor follows the tree of
-`LibTorch.reduceSumTree`, one kernel a pass, and a sum along an axis is the fold in order along it,
-one kernel. A fold in order is one chain of additions, so it's slow along a long axis: one row of
-2^20 binary32 entries takes 7.6 ms on an A100, where ATen's sum takes 0.04 ms.
-
-When we want a fixed order, `TorchLean.LibTorch.setReproducibleMatmul true`, or
+For matrix products in a fixed order, `TorchLean.LibTorch.setReproducibleMatmul true`, or
 `reproducibleMatmul := true` in `Session.Config`, computes matrix products in binary32 and binary64
 with our own kernel instead of ATen's (cuBLAS on NVIDIA GPUs). Each entry adds the sums of 32-wide
 blocks of the inner dimension from left to right, each block a chain of fused multiply-adds from

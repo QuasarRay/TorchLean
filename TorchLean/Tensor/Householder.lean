@@ -26,8 +26,9 @@ result is the factor Gram-Schmidt computes (`(Tensor.qr A).q`). Norms divide the
 the largest magnitude before squaring them, as LAPACK's `nrm2` does (`Factorization.normFn`, the
 norm Gram-Schmidt also uses); what that does in floating point is not proved, and squares of small
 entries can still underflow. SOAP refreshes
-its eigenbasis estimates with it (`TorchLean.SOAP`). On CUDA the backend computes LAPACK's
-Householder QR and applies the same sign correction; that the two agree is tested, not proved.
+its eigenbasis estimates with it (`TorchLean.NN.Optimizer.SOAP`). On CUDA the backend computes
+LAPACK's Householder QR and applies the same sign correction; that the two agree is tested, not
+proved.
 -/
 
 @[expose] public section

@@ -2,6 +2,7 @@ import TorchLeanBlueprint.FormalizationMap.Foundations
 import TorchLeanBlueprint.FormalizationMap.Numerics
 import TorchLeanBlueprint.FormalizationMap.Runtime
 import TorchLeanBlueprint.FormalizationMap.Backends
+import TorchLeanBlueprint.FormalizationMap.Specs
 import TorchLeanBlueprint.FormalizationMap.Verification
 import TorchLeanBlueprint.FormalizationMap.Applications
 

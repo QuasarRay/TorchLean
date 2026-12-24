@@ -50,6 +50,7 @@ open TorchLean.Tensor
 
 namespace TorchLeanExamples.Models.Operators.FNOBurgers
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.Options
 
 /-- CLI subcommand name used in terminal banners and errors. -/
@@ -293,7 +294,7 @@ def train
     Trainer.create model <|
       { runtime with
           optimizer := optim.adam { lr := config.training.lr }
-          objective := .mse }
+          objective := mse }
   trainer.printSummary
   let historyRef ← IO.mkRef metrics
   let meanLoss (predict : Tensor Float inputShape → IO (Tensor Float output))
@@ -309,8 +310,7 @@ def train
       (predict : Tensor Float inputShape → IO (Tensor Float output)) : IO Unit := do
     let trainLoss ← meanLoss predict evaluation.train
     let testLoss ← meanLoss predict evaluation.test
-    let history ← historyRef.get
-    historyRef.set (← record history step tag trainLoss testLoss)
+    historyRef.set (← record (← historyRef.swap metrics) step tag trainLoss testLoss)
   let progressEvery : Nat := Nat.max 1 (config.training.steps / 10)
   let result ← trainer.trainStream runtime
     (fun step => evaluation.next (runtime.seed + step))

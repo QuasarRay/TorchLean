@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["jax[cpu]==0.11.2", "numpy==2.5.4"]
+# dependencies = ["jax[cpu]==0.12.1", "numpy==2.5.4"]
 # ///
 """Train MNIST in JAX, then replay the trained forward graph in TorchLean.
 
 Run from the repository root with ``uv run TorchLeanExamples/Interop/JAX/mnist.py OUTPUT``
-after ``scripts/lake.sh build verify TorchLean.Verify.Robustness.LipschitzCertified``: the
+after ``scripts/lake.sh build verify TorchLean.NN.Robustness.LipschitzCertified``: the
 generated Lean proofs import that module. For one held-out test image (``--image-index``) the
 script compares logit vectors in pairs: JAX against the TorchLean IR at each precision, and the
 float32 IR against the float16 and bfloat16 IR. When the two vectors of a pair differ by less than
@@ -33,7 +33,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, str(ROOT / "languages" / "python"))
 # Import the shared downloader without leaving generated files under scripts/.
 sys.dont_write_bytecode = True
 
@@ -164,7 +164,7 @@ def prove_decision(path: Path, expected: list[Fraction], actual: list[Fraction],
 
     source = f'''module
 
-public import TorchLean.Verify.Robustness.LipschitzCertified
+public import TorchLean.NN.Robustness.LipschitzCertified
 public import TorchLean.Tensor.OfFn
 import Mathlib.Tactic.FinCases
 import Mathlib.Tactic.NormNum
@@ -250,7 +250,7 @@ def replay(model, arguments, directory: Path, name: str, checker: Path) -> dict:
     recorded = document["reference_outputs"][0]
     expected = np.asarray(recorded["bits"], dtype=np.uint32).view(np.float32).reshape(
         recorded["shape"])
-    write(directory / f"{name}.json", document)
+    torchlean.write_document(document, directory / f"{name}.json", tensors=False)
     checked = torchlean.verify(document, checks=("types", "execute"), checker=checker)
     write(directory / f"{name}-checks.json", checked)
     if not checked["ok"]:

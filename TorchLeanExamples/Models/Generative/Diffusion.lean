@@ -72,6 +72,7 @@ scripts/lake.sh -Kcuda=true exe torchlean diffusion --device cuda --dataset cifa
 
 namespace TorchLeanExamples.Models.Generative.Diffusion
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.Options
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
@@ -260,7 +261,7 @@ def fit
     Trainer.create (noisePredictor c h w config.hiddenChannels) <|
       { runtime with
           optimizer := optim.adam { lr := config.training.lr }
-          objective := .mse }
+          objective := mse }
   trainer.printSummary
   let curveEvery : Nat := Nat.max 1 (config.training.steps / 50)
   let result ← trainer.trainStream runtime

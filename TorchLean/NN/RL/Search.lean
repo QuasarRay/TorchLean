@@ -10,6 +10,7 @@ public import TorchLean.NN.RL
 public import TorchLean.NN.RL.Bandits
 public import TorchLean.NN.RL.Environment
 public import TorchLean.Tensor.Random.Gamma
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Monte Carlo Tree Search
@@ -330,3 +331,5 @@ def run {m : Type → Type} [Monad m] {State Observation : Type} {n : Nat}
 end Search
 end RL
 end TorchLean
+
+plain_options TorchLean.RL.Search.Rule

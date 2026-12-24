@@ -8,7 +8,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.Mamba
+public import TorchLeanExamples.Zoo.Mamba
 public import TorchLean.NN.Text.Generation
 public import TorchLeanExamples.Models.Training
 
@@ -39,6 +39,8 @@ scripts/lake.sh -Kcuda=true exe torchlean mamba --device cuda \
 namespace TorchLeanExamples.Models.Sequence.Mamba
 open TorchLean
 open TorchLeanExamples.Models.RealData
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "mamba"
@@ -192,8 +194,8 @@ def train (runtime : Session.Config) (corpus : String)
   let trainer := Trainer.create model <|
     { runtime with
         optimizer := optim.adam { lr := options.training.lr }
-        target := .labels inputShape [] vocabularySize
-        objective := .crossEntropy 1 }
+        target := Target.labels inputShape [] vocabularySize
+        objective := crossEntropy 1 }
   let beforeLogits ← trainer.predict reportSample.input
   printPrediction "before" options.generation.prompt beforeLogits
   let trained ← trainer.train

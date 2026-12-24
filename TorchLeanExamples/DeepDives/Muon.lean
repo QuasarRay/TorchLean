@@ -31,7 +31,7 @@ certificates proves convergence, lower loss, speed, or agreement with CUDA.
 Build with `scripts/lake.sh build TorchLeanExamples.DeepDives.Muon`. The file is a
 proof tutorial, with no CLI or training run. Runtime configuration goes through the trainer
 configuration `TorchLean.optim.muon {}`, Newton–Schulz on matrix parameters, or through
-`TorchLean.optim.Optimizer.muon` with `(orthogonalizer := .custom backend)` for any
+`TorchLean.optim.Optimizer.muon` with `(orthogonalizer := backend)` for any
 orthogonalizer, and the theorem statements use `TorchLean.optim.Muon`.
 -/
 
@@ -99,7 +99,7 @@ noncomputable def parameters : Tensor ℝ [2, 1] :=
 
 /-- Learning rate `1/10`, zero momentum, and the identity backend, which suffices for this `Q`. -/
 noncomputable def state : optim.Muon.State ℝ [2, 1] :=
-  optim.Muon.init (1 / 10) 0 (.custom optim.Muon.Orthogonalizer.id) parameters
+  optim.Muon.init (1 / 10) 0 (optim.Muon.Backend.custom optim.Muon.Orthogonalizer.id) parameters
 
 /-- Zero momentum makes the fresh buffer exactly the supplied gradient. -/
 theorem fresh_buffer_eq_direction :
@@ -171,14 +171,16 @@ theorem qr_hasExactColumnGram {m n : Nat}
       optim.Muon.QR.HasPositivePivots
         (optim.Muon.update
           ({ lr := lr, momentum := momentum, momentumBuffer := momentumBuffer,
-             backend := .custom (optim.Muon.QR.orthogonalizer (m := m) (n := n)) } :
+             backend :=
+               optim.Muon.Backend.custom (optim.Muon.QR.orthogonalizer (m := m) (n := n)) } :
             optim.Muon.State ℝ [m, n])
           parameters gradients).state.momentumBuffer) :
     ∃ direction : Tensor ℝ [m, n],
       optim.Muon.HasExactColumnGram direction ∧
       (optim.Muon.update
           ({ lr := lr, momentum := momentum, momentumBuffer := momentumBuffer,
-             backend := .custom (optim.Muon.QR.orthogonalizer (m := m) (n := n)) } :
+             backend :=
+               optim.Muon.Backend.custom (optim.Muon.QR.orthogonalizer (m := m) (n := n)) } :
             optim.Muon.State ℝ [m, n])
           parameters gradients).parameters =
         parameters -
@@ -209,7 +211,7 @@ theorem newtonSchulz_hasApproxColumnGram
       optim.Muon.HasApproxColumnGram eps direction ∧
       (optim.Muon.update
           ({ lr := lr, momentum := momentum, momentumBuffer := momentumBuffer,
-             backend := .newtonSchulz config } :
+             backend := config } :
             optim.Muon.State α [m, n])
           parameters gradients).parameters =
         parameters -

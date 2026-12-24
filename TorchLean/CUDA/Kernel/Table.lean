@@ -42,9 +42,10 @@ For an IEEE format, a table of FloatLib's correctly rounded `exp`, `expm1`, `log
 makes the Lean evaluation of a kernel compute that function rounded once to nearest, at a finite
 argument in the function's domain whose exact result is within the overflow threshold of the
 format, as `Table.Of.toReal_exp` and the theorems after it state. The tests find these tables at
-every word of binary16, bfloat16, a 12-bit format and the 8-bit formats e4m3 and e5m2. They find
-them also in e4m3fn and e4m3fnuz, which have no infinities and whose encodings the theorems of
-rounding do not cover. Other unary functions, such as TorchLean's correctly rounded `tan`, the
+every word of binary16, bfloat16, a 12-bit format and the 8-bit formats e5m2 and ieee4m3 (four
+exponent and three fraction bits, with infinities). They find them also in FloatLib's e4m3 (OCP's
+E4M3) and e4m3fnuz, which have no infinities and whose encodings the theorems of rounding do not
+cover. Other unary functions, such as TorchLean's correctly rounded `tan`, the
 reciprocal and negation, give tables the same way when `make` returns one. Wider formats have no
 tables, and `make` returns `none` for them.
 

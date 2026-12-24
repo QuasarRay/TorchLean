@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Movement
+public meta import TorchLean.Tensor.Patterns
 
 /-!
 # Scattering
@@ -44,7 +45,7 @@ gradient "to all locations in the source that correspond to the same index". The
 settles both: `[1, 2, 3]` scattered into one entry gives `3`, and an upstream `8` there sends
 `[0, 0, 8]` back, where torch 2.8.0 sends `[8, 8, 8]`. At a tie of `-0` and `0` torch's `amax`
 and `amin` keep whichever they meet first.
-Torch 2.8.0 gives the gradients that the guards of `TorchLeanTest/OpTable.lean` hold, in binary64
+Torch 2.8.0 gives the gradients that the guards of `TorchLeanTest.OpTable` hold, in binary64
 and binary32.
 
 * `ScatterOp` and `ScatterOp.Scalar` are the combining rules and their scalar steps: replacement,
@@ -79,6 +80,12 @@ theorem appendEquiv_reindexEq_fst {t e e' : Shape} (h : t ++ e = t ++ e') (c : (
   refine ext_index fun k hk => ?_
   rw [index_appendEquiv_fst _ _ _ k (by rwa [← Shape.rank_eq_length]), index_reindexEq,
     index_appendEquiv_fst _ _ _ k (by rwa [← Shape.rank_eq_length])]
+
+/-- Reindexing a coordinate along an equality of shapes keeps its flat index. -/
+theorem linearize_reindexEq_val {a b : Shape} (h : a = b) (c : a.Coord) :
+    (linearize (reindexEq h c)).val = (linearize c).val := by
+  subst h
+  rw [reindexEq_self]
 
 end TorchLean.Shape.Coord
 
@@ -438,7 +445,9 @@ theorem scatter_apply_of_not_includesSelf (reduce : ScatterOp) [ScatterOp.Scalar
 `scatterFast` groups the index positions by the tuple they hold once (`scatterBuckets`), so each
 output entry folds only the updates that land on it, in the same order. Its cost is
 `O(|indices| + |base| + |updates|)` steps, and compiled code runs it (`scatter_eq_scatterFast`),
-for every rule, scalar and index tensor. -/
+for every rule, scalar and index tensor. It reads every tensor at a flat offset that it computes
+from the output entry's flat index and the strides (`TorchLean.Tensor.Movement.Positions`), and
+builds no coordinate. -/
 
 /-- The key of an index tuple: the row-major position of its coordinate. Distinct tuples have
 distinct keys (`tupleKey_injective`). -/
@@ -451,13 +460,23 @@ theorem tupleKey_injective {dims : List (Fin s.rank)} :
   (Einops.AxisTuple.coordEquiv s.extent dims).symm.injective
     (Shape.Coord.linearize_injective (Fin.ext h))
 
+/-- `tupleKey` as compiled code runs it: one multiplication and one addition per axis, with no
+coordinate built. -/
+def tupleKeyFast {dims : List (Fin s.rank)} (a : Einops.AxisTuple s.extent dims) : Nat :=
+  Fin.foldl dims.length (fun acc k => acc * s.extent (dims.get k) + (a k).val) 0
+
+/-- Compiled code runs `tupleKeyFast` in place of `tupleKey`. -/
+@[csimp] theorem tupleKey_eq_tupleKeyFast : @tupleKey = @tupleKeyFast := by
+  funext s dims a
+  rw [tupleKeyFast, Shape.foldl_tuple, Nat.zero_mul, Nat.zero_add, tupleKey]
+
 /-- The positions of `indices` grouped by the key of the tuple they hold, each group in ascending
 order; a position holding `none` is in no group. -/
 def scatterBuckets {dims : List (Fin s.rank)} {t : Shape}
     (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) :
     Std.HashMap Nat (List (Fin (Shape.size t))) :=
   (List.finRange (Shape.size t)).foldr (fun i buckets =>
-    match indices (Shape.Coord.unlinearize i) with
+    match indices.getFlat i with
     | some a => buckets.insert (tupleKey a) (i :: buckets.getD (tupleKey a) [])
     | none => buckets) ∅
 
@@ -470,6 +489,7 @@ theorem scatterBuckets_getD {dims : List (Fin s.rank)} {t : Shape}
       (List.finRange (Shape.size t)).filter fun i =>
         decide (indices (Shape.Coord.unlinearize i) = some a) := by
   unfold scatterBuckets
+  simp only [Tensor.getFlat_eq_get]
   generalize List.finRange (Shape.size t) = l
   induction l with
   | nil => simp
@@ -487,25 +507,58 @@ theorem scatterBuckets_getD {dims : List (Fin s.rank)} {t : Shape}
           simpa using fun he => hb (tupleKey_injective he)
         simp [hk, ih, hb]
 
-/-- `scatter` with the updates that land on an entry read from `scatterBuckets`. -/
+/-- The group of the entry at flat offset `linearize c` holds the positions whose tuple is that of
+`c` along `dims`, in ascending order. -/
+theorem scatterBuckets_axesIndex {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) (c : s.Coord) :
+    (scatterBuckets indices).getD
+        (Shape.weightedIndex (Shape.axesIndex dims) (Shape.Coord.linearize c).val) [] =
+      (List.finRange (Shape.size t)).filter fun i =>
+        decide (indices (Shape.Coord.unlinearize i) =
+          some fun k => Shape.Coord.get c (dims.get k)) := by
+  rw [Shape.weightedIndex_axesIndex]
+  exact scatterBuckets_getD indices _
+
+/-- The update at index position `i` for the output entry at flat offset `linearize c`, read at its
+flat offset. -/
+theorem getFlat_updates {dims : List (Fin s.rank)} {t : Shape}
+    (updates : Tensor α (t ++ s.eraseAxes dims)) (i : Fin (Shape.size t)) (c : s.Coord)
+    (h : i.val * Shape.size (s.eraseAxes dims) + Shape.weightedIndex
+      (Shape.axesIndex (s.otherAxes dims)) (Shape.Coord.linearize c).val <
+        Shape.size (t ++ s.eraseAxes dims)) :
+    updates.getFlat ⟨i.val * Shape.size (s.eraseAxes dims) + Shape.weightedIndex
+        (Shape.axesIndex (s.otherAxes dims)) (Shape.Coord.linearize c).val, h⟩ =
+      updates ((Shape.Coord.appendEquiv t (s.eraseAxes dims)).symm
+        (Shape.Coord.unlinearize i,
+          (Einops.AxisTuple.coordEquiv s.extent (s.otherAxes dims)).symm
+            fun k => Shape.Coord.get c ((s.otherAxes dims).get k))) := by
+  refine Eq.trans ?_ (Shape.get_appendEquiv_symm updates i _).symm
+  congr 3
+  exact Shape.weightedIndex_axesIndex (s.otherAxes dims) c
+
+/-- `scatter` at flat offsets, with the updates that land on an entry read from `scatterBuckets`:
+output entry `o` finds its group at the position of its indices along `dims` and its updates at the
+position of its other indices, both from `o` with the strides (`Shape.axesIndex`), and builds no
+coordinate. -/
 def scatterFast (reduce : ScatterOp) [ScatterOp.Scalar reduce α] (base : Tensor α s)
     (dims : List (Fin s.rank)) {t : Shape}
     (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
     (updates : Tensor α (t ++ s.eraseAxes dims)) : Tensor α s :=
   let buckets := scatterBuckets indices
-  Tensor.ofCoordFn fun c =>
-    let update (i : Fin (Shape.size t)) :=
-      updates ((Shape.Coord.appendEquiv t (s.eraseAxes dims)).symm
-        (Shape.Coord.unlinearize i,
-          (Einops.AxisTuple.coordEquiv s.extent (s.otherAxes dims)).symm
-            fun k => Shape.Coord.get c ((s.otherAxes dims).get k)))
-    let landing := buckets.getD (tupleKey (s := s) (dims := dims)
-      fun k => Shape.Coord.get c (dims.get k)) []
+  let keys := Shape.axesIndex dims
+  let rests := Shape.axesIndex (s.otherAxes dims)
+  let size := Shape.size (s.eraseAxes dims)
+  Tensor.ofFlatFn fun o =>
+    let rest := Shape.weightedIndex rests o.val
+    let update (i : Fin (Shape.size t)) := updates.getFlat ⟨i.val * size + rest,
+      Shape.mul_size_add_lt i (Shape.weightedIndex_axesIndex_lt (s.otherAxes dims) o)⟩
+    let landing := buckets.getD (Shape.weightedIndex keys o.val) []
     if reduce.includesSelf then
-      landing.foldl (fun acc i => ScatterOp.Scalar.combine (op := reduce) acc (update i)) (base c)
+      landing.foldl (fun acc i => ScatterOp.Scalar.combine (op := reduce) acc (update i))
+        (base.getFlat o)
     else
       match landing with
-      | [] => base c
+      | [] => base.getFlat o
       | first :: rest =>
         rest.foldl (fun acc i => ScatterOp.Scalar.combine (op := reduce) acc (update i))
           (ScatterOp.Scalar.start (op := reduce) (update first))
@@ -515,8 +568,8 @@ def scatterFast (reduce : ScatterOp) [ScatterOp.Scalar reduce α] (base : Tensor
   funext α _ s reduce _ base dims t indices updates
   refine Tensor.ext fun c => ?_
   unfold scatterFast
-  rw [Tensor.get_ofCoordFn]
-  simp only [scatterBuckets_getD]
+  rw [Tensor.get_ofFlatFn]
+  simp only [scatterBuckets_axesIndex, getFlat_updates]
   cases hreduce : reduce.includesSelf
   · rw [scatter_apply_of_not_includesSelf _ hreduce]
     rfl
@@ -743,11 +796,12 @@ theorem scatterExtremumBackward_snd_of_none [Context α] (includeSelf : Bool) (y
 
 The pullbacks of a replacement, a product and an extremum scan every index position at every
 entry: an update's overwrite check, its product of the other participants, a base entry's
-participation and its count of ties. Their fast forms read the positions that land on the entry
-from `scatterBuckets`, in the same order, so the cost is that of the positions that land there; a
-replacement's check reads only the last of them (`scatterLasts`), so it costs a lookup however many
-updates collide. Compiled code runs them (`scatterBackwardUpdates_eq_fast`,
-`scatterProdBackward_eq_fast`, `scatterExtremumBackward_eq_fast`). -/
+participation and its count of ties. Their fast forms, at flat offsets as `scatterFast`, read the
+positions that land on the entry from `scatterBuckets`, in the same order, so the cost is that of
+the positions that land there; a replacement's check reads only the last of them (`scatterLasts`),
+so it costs a lookup however many updates collide. Compiled code runs them
+(`scatterBackwardUpdates_eq_fast`, `scatterProdBackward_eq_fast`,
+`scatterExtremumBackward_eq_fast`). -/
 
 /-- `isScatterBaseParticipant` reads the bucket of the entry's tuple. -/
 theorem isScatterBaseParticipant_eq_buckets (includeSelf : Bool) (dims : List (Fin s.rank))
@@ -793,69 +847,176 @@ theorem scatterLasts_getD_le {dims : List (Fin s.rank)} {t : Shape}
     Std.HashMap.getD_eq_getD_getElem? (m := scatterBuckets indices)]
   cases (scatterBuckets indices)[tupleKey a]? <;> rfl
 
-/-- `scatterBackwardUpdates` with a replacement's overwrite check read from `scatterLasts`: an
-update receives the upstream gradient when it is the last position of its bucket, so no later
-position overwrites it. The last positions are found once, so the check costs a lookup whatever the
-number of updates that collide. -/
-def scatterBackwardUpdatesFast [Zero α] (rule : ScatterOp) (dims : List (Fin s.rank))
-    (h : dims.Nodup) {t : Shape} (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
-    (g : Tensor α s) : Tensor α (t ++ s.eraseAxes dims) :=
+/-- The flat offset in the operand of each index position, for an update there to read: that of its
+tuple along `dims`, and `none` for a dropped position or, under a replacement, one that a later
+position overwrites (`scatterLasts`). -/
+def scatterTargets (rule : ScatterOp) {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t) : Array (Option Nat) :=
+  let strides := Shape.axisStrides dims
   match rule with
-  | .reduce op includeSelf => scatterBackwardUpdates (.reduce op includeSelf) dims h indices g
+  | .reduce _ _ => Array.ofFn fun i => (indices.getFlat i).map (Shape.tupleBase strides)
   | .replace =>
-    let read := scatterBackwardUpdates (.reduce .sum) dims h indices g
     let lasts := scatterLasts indices
-    Tensor.ofCoordFn fun u =>
-      let i := (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1
-      match indices i with
-      | none => 0
+    Array.ofFn fun i => match indices.getFlat i with
+      | none => none
       | some a =>
-          if decide (lasts.getD (tupleKey a) 0 ≤ (Shape.Coord.linearize i).val) then read u
-          else 0
+        if lasts.getD (tupleKey a) 0 ≤ i.val then some (Shape.tupleBase strides a) else none
+
+/-- `scatterBackwardUpdates` at flat offsets: update `k` reads the upstream gradient at the offset
+of its index position (`scatterTargets`) plus the offset of its other indices
+(`Shape.gatherRests`), both computed once per call, and no coordinate is built per update. -/
+def scatterBackwardUpdatesFast [Zero α] (rule : ScatterOp) (dims : List (Fin s.rank))
+    (_h : dims.Nodup) {t : Shape} (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (g : Tensor α s) : Tensor α (t ++ s.eraseAxes dims) :=
+  let targets := scatterTargets rule indices
+  let rests := Shape.gatherRests s dims ([] : List (Fin s.rank × Fin t.rank))
+  let size := Shape.size (s.eraseAxes dims)
+  Tensor.ofFlatFn fun k => match targets.getD (k.val / size) none with
+    | none => 0
+    | some base =>
+      let o := base + rests.getD (k.val % size) 0
+      if h : o < Shape.size s then g.getFlat ⟨o, h⟩ else 0
+
+/-- An update of a scatter with index tuple `a` reads the operand at the flat offset of `a` plus
+that of its other indices. -/
+theorem getFlat_source {dims : List (Fin s.rank)} (hd : dims.Nodup) {t : Shape}
+    (h : Shape.GatherValid s t dims []) (a : Einops.AxisTuple s.extent dims) (g : Tensor α s)
+    (z : α) (u : (t ++ s.eraseAxes dims).Coord)
+    (e : t ++ s.eraseAxes dims =
+      t ++ s.eraseAxes (dims ++ ([] : List (Fin s.rank × Fin t.rank)).map Prod.fst)) :
+    (let o := Shape.tupleBase (Shape.axisStrides dims) a +
+        (Shape.gatherRests s dims ([] : List (Fin s.rank × Fin t.rank))).getD
+          ((Shape.Coord.linearize u).val % Shape.size (s.eraseAxes dims)) 0
+      if h : o < Shape.size s then g.getFlat ⟨o, h⟩ else z) =
+      let parts := Shape.Coord.appendEquiv t
+        (s.eraseAxes (dims ++ ([] : List (Fin s.rank × Fin t.rank)).map Prod.fst))
+        (Shape.Coord.reindexEq e u)
+      g (h.source a parts.1 parts.2) := by
+  let parts := Shape.Coord.appendEquiv t
+    (s.eraseAxes (dims ++ ([] : List (Fin s.rank × Fin t.rank)).map Prod.fst))
+    (Shape.Coord.reindexEq e u)
+  change _ = g (h.source a parts.1 parts.2)
+  have hsize : Shape.size (s.eraseAxes dims) = Shape.size
+      (s.eraseAxes (dims ++ ([] : List (Fin s.rank × Fin t.rank)).map Prod.fst)) := by simp
+  have hrest : (Shape.gatherRests s dims ([] : List (Fin s.rank × Fin t.rank))).getD
+      ((Shape.Coord.linearize u).val % Shape.size (s.eraseAxes dims)) 0 =
+        Shape.gatherRest dims ([] : List (Fin s.rank × Fin t.rank)) parts.2 := by
+    have hlin : (Shape.Coord.linearize parts.2).val =
+        (Shape.Coord.linearize u).val % Shape.size (s.eraseAxes dims) := by
+      rw [Shape.Coord.linearize_appendEquiv_snd, hsize, Shape.Coord.linearize_reindexEq_val]
+    have hlt := (Shape.Coord.linearize parts.2).isLt
+    rw [← hlin, Array.getD_eq_getD_getElem?, Shape.gatherRests, Array.getElem?_ofFn,
+      dite_eq_left hlt]
+    simp
+  have ho := h.linearize_source_eq a parts.1 parts.2
+  rw [← Shape.tupleBase_axisStrides hd, ← hrest] at ho
+  dsimp only
+  rw [dite_eq_left (ho ▸ (Shape.Coord.linearize _).isLt)]
+  change _ = g.getFlat (Shape.Coord.linearize _)
+  congr 1
+  exact Fin.ext ho.symm
+
+/-- The target of the index position of an update. -/
+theorem scatterTargets_getD (rule : ScatterOp) {dims : List (Fin s.rank)} {t : Shape}
+    (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
+    (u : (t ++ s.eraseAxes dims).Coord) :
+    (scatterTargets rule indices).getD
+        ((Shape.Coord.linearize u).val / Shape.size (s.eraseAxes dims)) none =
+      let i := (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1
+      match rule with
+      | .reduce _ _ => (indices i).map (Shape.tupleBase (Shape.axisStrides dims))
+      | .replace => match indices i with
+        | none => none
+        | some a =>
+          if (scatterLasts indices).getD (tupleKey a) 0 ≤ (Shape.Coord.linearize i).val then
+            some (Shape.tupleBase (Shape.axisStrides dims) a) else none := by
+  have hu := Shape.Coord.appendEquiv_unlinearize t (s.eraseAxes dims) (Shape.Coord.linearize u)
+  rw [Shape.Coord.unlinearize_linearize] at hu
+  rw [hu]
+  have hget (i : Fin (Shape.size t)) : indices.getFlat i = indices (Shape.Coord.unlinearize i) := by
+    change _ = indices.getFlat (Shape.Coord.linearize _)
+    rw [Shape.Coord.linearize_unlinearize]
+  have hlt := Shape.div_size_lt (Shape.Coord.linearize u).isLt
+  cases rule <;>
+    simp [scatterTargets, Array.getD_eq_getD_getElem?, hlt, hget]
 
 /-- Compiled code runs `scatterBackwardUpdatesFast` in place of `scatterBackwardUpdates`. -/
 @[csimp] theorem scatterBackwardUpdates_eq_fast :
     @scatterBackwardUpdates = @scatterBackwardUpdatesFast := by
   funext α _ s _ rule dims h t indices g
-  cases rule with
-  | reduce op includeSelf => rfl
-  | replace =>
-    refine Tensor.ext fun u => ?_
-    unfold scatterBackwardUpdatesFast
-    rw [Tensor.get_ofCoordFn]
-    cases hi : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
-    | none =>
-      dsimp only
-      rw [hi]
-      exact scatterBackwardUpdates_of_none .replace dims h indices g u hi
-    | some a =>
-      simp only [scatterLasts_getD_le, scatterBuckets_getD, List.all_filter]
+  refine Tensor.ext fun u => ?_
+  unfold scatterBackwardUpdatesFast
+  rw [Tensor.get_ofFlatFn]
+  dsimp only
+  rw [scatterTargets_getD]
+  cases hi : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
+  | none =>
+    rw [scatterBackwardUpdates_of_none rule dims h indices g u hi]
+    cases rule <;> simp [hi]
+  | some a =>
+    have hv : Shape.GatherValid s t dims [] := ⟨by simpa using h, by simp, by simp⟩
+    have hsource := getFlat_source h hv a g 0 u (by simp)
+    cases rule with
+    | reduce op includeSelf =>
+      simp only [hi, Option.map_some, hsource]
       unfold scatterBackwardUpdates
       rw [Tensor.get_ofCoordFn]
-      simp only [hi, Bool.or_comm]
+      simp only [Shape.Coord.appendEquiv_reindexEq_fst, hi]
+    | replace =>
+      simp only [hi]
+      have hlast := scatterLasts_getD_le indices a
+        (Shape.Coord.linearize (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1)
+      rw [scatterBuckets_getD, List.all_filter] at hlast
+      unfold scatterBackwardUpdates
+      dsimp only
+      rw [Tensor.get_ofCoordFn]
+      simp only [hi, Bool.or_comm (decide (_ ≤ _)), ← hlast, decide_eq_true_eq]
+      split
+      · simp only [hsource]
+        rw [Tensor.get_ofCoordFn]
+        simp only [Shape.Coord.appendEquiv_reindexEq_fst, hi]
+      · rfl
 
-/-- `scatterProdBackward` with each update's product of the other participants read from
-`scatterBuckets`. -/
+/-- The entry of a tensor at a coordinate is its entry at the coordinate's flat offset. -/
+theorem get_eq_getFlat_div_mod {t r : Shape} (x : Tensor α (t ++ r)) (i : Fin (Shape.size t))
+    (u : (t ++ r).Coord)
+    (h : i.val * Shape.size r + (Shape.Coord.linearize u).val % Shape.size r <
+      Shape.size (t ++ r)) :
+    x.getFlat ⟨i.val * Shape.size r + (Shape.Coord.linearize u).val % Shape.size r, h⟩ =
+      x ((Shape.Coord.appendEquiv t r).symm
+        (Shape.Coord.unlinearize i, (Shape.Coord.appendEquiv t r u).2)) := by
+  refine Eq.trans ?_ (Shape.get_appendEquiv_symm x i _).symm
+  congr 3
+  exact (Shape.Coord.linearize_appendEquiv_snd t r u).symm
+
+/-- `scatterProdBackward` at flat offsets, with each update's product of the other participants
+read from `scatterBuckets`, and `g` and `base` routed to the updates once, before the entries
+(`scatterBackwardUpdates`), so the pullback is linear in the updates. Each index position finds its
+group once, however many updates it holds. -/
 def scatterProdBackwardFast [Mul α] [Zero α] [One α] (base : Tensor α s)
     (dims : List (Fin s.rank)) (h : dims.Nodup) {t : Shape}
     (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
     (updates : Tensor α (t ++ s.eraseAxes dims)) (g : Tensor α s) :
     Tensor α s × Tensor α (t ++ s.eraseAxes dims) :=
-  let split := Shape.Coord.appendEquiv t (s.eraseAxes dims)
   let buckets := scatterBuckets indices
+  let groups := Array.ofFn fun i =>
+    (indices.getFlat i).map fun a => buckets.getD (tupleKey a) []
+  let routed := scatterBackwardUpdates (.reduce .sum) dims h indices g
+  let routedBase := scatterBackwardUpdates (.reduce .sum) dims h indices base
+  let size := Shape.size (s.eraseAxes dims)
   (scatter (.reduce .prod) g dims indices updates,
-    Tensor.ofCoordFn fun u =>
-      let i := (split u).1
-      match indices i with
+    Tensor.ofFlatFn fun k =>
+      let i := k.val / size
+      match groups.getD i none with
       | none => 0
-      | some a =>
-        (buckets.getD (tupleKey a) []).foldl
+      | some group =>
+        group.foldl
           (fun acc j =>
-            if j ≠ Shape.Coord.linearize i then
-              acc * updates (split.symm (Shape.Coord.unlinearize j, (split u).2))
+            if j.val ≠ i then
+              acc * updates.getFlat ⟨j.val * size + k.val % size,
+                Shape.mul_size_add_lt j (Shape.mod_size_lt k.isLt)⟩
             else acc)
-          (scatterBackwardUpdates (.reduce .sum) dims h indices g u *
-            scatterBackwardUpdates (.reduce .sum) dims h indices base u))
+          (routed.getFlat k * routedBase.getFlat k))
 
 /-- Compiled code runs `scatterProdBackwardFast` in place of `scatterProdBackward`. -/
 @[csimp] theorem scatterProdBackward_eq_fast :
@@ -863,45 +1024,102 @@ def scatterProdBackwardFast [Mul α] [Zero α] [One α] (base : Tensor α s)
   funext α _ s _ _ _ base dims h t indices updates g
   refine Prod.ext rfl (Tensor.ext fun u => ?_)
   unfold scatterProdBackward scatterProdBackwardFast
-  simp only [Tensor.get_ofCoordFn]
-  cases hi : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
+  dsimp only
+  rw [Tensor.get_ofCoordFn, Tensor.get_ofFlatFn]
+  have hu := Shape.Coord.appendEquiv_unlinearize t (s.eraseAxes dims) (Shape.Coord.linearize u)
+  rw [Shape.Coord.unlinearize_linearize] at hu
+  have hi : (Shape.Coord.linearize (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1).val =
+      (Shape.Coord.linearize u).val / Shape.size (s.eraseAxes dims) := by
+    rw [hu, Shape.Coord.linearize_unlinearize]
+  have hlt := Shape.div_size_lt (Shape.Coord.linearize u).isLt
+  have hgroup : (Array.ofFn fun i => (indices.getFlat i).map fun a =>
+      (scatterBuckets indices).getD (tupleKey a) []).getD
+        ((Shape.Coord.linearize u).val / Shape.size (s.eraseAxes dims)) none =
+      (indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1).map fun a =>
+        (scatterBuckets indices).getD (tupleKey a) [] := by
+    rw [Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, dite_eq_left hlt, Option.getD_some]
+    congr 1
+    change _ = indices.getFlat (Shape.Coord.linearize _)
+    congr 1
+    exact Fin.ext hi.symm
+  rw [hgroup]
+  cases ha : indices (Shape.Coord.appendEquiv t (s.eraseAxes dims) u).1 with
   | none => simp
   | some a =>
-    simp only [Option.isSome_some, ↓reduceIte, scatterBuckets_getD]
+    simp only [Option.isSome_some, ↓reduceIte, Option.map_some, scatterBuckets_getD,
+      get_eq_getFlat_div_mod, ← hi]
     rw [foldl_ite_eq_filter, foldl_ite_eq_filter, List.filter_filter]
-    congr 1
+    simp only [ne_eq, Fin.ext_iff, Bool.decide_and, decide_not]
+    rfl
 
-/-- `scatterExtremumBackward` with every scan over the index positions read from
-`scatterBuckets`. -/
+/-- `scatterExtremumBackward` at flat offsets, with every scan over the index positions read from
+`scatterBuckets`, as in `scatterFast`. -/
 def scatterExtremumBackwardFast [Context α] (includeSelf : Bool) (y base : Tensor α s)
     (dims : List (Fin s.rank)) (h : dims.Nodup) {t : Shape}
     (indices : Tensor (Option (Einops.AxisTuple s.extent dims)) t)
     (updates : Tensor α (t ++ s.eraseAxes dims)) (g : Tensor α s) :
     Tensor α s × Tensor α (t ++ s.eraseAxes dims) :=
-  let split := Shape.Coord.appendEquiv t (s.eraseAxes dims)
   let buckets := scatterBuckets indices
-  let landing (c : s.Coord) := buckets.getD (tupleKey (s := s) (dims := dims)
-    fun k => Shape.Coord.get c (dims.get k)) []
-  let participant (c : s.Coord) := includeSelf || (landing c).isEmpty
-  let share : Tensor α s := Tensor.ofCoordFn fun c =>
-    let rest := (Einops.AxisTuple.coordEquiv s.extent (s.otherAxes dims)).symm
-      fun k => Shape.Coord.get c ((s.otherAxes dims).get k)
-    let ties := (landing c).countP fun j =>
-        isExtremumTie (updates (split.symm (Shape.Coord.unlinearize j, rest))) (y c)
-    Algebraic.divNat (g c)
-      (if participant c && isExtremumTie (base c) (y c) then ties + 1 else ties)
+  let keys := Shape.axesIndex dims
+  let rests := Shape.axesIndex (s.otherAxes dims)
+  let size := Shape.size (s.eraseAxes dims)
+  let landing (o : Fin (Shape.size s)) := buckets.getD (Shape.weightedIndex keys o.val) []
+  let participant (o : Fin (Shape.size s)) := includeSelf || (landing o).isEmpty
+  let share : Tensor α s := Tensor.ofFlatFn fun o =>
+    let rest := Shape.weightedIndex rests o.val
+    let ties := (landing o).countP fun j =>
+      isExtremumTie (updates.getFlat ⟨j.val * size + rest,
+        Shape.mul_size_add_lt j (Shape.weightedIndex_axesIndex_lt (s.otherAxes dims) o)⟩)
+        (y.getFlat o)
+    Algebraic.divNat (g.getFlat o)
+      (if participant o && isExtremumTie (base.getFlat o) (y.getFlat o) then ties + 1 else ties)
   let landed := scatterBackwardUpdates (.reduce .sum) dims h indices y
   let shared := scatterBackwardUpdates (.reduce .sum) dims h indices share
-  (Tensor.ofCoordFn fun c =>
-      if participant c && isExtremumTie (base c) (y c) then share c else 0,
-    Tensor.ofCoordFn fun u => if isExtremumTie (updates u) (landed u) then shared u else 0)
+  (Tensor.ofFlatFn fun o =>
+      if participant o && isExtremumTie (base.getFlat o) (y.getFlat o) then share.getFlat o
+      else 0,
+    Tensor.ofFlatFn fun k =>
+      if isExtremumTie (updates.getFlat k) (landed.getFlat k) then shared.getFlat k else 0)
+
+/-- A tensor built at coordinates is the tensor built at their flat indices. -/
+theorem ofCoordFn_eq_ofFlatFn {f : s.Coord → α} {f' : Fin (Shape.size s) → α}
+    (h : ∀ c, f c = f' (Shape.Coord.linearize c)) : Tensor.ofCoordFn f = Tensor.ofFlatFn f' :=
+  Tensor.ext fun c => by rw [Tensor.get_ofCoordFn, Tensor.get_ofFlatFn, h]
 
 /-- Compiled code runs `scatterExtremumBackwardFast` in place of `scatterExtremumBackward`. -/
 @[csimp] theorem scatterExtremumBackward_eq_fast :
     @scatterExtremumBackward = @scatterExtremumBackwardFast := by
   funext α _ s _ includeSelf y base dims h t indices updates g
   unfold scatterExtremumBackward scatterExtremumBackwardFast
-  simp only [isScatterBaseParticipant_eq_buckets, scatterBuckets_getD, List.countP_filter,
-    Bool.and_comm]
+  dsimp only
+  have hpart (c : s.Coord) : isScatterBaseParticipant includeSelf dims indices c =
+      (includeSelf || ((scatterBuckets indices).getD (Shape.weightedIndex (Shape.axesIndex dims)
+        (Shape.Coord.linearize c).val) []).isEmpty) := by
+    rw [isScatterBaseParticipant_eq_buckets, Shape.weightedIndex_axesIndex]
+    rfl
+  have hcount (c : s.Coord) : (List.finRange (Shape.size t)).countP (fun j =>
+      decide (indices (Shape.Coord.unlinearize j) = some fun k => Shape.Coord.get c (dims.get k)) &&
+        isExtremumTie (updates ((Shape.Coord.appendEquiv t (s.eraseAxes dims)).symm
+          (Shape.Coord.unlinearize j, (Einops.AxisTuple.coordEquiv s.extent
+            (s.otherAxes dims)).symm fun k => Shape.Coord.get c ((s.otherAxes dims).get k))))
+          (y c)) =
+      ((scatterBuckets indices).getD (Shape.weightedIndex (Shape.axesIndex dims)
+        (Shape.Coord.linearize c).val) []).countP fun j =>
+          isExtremumTie (updates.getFlat ⟨j.val * Shape.size (s.eraseAxes dims) +
+            Shape.weightedIndex (Shape.axesIndex (s.otherAxes dims)) (Shape.Coord.linearize c).val,
+            Shape.mul_size_add_lt j (Shape.weightedIndex_axesIndex_lt (s.otherAxes dims)
+              (Shape.Coord.linearize c))⟩) (y.getFlat (Shape.Coord.linearize c)) := by
+    rw [scatterBuckets_axesIndex, List.countP_filter]
+    congr 1
+    funext j
+    rw [Bool.and_comm]
+    exact congrArg (fun x => isExtremumTie x (y c) && _) (getFlat_updates updates j c _).symm
+  have ofFlat (f : Fin (Shape.size s) → α) :
+      Tensor.ofFlatFn f = Tensor.ofCoordFn fun c => f (Shape.Coord.linearize c) :=
+    (ofCoordFn_eq_ofFlatFn fun _ => rfl).symm
+  simp only [hpart, hcount, ofFlat]
+  refine Prod.ext rfl ?_
+  dsimp only
+  exact ofCoordFn_eq_ofFlatFn fun _ => rfl
 
 end TorchLean.Tensor

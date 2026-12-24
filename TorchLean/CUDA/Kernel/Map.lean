@@ -5,6 +5,7 @@ Authors: TorchLean Team
 -/
 module
 
+public import TorchLean.CUDA.Kernel.Fuse
 public import TorchLean.CUDA.Kernel.Gradient.FDeriv
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Real
 public import FloatLib.Floats.Formats.IEEE754.Native.Integer.Constructors
@@ -12,16 +13,17 @@ public import FloatLib.Floats.Formats.IEEE754.Native.Integer.Constructors
 /-!
 # Real readings of kernel expressions
 
-`Expr.map f` replaces every scalar constant `c` of a kernel expression by `f c` and keeps every
-other node. The tangent, seed and gradient transformations insert only the constants `0` and `1`,
-so they commute with `map f` when `f 0 = 0` and `f 1 = 1` (`Expr.tangent_map`, `Expr.seed_map`,
-`Expr.gradient_map`). For a map `f : α → ℝ`, the real reading `(e.gradient k j n).map f` of the
-gradient kernel of a program over `α` is therefore the gradient kernel of the real expression
-`e.map f`, and `Expr.map_gradient_eq_adjoint_withCoords` applies
-`Expr.gradient_eq_adjoint_withCoords` to it at any selection of moving entries. Its variants apply
-`Expr.exists_gradient_eq_adjoint_withCoords`, which proves that the evaluated function exists, and
-the forms of both for the first entries of one input (`Expr.map_gradient_eq_adjoint`) and of every
-input (`_withInputs`). The tangent theorems carry over in the same way.
+`Expr.map f` (`TorchLean.CUDA.Kernel.Fuse`) replaces every scalar constant `c` of a kernel
+expression by `f c` and keeps every other node. The tangent, seed and gradient transformations
+insert only the constants `0` and `1`, so they commute with `map f` when `f 0 = 0` and `f 1 = 1`
+(`Expr.tangent_map`, `Expr.seed_map`, `Expr.gradient_map`). For a map `f : α → ℝ`, the real
+reading `(e.gradient k j n).map f` of the gradient kernel of a program over `α` is therefore the
+gradient kernel of the real expression `e.map f`, and `Expr.map_gradient_eq_adjoint_withCoords`
+applies `Expr.gradient_eq_adjoint_withCoords` to it at any selection of moving entries. Its
+variants apply `Expr.exists_gradient_eq_adjoint_withCoords`, which proves that the evaluated
+function exists, and the forms of both for the first entries of one input
+(`Expr.map_gradient_eq_adjoint`) and of every input (`_withInputs`). The tangent theorems carry over
+in the same way.
 
 When each coordinate `c` of the point changes only entry `owner c` of a map to first order, entry
 `c` of the adjoint of its derivative is one term (`adjoint_fderiv_apply_of_entries`). Entry by
@@ -54,95 +56,7 @@ namespace TorchLean.Kernel
 
 namespace Expr
 
-variable {α β : Type}
-
-/-- The expression `e` with each scalar constant `c` replaced by `f c` and all other nodes kept. -/
-def map (f : α → β) : {Γ : List Ty} → {t : Ty} → Expr α Γ t → Expr β Γ t
-  | _, _, .scalar c => .scalar (f c)
-  | _, _, .index i => .index i
-  | _, _, .predicate p => .predicate p
-  | _, _, .var v => .var v
-  | _, _, .load o i => .load o (i.map f)
-  | _, _, .binary op x y => .binary op (x.map f) (y.map f)
-  | _, _, .neg x => .neg (x.map f)
-  | _, _, .fma x y z => .fma (x.map f) (y.map f) (z.map f)
-  | _, _, .indexBinary op x y => .indexBinary op (x.map f) (y.map f)
-  | _, _, .compare op x y => .compare op (x.map f) (y.map f)
-  | _, _, .indexCompare op x y => .indexCompare op (x.map f) (y.map f)
-  | _, _, .cond p yes no => .cond (p.map f) (yes.map f) (no.map f)
-  | _, _, .letIn value body => .letIn (value.map f) (body.map f)
-  | _, _, .fold count initial body => .fold (count.map f) (initial.map f) (body.map f)
-
-variable (f : α → β) {Γ : List Ty}
-
-/-- Mapping a scalar constant applies `f` to it. -/
-@[simp] theorem map_scalar (c : α) : (scalar c : Expr α Γ .scalar).map f = scalar (f c) := rfl
-
-/-- Mapping keeps an index constant. -/
-@[simp] theorem map_index (i : UInt64) : (index i : Expr α Γ .index).map f = index i := rfl
-
-/-- Mapping keeps a predicate constant. -/
-@[simp] theorem map_predicate (p : Bool) :
-    (predicate p : Expr α Γ .predicate).map f = predicate p := rfl
-
-/-- Mapping keeps a variable. -/
-@[simp] theorem map_var {t : Ty} (v : Var Γ t) : (var v : Expr α Γ t).map f = var v := rfl
-
-/-- Mapping a read maps its index. -/
-@[simp] theorem map_load (o : Nat) (i : Expr α Γ .index) :
-    (load o i).map f = load o (i.map f) := rfl
-
-/-- Mapping a scalar operation maps its operands. -/
-@[simp] theorem map_binary (op : ScalarOp) (x y : Expr α Γ .scalar) :
-    (binary op x y).map f = binary op (x.map f) (y.map f) := rfl
-
-/-- Mapping a negation maps its operand. -/
-@[simp] theorem map_neg (x : Expr α Γ .scalar) : (neg x).map f = neg (x.map f) := rfl
-
-/-- Mapping a fused multiply-add maps its operands. -/
-@[simp] theorem map_fma (x y z : Expr α Γ .scalar) :
-    (fma x y z).map f = fma (x.map f) (y.map f) (z.map f) := rfl
-
-/-- Mapping an index operation maps its operands. -/
-@[simp] theorem map_indexBinary (op : IndexOp) (x y : Expr α Γ .index) :
-    (indexBinary op x y).map f = indexBinary op (x.map f) (y.map f) := rfl
-
-/-- Mapping a scalar comparison maps its operands. -/
-@[simp] theorem map_compare (op : Compare) (x y : Expr α Γ .scalar) :
-    (compare op x y).map f = compare op (x.map f) (y.map f) := rfl
-
-/-- Mapping an index comparison maps its operands. -/
-@[simp] theorem map_indexCompare (op : Compare) (x y : Expr α Γ .index) :
-    (indexCompare op x y).map f = indexCompare op (x.map f) (y.map f) := rfl
-
-/-- Mapping a conditional maps its predicate and both branches. -/
-@[simp] theorem map_cond {t : Ty} (p : Expr α Γ .predicate) (yes no : Expr α Γ t) :
-    (cond p yes no).map f = cond (p.map f) (yes.map f) (no.map f) := rfl
-
-/-- Mapping a local binding maps its value and its body. -/
-@[simp] theorem map_letIn {s t : Ty} (value : Expr α Γ s) (body : Expr α (s :: Γ) t) :
-    (letIn value body).map f = letIn (value.map f) (body.map f) := rfl
-
-/-- Mapping a fold maps its count, its initial value and its body. -/
-@[simp] theorem map_fold (count : Expr α Γ .index) (initial : Expr α Γ .scalar)
-    (body : Expr α (.scalar :: .index :: Γ) .scalar) :
-    (fold count initial body).map f = fold (count.map f) (initial.map f) (body.map f) := rfl
-
-/-- Renaming the variables of `e` commutes with mapping its scalar constants. -/
-theorem rename_map {Δ : List Ty} {t : Ty} (ρ : Renaming Γ Δ) (e : Expr α Γ t) :
-    (e.map f).rename ρ = (e.rename ρ).map f := by
-  induction e generalizing Δ with
-  | scalar | index | predicate | var => rfl
-  | load operand i ih => simp only [map, rename, ih]
-  | binary op x y hx hy => simp only [map, rename, hx, hy]
-  | neg x hx => simp only [map, rename, hx]
-  | fma x y z hx hy hz => simp only [map, rename, hx, hy, hz]
-  | indexBinary op x y hx hy => simp only [map, rename, hx, hy]
-  | compare op x y hx hy => simp only [map, rename, hx, hy]
-  | indexCompare op x y hx hy => simp only [map, rename, hx, hy]
-  | cond p yes no hp hy hn => simp only [map, rename, hp, hy, hn]
-  | letIn value body hv hb => simp only [map, rename, hv, hb]
-  | fold count initial body hc hi hb => simp only [map, rename, hc, hi, hb]
+variable {α β : Type} (f : α → β) {Γ : List Ty}
 
 /-- Mapping the scalar constants of `e` keeps the variables it reads. -/
 theorem isVariableRead_map {s t : Ty} (v : Var Γ s) (e : Expr α Γ t) :
@@ -151,7 +65,7 @@ theorem isVariableRead_map {s t : Ty} (v : Var Γ s) (e : Expr α Γ t) :
   | scalar | index | predicate | var => rfl
   | load operand i ih => simp only [map, isVariableRead, ih]
   | binary op x y hx hy => simp only [map, isVariableRead, hx, hy]
-  | neg x hx => simp only [map, isVariableRead, hx]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [map, isVariableRead, hx]
   | fma x y z hx hy hz => simp only [map, isVariableRead, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [map, isVariableRead, hx, hy]
   | compare op x y hx hy => simp only [map, isVariableRead, hx, hy]
@@ -173,7 +87,7 @@ theorem primal_map {t : Ty} (e : Expr α Γ t) : (e.map f).primal = e.primal.map
   | scalar | index | predicate | var => rfl
   | load operand i ih => simp only [map, primal, ih]
   | binary op x y hx hy => simp only [map, primal, hx, hy]
-  | neg x hx => simp only [map, primal, hx]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [map, primal, hx]
   | fma x y z hx hy hz => simp only [map, primal, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [map, primal, hx, hy]
   | compare op x y hx hy => simp only [map, primal, hx, hy]
@@ -206,6 +120,8 @@ theorem tangent_map [OfNat α 0] [OfNat β 0] (hf0 : f 0 = 0) (k : Nat) {t : Ty}
   | load operand i _ => simp only [map, tangent, primal_map]
   | binary op x y hx hy => cases op <;> simp only [map, tangent, primal_map, hx, hy]
   | neg x hx => simp only [map, tangent, hx]
+  | unary op x hx => cases op <;> simp only [map, tangent, unaryTangent, primal_map, hx, hf0]
+  | test kind x _ => simp only [map, tangent, primal_map]
   | fma x y z hx hy hz => simp only [map, tangent, primal_map, hx, hy, hz]
   | indexBinary op x y _ _ => simp only [map, tangent, primal_map]
   | compare op x y _ _ => simp only [map, tangent, primal_map]
@@ -229,7 +145,7 @@ theorem seed_map [OfNat α 0] [OfNat α 1] [OfNat β 0] [OfNat β 1] (hf0 : f 0 
       simp only [map, seed]
       split_ifs <;> simp only [map, ih, hf0, hf1]
   | binary op x y hx hy => simp only [map, seed, hx, hy]
-  | neg x hx => simp only [map, seed, hx]
+  | neg x hx | unary _ x hx | test _ x hx => simp only [map, seed, hx]
   | fma x y z hx hy hz => simp only [map, seed, hx, hy, hz]
   | indexBinary op x y hx hy => simp only [map, seed, hx, hy]
   | compare op x y hx hy => simp only [map, seed, hx, hy]

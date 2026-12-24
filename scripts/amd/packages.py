@@ -60,13 +60,20 @@ def outside(directory: Path) -> str | None:
 
 
 def pinned_packages(tree: Path) -> dict[str, Path]:
-    """The directory of each package of the manifest of `tree`, after resolving its links, by the
-    package's name. Raises `ValueError` at the first package whose repository lies in part
-    outside its `.git` or whose `HEAD` is not the revision the manifest pins."""
+    """The directory of each package of the manifest of `tree` with a repository of its own, after
+    resolving its links, by the package's name. A package in a directory of the tree itself has
+    neither a repository nor a revision: its files are the tree's. Raises `ValueError` at the
+    first package whose repository lies in part outside its `.git` or whose `HEAD` is not the
+    revision the manifest pins, and at one in a directory outside the tree."""
     packages = {}
     for package in json.loads((tree / "lake-manifest.json").read_text())["packages"]:
         # Lake's directory drops the guillemets of a name such as «doc-gen4».
         name = package["name"].removeprefix("«").removesuffix("»")
+        if package["type"] == "path":
+            inside = (tree / package["dir"]).resolve()
+            if not inside.is_relative_to(tree.resolve()):
+                raise ValueError(f"package {name} is at {inside}, outside {tree}")
+            continue
         directory = (tree / ".lake" / "packages" / name).resolve()
         if not (directory / ".git").exists():
             raise ValueError(f"package {name} has no git repository at {directory}")

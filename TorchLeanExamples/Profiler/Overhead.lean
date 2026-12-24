@@ -46,6 +46,7 @@ Run:
 
 namespace TorchLeanExamples.Profiler.Overhead
 open TorchLean Lean
+open TorchLean.Options.Words
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "profile_overhead"
@@ -72,18 +73,23 @@ def Mode.timed (name : String) (t : Profiler.DeviceTiming) (about : String) : Mo
 only device sessions take marks or synchronize (`Mode.sameOnCPU`). -/
 def modes : List Mode :=
   [ { name := "none", config? := none, about := "no profiler" }
-  , { name := "host", config? := some { device := .host }, about := "host clocks only" }
-  , .timed "phase" .events "the defaults: device marks around steps and phases"
-  , .timed "op" (.events .op) "device marks around every operator and backward node too"
-  , .timed "native" (.events .native) "every native call of an operator or backward node timed"
-  , .timed "sync" .sync "a device synchronization at the end of every step and phase"
+  , { name := "host", config? := some { device := host }, about :=
+    "host clocks only" }
+  , .timed "phase" events "the defaults: device marks around steps and phases"
+  , .timed "op" (events Profiler.Granularity.op)
+    "device marks around every operator and backward node too"
+  , .timed "native" (events native)
+    "every native call of an operator or backward node timed"
+  , .timed "sync" sync
+    "a device synchronization at the end of every step and phase"
   , { name := "no-ops", config? := some { ops := false }
       about := "the defaults, no operator spans" }
   , { name := "no-backward", config? := some { backward := false }
       about := "the defaults, no backward spans" }
   , { name := "spans"
       config? := some
-        { ops := false, backward := false, memory := false, counters := false, device := .host }
+        { ops := false, backward := false, memory := false, counters := false,
+          device := host }
       about := "steps and phases only, host clocks, no meters" }
   , { name := "scheduled"
       config? := some { schedule := some { wait := 1, warmup := 1, active := 3 } }
@@ -280,7 +286,7 @@ def usage : String :=
     , "Usage:"
     , "  scripts/lake.sh exe torchlean profile_overhead [--steps N] [--reps N] [--warmup N]"
     , "    [--settle N] [--first-rep N] [--modes a,b,...] [--export] [--replay] [--out FILE]"
-    , "    [--arithmetic native|ieee] [--device cpu|cuda]"
+    , "    [--arithmetic native|ieee] [--device cpu|cuda|libtorch]"
     , ""
     , "Modes:" ] ++ modes.map fun m => s!"  {m.name.pushn ' ' (12 - m.name.length)} {m.about}"
 
@@ -312,8 +318,9 @@ def main (args : List String) : IO Unit := do
   let runtime ← Trainer.RunConfig.parseCommandLine exeName args
   let trainer := Trainer.create Quickstart.MLP.model
     { runtime with
-      objective := .mse, optimizer := optim.adam { lr := 0.03 }, seed := 3, replay }
-  let device := if trainer.runtime.toConfig.isCUDA then "cuda" else "cpu"
+      objective := mse, optimizer := optim.adam { lr := 0.03 }, seed := 3,
+      replay }
+  let device := trainer.runtime.toConfig.device.cliName
   let session ← trainer.open
   let o : Options := { steps, reps, warmup, settle, files, firstRep }
   let blocks ← measure (session.step Train.samples (batch := true)) ms o

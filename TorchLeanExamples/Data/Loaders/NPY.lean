@@ -57,6 +57,7 @@ Public API used here:
 
 namespace TorchLeanExamples.Data.Loaders.NPY
 open TorchLean
+open TorchLean.Options.Words
 
 open Data
 
@@ -124,7 +125,7 @@ def main (args : List String) : IO Unit := do
   let run ← Trainer.RunConfig.parseCommandLine exeName args
     { optimizer := optim.adam { lr := 0.05 } }
   let trainer := Trainer.create network <|
-    { run with objective := .mse, seed }
+    { run with objective := mse, seed }
 
   IO.println "== NPY loader training tutorial =="
   trainer.printSummary

@@ -1,5 +1,5 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.Tensor.Op.Table.Linear
 import TorchLean.NN.Autograd.Frontend
@@ -7,14 +7,14 @@ import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -22,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -39,6 +39,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open nn
 open TorchLean (Ops)
 open Ops (Ref)
@@ -85,18 +86,20 @@ Sequential σ τ (layers) ──┤
                                                                  ──> TorchLean.IR.Graph
 ```
 
-The upper branch reads the model as a function on tensors with explicit parameters. It runs the
-same layer programs as the lower branch, so a layer has one definition of what it computes. The
-model's meaning is its forward under the pure interpreter `Ops Id`, a denotation, not a checked
-runtime: it skips the runtime's attribute and value-domain checks, updates no buffers, and returns
-zeros where an operator has no rule. The checked pure call runs the forward under the checked pure
-interpreter `Ops (Except String)`, which checks each operator's attributes, takes its rule at the
-scalar and checks the arguments against the rule's domain. It therefore fails where the denotation
-gives zeros, and returns the denotation's outputs at each operation that passes. A random operator
-draws with the first key under its seed (`Random.keyOf seed 0`) on every call, and a keyless
-operator runs unchanged. That convention fixes one draw and claims no correspondence with the
-runtimes' random streams. Agreement between the pure meaning and an executable interpreter is a
-separate claim for each interpreter and each operator it supports.
+The upper branch reads the model as a function on tensors with explicit parameters. It runs the same
+layer programs as the lower branch, so a layer has one definition of what it computes. The model's
+meaning is its forward under the pure interpreter `Ops Id`, a denotation, not a checked runtime: it
+skips the runtime's attribute and value-domain checks, updates no buffers, and returns zeros where
+an operator has no rule. The checked pure call runs the forward under the checked pure interpreter
+`Ops (Except String)`, which checks each operator's attributes, takes its rule at the scalar and
+checks the arguments against the rule's domain. It therefore fails where the denotation gives zeros,
+and returns the denotation's outputs at each operation that passes. A random operator needs a random
+stream, which `Ops.Stream` adds to either interpreter: there the random call at position `k` under
+`seed` draws with the key `Random.keyOf seed k`, and the keys of the positions below `2^64` are
+distinct (`Random.eq_of_keyOf_eq`). The checked pure call runs under `Ops.Stream (Except String)`.
+Without the stream `Ops Id` gives zeros at a random operator and `Ops (Except String)` fails there.
+Agreement between the pure meaning and an executable interpreter is a separate claim for each
+interpreter and each operator it supports.
 
 On the lower branch, the verification lowering validates the IR it produces, and the lowered IR
 provably runs as the typed graph it records, but no theorem relates that graph to the source model.
@@ -208,7 +211,7 @@ stays three, gives a model that does not elaborate:
 -- elaboration must reject this model.
 def sqBroken : nn.Sequential [2] [1] :=
   (nn.Sequential.fromLayer (Layer.linear 2 5)).comp <|
-    (nn.Sequential.fromLayer (Layer.op .relu)).comp <|
+    (nn.Sequential.fromLayer (Layer.op Op.relu)).comp <|
       nn.Sequential.fromLayer (Layer.linear 3 1)
 ```
 
@@ -291,13 +294,13 @@ and `Context` instances, with every parameter passed in as an argument:
 All of the model's state (parameters and buffers) goes in the pack, in `stateShapes` order. The
 call first runs `Sequential.validate`, the value-level checks of every layer, and returns the first
 failure as its error. On a model that passes, it runs `forwardState` under the checked pure
-interpreter `Ops (Except String)`. That run returns as its error the first operator without a rule
-at the scalar, such as a `custom` node, or the first argument outside an operator's domain, and
-otherwise its value:
+interpreter with a random stream, `Ops.Stream (Except String)`, from the start of the stream. That
+run returns as its error the first operator without a rule at the scalar, such as a `custom` node,
+or the first argument outside an operator's domain, and otherwise its value:
 
 ```lean (name := sqEvalValid)
 -- On a model that passes its checks, the call is the
--- checked run, under `Ops (Except String)`.
+-- checked run, under `Ops.Stream (Except String)`.
 #check @nn.Sequential.functionalCall_of_validate
 ```
 
@@ -306,7 +309,7 @@ otherwise its value:
   {σ τ : Shape} {model : Sequential σ τ},
   model.validate = Except.ok () →
     ∀ (params : TensorPack α model.stateShapes) (x : Tensor α σ) (mode : nn.Mode),
-      model.functionalCall params x mode = model.forwardState mode params x
+      model.functionalCall params x mode = (model.forwardState mode params x).run'
 ```
 
 Theorems about a model are stated over its meaning, `forwardState` under `Ops Id`. Each operation
@@ -656,7 +659,7 @@ def sqDouble (s : Shape) : nn.Layer s s :=
     init := .nil
     forward := fun _ {α} _ _ => fun {m} _ _ => fun x =>
       Ops.apply (m := m) (α := α)
-        (.add (s := s)) (x, x, ()) }
+        (Op.add (s := s)) (x, x, ()) }
 ```
 
 In `forward`, the binders are the mode, the scalar type with its instances, and the execution monad
@@ -682,7 +685,7 @@ The layer's meaning at every scalar is the sum of the input with itself, by defi
 example {α : Type} [Storage α] [Context α]
     (x : Tensor α [3]) :
     (nn.Sequential.fromLayer (sqDouble [3])).forwardState
-        (m := Id) .eval .nil x =
+        (m := Id) nn.Mode.eval .nil x =
       x + x := rfl
 ```
 
@@ -723,7 +726,7 @@ small input.
   let x : Tensor Float [2] := [1.0, 2.0]
   let block : nn.Sequential [2] [2] :=
     nn.residual (.fromLayer (Layer.linear 2 2)) >>>
-      .fromLayer (Layer.op .relu)
+      .fromLayer (Layer.op Op.relu)
   let y ← IO.ofExcept
     (block.functionalCall (.cons w (.cons b .nil)) x)
   IO.println s!"residual = {y}"
@@ -813,14 +816,14 @@ def sqCnnFeatures :
   nn.Sequential.fromLayer
     (Layer.conv [1] (d := 2) 1 2
       { kernel := ![3, 3], padLow := ![1, 1] } [8, 8]) >>>
-  nn.Sequential.fromLayer (Layer.op .relu) >>>
+  nn.Sequential.fromLayer (Layer.op Op.relu) >>>
   nn.Sequential.fromLayer
     (Layer.maxPool [1] (d := 2) 2
       { kernel := ![2, 2], stride := ![2, 2] } [8, 8]) >>>
   nn.Sequential.fromLayer
     (Layer.conv [1] (d := 2) 2 3
       { kernel := ![3, 3], padLow := ![1, 1] } [4, 4]) >>>
-  nn.Sequential.fromLayer (Layer.op .relu) >>>
+  nn.Sequential.fromLayer (Layer.op Op.relu) >>>
   nn.Sequential.fromLayer
     (Layer.maxPool [1] (d := 2) 3
       { kernel := ![2, 2], stride := ![2, 2] } [4, 4])

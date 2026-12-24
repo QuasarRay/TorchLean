@@ -29,6 +29,7 @@ It prints, for every size, how many words differ from those of the first size.
 
 namespace TorchLeanExamples.Bench.Logits
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- The command's name. -/
 def exeName : String := "bench_logits"
@@ -72,7 +73,7 @@ def logitsAt (inShape : Shape)
   let trainer := Trainer.create (model batch)
     { runtime with
       optimizer := optim.sgd { lr := 0.01 }
-      objective := .crossEntropy 1
+      objective := crossEntropy 1
       reproducibleMatmul := flags.reproducible
       reproducibleConv := flags.reproducible }
   let session ← trainer.open

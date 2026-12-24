@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.LibTorch.Kernel
 public import TorchLean.CUDA.Kernel.Launch
+public import TorchLean.CUDA.LibTorch.Families
 public import TorchLean.CUDA.Kernel.Elab
 
 /-!
@@ -16,33 +17,37 @@ public import TorchLean.CUDA.Kernel.Elab
 `LibTorch.OpKernel.generated op` is a CUDA entry of the registered pointwise operator `op` whose
 kernels `Kernel.Program.of` builds from the scalar functions of the operator's rule in `Op.rule?`,
 at binary32 and binary64, and the kernel emitter turns into CUDA or HIP source when the entry first
-runs. Each kernel's expression evaluates to the function it was built from
-(`Kernel.Program.evalAt_eq_reference`), and the emitted statements keep its operation order
-(`Kernel.Program.eval_emitLower_eq_reference`). The `_reference` theorems below state the functions
-of some kernels as the rules' scalar functions of the kernels' inputs. The `_eq_select` theorems
-state a rule's scalar function as the selection its kernel writes, with the value the kernel reads
-from another input named, such as the `log1p (exp (-|x * beta|))` that `softplusSelect` reads as
-input `1`; they do not mention the kernel. The kernels compile with floating-point contraction off
-and correctly rounded division, so that a device whose arithmetic follows IEEE 754 rounds each of a
-kernel's operations as the CPU tape does. The device's arithmetic, its runtime compiler, and the
-inputs each entry passes its kernels (which buffer holds such a value) are not proved:
-`TorchLeanTest.CUDA.Generated` compares every entry with the CPU tape on the device it runs on.
-ELU's exponentials come from the vendor math library, and so do the `log1p (exp (-|u|))` and the
-sigmoid of the scaled input `u` of softplus at its linear tail (`Buffer.log1p`, `Buffer.exp` and
-`Buffer.sigmoid`, as in LibTorch's entry of the smooth tail), and `addcdiv`'s pullbacks, `lerp`'s
-magnitude of the weight and the values of clamp from the LibTorch bridge's buffer operations
-(`Buffer.mulDiv`, `Buffer.mulDivSquare`, `Buffer.abs`, `Buffer.clamp`, `Buffer.maximum` and
-`Buffer.minimum`, as in LibTorch's entries); their contracts say so. The cast of a Boolean uploads
-its `1` and `0`.
+runs; in binary16 and bfloat16 the binary32 kernel runs with each operation rounded to the format,
+but for `fma`, which rounds once and has no kernel there. Each kernel's expression evaluates to the
+function it was built from (`Kernel.Program.evalAt_eq_reference`), and the emitted statements keep
+its operation order (`Kernel.Program.eval_emitLower_eq_reference`). The `_reference` theorems below
+state the functions of some kernels as the rules' scalar functions of the kernels' inputs. The
+`_eq_select` theorems state a rule's scalar function as the selection its kernel writes, with the
+value the kernel reads from another input named, such as the `log1p (exp (-|x * beta|))` that
+`softplusSelect` reads as input `1`; they do not mention the kernel. The kernels compile with
+floating-point contraction off and correctly rounded division, so that a device whose arithmetic
+follows IEEE 754 rounds each of a kernel's operations as the CPU tape does. The device's arithmetic,
+its runtime compiler, and the inputs each entry passes its kernels (which buffer holds such a value)
+are not proved: `TorchLeanTest.CUDA.Parity` compares every entry with the CPU session on the device
+it runs on. ELU's exponentials come from the vendor math library, and so do the `log1p (exp (-|u|))`
+and the sigmoid of the scaled input `u` of softplus at its linear tail (`Buffer.log1p`, `Buffer.exp`
+and `Buffer.sigmoid`, as in LibTorch's entry of the smooth tail), and `addcdiv`'s and `rsqrt`'s
+pullbacks, `lerp`'s magnitude of the weight and the values of clamp from the LibTorch bridge's
+buffer operations (`Buffer.mulDiv`, `Buffer.mulDivSquare`, `Buffer.abs`, `Buffer.clamp`,
+`Buffer.maximum` and `Buffer.minimum`, as in LibTorch's entries); their contracts say so. The cast
+of a Boolean uploads its `1` and `0`.
 
 `generatedImplementation` offers these entries' capsules on CUDA after LibTorch's
 (`Backend.Registry.maintained`), so an operator runs on its generated entry where LibTorch has none
-or where the backend's admission record rejects LibTorch's (`Backend.Admission`). An operator whose
-rule calls a function the kernel language does not express, such as a transcendental function, a
-square root, a rounding to an integer, a NaN test or ReLU's NaN-propagating maximum, has no
-generated entry. A kernel's function is the rule's written out, with a selection times the seed
-written as a selection of products (`ite_mul_seed`), so the theorems below are equalities of the
-same operations.
+or where the backend's admission record rejects LibTorch's (`Backend.Admission`). An operator
+without a case of `generated` has no generated entry: one whose rule calls a transcendental
+function, which the device's math library computes otherwise than the CPU, rounds to an integer,
+rounds a step once that a kernel's rounded operations do not compute (`hypot`; `rsqrt`'s pullback
+takes that step from `Buffer.mulDiv`)
+or copies the sign bit of a NaN (`copysign`), and `fmax`, `fmin` and `smoothAbs`, whose rules the
+kernel language expresses but no case here computes. A kernel's function is the rule's written
+out, with a selection times the seed written as a selection of products (`ite_mul_seed`), so the
+theorems below are equalities of the same operations.
 -/
 
 public section
@@ -57,17 +62,22 @@ open Kernel (Program Reader)
 open scoped Kernel
 open TorchLean.Tape (Node)
 
-/-- One generated kernel at the two native formats of the CUDA tape. -/
+/-- One generated kernel at the native formats of the CUDA tape. -/
 structure Generated.Kernels where
-  /-- The kernel on binary32 buffers. -/
-  float32 : Program Float32
+  /-- The kernel on binary32 buffers, and on binary16 and bfloat16 ones with each of its operations
+  rounded to the format (`Families.Family.run`), given the rounding of a captured parameter to the
+  format. -/
+  narrow : (Float → Float32) → Program Float32
   /-- The kernel on binary64 buffers. -/
   float64 : Program Float
+  /-- Whether that is the rule in binary16 and bfloat16: its constants are the format's after a
+  second rounding, and no operation of it is wider than the format's. -/
+  sixteen : Bool := true
 
 namespace Generated
 
 /-- The suite comparing the generated entries with the CPU tape. -/
-def suite : String := "TorchLeanTest.CUDA.Generated"
+def suite : String := "TorchLeanTest.CUDA.Parity"
 
 /-- The output of `program` on `inputs` at `count` indices, in its scalar's format. -/
 private def runProgram {α : Type} (label : String) (program : Program α) (inputs : Array Buffer)
@@ -77,9 +87,23 @@ private def runProgram {α : Type} (label : String) (program : Program α) (inpu
   | .ok output => pure output
   | .error message => throw s!"autograd: cuda: generated.{label}: {message}"
 
+/-- `runProgram` of the binary32 program `program` on inputs of the 16-bit dtype named `format`: a
+family (`Families.Family`) of this one kernel, kept under its source and its count. -/
+private def runSixteen (label format : String) (program : Program Float32) (inputs : Array Buffer)
+    (count : UInt64) : Result Buffer := do
+  let launch ← Kernel.Launch.ofScalar program.scalar inputs.size program.expression
+  let family : Families.Family Unit :=
+    { name := s!"generated.{label}", key := fun _ => s!"{count} {launch.source}"
+      float32 := fun _ => program, float64 := fun _ => Program.of (fun (x : Float) => x)
+      count := fun _ => count.toNat
+      need := fun _ => Array.replicate inputs.size count }
+  match family.run () inputs with
+  | some #[output] => pure output
+  | _ => throw s!"autograd: cuda: generated.{label}: no kernel in {format}"
+
 /-- The kernel's output on `inputs` at the element count of `s`. The inputs all have the dtype of
-the first, binary32 or binary64, no configured format, and the element count of `s`, which is then
-below `2 ^ 32` (`Buffer.size`), so that it is the launch's count. -/
+the first, no configured format, and the element count of `s`, which is then below `2 ^ 32`
+(`Buffer.size`), so that it is the launch's count. -/
 def Kernels.run (s : Shape) (label : String) (k : Kernels) (inputs : Array Buffer) :
     Result Buffer := do
   let some first := inputs[0]? | throw s!"autograd: cuda: generated.{label}: no input"
@@ -89,10 +113,12 @@ def Kernels.run (s : Shape) (label : String) (k : Kernels) (inputs : Array Buffe
     throw s!"autograd: cuda: generated.{label}: an input's element count is not that of {s}"
   let count := (size s).toUInt64
   match first.dtype with
-  | .float32 => runProgram label k.float32 inputs count
+  | .float32 => runProgram label (k.narrow Float.toFloat32) inputs count
   | .float64 => runProgram label k.float64 inputs count
-  | _ => throw s!"autograd: cuda: generated.{label}: generated kernels run on binary32 and \
-      binary64 buffers"
+  | dtype =>
+    unless k.sixteen && dtype != .encoded do
+      throw s!"autograd: cuda: generated.{label}: no kernel in {repr dtype}"
+    runSixteen label (reprStr dtype) (k.narrow fun x => (dtype.round x).toFloat32) inputs count
 
 /-- Input `k` of a node's inputs, its parents' values followed by its uploaded inputs. -/
 private def input (label : String) (inputs : Array Buffer) (k : Nat) : Result Buffer :=
@@ -170,19 +196,20 @@ private meta partial def atScalar (scalar : Lean.Name) (type : Lean.Syntax) :
     else .node info kind (args.map (atScalar scalar type))
   | stx => stx
 
-/-- `Kernels.of [p, …] fun α => source` is `Program.of source` at binary32 and at binary64, with
-the scalar type `α` replaced by `Float32` and by `Float` (`atScalar`), and the binary32 kernel
-reading each captured `Float` parameter `p` rounded once to binary32 (`Float.toFloat32`), as the
-rule at `Float32` reads it. `Program.of` reifies a function at one concrete scalar when it
-elaborates, so the two kernels are two elaborations of one source. -/
+/-- `Kernels.of [p, …] fun α => source` is `Program.of source` at `Float32` and at `Float`, with
+the scalar type `α` replaced by each (`atScalar`), and the kernel at `Float32` reading each captured
+`Float` parameter `p` rounded once to the format it runs in, as the rule at that format reads it.
+`Program.of` reifies a function at one concrete scalar when it elaborates, so the two kernels are
+two elaborations of one source. -/
 local syntax "Kernels.of " ("[" ident,* "] ")? "fun " ident " => " term : term
 
 macro_rules
   | `(Kernels.of $[[$ps,*]]? fun $scalar => $source) => do
     let atType (type : Lean.Name) : Lean.Term := ⟨atScalar scalar.getId (Lean.mkIdent type) source⟩
-    let float32 ← ((ps.map (·.getElems)).getD #[]).foldrM (init := atType ``Float32)
-      fun (p : Lean.Ident) body => `(let $p := Float.toFloat32 $p; $body)
-    `(({ float32 := Program.of $float32, float64 := Program.of $(atType ``Float) } : Kernels))
+    let narrow ← ((ps.map (·.getElems)).getD #[]).foldrM (init := atType ``Float32)
+      fun (p : Lean.Ident) body => `(let $p := round $p; $body)
+    `(({ narrow := fun round => Program.of $narrow, float64 := Program.of $(atType ``Float) } :
+      Kernels))
 
 /-! ## Kernels
 
@@ -198,6 +225,14 @@ def reciprocal : Kernels :=
 def reciprocalBackward : Kernels :=
   Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
     let x ← read 0 i; let g ← read 1 i; pure ((-g / x) / x))
+
+/-- `Context.rsqrt`, `1 / √x`: the square root and the quotient, each rounded once. -/
+def rsqrt : Kernels :=
+  Kernels.of fun α => (fun (x : α) => 1 / Pointwise.sqrt x)
+
+/-- The halving `(1 / 2) y` of `Tensor.rsqrtBackward` at the result `y`. -/
+def rsqrtHalf : Kernels :=
+  Kernels.of fun α => (fun (y : α) => ((1 / 2 : Rat) : α) * y)
 
 /-- Leaky ReLU at `slope`, `Activation.leakyReLU`. -/
 def leakyReLU (slope : Float) : Kernels :=
@@ -248,10 +283,12 @@ def addcmulBackward (value : Float) : Kernels × Kernels :=
     Kernels.of [value] fun α => (fun (read : Reader α) (i : UInt64) => do
       let a ← read 1 i; let g ← read 3 i; pure (g * a * value)))
 
-/-- `FMA.fma x y z`, `x * y + z` rounded once. -/
+/-- `FMA.fma x y z`, `x * y + z` rounded once, so not in binary16 and bfloat16, where the kernel's
+binary32 result would be rounded again. -/
 def fma : Kernels :=
-  Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
-    let x ← read 0 i; let y ← read 1 i; let z ← read 2 i; pure (FMA.fma x y z))
+  { Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
+      let x ← read 0 i; let y ← read 1 i; let z ← read 2 i; pure (FMA.fma x y z)) with
+    sixteen := false }
 
 /-- The seed `g`, input zero, times input one `v`: `g * v`, a pullback of a product. -/
 def seedProduct : Kernels :=
@@ -294,7 +331,7 @@ def eluSelect (alpha scale : Float) : Kernels :=
     pure (if x > 0 then x * scale else e * (alpha * scale)))
 
 /-- ELU's pullback from `x`, `v = exp (x * inputScale)` and the seed `g`: `Activation.eluDeriv`
-with its `exp` read at `1`, times `g` (`eluDeriv_mul_eq_select`). -/
+with its `exp` read at `1`, times `g` (`ite_mul_seed`). -/
 def eluBackward (alpha scale inputScale : Float) : Kernels :=
   Kernels.of [alpha, scale, inputScale] fun α => (fun (read : Reader α) (i : UInt64) => do
     let x ← read 0 i; let v ← read 1 i; let g ← read 2 i
@@ -363,8 +400,8 @@ def clampLowerBackward : Tensor.ClampTies → Kernels
         else if lo == hi then (if lo > x then 1 * g else 0 * g)
         else 0 * g))
 
-/-- `clampUpperBackward .split`, a declaration of its own so that certifying its two kernels
-(`Program.of`) has a heartbeat budget apart from the other two rules'. -/
+/-- `clampUpperBackward Tensor.ClampTies.split`, a declaration of its own so that certifying its two
+kernels (`Program.of`) has a heartbeat budget apart from the other two rules'. -/
 def clampUpperSplitBackward : Kernels :=
   Kernels.of fun α => (fun (read : Reader α) (i : UInt64) => do
     let x ← read 0 i; let lo ← read 1 i; let hi ← read 2 i; let g ← read 3 i
@@ -441,14 +478,6 @@ theorem ite_mul_seed {α : Type} [Mul α] (p : Prop) [Decidable p] (a b g : α) 
     (if p then a else b) * g = if p then a * g else b * g :=
   apply_ite (· * g) p a b
 
-/-- `Activation.eluDeriv` times the seed selects between `scale` and the scaled `exp` of the
-scaled input times the seed, which `eluBackward` reads. -/
-theorem eluDeriv_mul_eq_select {α : Type} [Context α] (x alpha scale inputScale g : α) :
-    Activation.eluDeriv x alpha scale inputScale * g =
-      if x > 0 then scale * g
-      else alpha * scale * inputScale * MathFunctions.exp (x * inputScale) * g :=
-  ite_mul_seed _ _ _ _
-
 /-- `Activation.softplusThreshold` selects between the input, the input plus `l / beta` where
 `x * beta > 0` and `l / beta` elsewhere, at the `l` that `softplusSelect` reads. -/
 theorem softplusThreshold_eq_select {α : Type} [Context α] (x beta threshold : α) :
@@ -469,25 +498,32 @@ theorem softplusThresholdDeriv_mul_eq_select {α : Type} [Context α] (x beta th
   rw [Activation.softplusThresholdDeriv, Activation.softplusWithDeriv, ite_mul_seed, ite_mul_seed]
 
 /-- The reciprocal kernels compute `Context.reciprocal`. -/
-theorem reciprocal_reference :
+theorem reciprocal_reference (round : Float → Float32) :
     reciprocal.float64.reference =
         (fun read i => do let x ← read 0 i; pure (Context.reciprocal x)) ∧
-    reciprocal.float32.reference =
+    (reciprocal.narrow round).reference =
         (fun read i => do let x ← read 0 i; pure (Context.reciprocal x)) :=
   ⟨rfl, rfl⟩
 
+/-- The kernels of `rsqrt` compute `Context.rsqrt`. -/
+theorem rsqrt_reference (round : Float → Float32) :
+    rsqrt.float64.reference = (fun read i => do let x ← read 0 i; pure (Context.rsqrt x)) ∧
+    (rsqrt.narrow round).reference = (fun read i => do let x ← read 0 i; pure (Context.rsqrt x)) :=
+  ⟨rfl, rfl⟩
+
 /-- The binary64 leaky ReLU kernels compute `Activation.leakyReLU · slope` and
-`Activation.leakyReLUDeriv · slope * g`, and the binary32 ones the same at `slope.toFloat32`. -/
-theorem leakyReLU_reference (slope : Float) :
+`Activation.leakyReLUDeriv · slope * g`, and the binary32 ones the same at the parameter as the
+format rounds it. -/
+theorem leakyReLU_reference (slope : Float) (round : Float → Float32) :
     (leakyReLU slope).float64.reference = (fun read i => do
       let x ← read 0 i; pure (Activation.leakyReLU x slope)) ∧
     (leakyReLUBackward slope).float64.reference = (fun read i => do
       let x ← read 0 i; let g ← read 1 i; pure (Activation.leakyReLUDeriv x slope * g)) ∧
-    (leakyReLU slope).float32.reference = (fun read i => do
-      let x ← read 0 i; pure (Activation.leakyReLU x slope.toFloat32)) ∧
-    (leakyReLUBackward slope).float32.reference = (fun read i => do
+    ((leakyReLU slope).narrow round).reference = (fun read i => do
+      let x ← read 0 i; pure (Activation.leakyReLU x (round slope))) ∧
+    ((leakyReLUBackward slope).narrow round).reference = (fun read i => do
       let x ← read 0 i; let g ← read 1 i;
-      pure (Activation.leakyReLUDeriv x slope.toFloat32 * g)) := by
+      pure (Activation.leakyReLUDeriv x (round slope) * g)) := by
   refine ⟨rfl, ?_, rfl, ?_⟩ <;> funext read i <;>
     simp only [Activation.leakyReLUDeriv, ite_mul_seed] <;> rfl
 
@@ -498,28 +534,28 @@ theorem sign_eq_select :
   ⟨fun _ => rfl, fun _ => rfl⟩
 
 /-- The `addcmul` kernels compute `Context.addcmul x a b value`. -/
-theorem addcmul_reference (value : Float) :
+theorem addcmul_reference (value : Float) (round : Float → Float32) :
     (addcmul value).float64.reference = (fun read i => do
       let x ← read 0 i; let a ← read 1 i; let b ← read 2 i;
       pure (Context.addcmul x a b value)) ∧
-    (addcmul value).float32.reference = (fun read i => do
+    ((addcmul value).narrow round).reference = (fun read i => do
       let x ← read 0 i; let a ← read 1 i; let b ← read 2 i;
-      pure (Context.addcmul x a b value.toFloat32)) :=
+      pure (Context.addcmul x a b (round value))) :=
   ⟨rfl, rfl⟩
 
-/-- The `fma` kernels compute `FMA.fma x y z`, and the binary64 `addcdiv` kernel
-`Context.addcdiv x a b value`, the binary32 one the same at `value.toFloat32`. -/
-theorem fma_addcdiv_reference (value : Float) :
+/-- The `fma` kernels compute `FMA.fma x y z`, and the binary64 `addcdiv` kernel `Context.addcdiv x
+a b value`, the binary32 one the same at the parameter as the format rounds it. -/
+theorem fma_addcdiv_reference (value : Float) (round : Float → Float32) :
     fma.float64.reference = (fun read i => do
       let x ← read 0 i; let y ← read 1 i; let z ← read 2 i; pure (FMA.fma x y z)) ∧
-    fma.float32.reference = (fun read i => do
+    (fma.narrow round).reference = (fun read i => do
       let x ← read 0 i; let y ← read 1 i; let z ← read 2 i; pure (FMA.fma x y z)) ∧
     (addcdiv value).float64.reference = (fun read i => do
       let x ← read 0 i; let a ← read 1 i; let b ← read 2 i;
       pure (Context.addcdiv x a b value)) ∧
-    (addcdiv value).float32.reference = (fun read i => do
+    ((addcdiv value).narrow round).reference = (fun read i => do
       let x ← read 0 i; let a ← read 1 i; let b ← read 2 i;
-      pure (Context.addcdiv x a b value.toFloat32)) :=
+      pure (Context.addcdiv x a b (round value))) :=
   ⟨rfl, rfl, rfl, rfl⟩
 
 /-- The mask of `Tensor.clampDerivative` at `.interior` times the seed selects on the two strict
@@ -532,7 +568,7 @@ theorem clampDerivative_mul_eq_select {α : Type} [Context α] (x lo hi g : α) 
 
 /-- The mask of `Tensor.clampDerivative` at `.closed` times the seed selects on the strict
 comparisons and the equalities `Context.isAtLeast` and `Context.isAtMost` read, which
-`clampBackward .closed` reads. -/
+`clampBackward closed` reads. -/
 theorem clampDerivative_closed_mul_eq_select {α : Type} [Context α] (x lo hi g : α) :
     (if (Context.isAtLeast x lo && Context.isAtMost x hi) = true then (1 : α) else 0) * g =
       if x > lo then (if hi > x then 1 * g else if x == hi then 1 * g else 0 * g)
@@ -557,7 +593,7 @@ theorem clampLowerDerivative_mul_eq_select {α : Type} [Context α] (x lo hi g :
     simp [h₁, h₂, h₃]
 
 /-- The mask of `Tensor.clampLowerDerivative` at `.closed` times the seed selects on the strict
-comparisons and the equality `Context.isAtMost` reads, which `clampLowerBackward .closed` reads. -/
+comparisons and the equality `Context.isAtMost` reads, which `clampLowerBackward closed` reads. -/
 theorem clampLowerDerivative_closed_mul_eq_select {α : Type} [Context α] (x lo hi g : α) :
     (if lo > x ∧ Context.isAtMost lo hi = true then (1 : α) else 0) * g =
       if lo > x then (if hi > lo then 1 * g else if lo == hi then 1 * g else 0 * g)
@@ -581,7 +617,7 @@ theorem clampUpperDerivative_mul_eq_select {α : Type} [Context α] (x lo hi g :
     decide_eq_true_eq, ite_and, ite_or, ite_mul_seed]
 
 /-- The mask of `Tensor.clampUpperDerivative` at `.closed` times the seed selects on the strict
-comparisons and the equality `Context.isAtLeast` reads, which `clampUpperBackward .closed` reads. -/
+comparisons and the equality `Context.isAtLeast` reads, which `clampUpperBackward closed` reads. -/
 theorem clampUpperDerivative_closed_mul_eq_select {α : Type} [Context α] (x lo hi g : α) :
     (if Context.isAtLeast x lo = true then (if x > hi then (1 : α) else 0)
       else if lo > x ∧ lo > hi then 1 else 0) * g =
@@ -593,7 +629,7 @@ theorem clampUpperDerivative_closed_mul_eq_select {α : Type} [Context α] (x lo
     ite_or, ite_mul_seed]
 
 /-- The mask of `Tensor.clampBelowDerivative` at `.closed` times the seed selects on the strict
-comparison and the equality `Context.isAtLeast` reads, which `clampBelowBackward .closed` reads. -/
+comparison and the equality `Context.isAtLeast` reads, which `clampBelowBackward closed` reads. -/
 theorem clampBelowDerivative_closed_mul_eq_select {α : Type} [Context α] (x b g : α) :
     (if Context.isAtLeast x b = true then (1 : α) else 0) * g =
       if x > b then 1 * g else if x == b then 1 * g else 0 * g := by
@@ -602,7 +638,7 @@ theorem clampBelowDerivative_closed_mul_eq_select {α : Type} [Context α] (x b 
   by_cases h₁ : x > b <;> by_cases h₂ : (x == b) = true <;> simp [h₁, h₂]
 
 /-- The mask of `Tensor.clampAboveDerivative` at `.closed` times the seed selects on the strict
-comparison and the equality `Context.isAtMost` reads, which `clampAboveBackward .closed` reads. -/
+comparison and the equality `Context.isAtMost` reads, which `clampAboveBackward closed` reads. -/
 theorem clampAboveDerivative_closed_mul_eq_select {α : Type} [Context α] (x b g : α) :
     (if Context.isAtMost x b = true then (1 : α) else 0) * g =
       if b > x then 1 * g else if x == b then 1 * g else 0 * g := by
@@ -625,6 +661,20 @@ private def generatedReciprocal {s : Shape} : OpKernel [.value s] [.value s] :=
   entry "reciprocal" [] [] fun t name (x, ()) =>
     node (s := s) t name #[x] #[] (reciprocal.run s "reciprocal") fun xs g =>
       #[fun _ => reciprocalBackward.run s "reciprocal" (xs.push g)]
+
+/-- `Context.rsqrt`, `1 / √x`, in one generated kernel; the pullback is
+`Tensor.rsqrtBackward`'s `-(Algebraic.mulDiv g h x)` at the generated halving `h = (1 / 2) y` of the
+result `y`, by LibTorch's `Buffer.mulDiv` and `Buffer.neg`. The rule's checked halving recovers
+exactly only where `(1 / 2) y` leaves the range, which at binary32 and binary64 no finite `y`
+does (`y` is at least `1 / √M` for the largest finite `M`), so the entry computes the rule's
+`ordinary` branch, and `TorchLeanTest.CUDA.Parity` compares it with the CPU tape at zeros,
+infinities, NaNs and subnormals. -/
+private def generatedRsqrt {s : Shape} : OpKernel [.value s] [.value s] :=
+  entry "rsqrt" [] ["mulDiv", "neg"] fun t name (x, ()) =>
+    node (s := s) t name #[x] #[] (rsqrt.run s "rsqrt") fun xs g =>
+      #[fun _ => do
+        let half ← rsqrtHalf.run s "rsqrt" #[← rsqrt.run s "rsqrt" xs]
+        pure (Buffer.neg (Buffer.mulDiv g half (← input "rsqrt" xs 0)))]
 
 private def generatedLeakyReLU {s : Shape} : OpKernel [.value s, .frozen []] [.value s] :=
   entry "leakyReLU" [] [] fun t name (x, slope, ()) =>
@@ -828,6 +878,7 @@ private def generatedCastBool {s : Shape} : OpKernel [.bool s] [.value s] where
 /-- The generated CUDA entry of `op`, or `none` where its rule has no generated kernels. -/
 def generated {ins outs : List Port} : Op ins outs → Option (OpKernel ins outs)
   | .reciprocal => some generatedReciprocal
+  | .rsqrt => some generatedRsqrt
   | .leakyReLU => some generatedLeakyReLU
   | .elu => some generatedELU
   | .softplus .linear => some generatedSoftplus
@@ -849,17 +900,18 @@ def generated {ins outs : List Port} : Op ins outs → Option (OpKernel ins outs
 
 end OpKernel
 
-/-- The generated CUDA table as the planner sees it: the capsule of each generated entry's contract
-for its operator, under provider `torchLean` on device `cuda`. -/
-def generatedImplementation : Backend.Implementation :=
-  Backend.Implementation.ofContracts "generated" .torchLean .cuda fun op =>
+/-- The generated table of `device` as the planner sees it: the capsule of each generated entry's
+contract for its operator, under provider `torchLean`. -/
+def generatedImplementation (device : Backend.Device) : Backend.Implementation :=
+  Backend.Implementation.ofContracts s!"generated.{device.cliName}" .torchLean device fun op =>
     (OpKernel.generated op).bind (·.contract?)
 
-/-- `generatedImplementation` is the CUDA table named `generated`, of provider `torchLean` on
-device `cuda`. -/
-theorem generatedImplementation_name :
-    generatedImplementation.name = "generated" ∧
-      generatedImplementation.provider = .torchLean ∧ generatedImplementation.device = .cuda :=
+/-- `generatedImplementation device` is the table named `generated.` and the device's name, of
+provider `torchLean` on `device`. -/
+theorem generatedImplementation_name (device : Backend.Device) :
+    (generatedImplementation device).name = s!"generated.{device.cliName}" ∧
+      (generatedImplementation device).provider = .torchLean ∧
+      (generatedImplementation device).device = device :=
   ⟨rfl, rfl, rfl⟩
 
 end LibTorch

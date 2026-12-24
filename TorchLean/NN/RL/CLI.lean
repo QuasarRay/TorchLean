@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 public import TorchLean.NN.CLI.Command -- shake: keep
 public import TorchLean.NN.Backend
 

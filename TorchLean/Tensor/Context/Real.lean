@@ -110,5 +110,6 @@ instance : LawfulContext ℝ where
   defaultEpsilon_pos := by
     show (0 : ℝ) < ((1 / 1000000 : ℚ) : ℝ)
     norm_num
+  unitBelow_iff _ _ _ := decide_eq_true_iff
 
 end TorchLean

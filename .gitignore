@@ -26,8 +26,9 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ipynb_checkpoints/
-python/*.egg-info/
-python/build/
+languages/python/*.egg-info/
+languages/python/build/
+languages/python/torchlean/_native/
 
 # PyTorch checkpoints
 *.pt

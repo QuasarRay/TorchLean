@@ -45,7 +45,7 @@ def cadence (options : Session.Config)
     (steps requested : Nat) : Nat :=
   if requested != 0 then
     requested
-  else if options.isCUDA && steps >= 1000 then
+  else if options.device == .cuda && steps >= 1000 then
     Nat.max 1 (steps / 10)
   else
     0
@@ -63,9 +63,9 @@ from the first sample, so the step it names is an estimate.
 -/
 def sample (options : Session.Config)
     (watchEvery totalSteps done : Nat) (state? : Option State) : IO (Option State) := do
-  if !options.isCUDA || watchEvery = 0 || (done != 0 && done % watchEvery != 0) then
+  if options.device != .cuda || watchEvery = 0 || (done != 0 && done % watchEvery != 0) then
     pure state?
-  else
+  else options.withRuntime do
     let stats ← LibTorch.MemoryStats.read
     IO.println s!"  cuda_mem step={done}: {stats.format}"
     Profiler.count [(.allocatedBytes, stats.allocatedBytes.toNat),

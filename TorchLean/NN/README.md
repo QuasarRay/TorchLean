@@ -17,11 +17,12 @@ import TorchLean.NN.Data.Dataset
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 open TorchLean
+open TorchLean.Options.Words
 
 def model :=
   nn.Sequential![
     nn.linear 2 16,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 16 1
   ]
 
@@ -30,7 +31,7 @@ def targets : Tensor Float [4, 1] := [[0], [1], [1], [0]]
 
 def trainer :=
   Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 2026 }
 

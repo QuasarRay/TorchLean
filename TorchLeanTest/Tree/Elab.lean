@@ -524,10 +524,11 @@ def checkAll (device : Bool) : IO Unit := do
     environments
   check "short" device shortFold 0 short expressions environments
 
-/-- Checks that the device rejects `vastFold`, whose kernel takes the 2101 inputs as 4202
+/-- Checks that a CUDA device rejects `vastFold`, whose kernel takes the 2101 inputs as 4202
 arguments of a word, more than the 32764 bytes of parameters of a kernel: the compile of its
 step must fail by the parameter space. -/
 def checkVast : IO Unit := do
+  if (← LibTorch.currentDevice) == LibTorch.host then return
   let d ← Tree.Arena.upload BTree.sig (arenaOfBTree (BTree.perfect (0.5 : Float) 3))
   let inputs := (Array.replicate 2100 #[]).push #[0.25]
   let refused ← try

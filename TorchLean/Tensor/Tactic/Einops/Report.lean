@@ -15,12 +15,10 @@ public import ProofWidgets.Component.HtmlDisplay
 
 `einops?` inspects the current target without changing it and shows each recognized operation in
 a compact InfoView panel. The checked types and the principal shape transformation stay in view,
-and collapsible sections hold the checked axes, proof obligations, lowering stages, generated
-execution, static work estimates and correctness theorems.
+and collapsible sections hold the checked axes, the proof obligations, the stages of the program on
+the operator table and the correctness theorems.
 
-The tactic inspects expressions and reduces shape metadata. It runs no tensor kernel and no
-benchmark: the report analyzer reconstructs its optimization estimates statically, and a checked
-semantic result does not certify them.
+The tactic inspects expressions and reduces shape metadata. It runs no tensor program.
 -/
 
 public meta section
@@ -31,12 +29,12 @@ open Lean Elab Tactic Meta
 open ProofWidgets
 
 /--
-Split a recognized lowering from the arguments applied to its tensor result.
+Split a recognized program from the arguments applied to its tensor result.
 
 Tensors coerce to functions, so a term such as `(expand tensor "...") index`
-has one more application argument than `Lowering.expand` itself. Checked
+has one more application argument than `OpTable.expand` itself. Checked
 certificates are skipped, while runtime tensor inputs are followed to find
-nested lowerings such as `unpack (pack ...)`.
+nested programs such as `unpack (pack ...)`.
 -/
 private def reportedApplication? (head : Expr) (headName? : Option Name)
     (arguments : Array Expr) :
@@ -70,7 +68,7 @@ private def explicitApplicationArguments (function : Expr)
   return explicitArguments
 
 /--
-Traverse a target for distinct recognized lowerings and visible constants,
+Traverse a target for distinct recognized programs and visible constants,
 following runtime tensor inputs while skipping certificate internals.
 -/
 private partial def collectTargetReportData (expression : Expr)
@@ -89,14 +87,6 @@ private partial def collectTargetReportData (expression : Expr)
         if found.2.contains name then found
         else (found.1, found.2.push name)
     | none => found
-  if headName? == some LoweringEntry.nativeTensorKernel.head &&
-      arguments.size >= LoweringEntry.nativeTensorKernel.arity then
-    let mut found := found
-    for index in LoweringEntry.nativeTensorKernel.tensorArguments do
-      found ← collectTargetReportData arguments[index]! found
-    for argument in arguments.extract LoweringEntry.nativeTensorKernel.arity arguments.size do
-      found ← collectTargetReportData argument found
-    return found
   match reportedApplication? head headName? arguments with
   | some (application, tensorInputs, resultArguments) =>
       -- Render before leaving the local context of any enclosing binder.
@@ -150,8 +140,6 @@ private def compactTypeLine (line : String) : Bool :=
     line.startsWith "Packed output tensor:" ||
     line.startsWith "Input component family:" ||
     line.startsWith "Output component family:" ||
-    line.startsWith "Generated output tensor:" ||
-    line.startsWith "Kernel result:" ||
     line.startsWith "Structural shape metadata:" ||
     line.startsWith "Public return metadata:"
 
@@ -185,11 +173,8 @@ private def reportSectionTitles : List String :=
   ["Type checks",
    "Check status",
    "Discharged obligations",
-   "Verified logical stages",
-   "Generated execution strategy",
-   "Shape-derived work estimate",
-   "Correctness",
-   "Performance note"]
+   "Stages",
+   "Correctness"]
 
 /--
 Extract one analyzer section and remove its report-level indentation.
@@ -275,15 +260,11 @@ private def transformationReportEntryHtml (entry : Report.Status × String) : Pr
     ([
       reportSectionHtml report "Type checks" "Checked tensors and axes",
       reportSectionHtml report "Check status" "Check status",
-      reportSectionHtml report "Verified logical stages"
-        "Transformation stages" (ordered := true) (showCount := true),
+      reportSectionHtml report "Stages"
+        "Program on the operator table" (ordered := true) (showCount := true),
       reportSectionHtml report "Discharged obligations"
         "Proof obligations" (showCount := true),
-      reportSectionHtml report "Generated execution strategy"
-        "Native execution" (ordered := true) (showCount := true),
-      reportSectionHtml report "Shape-derived work estimate" "Static cost",
-      reportSectionHtml report "Correctness" "Correctness",
-      reportSectionHtml report "Performance note" "Benchmark note"
+      reportSectionHtml report "Correctness" "Correctness"
     ] : List (Option ProofWidgets.Html)).filterMap id |>.toArray
   Html.element "div" #[
     ("style", json% {
@@ -343,13 +324,12 @@ private def transformationReportHtml (reports : Array (Report.Status × String))
   ] ++ reports.map transformationReportEntryHtml
 
 /--
-Report checked types and shapes, verified lowering stages, generated
-execution, static work estimates, and compiler-correctness theorems found in
-the current target, and suggest `einops` when a supported operation family appears.
+Report the checked types and shapes, the stages of the programs on the operator table and their
+correctness theorems found in the current target, and suggest `einops` when a supported operation
+family appears.
 
 The tactic leaves the target and the local context unchanged. It reduces reflected metadata
-without running tensor kernels or benchmarks, and symbolic certificates keep their dimensions
-symbolic. Its optimization descriptions are planner estimates.
+without running a tensor program, and symbolic certificates keep their dimensions symbolic.
 -/
 elab (name := einopsSuggestStx) token:"einops?" : tactic =>
     withMainContext do
@@ -362,8 +342,8 @@ elab (name := einopsSuggestStx) token:"einops?" : tactic =>
             s!"{reportOperation report} ({status.label})"
         logInfoAt token
           s!"Einops analysis: {operations}.\n\
-            Open the InfoView panel for checked types, proof stages, cost, \
-            and correctness."
+            Open the InfoView panel for checked types, proof obligations, program \
+            stages, and correctness."
         let html := transformationReportHtml reports
         Widget.savePanelWidgetInfo
           (hash HtmlDisplay.javascript)
@@ -405,7 +385,7 @@ elab (name := einopsSuggestStx) token:"einops?" : tactic =>
             if primitives.isEmpty then
               "No supported einops operation or tensor primitive occurs in the target."
             else
-              s!"No lowered einops operation occurs in the target.\n\
+              s!"No einops program occurs in the target.\n\
                 Tensor primitives: {String.intercalate ", " primitives}."
           logInfoAt token primitiveMessage
       else

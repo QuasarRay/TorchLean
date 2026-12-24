@@ -1,11 +1,17 @@
 import VersoManual
 import VersoBlueprint.PreviewManifest
 import TorchLeanBlueprint.Guide
+import TorchLean.Tensor.Options.Check
 
 open Verso Doc
 open Verso.Genre Manual
 
 /-! The `blueprint-gen` executable, which renders the guide to HTML. -/
+
+-- The options check of the guide's pages, in the environment of their imports, which has Verso's
+-- namespaces that the library's lint does not: no word is ambiguous beside what a page opens where
+-- the words are open, every open there names a namespace, and no proof of a page uses a word.
+run_meta TorchLean.Options.checkPages [`TorchLean] ["TorchLeanBlueprint"]
 
 /-- Keep numbered navigation at chapter and page level. Deeper headings stay within their page. -/
 private partial def readingLayout (part : Part Manual) (depth : Nat := 0) : Part Manual :=

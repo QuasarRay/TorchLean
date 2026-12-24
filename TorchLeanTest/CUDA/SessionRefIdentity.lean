@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Session.Optimizer
 public import TorchLean.NN.Session.Apply
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Output references at the backward entry points
@@ -89,7 +90,7 @@ def checkBackwardReferences (device : Backend.Device) : IO Unit := do
     let gradient ← Session.grad gradients current
     unless gradient.item == 6.0 do
       throw <| IO.userError "valid square backward failed after rejected references"
-    if device == .cuda then
+    if device != .cpu then
       let gradients ← session.paramGradsCUDA square
       try
         let some gradient := gradients.get? current.id
@@ -117,14 +118,14 @@ def checkHostWriteDropsCopy : IO Unit := do
   unless (← snapshot.buffer.toFloatArrayIO).data == #[1.0] do
     throw <| IO.userError "a host write changed a snapshot of the device copy"
 
-/-- Give `checkBackwardReferences .cuda` and `checkHostWriteDropsCopy` as its CUDA checks, and
+/-- Give `checkBackwardReferences` on their device and `checkHostWriteDropsCopy` as CUDA checks, and
 `checkBackwardReferences .cpu` before them when LibTorch is linked, else run that check here. A host
 session rejects a foreign, unowned or stale reference before any CUDA entry point looks for a
 device, so the host check runs in every build. Its allocation counters are process-wide, and with
 LibTorch the CUDA checks allocate on their thread while the host checks run, so there the host check
 runs on that thread too. Without LibTorch nothing allocates. -/
 def run : IO (List (IO Unit)) := do
-  let onCUDA := [checkBackwardReferences .cuda, checkHostWriteDropsCopy]
+  let onCUDA := [checkBackwardReferences (← Harness.Runtime.device), checkHostWriteDropsCopy]
   if (← RuntimeStatus.query) matches .notLinked then
     checkBackwardReferences .cpu
     pure onCUDA

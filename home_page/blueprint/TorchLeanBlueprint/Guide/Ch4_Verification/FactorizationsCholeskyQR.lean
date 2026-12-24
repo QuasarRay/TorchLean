@@ -577,7 +577,7 @@ result.q : Tensor α [m, min m n]
 result.r : Tensor α [min m n, n]
 ```
 
-In mode `.sameShape`, `Tensor.qr A .sameShape` has `q : Tensor α [m, n]` and `r : Tensor α [n, n]`,
+In mode `.sameShape`, `Tensor.qr A sameShape` has `q : Tensor α [m, n]` and `r : Tensor α [n, n]`,
 the shapes of the theorems below. Both modes run the same `gramSchmidtFn` recurrence, which builds
 at most `min m n` basis columns, and write their factors from it. The columns of `Q` and the rows
 of `R` whose index is at least the number of basis columns are zero (`get2_qr_q_of_length_le`,
@@ -961,7 +961,7 @@ The definitions and checks on this page provide different guarantees:
   * any `RCLike` field (`ℝ` or `ℂ`)
   * exact algebraic specification
 *
-  * `Tensor.cholesky`, `Tensor.qr A .sameShape` in the proofs
+  * `Tensor.cholesky`, `Tensor.qr A sameShape` in the proofs
   * `ℝ`
   * exact reconstruction under pivot hypotheses
 *

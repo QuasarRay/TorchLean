@@ -17,10 +17,11 @@ const bool replaying = [] {
   const char* value = std::getenv("TORCHLEAN_REPLAY");
   return value == nullptr || std::strcmp(value, "0") != 0;
 }();
-// Whether the first replay of each capture is checked against the calls run one by one.
+// Whether the first replay of each capture is checked against the calls run one by one: on unless
+// TORCHLEAN_REPLAY_CHECK=0, so a replay whose values differ from its calls' falls back to them.
 std::atomic<bool> checking{[] {
   const char* value = std::getenv("TORCHLEAN_REPLAY_CHECK");
-  return value != nullptr && std::strcmp(value, "1") == 0;
+  return value == nullptr || std::strcmp(value, "0") != 0;
 }()};
 
 // The bookkeeping of a log's calls run again one by one (`recompute`, `verify`): a value made by a
@@ -196,7 +197,7 @@ bool outlives(Region& r) {
 // lane's device and lets the outside buffers go.
 void launch(Region& r, bool last, bool keep = false) {
   auto& rec = *r.recording;
-  r.copied.resize(rec.slots.size(), false);
+  r.copied.resize(rec.runs.size(), false);
   // The checks of this region's guards start clear.
   if (rec.guarded && !r.checking) {
     for (const auto& [d, lane] : rec.lanes) {
@@ -206,13 +207,16 @@ void launch(Region& r, bool last, bool keep = false) {
     }
     r.checking = true;
   }
-  for (size_t k = 0; k < rec.slots.size(); ++k) {
-    auto& slot = rec.slots[k];
-    if (r.copied[k] || !slot.bound) continue;
-    OnDevice device(slot.device);
-    check_driver(gpu::copy(address(*slot.tensor), address(*slot.bound),
-                                   bytes(*slot.tensor), current(slot.device)));
+  // One copy for each run bound so far: the bytes its outside buffers read, from the storage they
+  // are parts of.
+  for (size_t k = 0; k < rec.runs.size(); ++k) {
+    auto& run = rec.runs[k];
+    if (r.copied[k] || !run.bound) continue;
+    OnDevice device(run.device);
+    check_driver(gpu::copy(address(*run.tensor), static_cast<gpu::address>(run.base + run.begin),
+                           run.end - run.begin, current(run.device)));
     r.copied[k] = true;
+    ++rec.copies;
   }
   TORCHLEAN_CHECK(r.segment < rec.segments.size(), "replay: more segments than captured");
   const auto& segment = rec.segments[r.segment];
@@ -223,14 +227,14 @@ void launch(Region& r, bool last, bool keep = false) {
     launches.fetch_add(1, std::memory_order_relaxed);
   }
   if (!last) return;
-  for (size_t k = 0; k < rec.slots.size(); ++k)
-    TORCHLEAN_CHECK(r.copied[k], "replay: an outside buffer was not given");
+  for (const auto& slot : rec.slots)
+    TORCHLEAN_CHECK(slot.bound.has_value() && r.copied[slot.run],
+                    "replay: an outside buffer was not given");
   for (const auto& [d, lane] : rec.lanes) {
     OnDevice device(d);
     check_driver(gpu::record(lane.done, current(d)));
   }
-  if (!keep)
-    for (auto& slot : rec.slots) slot.bound.reset();
+  if (!keep) unbind(rec);
 }
 
 // Wait for the end of the last region the replay launched, on each of its devices.
@@ -256,10 +260,8 @@ bool verify(Region& r) {
   auto& rec = *r.recording;
   struct Unbind {
     Recording& rec;
-    ~Unbind() {
-      for (auto& slot : rec.slots) slot.bound.reset();
-    }
-  } unbind{rec};
+    ~Unbind() { unbind(rec); }
+  } unbinding{rec};
   std::vector<std::optional<Tensor>> computed(rec.values.size());
   try {
     wait_done(rec);
@@ -405,12 +407,15 @@ void abandon(Region& r) {
 }
 
 // Whether the outside tensor `t` can be slot `k` this time: the same metadata and device as when
-// recorded, the tensor the slot is already bound to if it is, and otherwise a storage no other
-// slot of the region is bound to. A new binding is noted in `binds`.
+// recorded and the same place in its storage, which holds the bytes of the slot's run; the tensor
+// the slot is already bound to if it is; and otherwise the storage the slot's group is bound to if
+// it is, else a storage no other group of the region is bound to. A new binding is noted in
+// `binds`.
 bool bind_slot(Region& r, uint32_t k, const std::optional<Tensor>& buffer, size_t size,
                size_t width, lean_object* format,
                std::vector<std::pair<uint32_t, Tensor>>& binds) {
-  const auto& slot = r.recording->slots[k];
+  const auto& rec = *r.recording;
+  const auto& slot = rec.slots[k];
   std::string why;
   if (!plain(buffer, why)) return false;
   const auto& t = *buffer;
@@ -418,20 +423,27 @@ bool bind_slot(Region& r, uint32_t k, const std::optional<Tensor>& buffer, size_
       t.get_device_index() != slot.device || size != slot.size || width != slot.width ||
       !same_format(format, slot.format.get()))
     return false;
+  const auto& run = rec.runs[slot.run];
+  if (byte_offset(t) != slot.at || storage_bytes(t) < run.end) return false;
   const auto id = identity(t);
   if (slot.bound) return identity(*slot.bound).tensor == id.tensor;
   for (const auto& [j, other] : binds) {
     const auto bound = identity(other);
     if (j == k) return bound.tensor == id.tensor;
-    else if (bound.storage == id.storage) return false;
+    if ((rec.runs[rec.slots[j].run].group == run.group) != (bound.storage == id.storage))
+      return false;
   }
-  if (r.bound.count(id.storage)) return false;
+  if (const auto it = r.groups.find(run.group); it != r.groups.end()) {
+    if (it->second != id.storage) return false;
+  } else if (r.bound.count(id.storage)) {
+    return false;
+  }
   binds.emplace_back(k, t);
   return true;
 }
 
 // Whether staging a host array of `kind` into `dtype` copies its words without floating-point
-// arithmetic (`stage`: binary32 boxes into binary32, a `FloatArray` into binary64, naturals into
+// arithmetic (`stage`: a `Float32Array` into binary32, a `FloatArray` into binary64, naturals into
 // 64-bit integers), so that the staged words do not depend on the host's floating-point controls.
 bool exact_staging(HostKind kind, ScalarType dtype) {
   return (kind == HostKind::binary32 && dtype == kFloat) ||
@@ -461,10 +473,12 @@ bool match(Region& r, const Form& form, lean_object* object,
     case Form::Host: {
       const auto& upload = rec.uploads[form.index];
       if (lean_is_scalar(object)) return false;
-      if (upload.kind == HostKind::floats
-              ? !lean_is_sarray(object) || lean_sarray_elem_size(object) != 8 ||
-                    lean_sarray_size(object) != upload.count
-              : !lean_is_array(object) || lean_array_size(object) != upload.count)
+      const bool matches =
+          upload.kind == HostKind::floats
+              ? lean_is_sarray(object) && lean_sarray_elem_size(object) == 8
+              : upload.kind == HostKind::binary32 ? is_binary32_array(object)
+                                                  : lean_is_array(object);
+      if (!matches || host_count(object, upload.kind) != upload.count)
         return false;
       hosts.emplace_back(form.index, Owned(object));
       return true;
@@ -569,7 +583,14 @@ std::optional<lean_obj_res> replay(Region& r, void* function, bool io, const uin
       return std::nullopt;
     }
   for (auto& [k, tensor] : binds) {
-    r.bound.insert(identity(tensor).storage);
+    auto& run = rec.runs[rec.slots[k].run];
+    if (!run.bound) {
+      const auto storage = identity(tensor).storage;
+      r.bound.emplace(storage, run.group);
+      r.groups.emplace(run.group, storage);
+      run.base = reinterpret_cast<uintptr_t>(tensor.const_data_ptr()) - rec.slots[k].at;
+      run.bound = tensor;
+    }
     rec.slots[k].bound = std::move(tensor);
   }
   // Staging tensors are filled in place as uploads fill theirs, without a graph of gradients.
@@ -804,6 +825,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_replay_begin(b_lean_obj_arg object
       if (now != rec.settings) return eager("another setting");
       if (counts(rec) != rec.baseline) return eager("a tensor of the last replay is still held");
       mode = Mode::Replay;
+      rec.copies = 0;
     } else {
       // A recording starts from an empty log.
       clear(rec);
@@ -894,10 +916,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_replay_finish(b_lean_obj_arg objec
             Recording& rec;
             bool on;
             ~Unbind() {
-              if (on)
-                for (auto& slot : rec.slots) slot.bound.reset();
+              if (on) unbind(rec);
             }
-          } unbind{rec, check};
+          } unbinding{rec, check};
           ++rec.replays;
           rec.strikes = 0;
           if (!held(r)) return lean_box(false);
@@ -955,8 +976,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_replay_misses() {
 }
 
 // The replay's counts, `#[state, records, captures, replays, divergences, calls, values, slots,
-// uploads, misses, checked, deviceBytes, hostBytes]` with state 0 empty, 1 ready and 2 off, and
-// why it last did not replay.
+// uploads, misses, checked, deviceBytes, hostBytes, copies]` with state 0 empty, 1 ready and 2 off,
+// and why it last did not replay.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_replay_stats(b_lean_obj_arg object) {
   using namespace torchlean::replay;
   return control([&]() -> lean_obj_res {
@@ -971,7 +992,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_replay_stats(b_lean_obj_arg object
     const uint64_t counts[] = {static_cast<uint64_t>(rec.state), rec.records, rec.captures,
                                rec.replays, rec.divergences, rec.calls.size(), rec.values.size(),
                                rec.slots.size(), rec.uploads.size(), rec.misses, rec.checked,
-                               rec.deviceBytes, rec.hostBytes};
+                               rec.deviceBytes, rec.hostBytes, rec.copies};
     lean_object* array = lean_alloc_array(0, std::size(counts));
     for (const auto n : counts) array = lean_array_push(array, lean_uint64_to_nat(n));
     return torchlean::cons(array, lean_mk_string(rec.reason.c_str()));

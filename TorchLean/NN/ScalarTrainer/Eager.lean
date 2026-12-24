@@ -26,8 +26,8 @@ device update (`ScalarTrainer.Update.device`, the gradients of L-BFGS) gets the 
 device buffers and continues no optimizer history.
 
 Each recording of a sample runs in a profiler phase `forward`, each backward pass of the host
-gradients in `backward`, and the reset after a recording in `finish` (`Profiler.stage`); the CUDA
-batch step adds its own phases.
+gradients in `backward`, and the reset after a recording in `finish` (`Session.Config.stage`); the
+CUDA batch step adds its own phases.
 -/
 
 public section
@@ -137,7 +137,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   | .error message => throw <| IO.userError s!"torch: {message}"
   -- Deterministic kernels are process-wide and, as with `torch.use_deterministic_algorithms`,
   -- stay on once a trainer turns them on.
-  if options.isCUDA && options.deterministic then
+  if options.usesLibTorch && options.deterministic then
     LibTorch.setDeterministic true
   -- The matrix-product kernel is process-wide too; the session selects its own before every
   -- recording (`Session.Config.selectKernel`).
@@ -146,14 +146,14 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   let optimizerState ← Session.OptimizerState.create
   let optimizerPathRef ← IO.mkRef (none : Option ScalarTrainer.UpdatePath)
   let checkOptimizerPath (path : ScalarTrainer.UpdatePath) : IO Unit := do
-    if options.isCUDA then
+    if options.usesLibTorch then
       if let some current ← optimizerPathRef.get then
         unless current == path do
           throw <| IO.userError
             "torch: cannot mix generic and native optimizer updates; \
              call initOptimizer to start a fresh optimizer history"
   let useOptimizerPath (path : ScalarTrainer.UpdatePath) : IO Unit := do
-    if options.isCUDA then
+    if options.usesLibTorch then
       checkOptimizerPath path
       optimizerPathRef.set (some path)
   let adamSchema ← ParamList.checkpointSchema parameters
@@ -161,8 +161,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
   -- The loss of one sample on a fresh tape of `session`, with `parameters` as its first leaves.
   let recordOn (session : Session α) (parameters : ParamList α paramShapes)
       (inputs : ScalarTrainer.Inputs α inputShapes) (dataInputs : TensorPack δ dataInputShapes) :
-      IO (TensorRef α [] × Pack (TensorRef α) paramShapes) := Profiler.stage .phase "forward"
-        options.isCUDA do
+      IO (TensorRef α [] × Pack (TensorRef α) paramShapes) := options.stage .phase "forward" do
     validateDataInputsIO dataInputs
     session.resetTape
     (do
@@ -178,17 +177,19 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
       pure (lossRef, parameterRefs)) |>.run session
   let recordLoss := recordOn session parameters
   -- The replays of the CUDA batch step, when the run asks for them.
-  let replays? ← if options.replay then some <$> Replays.create options.replayBytes? else pure none
+  let replays? ←
+    if options.replay && options.device == .cuda then some <$> Replays.create options.replayBytes?
+    else pure none
   -- Scalar results and gradient packs are copied to host tensors before this cleanup. Only the
   -- finished recording is reset: parameters, Adam moments and the random counter survive it.
-  let finishRecording : IO Unit := Profiler.stage .phase "finish" options.isCUDA do
+  let finishRecording : IO Unit := options.stage .phase "finish" do
     session.resetTape
-    if options.isCUDA then
+    if options.usesLibTorch then
       LibTorch.Buffer.collectGarbage
   let backwardParameterGradients (lossRef : TensorRef α [])
       (parameterRefs : Pack (TensorRef α) paramShapes) :
-      IO (TensorPack α paramShapes) := Profiler.stage .phase "backward" options.isCUDA do
-    if session.options.isCUDA then
+      IO (TensorPack α paramShapes) := options.stage .phase "backward" do
+    if session.options.usesLibTorch then
       -- The sweep retains the gradients of the recorded parameter references, frozen ones
       -- included. A reference the sweep never reaches gets zeros, as in the dense sweep's
       -- `Tape.totalize`.
@@ -262,7 +263,7 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
       (update : Update α paramShapes)
       (batch : Array
         (ScalarTrainer.Inputs α inputShapes × TensorPack δ dataInputShapes))
-      (readLoss : Bool) : IO (Option (Tensor α [])) := do
+      (readLoss : Bool) : IO (Option (Tensor α [])) := options.withRuntime do
     -- The update path of the optimizer history the step continues; a caller's own device update
     -- continues none.
     let path? : Option ScalarTrainer.UpdatePath := match update with
@@ -370,11 +371,13 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
               finishRecording))
   -- The step's state exists on CUDA only, where the step runs.
   let stepState? : Option (step.State α δ paramShapes inputShapes dataInputShapes) ←
-    if options.isCUDA then some <$> step.init session parameters else pure none
+    if options.usesLibTorch then
+      some <$> options.withRuntime (step.init session parameters)
+    else pure none
   -- The step drops its own history first, so a failure there leaves the trainer's.
   let resetOptimizerState : IO Unit := do
     if let some stepState := stepState? then step.reset stepState
-    if options.isCUDA then
+    if options.usesLibTorch then
       let previous ← optimizerState.adam.get
       optimizerState.adam.set Std.HashMap.emptyWithCapacity
       optimizerState.adamConfig.set none
@@ -410,7 +413,8 @@ def ScalarTrainer.eager {α δ : Type} [Storage α] [Storage δ]
         | 1 => pure (some ScalarTrainer.UpdatePath.host)
         | 2 => pure (some ScalarTrainer.UpdatePath.native)
         | _ => throw <| IO.userError "torch: run checkpoint with an unknown update path"
-      optimizerState.install adamSchema (← TensorTransfer.dtype (α := α)) history
+      let dtype ← TensorTransfer.dtype (α := α)
+      options.withRuntime (optimizerState.install adamSchema dtype history)
       optimizerPathRef.set path
       session.rngCounter.set counter
     | _ => throw <| IO.userError "torch: run checkpoint without the backend's random counter"

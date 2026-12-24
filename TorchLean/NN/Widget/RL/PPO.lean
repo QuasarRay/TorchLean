@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.PPO.Rollout
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 -- The widget computes GAE and returns in meta code, so the RL core is also a meta import.
 public meta import TorchLean.NN.RL.PPO.Rollout
 public meta import TorchLean.NN.Widget.Training

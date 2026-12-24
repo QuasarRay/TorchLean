@@ -71,6 +71,7 @@ runner API, and the trained result makes a prediction right after its loss summa
 
 namespace TorchLeanExamples.Data.Loaders.CIFARImages
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 open TorchLeanExamples.Models.RealData (cifarChannels cifarHeight cifarWidth cifarClasses cifar10)
 
@@ -105,10 +106,10 @@ def cnn {batchSize : Nat} :
   let spatial4 := pool.poolOutputSpatial spatial3
   nn.Sequential![
     nn.conv spatial0 conv1 (batchShape := [batchSize]) (inChannels := cifarChannels),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.maxPool spatial1 pool (batchShape := [batchSize]) (channels := firstHiddenChannels),
     nn.conv spatial2 conv2 (batchShape := [batchSize]) (inChannels := firstHiddenChannels),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.maxPool spatial3 pool (batchShape := [batchSize]) (channels := secondHiddenChannels),
     nn.classifierHead cifarClasses (batchShape := [batchSize])
       (featureShape := Shape.dim secondHiddenChannels (spatial4.to Shape))
@@ -189,7 +190,7 @@ def main (args : List String) : IO Unit := do
   let run ← Trainer.RunConfig.parseCommandLine exeName args
     { optimizer := optim.adam { lr := lr } }
   let trainer := Trainer.create (cnn (batchSize := batchSize)) <|
-    { run with objective := .crossEntropy 1, seed }
+    { run with objective := crossEntropy 1, seed }
 
   IO.println "== CIFAR10-style NPY CNN tutorial =="
   IO.println s!"data_dir   = {dataDir}"

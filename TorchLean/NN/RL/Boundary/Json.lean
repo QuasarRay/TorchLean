@@ -59,7 +59,7 @@ We wrote the schema by hand around the values of Gymnasium's `Env.step`
 emits it with `allow_nan=False` and zero-based actions. `reward` must be a JSON number. The action
 and the counts of the Gymnasium client are read under `naturalPolicy`, so `1.00` and `1e3` read as
 1 and 1000, and `1.5` is refused, as are `2^53 + 1` and `2^64 - 1`, which binary64 rounds, cases
-that `TorchLeanTest.Interop.RL.checkNatPolicies` runs.
+that the private test suite runs.
 -/
 
 /-!

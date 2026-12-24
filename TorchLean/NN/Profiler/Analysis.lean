@@ -44,7 +44,7 @@ theorems make no assumption about the measurements themselves.
   additive counters, a maximum for the peaks and the device error). `Totals.columns` and
   `Row.statistics` name the columns of totals and rows, and `Totals.ofColumns_columns` and
   `Row.ofStatistics_statistics` state that the totals and the row can be rebuilt from those
-  values; the summary decoder of `TorchLean.Profiler.Export` relies on this.
+  values; the summary decoder of `TorchLean.NN.Profiler.Export` relies on this.
 - `shares xs` gives each element of `xs` its share of their sum in basis points. `length_shares`
   and `sum_shares`: there is one share per element, and the shares sum to exactly 10000 when the
   sum is positive. `shares_floor`: each share is the floor of the exact share or one more.
@@ -1158,6 +1158,9 @@ inductive Issue
   the closing reference that corrects the drift of the device clock, so their error leaves that
   drift out. -/
   | uncorrected (thread : UInt64) (readings : Nat)
+  /-- The device's tracer of the capture that `thread` ran did not start, or dropped `records`
+  records, as `message` says, so the capture lacks some of the device's work. -/
+  | tracer (thread : UInt64) (records : Nat) (message : String)
   deriving DecidableEq, Repr
 
 /-- The clamped readings, unmatched finishes, dropped spans and open spans of the thread `t`. -/

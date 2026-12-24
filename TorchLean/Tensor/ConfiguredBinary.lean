@@ -45,11 +45,19 @@ Division by a count (`divNat`) rounds the exact quotient once without casting th
 count beyond the format's precision or range is used exactly. The pullbacks of means divide each
 entry the same way.
 
-The operations in this instance use FloatLib's CPU software arithmetic. FloatLib's instances decide
-`<` and `≤` through the exact comparison of the decoded values (`Model.compare`); compiled code
-decides them on the two encodings by FloatLib's `KernelPath.compareCode` (`decidableLtFast`,
-`decidableLeFast`), whose format constants `2 ^ k` it computes by a `UInt64` shift when `k < 64`
-and by `Nat.pow` otherwise (`compareCodeFast`), and the elaborated instances stay FloatLib's.
+The operations in this instance use FloatLib's CPU software arithmetic. FloatLib's instances compare
+two values through the exact comparison of the decoded values (`Model.compare`) and take `max` and
+`min` as IEEE `maximum` and `minimum` of the decoded values. Compiled code does all of these on the
+two encodings instead. `compareValues` is FloatLib's comparison code `KernelPath.compareCode`, in
+`UInt64` arithmetic for a format of at most 64 bits (`compareCodeFast.word`, equal to
+`compareCodeFast` on the words of the format) and with the format's constants `2 ^ k` by a shift
+otherwise (`compareCodeFast`). FloatLib's comparison and with it `==` (`comparisonFast`), `<` and
+`≤` (`decidableLtFast`, `decidableLeFast`) and `max` and `min` (`extremumFast`, which keeps IEEE's
+NaN and signed-zero rules) run on it, each installed by a `@[csimp]` theorem for every format
+descriptor, and the elaborated instances stay FloatLib's. `configuredBinaryContextWith` is this
+dictionary with other addition, subtraction, multiplication and division, and it is this dictionary
+where they decode to FloatLib's model operations (`configuredBinaryContextWith_eq`), as the kernels
+that instance search finds at a closed format do.
 Custom computations can select configured GPU arithmetic through `Kernel`. This dictionary alone
 supplies neither that execution path nor a `LawfulContext` or trainer/checkpoint encoding.
 
@@ -189,6 +197,158 @@ def compareCodeFast (format : FloatFormat) (a b : Nat) : Nat :=
     compareCodeFast.twoPow_eq, Bool.rec_eq, Bool.cond_eq_ite]
   cases format.encoding <;> rfl
 
+/-- `compareCodeFast` on the words of a format of at most 64 bits, in `UInt64` arithmetic: the sign
+`a >>> signPos`, the magnitude `a &&& (top - 1)` for `top = 2 ^ signPos`, a NaN by the format's
+encoding, and the key `top + magnitude` at a clear sign and `top - magnitude` at a set one, which
+no word of such a format overflows. `compareCodeFast.word_eq` proves it equal to `compareCodeFast`
+on the words of the format. -/
+def compareCodeFast.word (format : FloatFormat) (a b : UInt64) : Nat :=
+  let signPos := (format.expWidth + format.fracWidth).toUInt64
+  let top : UInt64 := 1 <<< signPos
+  let infinity : UInt64 := top - ((1 : UInt64) <<< format.fracWidth.toUInt64)
+  let nan (sign magnitude : UInt64) : Bool := match format.encoding with
+    | .ieee => infinity < magnitude
+    | .finiteMaxNaN => magnitude == top - 1
+    | .finiteUnsignedZero => sign != 0 && magnitude == 0
+    | .finite => false
+  let sa := a >>> signPos
+  let sb := b >>> signPos
+  let ma := a &&& (top - 1)
+  let mb := b &&& (top - 1)
+  if nan sa ma || nan sb mb then 3 else
+    let ka := if sa == 0 then top + ma else top - ma
+    let kb := if sb == 0 then top + mb else top - mb
+    if ka < kb then 0 else if ka == kb then 1 else 2
+
+/-- A product of two clamped differences is one exactly when both differences are nonzero. -/
+private theorem clamped_mul (X Y : Nat) :
+    (1 - (1 - X)) * (1 - (1 - Y)) = if X ≠ 0 ∧ Y ≠ 0 then 1 else 0 := by
+  by_cases hX : X = 0 <;> by_cases hY : Y = 0 <;> simp [hX, hY]
+  omega
+
+/-- The key of a sign of at most one. -/
+private theorem key_of_le {T m s : Nat} (hs : s ≤ 1) :
+    T + m - 2 * s * m = if s = 0 then T + m else T - m := by
+  rcases (show s = 0 ∨ s = 1 by omega) with rfl | rfl <;> simp
+  omega
+
+/-- The code of two keys, from the NaN flags of two words that agree with two conditions. -/
+private theorem code_of_flags {p q n m : Prop} [Decidable p] [Decidable q] [Decidable n]
+    [Decidable m] (hp : p ↔ n) (hq : q ↔ m) (x y : Nat) :
+    (if n ∨ m then 3 else if x < y then 0 else if x = y then 1 else 2) =
+      if ((if p then 1 else 0) + (if q then 1 else 0)) = 0 then
+        1 + (1 - (1 - (x - y))) - (1 - (1 - (y - x))) else 3 := by
+  by_cases hn : n <;> by_cases hm : m <;> simp only [hp, hq, hn, hm, or_self, or_true, true_or,
+    ↓reduceIte, Nat.add_zero, Nat.zero_add, Nat.one_ne_zero, Nat.add_eq_zero_iff, and_self]
+  split_ifs <;> omega
+
+/-- On the words of a format of at most 64 bits, `compareCodeFast.word` is `compareCodeFast`. -/
+theorem compareCodeFast.word_eq {format : FloatFormat} {a b : Nat} (hw : format.bitWidth ≤ 64)
+    (ha : a < 2 ^ format.bitWidth) (hb : b < 2 ^ format.bitWidth) :
+    compareCodeFast.word format a.toUInt64 b.toUInt64 = compareCodeFast format a b := by
+  have hE := format.expWidth_ge_two
+  have hF := format.fracWidth_pos
+  have hbw : format.bitWidth = format.expWidth + format.fracWidth + 1 := by
+    simp only [FloatFormat.bitWidth]; omega
+  rw [hbw] at ha hb hw
+  have hS : format.expWidth + format.fracWidth < 64 := by omega
+  have h64 : 2 ^ (format.expWidth + format.fracWidth + 1) ≤ 2 ^ 64 :=
+    Nat.pow_le_pow_right (by decide) (by omega)
+  have toNat_of (n : Nat) (h : n < 2 ^ 64) : n.toUInt64.toNat = n := by
+    simp only [Nat.toUInt64_eq, UInt64.toNat_ofNat']; exact Nat.mod_eq_of_lt h
+  have hta := toNat_of a (by omega)
+  have htb := toNat_of b (by omega)
+  have hsp := toNat_of (format.expWidth + format.fracWidth) (by omega)
+  have hfp := toNat_of format.fracWidth (by omega)
+  have pow_of (k : Nat) (hk : k < 64) (hk' : k.toUInt64.toNat = k) :
+      (((1 : UInt64) <<< k.toUInt64)).toNat = 2 ^ k := by
+    rw [UInt64.toNat_shiftLeft, hk', Nat.mod_eq_of_lt hk]
+    simp only [UInt64.toNat_one, Nat.one_shiftLeft]
+    exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hk)
+  have hT := pow_of _ hS hsp
+  have hP := pow_of _ (by omega) hfp
+  have hT1 : (((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64) - 1).toNat =
+      2 ^ (format.expWidth + format.fracWidth) - 1 := by
+    rw [UInt64.toNat_sub_of_le _ _ (by
+      rw [UInt64.le_iff_toNat_le, hT]; simpa using Nat.one_le_two_pow), hT]
+    rfl
+  have hsa : (a.toUInt64 >>> (format.expWidth + format.fracWidth).toUInt64).toNat =
+      a >>> (format.expWidth + format.fracWidth) := by
+    rw [UInt64.toNat_shiftRight, hta, hsp, Nat.mod_eq_of_lt hS]
+  have hsb : (b.toUInt64 >>> (format.expWidth + format.fracWidth).toUInt64).toNat =
+      b >>> (format.expWidth + format.fracWidth) := by
+    rw [UInt64.toNat_shiftRight, htb, hsp, Nat.mod_eq_of_lt hS]
+  have hma : (a.toUInt64 &&&
+      ((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64) - 1).toNat =
+      a % 2 ^ (format.expWidth + format.fracWidth) := by
+    rw [UInt64.toNat_and, hta, hT1, Nat.and_two_pow_sub_one_eq_mod]
+  have hmb : (b.toUInt64 &&&
+      ((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64) - 1).toNat =
+      b % 2 ^ (format.expWidth + format.fracWidth) := by
+    rw [UInt64.toNat_and, htb, hT1, Nat.and_two_pow_sub_one_eq_mod]
+  have hTmax : 2 ^ (format.expWidth + format.fracWidth) ≤ 2 ^ 63 :=
+    Nat.pow_le_pow_right (by decide) (by omega)
+  have hmaT := Nat.mod_lt a (Nat.two_pow_pos (format.expWidth + format.fracWidth))
+  have hmbT := Nat.mod_lt b (Nat.two_pow_pos (format.expWidth + format.fracWidth))
+  have hPT : 2 ^ format.fracWidth ≤ 2 ^ (format.expWidth + format.fracWidth) :=
+    Nat.pow_le_pow_right (by decide) (by omega)
+  have hadd (M : UInt64) (hM : M.toNat < 2 ^ (format.expWidth + format.fracWidth)) :
+      ((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64 + M).toNat =
+        2 ^ (format.expWidth + format.fracWidth) + M.toNat := by
+    rw [UInt64.toNat_add, hT]; exact Nat.mod_eq_of_lt (by omega)
+  have hsub (M : UInt64) (hM : M.toNat < 2 ^ (format.expWidth + format.fracWidth)) :
+      ((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64 - M).toNat =
+        2 ^ (format.expWidth + format.fracWidth) - M.toNat := by
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, hT]; omega), hT]
+  have hinf : (((1 : UInt64) <<< (format.expWidth + format.fracWidth).toUInt64) -
+      (1 : UInt64) <<< format.fracWidth.toUInt64).toNat =
+      2 ^ (format.expWidth + format.fracWidth) - 2 ^ format.fracWidth := by
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le, hT, hP]; omega), hT, hP]
+  unfold compareCodeFast.word compareCodeFast
+  simp only [compareCodeFast.twoPow_eq]
+  have hsa1 : a >>> (format.expWidth + format.fracWidth) ≤ 1 := by
+    rw [Nat.shiftRight_eq_div_pow]
+    have : a < 2 ^ (format.expWidth + format.fracWidth) * 2 := by rw [← Nat.pow_succ]; exact ha
+    exact Nat.lt_succ_iff.1 (Nat.div_lt_of_lt_mul this)
+  have hsb1 : b >>> (format.expWidth + format.fracWidth) ≤ 1 := by
+    rw [Nat.shiftRight_eq_div_pow]
+    have : b < 2 ^ (format.expWidth + format.fracWidth) * 2 := by rw [← Nat.pow_succ]; exact hb
+    exact Nat.lt_succ_iff.1 (Nat.div_lt_of_lt_mul this)
+  have hT0 : 2 ^ (format.expWidth + format.fracWidth) =
+      2 ^ format.expWidth * 2 ^ format.fracWidth := Nat.pow_add 2 _ _
+  have hm1 : (2 ^ format.expWidth - 2) * 2 ^ format.fracWidth =
+      2 ^ (format.expWidth + format.fracWidth) - 2 * 2 ^ format.fracWidth := by
+    rw [Nat.sub_mul, ← hT0]
+  have hm2 : (2 ^ format.expWidth - 1) * 2 ^ format.fracWidth =
+      2 ^ (format.expWidth + format.fracWidth) - 2 ^ format.fracWidth := by
+    rw [Nat.sub_mul, ← hT0, Nat.one_mul]
+  have hPE : 4 ≤ 2 ^ format.expWidth := by
+    calc 4 = 2 ^ 2 := rfl
+      _ ≤ 2 ^ format.expWidth := Nat.pow_le_pow_right (by decide) hE
+  have hPF : 2 ≤ 2 ^ format.fracWidth := by
+    calc 2 = 2 ^ 1 := rfl
+      _ ≤ 2 ^ format.fracWidth := Nat.pow_le_pow_right (by decide) hF
+  have hTP : 4 * 2 ^ format.fracWidth ≤ 2 ^ (format.expWidth + format.fracWidth) := by
+    rw [hT0]; exact Nat.mul_le_mul_right _ hPE
+  cases henc : format.encoding <;>
+    simp only [henc, KernelPath.negZeroNaN, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
+      UInt64.lt_iff_toNat_lt, beq_iff_eq, ← UInt64.toNat_inj, bne_iff_ne, ne_eq,
+      UInt64.toNat_zero, apply_ite UInt64.toNat, hadd _ (hma ▸ hmaT), hadd _ (hmb ▸ hmbT),
+      hsub _ (hma ▸ hmaT), hsub _ (hmb ▸ hmbT), hinf, hT1, hma, hmb, hsa, hsb, hm1, hm2,
+      Nat.and_two_pow_sub_one_eq_mod, clamped_mul, Bool.cond_eq_ite, Nat.beq_eq] <;>
+    generalize a >>> (format.expWidth + format.fracWidth) = sa at * <;>
+    generalize b >>> (format.expWidth + format.fracWidth) = sb at * <;>
+    generalize a % 2 ^ (format.expWidth + format.fracWidth) = ma at * <;>
+    generalize b % 2 ^ (format.expWidth + format.fracWidth) = mb at * <;>
+    generalize 2 ^ (format.expWidth + format.fracWidth) = T at * <;>
+    generalize 2 ^ format.fracWidth = P at * <;>
+    generalize 2 ^ format.expWidth = Q at * <;>
+    clear hta htb hsp hfp hT hP hT1 hsa hsb hma hmb hadd hsub hinf toNat_of pow_of h64 hT0 <;>
+    (rw [key_of_le hsa1, key_of_le hsb1]
+     refine code_of_flags ?_ ?_ _ _ <;>
+       simp only [Nat.zero_mul, Nat.one_mul, Nat.add_zero, Bool.false_eq_true] <;>
+       constructor <;> intro h <;> first | omega | exact h.elim)
+
 /-- `x < y` when FloatLib's comparison of the encodings gives "less". -/
 theorem lt_iff_compareCode (x y : Value) :
     x < y ↔ KernelPath.compareCode format (ExecFloat.Binary.toNatBits x)
@@ -208,13 +368,43 @@ theorem le_iff_compareCode (x y : Value) :
   generalize KernelPath.compareCode .. = c
   rcases c with _ | _ | _ | c <;> rfl
 
-/-- `x < y` decided on the encodings by `KernelPath.compareCode`. -/
-def decidableLtFast (x y : Value) : Decidable (x < y) :=
-  decidable_of_iff _ (lt_iff_compareCode x y).symm
+/-- FloatLib's comparison code of two configured values, `KernelPath.compareCode` of their
+encodings (`0` less, `1` equal, `2` greater, `3` unordered): on `UInt64` words for a format of at
+most 64 bits (`compareCodeFast.word`) and by `compareCodeFast` otherwise. -/
+@[inline] def compareValues (x y : Value) : Nat :=
+  if format.bitWidth ≤ 64 then
+    compareCodeFast.word format (ExecFloat.Binary.toNatBits x).toUInt64
+      (ExecFloat.Binary.toNatBits y).toUInt64
+  else compareCodeFast format (ExecFloat.Binary.toNatBits x) (ExecFloat.Binary.toNatBits y)
 
-/-- `x ≤ y` decided on the encodings by `KernelPath.compareCode`. -/
+/-- `compareValues` is FloatLib's comparison code of the encodings, in every format. -/
+theorem compareValues_eq (x y : Value) :
+    compareValues x y = KernelPath.compareCode format (ExecFloat.Binary.toNatBits x)
+      (ExecFloat.Binary.toNatBits y) := by
+  rw [compareCode_eq_compareCodeFast]
+  unfold compareValues
+  split
+  · exact compareCodeFast.word_eq ‹_› (Model.toNatBits_lt_two_pow _)
+      (Model.toNatBits_lt_two_pow _)
+  · rfl
+
+/-- The comparison code of two configured values decodes to FloatLib's comparison of their
+models. -/
+theorem decodeOrdering_compareValues (x y : Value) :
+    KernelPath.decodeOrdering (compareValues x y) =
+      Model.compare (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) := by
+  rw [compareValues_eq]
+  exact KernelPath.compareCode_eq _ _
+
+/-- `x < y` decided on the encodings by `compareValues`. -/
+def decidableLtFast (x y : Value) : Decidable (x < y) :=
+  decidable_of_iff (compareValues x y = 0) (by
+    rw [compareValues_eq]; exact (lt_iff_compareCode x y).symm)
+
+/-- `x ≤ y` decided on the encodings by `compareValues`. -/
 def decidableLeFast (x y : Value) : Decidable (x ≤ y) :=
-  decidable_of_iff _ (le_iff_compareCode x y).symm
+  decidable_of_iff (compareValues x y ≤ 1) (by
+    rw [compareValues_eq]; exact (le_iff_compareCode x y).symm)
 
 /-- Compiled code decides `x < y` by `decidableLtFast`. -/
 @[csimp] theorem instDecidableLtFamily_eq_decidableLtFast :
@@ -227,6 +417,107 @@ def decidableLeFast (x y : Value) : Decidable (x ≤ y) :=
     @ExecFloat.Binary.instDecidableLeFamily = @decidableLeFast := by
   funext format plan code codec x y
   exact Subsingleton.elim _ _
+
+/-- FloatLib's comparison of configured values (`ExecFloat.Binary.instComparisonFamily`), on their
+encodings: the order that `compareValues` codes. -/
+@[instance_reducible] def comparisonFast :
+    ExecFloat.Comparison (Configured.Family format code plan) where
+  compare x y := KernelPath.decodeOrdering (compareValues x y)
+
+/-- Compiled code compares configured values, and decides `==`, by `comparisonFast`. -/
+@[csimp] theorem instComparisonFamily_eq_comparisonFast :
+    @ExecFloat.Binary.instComparisonFamily = @comparisonFast := by
+  funext format plan code codec
+  unfold comparisonFast ExecFloat.Binary.instComparisonFamily
+  congr
+  funext x y
+  exact (decodeOrdering_compareValues x y).symm
+
+/-- IEEE `maximum` (`larger`) or `minimum` (FloatLib's `max` or `min`) on the encodings: the greater
+or the lesser operand by `compareValues`; of two operands that compare equal, `y` where the sign of
+`x` is `larger`, so `max (-0) (+0)` is `+0` and `min (+0) (-0)` is `-0`; and FloatLib's
+`Model.maximum` or `Model.minimum` where an operand is a NaN. -/
+def extremumFast (larger : Bool) (x y : Value) : Value :=
+  match compareValues x y with
+  | 0 => if larger then y else x
+  | 1 => if ExecFloat.Binary.signBit x == larger then y else x
+  | 2 => if larger then x else y
+  | _ => ExecFloat.ModelCodec.liftBinary (Model := Model format) (plan := plan)
+      (fun x y => if larger then Model.maximum x y else Model.minimum x y) x y
+
+/-- Two models with an ordered comparison are not NaNs. -/
+private theorem not_isNaN_of_compare_eq_some {x y : Model format} {o : Ordering}
+    (h : Model.compare x y = some o) : Model.isNaN x = false ∧ Model.isNaN y = false := by
+  have hnone : ¬(Model.isNaN x = true ∨ Model.isNaN y = true) := fun hn => by
+    rw [(Model.compare_eq_none_iff x y).2 hn] at h; cases h
+  constructor <;> cases h : Model.isNaN _ <;> simp_all
+
+/-- `extremumFast` is FloatLib's `max` where `larger` and its `min` otherwise, IEEE `maximum` and
+`minimum`, in every format. -/
+theorem extremumFast_eq (larger : Bool) (x y : Value) :
+    extremumFast larger x y = if larger then max x y else min x y := by
+  apply ExecFloat.Binary.toModel_inj.1
+  have hext : ExecFloat.Binary.toModel (if larger then max x y else min x y) =
+      if larger then Model.maximum (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)
+      else Model.minimum (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y) := by
+    cases larger <;> simp [ExecFloat.Binary.toModel_max, ExecFloat.Binary.toModel_min]
+  rw [hext]
+  have hc := decodeOrdering_compareValues x y
+  unfold extremumFast
+  generalize compareValues x y = c at hc
+  generalize hx : ExecFloat.Binary.toModel x = mx at hc hext ⊢
+  generalize hy : ExecFloat.Binary.toModel y = my at hc hext ⊢
+  have hs : ExecFloat.Binary.signBit x = Model.signBit mx := by
+    simp only [ExecFloat.Binary.signBit, hx]
+  rcases c with _ | _ | _ | c
+  · obtain ⟨hnx, hny⟩ := not_isNaN_of_compare_eq_some hc.symm
+    rw [Model.maximum_eq_ite_totalOrder _ _ hnx hny, Model.minimum_eq_ite_totalOrder _ _ hnx hny,
+      Model.totalOrder_of_compare_eq_lt hc.symm]
+    cases larger <;> simp [hx, hy]
+  · obtain ⟨hnx, hny⟩ := not_isNaN_of_compare_eq_some hc.symm
+    by_cases hz : Model.isZero mx = true ∧ Model.isZero my = true
+    · rw [Model.maximum_of_isZero hz.1 hz.2, Model.minimum_of_isZero hz.1 hz.2, hs]
+      have ex := Model.eq_zero_of_isZero hz.1
+      have ey := Model.eq_zero_of_isZero hz.2
+      cases larger <;> cases hsx : Model.signBit mx <;>
+        simp only [beq_self_eq_true, Bool.true_eq_false, Bool.false_eq_true, ↓reduceIte,
+          beq_iff_eq, Bool.true_and, Bool.false_and, Bool.true_or, Bool.false_or, hx, hy] <;>
+        first | exact ey | exact ex.trans (by rw [hsx])
+    · have hxy := Model.eq_of_compare_eq_some_eq hc.symm hz
+      subst hxy
+      rw [Model.maximum_eq_ite_totalOrder _ _ hnx hny, Model.minimum_eq_ite_totalOrder _ _ hnx hny]
+      have : x = y := ExecFloat.Binary.toModel_inj.1 (hx.trans hy.symm)
+      subst this
+      cases larger <;> simp [hx]
+  · obtain ⟨hnx, hny⟩ := not_isNaN_of_compare_eq_some hc.symm
+    rw [Model.maximum_eq_ite_totalOrder _ _ hnx hny, Model.minimum_eq_ite_totalOrder _ _ hnx hny,
+      Model.totalOrder_eq_false_of_compare_eq_gt hc.symm]
+    cases larger <;> simp [hx, hy]
+  · show ExecFloat.Binary.toModel (ExecFloat.ModelCodec.liftBinary _ x y) = _
+    rw [← hx, ← hy]
+    exact ExecFloat.ModelCodec.decode_liftBinary _ x y
+
+/-- IEEE `maximum` on the encodings, `extremumFast true`. -/
+@[instance_reducible] def maxFast : Max Value := ⟨extremumFast true⟩
+
+/-- IEEE `minimum` on the encodings, `extremumFast false`. -/
+@[instance_reducible] def minFast : Min Value := ⟨extremumFast false⟩
+
+/-- Compiled code takes FloatLib's `max` of configured values by `extremumFast true`. -/
+@[csimp] theorem instMaxFamily_eq_maxFast : @ExecFloat.Binary.instMaxFamily = @maxFast := by
+  funext format plan code codec
+  show Max.mk _ = Max.mk _
+  congr
+  funext x y
+  exact (extremumFast_eq true x y).symm
+
+/-- Compiled code takes FloatLib's `min` of configured values by `extremumFast false`. -/
+@[csimp] theorem instMinFamily_eq_minFast : @ExecFloat.Binary.instMinFamily = @minFast := by
+  funext format plan code codec
+  show Min.mk _ = Min.mk _
+  congr
+  funext x y
+  exact (extremumFast_eq false x y).symm
 
 /--
 C's `nextafter`, which `torch.nextafter` (PyTorch 2.8 docs) and StableHLO's `next_after` follow: a
@@ -252,12 +543,13 @@ instance configuredBinaryCbrt : Cbrt Value := ⟨(ExecFloat.Binary.rootn · 3)�
 /-- C's `nextafter`, `ConfiguredBinary.nextafter`. -/
 instance configuredBinaryNextAfter : NextAfter Value := ⟨ConfiguredBinary.nextafter⟩
 
-/-- IEEE 754-2019's `fusedMultiplyAdd` (5.4.1), FloatLib's selected kernel `ExecFloat.fma`, whose
-capability computes FloatLib's `Configured.Spec.fma` (`ConfiguredBinary.toModel_fma`): the exact
-`x × y + z` rounded once to nearest-even (`ConfiguredBinary.toReal_fma`), and a NaN where an
-operand is one or where an infinity meets a zero in the product or opposite infinities meet in
-the sum (7.2). The reference itself computes the same words through FloatLib's model. -/
-instance configuredBinaryFMA : FMA Value := ⟨ExecFloat.fma⟩
+/-- IEEE 754-2019's `fusedMultiplyAdd` (5.4.1), FloatLib's `ExecFloat.Binary.fma` with the default
+attribute: the selected kernel `ExecFloat.fma`, whose capability computes FloatLib's
+`Configured.Spec.fma` (`ConfiguredBinary.toModel_fma`), so the exact `x × y + z` rounded once to
+nearest-even (`ConfiguredBinary.toReal_fma`), and a NaN where an operand is one or where an infinity
+meets a zero in the product or opposite infinities meet in the sum (7.2). The reference itself
+computes the same words through FloatLib's model. -/
+instance configuredBinaryFMA : FMA Value := ⟨fun x y z => ExecFloat.Binary.fma x y z⟩
 
 namespace ConfiguredBinary
 
@@ -312,6 +604,11 @@ instance configuredBinaryContext : Context Value where
       (Model.ofRat format (1 / 1000000 : Rat))
     if ExecFloat.Binary.isZero candidate then ExecFloat.Binary.ofNatBits 1 else candidate
   decidableGT := fun x y => inferInstanceAs (Decidable (x > y))
+  -- The exact values; an infinity or a NaN has none, and only `+∞` is above a draw's unit.
+  unitBelow d x := Numeric.unitBelowModel d (ExecFloat.Binary.toModel x)
+  unitCut := ⟨fun x => Numeric.unitCutModel (ExecFloat.Binary.toModel x),
+    fun _ d _ => Numeric.unitCutModel_keeps _ d⟩
+  binary64Tables := true
   log1p x := if format.isIEEE then ExecFloat.Binary.CorrectlyRounded.logp1 x
     else Numeric.log1p x
   expm1 x := if format.isIEEE then ExecFloat.Binary.CorrectlyRounded.expm1 x
@@ -340,6 +637,36 @@ instance configuredBinaryContext : Context Value where
     ConfiguredBinary.Elementary.acosh
   atanh := ExecFloat.ModelCodec.liftUnary (Model := Model format) (plan := plan)
     ConfiguredBinary.Elementary.atanh
+
+/-- `configuredBinaryContext` with the addition, subtraction, multiplication and division `add`,
+`sub`, `mul` and `div` in place of its own, such as the kernels that instance search finds at a
+closed format. -/
+@[instance_reducible] def configuredBinaryContextWith (add sub mul div : Value → Value → Value) :
+    Context Value :=
+  { configuredBinaryContext with add, sub, mul, div }
+
+/-- Operations that decode to FloatLib's model operations at nearest-even leave the configured
+context as it is. -/
+theorem configuredBinaryContextWith_eq {add sub mul div : Value → Value → Value}
+    (hadd : ∀ x y, ExecFloat.Binary.toModel (add x y) =
+      Model.add (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y))
+    (hsub : ∀ x y, ExecFloat.Binary.toModel (sub x y) =
+      Model.sub (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y))
+    (hmul : ∀ x y, ExecFloat.Binary.toModel (mul x y) =
+      Model.mul (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y))
+    (hdiv : ∀ x y, ExecFloat.Binary.toModel (div x y) =
+      Model.div (ExecFloat.Binary.toModel x) (ExecFloat.Binary.toModel y)) :
+    configuredBinaryContextWith add sub mul div = configuredBinaryContext := by
+  have ha : add = (· + ·) := funext fun x => funext fun y => ExecFloat.Binary.toModel_inj.1
+    ((hadd x y).trans (ExecFloat.Binary.toModel_add x y .nearest).symm)
+  have hs : sub = (· - ·) := funext fun x => funext fun y => ExecFloat.Binary.toModel_inj.1
+    ((hsub x y).trans (ExecFloat.Binary.toModel_sub x y .nearest).symm)
+  have hm : mul = (· * ·) := funext fun x => funext fun y => ExecFloat.Binary.toModel_inj.1
+    ((hmul x y).trans (ExecFloat.Binary.toModel_mul x y .nearest).symm)
+  have hd : div = (· / ·) := funext fun x => funext fun y => ExecFloat.Binary.toModel_inj.1
+    ((hdiv x y).trans (ExecFloat.Binary.toModel_div x y .nearest).symm)
+  subst ha hs hm hd
+  rfl
 
 namespace ConfiguredBinary
 

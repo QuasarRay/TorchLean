@@ -27,7 +27,7 @@ overwrites `mlp.json`. Its names and shapes are:
 
 Weights have PyTorch's `(output, input)` orientation, which is also the orientation of the state of
 `nn.linear`. `TorchLeanExamples/Interop/PyTorch/Roundtrip.lean` reads the four tensors by these
-names into the state of `nn.Sequential![nn.linear 2 3, nn.op .relu, nn.linear 3 1]`.
+names into the state of `nn.Sequential![nn.linear 2 3, nn.op Op.relu, nn.linear 3 1]`.
 
 ## Documentation
 

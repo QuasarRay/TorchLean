@@ -34,11 +34,13 @@ Opening a session instantiates the model under the trainer's runtime settings an
 trainer's optimizer. `step` applies one update and, with `loss := true`, returns its loss.
 `predict`, `loss` and `eval` run the current parameters in evaluation mode. `bind` materializes a
 dataset once in the scalar the session executes in, where a generic dataset is built, and `eval`
-and `Trainer.train` read datasets through it. `state`, `save` and `load` read or replace the
+and `Trainer.train` read datasets through it. On a CUDA session a bound dataset that fits the device
+budget stays on the device: its samples are uploaded once, and steps, losses, predictions and the
+accuracy of `Samples.accuracy` read them there. `state`, `save` and `load` read or replace the
 parameters, and `finish` snapshots the current state as a `Result`.
 
 `trainer.open` uses `Float` at the boundary and executes in the scalar selected by
-`RunConfig.arithmetic` and `RunConfig.precision`. `trainer.open (.cpu α)` keeps the scalar `α`
+`RunConfig.arithmetic` and `RunConfig.precision`. `trainer.open α` keeps the scalar `α`
 through inputs, state, predictions, losses, reports and checkpoints on CPU (`Session.Scalar`). Both
 share one session and snapshot implementation, and `Trainer.train` itself is built from `open`, a
 loop of `step` and `finish`. `saveRun` and `loadRun` write and continue a run checkpoint, and
@@ -69,27 +71,45 @@ private def meanLossOf {α : Type} [Context α] (count : Nat)
 
 /--
 The samples of a dataset materialized once in the scalar that a session of `trainer` executes in,
-read by index (`Session.bind`). A step builds the samples at its indices from the materialized
-stream, unless it reads the indices of the step before: it then takes the samples that step built,
-which the value keeps until a step reads other indices. `meanLoss` builds each sample it reads.
-The kept samples equal the samples a rebuild would produce, since each sample is a function of its
-index. For a `Float` dataset, whose entries are rounded into the session's scalar, this also needs
-the thread's floating-point environment to stay at Lean's default, round to nearest even; native
-TorchLean calls change it only while they run. Steps and losses run in the session that bound
-them, and losses are read back in its boundary scalar `β`.
+read by index (`Session.bind`).
+
+On a CUDA session whose dataset fits the device budget (`LibTorch.DeviceCache.budget`: the device
+bytes of every sample's value inputs, and the host words of its index data at eight bytes an entry,
+are each at most the budget), the value inputs of every sample (its input tensor and a value target)
+are uploaded once when the dataset is bound, as recording the sample would upload them
+(`Trainer.Runner.keepInputs`), and its index data (class labels, token ids) is kept on the host. A
+dataset with no value inputs keeps nothing. A step's samples are then the kept buffers at its
+positions: nothing is staged, converted or uploaded for them. `meanLoss`, `predict` and `accuracy`
+read the same buffers, and `accuracy` takes the argmax of each prediction and counts the hits on the
+device. The device holds the kept buffers as long as the value does.
+
+Otherwise, on the CPU or for a dataset beyond the budget, a step builds the samples at its indices
+from the materialized stream, unless it reads the indices of the step before: it then takes the
+samples that step built, which the value keeps until a step reads other indices, and a CUDA session
+finds their uploads again in the device cache (`Session.input` with `resident`). `meanLoss`,
+`predict` and `accuracy` build each sample they read. The kept samples equal the samples a rebuild
+would produce, since each sample is a function of its index. For a `Float` dataset, whose entries
+are rounded into the session's scalar, this also needs the thread's floating-point environment to
+stay at Lean's default, round to nearest even; native TorchLean calls change it only while they run.
+Steps and losses run in the session that bound them, and losses and predictions are read back in
+its boundary scalar `β`. Either way the words recorded for a sample are those of the sample.
 -/
 structure Session.Samples {σ τ : Shape} {target : autograd.Model.Target}
-    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices) (β : Type) where
+    {indices : Option Nat} (trainer : TorchLean.Trainer σ τ target indices) (β : Type)
+    [Storage β] where
   private mk ::
   /-- Number of samples. -/
   size : Nat
   private updateWithLoss : Array (Fin size) → IO β
   private update : Array (Fin size) → IO Unit
   private sampleLoss : Fin size → IO β
+  private samplePredict : Fin size → IO (Tensor β τ)
+  private hits : IO (ℕ × ℕ)
 
 namespace Session.Samples
 variable {σ τ : Shape} {target : autograd.Model.Target}
     {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices} {β : Type}
+    [Storage β]
 
 /-- One optimizer update of the session on the samples at `positions`, a batch as
 `Session.step (batch := true)` takes one; `loss := true` returns its mean loss. -/
@@ -101,15 +121,30 @@ opaque step (samples : Samples trainer β) (positions : Array (Fin samples.size)
 
 /-- The evaluation-mode mean loss of the samples under the session's current parameters, in index
 order as `Session.loss (batch := true)` takes it, zero when there are none. -/
-opaque meanLoss [Storage β] [Context β] (samples : Samples trainer β) : IO β :=
+opaque meanLoss [Context β] (samples : Samples trainer β) : IO β :=
   meanLossOf samples.size samples.sampleLoss
 
-/-- Package `size` samples from the session's three per-index actions: an update that returns
-the loss, an update without it, and the evaluation-mode loss of one sample. Used at the trainer
-implementation boundary. -/
+/-- The evaluation-mode prediction at the input of sample `index` under the session's current
+parameters, as `Session.predict` gives it for that input. -/
+opaque predict (samples : Samples trainer β) (index : Fin samples.size) : IO (Tensor β τ) :=
+  samples.samplePredict index
+
+/-- For a target of class labels (`Target.labels leading trailing classes`, logits of the shape
+`leading ++ [classes] ++ trailing`), the label entries of the samples at which the evaluation-mode
+prediction's first largest logit along the class axis (`Tensor.argmax`: ties keep the first index, a
+NaN comes first) is the label, and the number of label entries, under the session's current
+parameters. On a CUDA session the predictions stay on the device, which takes the argmax and counts
+the hits of each sample, and the host reads one count a sample. Fails for any other target. -/
+opaque accuracy (samples : Samples trainer β) : IO (ℕ × ℕ) :=
+  samples.hits
+
+/-- Package `size` samples from the session's per-index actions: an update that returns the loss,
+an update without it, the evaluation-mode loss and prediction of one sample, and the count of
+`accuracy`. Used at the trainer implementation boundary. -/
 opaque create (size : Nat) (stepWithLoss : Array (Fin size) → IO β)
-    (step : Array (Fin size) → IO Unit) (loss : Fin size → IO β) : Samples trainer β :=
-  ⟨size, stepWithLoss, step, loss⟩
+    (step : Array (Fin size) → IO Unit) (loss : Fin size → IO β)
+    (predict : Fin size → IO (Tensor β τ)) (hits : IO (ℕ × ℕ)) : Samples trainer β :=
+  ⟨size, stepWithLoss, step, loss, predict, hits⟩
 
 end Session.Samples
 
@@ -147,7 +182,7 @@ structure Session.Materializations (σ : Shape) (target : autograd.Model.Target)
 /--
 A trainer with its model instantiated and the optimizer loop owned by the caller.
 
-Obtain one with `trainer.open`, or `trainer.open (.cpu α)` for `α`. The session type is indexed by
+Obtain one with `trainer.open`, or `trainer.open α` for `α`. The session type is indexed by
 the trainer it runs, so the state layout `trainer.model.stateShapes` is available to `state` and
 `load`. Updates run stateful layers in training mode, while `predict`, `loss`, and `eval` use
 evaluation mode.
@@ -371,10 +406,13 @@ opaque finish {σ τ : Shape} {target : autograd.Model.Target}
 
 /--
 Materialize `data` once in the scalar the session executes in (`Data.Dataset.materialize`), for
-`Samples.step` and `Samples.meanLoss` to read by index: a `Float` dataset is rounded into that
-scalar entry by entry, and a generic one is built in it. `eval` and `Trainer.train` read datasets
-this way, so a generator computes in the run's arithmetic: $(2^{24} + 1) - 2^{24}$ is `0` in a
-binary32 run, where building it in `Float` and rounding would give `1`.
+`Samples.step`, `Samples.meanLoss`, `Samples.predict` and `Samples.accuracy` to read by index: a
+`Float` dataset is rounded into that scalar entry by entry, and a generic one is built in it. `eval`
+and `Trainer.train` read datasets this way, so a generator computes in the run's arithmetic:
+$(2^{24} + 1) - 2^{24}$ is `0` in a binary32 run, where building it in `Float` and rounding would
+give `1`. On a CUDA session whose dataset fits the device budget (`LibTorch.DeviceCache.budget`),
+every sample's value inputs are uploaded here, once, and the reads use those buffers
+(`Session.Samples`).
 -/
 opaque bind [Context α] [FromFloat α] {σ τ : Shape} {target : autograd.Model.Target}
     {indices : Option Nat} {trainer : TorchLean.Trainer σ τ target indices}
@@ -444,16 +482,23 @@ repeats the steps the first run would have taken. This is tested, not proved: th
 (`TorchLeanTest.CUDA.Steps`) check that a continued run ends with the parameter and
 optimizer-state bits of a run that never stopped, for each built-in optimizer.
 
-Each save writes a new generation file `path/run-…` and then replaces the file `path/current` that
-names it, so a load reads one whole generation, and removes the generations before the previous one.
+Each save writes a new generation file `path/run-STEPS-NANOS` and then replaces the file
+`path/current` that names it, so a load reads one whole generation, and removes the generations
+before the previous one; it leaves every file of another name alone. The step count of a run only
+grows, so a save into a directory whose published generation has more steps than the session has
+completed is an error, as is one where nothing is published and any generation has more, and no
+generation is written or removed: continue that run with `loadRun`, or save into a new directory. A
+generation of more steps that a stopped save left unpublished stays until the run has taken as many.
+Generations of no more steps are replaced, whatever run wrote them, so give each run a directory of
+its own.
 A session steps, saves and loads one at a time. Saves into one directory, from this process or
 another, run one after another (the lock of `RunCheckpoint.Store.io`), so sessions may share a run
-directory, and a load reads the generation of the save that published last; a load during two later
-saves can fail, but it never mixes generations. Before it returns, a save asks the system to sync
-the files it writes, their names in the directory and the name of every directory on the path of the
-run directory, which it creates where missing, and of the targets of symbolic links on it, in each
-parent that it may read (`Checkpoint.writeAtomically`, `Checkpoint.createDirAll`), so they survive a
-power loss where the platform and the file system sync them (`Checkpoint.syncPath`). Replacing
+directory, and a load, which waits for a running save, reads the generation of the save that
+published last. Before it returns, a save asks the system to sync the files it writes, their names
+in the directory and the name of every directory on the path of the run directory, which it creates
+where missing, and of the targets of symbolic links on it, in each parent that it may read
+(`Checkpoint.writeAtomically`, `Checkpoint.createDirAll`), so they survive a power loss where the
+platform and the file system sync them (`Checkpoint.syncPath`). Replacing
 `current` is atomic on local filesystems. The process-wide kernel settings, deterministic algorithms
 and the matrix-product kernel, are assumed to be those the settings select: a trainer opened earlier
 in the process can leave deterministic algorithms on. The first save comes after the first step.
@@ -509,19 +554,79 @@ def lowerState {σ τ : Shape} {target : autograd.Model.Target} {α : Type}
     .error "TorchLean→IR: the verifier IR lowers models of a value input, and this model's input \
       is an index tensor"
 
+/-- For a target of class labels, its leading and trailing shapes, its number of classes and the
+labels of its data (the target's part of a sample's data inputs), row-major; `none` for any other
+target. -/
+def labelsOf? : (target : autograd.Model.Target) → (indices : Option Nat) →
+    TensorPack (DataElem target indices) target.dataShapes → Option (Shape × Shape × ℕ × Array ℕ)
+  | .labels leading trailing classes, none, .cons labels .nil =>
+      some (leading, trailing, classes, labels.toArray.map fun (label : Fin classes) => label.val)
+  | .labels leading trailing classes, some n, .cons labels .nil =>
+      some (leading, trailing, classes, labels.toArray.map fun (label : Fin n) => label.val)
+  | _, _, _ => none
+
+/-- The label entries at which `logits` has its first largest entry along the class axis
+(`Tensor.argmax`: ties keep the first index, a NaN comes first) at the label, and the number of
+label entries, for logits of the shape `leading ++ [classes] ++ trailing` and `labels` in the
+row-major order of `leading ++ trailing`. Native logits on the device are reduced there: the class
+axis moves last, `Buffer.argmaxMaskByRow` marks each row's first largest entry, `Buffer.gatherOuter`
+reads the marks at the labels and a binary64 sum counts them, so the host reads one count. Logits on
+the host, and configured words, are counted on the host with `Tensor.argmax`. -/
+def labelHits {α : Type} [Storage α] [Context α] [TensorTransfer α]
+    (leading trailing : Shape) (classes : ℕ) {τ : Shape} (logits : Session.Stored α τ)
+    (labels : Array ℕ) : IO (ℕ × ℕ) := do
+  let count := (leading ++ trailing).size
+  let refuse {γ : Type} (why : String) : IO γ :=
+    throw <| IO.userError s!"Trainer.Session.Samples.accuracy: {why}"
+  if h : τ = leading ++ Shape.dim classes trailing ∧ 0 < classes then
+    unless labels.size == count do refuse s!"{labels.size} labels for {count} label entries"
+    let onHost (value : Tensor α τ) : ℕ :=
+      letI : DecidableRel ((· > ·) : α → α → Prop) := Algebraic.decidableGT
+      let best := Tensor.argmax (h.1 ▸ value : Tensor α (leading ++ Shape.dim classes trailing))
+        ⟨leading.rank, Shape.rank_lt_rank_append leading trailing classes⟩ false
+        (by rw [Shape.extent_concat_dim]; exact h.2)
+      (best.toArray.zip labels).foldl (fun n (b, label) => if b.val == label then n + 1 else n) 0
+    match logits with
+    | .device stored =>
+        if LibTorch.Buffer.dtype stored.buffer == .encoded then
+          return (onHost (← logits.read), count)
+        let steps ← IO.ofExcept <| (LibTorch.Buffer.checkedSwapSteps τ.rank
+          ((List.range trailing.rank).map (leading.rank + ·))).mapError IO.userError
+        let (some rows, some cols, some entries) :=
+            (Bytes.toUInt32? count, Bytes.toUInt32? classes, Bytes.toUInt32? (count * classes))
+          | refuse s!"{count} label entries over {classes} classes exceed the device's counts"
+        let marks := LibTorch.Buffer.argmaxMaskByRow
+          (LibTorch.Buffer.applySwaps stored.buffer τ steps) rows cols
+        let hits := LibTorch.Buffer.gatherOuter marks entries
+          (labels.mapIdx fun p label => p * classes + label) #[0]
+        let sum ← LibTorch.Buffer.toFloatArrayIO
+          (LibTorch.Buffer.reduceSumAxis (LibTorch.Buffer.cast hits .float64) #[count] 0)
+        pure ((sum.get! 0).toUInt64.toNat, count)
+    | .host value => pure (onHost value, count)
+  else
+    refuse s!"logits of the shape {τ} for labels of the shape {leading ++ trailing} over \
+      {classes} classes"
+
 /--
 Build a session for a runtime scalar `α` and a public scalar `β`.
 
 The opening path supplies the conversions and optionally the lowering of the trained state for
 `trained.verify`. Typed opening uses identity conversions, preserving inputs, losses, and state
 without requiring bound-arithmetic instances. `bind` reads the dataset materialized in `α`
-through `select`.
+through `select`, and on CUDA keeps the value inputs of its samples on the device when they fit the
+budget (`Session.Samples`).
 
 Given `binary64?`, `step` hands its samples to the trainer as binary64 samples
 (`Runner.Batch.binary64`): a trainer with its own step records their value inputs with the values
 of their conversion (`TensorTransfer.ofFloatTensor`), which for the stock instances is `castTensor`,
 and on CUDA uploads them without host tensors in `α` where the scalar allows it
-(`Session.inputBinary64`).
+(`Session.inputBinary64`); `loss` evaluates its samples the same way (`Runner.evalLossBinary64`).
+Given `inputBinary64?`, `predict` and the predictions of `finish`'s result record their inputs from
+binary64 values too (`Runner.forwardBinary64`, `Evaluator.runInputs`). Either gives the words of the
+same call at the samples or inputs cast with `castTensor` first when `TensorTransfer.ofFloatTensor`
+after the conversion `binary64?` or `inputBinary64?` makes is `castTensor`, as for the stock
+instances that `Trainer.open` passes, in the default floating-point environment
+(`TensorTransfer.toSomeBufferOfBinary64`).
 
 `nospecialize` keeps this setup routine from generating a copy of the runner and stepper stack
 for each runtime scalar. A session performs this setup once and reuses the bound optimizer. On
@@ -553,7 +658,11 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     (step : ScalarTrainer.BatchStep := .standard)
     -- The samples given to `step` as binary64 samples (`Runner.Batch.binary64`), whose value
     -- inputs the trainer converts as it records them, instead of cast with `castTensor` first.
-    (binary64? : Option (target.Sample β σ indices → target.Sample Float σ indices) := none) :
+    (binary64? : Option (target.Sample β σ indices → target.Sample Float σ indices) := none)
+    -- The inputs of `predict` and of the result's prediction, as binary64 inputs that the
+    -- evaluator converts as it records them (`Runner.forwardBinary64`), instead of cast first.
+    (inputBinary64? :
+      Option (Tensor (Sample.Entry β indices) σ → Tensor (Sample.Entry Float indices) σ) := none) :
     IO (Session trainer β) := do
   let runner ← Runner.instantiate trainer.model trainer.objective
     trainer.runtime.toConfig (α := α) (initialState? := initialState?) (step := step)
@@ -574,28 +683,98 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     | some toBinary64 => .binary64 (batch.map toBinary64)
     | none => .samples (batch.map cast)
   let predict (input : Tensor (Sample.Entry β indices) σ) : IO (Tensor β τ) := do
-    readTensor (← runner.forward (Sample.Entry.mapTensor castTensor indices input) (mode := .eval))
+    match inputBinary64? with
+    | some toBinary64 => readTensor (← runner.forwardBinary64 (toBinary64 input) (mode := .eval))
+    | none =>
+      readTensor
+        (← runner.forward (Sample.Entry.mapTensor castTensor indices input) (mode := .eval))
+  -- The evaluation-mode loss of `loss`, from binary64 samples where `step` takes them.
+  let evalLoss (sample : target.Sample β σ indices) : IO β := do
+    match binary64? with
+    | some toBinary64 => readScalar (← runner.evalLossBinary64 (toBinary64 sample))
+    | none => readScalar (← runner.loss (cast sample) (mode := .eval))
   -- A dataset materialized in `α` itself, its samples read by index. A step on the indices of the
   -- step before it takes that step's samples instead of building them again: a stream's sample is a
   -- function of its index, and a run on one batch, the whole dataset for example, repeats them.
   let bindData (data : Session.Materializations σ target β indices) :
       IO (Session.Samples trainer β) := do
     let samples ← select data
-    let last ← IO.mkRef ((#[], #[]) : Array (Fin samples.size) × Array (target.Sample α σ indices))
-    let read (positions : Array (Fin samples.size)) : IO (Array (target.Sample α σ indices)) := do
-      let (previous, batch) ← last.get
-      if previous == positions then
-        pure batch
-      else
-        -- The batch before is dropped before the next one is built.
-        last.set (#[], #[])
-        let batch := positions.map samples.get
-        last.set (positions, batch)
-        pure batch
-    pure <| Session.Samples.create samples.size
-      (fun positions => do lossStep (.samples (← read positions)))
-      (fun positions => do stepper.step (batch := true) (← read positions))
-      (fun index => do readScalar (← runner.loss (samples.get index) (mode := .eval)))
+    -- The label hits of the evaluation-mode prediction at the model's inputs against the labels of
+    -- the target's data (`labelHits`), and their sum over the samples.
+    let hitsOf (inputs : ScalarTrainer.Inputs α (valueInputs σ indices))
+        (inputData : TensorPack (DataElem target indices) (dataInputs σ indices))
+        (targetData : TensorPack (DataElem target indices) target.dataShapes) : IO (ℕ × ℕ) := do
+      let some (leading, trailing, classes, labels) := labelsOf? target indices targetData
+        | throw <| IO.userError "Trainer.Session.Samples.accuracy: the target has no class labels"
+      labelHits leading trailing classes
+        (← (Runner.predictor runner .eval).runStored inputs inputData) labels
+    let total (hitsAt : Fin samples.size → IO (ℕ × ℕ)) : IO (ℕ × ℕ) := do
+      let mut hits := 0
+      let mut count := 0
+      for h : index in [0:samples.size] do
+        let (h', c) ← hitsAt ⟨index, h.2.1⟩
+        hits := hits + h'
+        count := count + c
+      pure (hits, count)
+    -- On CUDA, the value inputs of every sample are kept on the device when the dataset fits the
+    -- budget, with its index data on the host; nothing is kept for a dataset of index data alone.
+    let kept? : IO (Option (Array
+        (Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes) ×
+          TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)))) := do
+      unless runner.runtime.usesLibTorch && 0 < samples.size do return none
+      let width ← IO.ofExcept <|
+        (TensorTransfer.entryBytes α runner.runtime.computeDType?).mapError IO.userError
+      let entries (shapes : List Shape) := shapes.foldl (fun n s => n + s.size) 0
+      let values := entries (valueInputs σ indices ++ target.valueShapes)
+      let indexData := entries (dataInputs σ indices ++ target.dataShapes)
+      let budget ← LibTorch.DeviceCache.budget
+      unless 0 < values && samples.size * values * width ≤ budget &&
+          samples.size * indexData * 8 ≤ budget do return none
+      some <$> (List.finRange samples.size).toArray.mapM fun index =>
+        runner.keepInputs (samples.get index)
+    match ← kept? with
+    | some kept =>
+      let keptAt (index : Fin samples.size) := match kept[index.val]? with
+        | some inputs => pure inputs
+        | none => throw <| IO.userError "Trainer.Session.bind: a kept sample is missing"
+      pure <| Session.Samples.create samples.size
+        (fun positions => do lossStep (.stored (← positions.mapM keptAt)))
+        (fun positions => do stepper.stepBatch (.stored (← positions.mapM keptAt)))
+        (fun index => do
+          let (values, data) ← keptAt index
+          readScalar (← runner.evalLossStored values data))
+        (fun index => do
+          let (values, data) ← keptAt index
+          readTensor (← runner.predictStored values data))
+        (total fun index => do
+          let (values, data) ← keptAt index
+          let (inputs, inputData) := Runner.predictorInputs (target := target) values data
+          hitsOf inputs inputData
+            (Pack.split (ss₁ := dataInputs σ indices) (ss₂ := target.dataShapes) data).2)
+    | none =>
+      let last ← IO.mkRef
+        ((#[], #[]) : Array (Fin samples.size) × Array (target.Sample α σ indices))
+      let read (positions : Array (Fin samples.size)) : IO (Array (target.Sample α σ indices)) := do
+        let (previous, batch) ← last.get
+        if previous == positions then
+          pure batch
+        else
+          -- The batch before is dropped before the next one is built.
+          last.set (#[], #[])
+          let batch := positions.map samples.get
+          last.set (positions, batch)
+          pure batch
+      pure <| Session.Samples.create samples.size
+        (fun positions => do lossStep (.samples (← read positions)))
+        (fun positions => do stepper.step (batch := true) (← read positions))
+        (fun index => do readScalar (← runner.loss (samples.get index) (mode := .eval)))
+        (fun index => do readTensor (← runner.forward (samples.get index).input (mode := .eval)))
+        (total fun index => do
+          let sample := samples.get index
+          hitsOf (.values (inputValues indices sample.input))
+            (inputData target indices sample.input)
+            (Pack.split (ss₁ := dataInputs σ indices) (ss₂ := target.dataShapes)
+              (runner.inputs sample).2).2)
   let readState : IO (TensorPack β (Model.stateShapes trainer.model)) := do
     Pack.mapM readTensor (← runner.state)
   let finish (loss : Trainer.LossProgress β) : IO (TrainedModel σ τ β indices) := do
@@ -610,8 +789,14 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
       trainer.runtime.toConfig parameters
       (validateDataInputs := Model.validateInput target trainer.model)
     let frozenPredict := fun input => do
-      let input := Sample.Entry.mapTensor castTensor indices input
-      let output ← evaluator.run (inputValues indices input) (inputData target indices input)
+      let output ← match inputBinary64? with
+        | some toBinary64 =>
+          let input := toBinary64 input
+          evaluator.runInputs (.binary64 (inputValues indices input))
+            (inputData target indices input)
+        | none =>
+          let input := Sample.Entry.mapTensor castTensor indices input
+          evaluator.run (inputValues indices input) (inputData target indices input)
       readTensor output
     pure <| TrainedModel.create
       { steps := steps, loss := loss, arithmetic := trainer.runtime.arithmetic,
@@ -677,9 +862,15 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     pure snapshot.encode
   let installRun (bytes : ByteArray) : IO ℕ := do
     let some snapshot := RunCheckpoint.Snapshot.decode bytes
-      | throw <| IO.userError "Trainer.Session.loadRun: the bytes are no run checkpoint"
-    unless snapshot.settings == (← settings "loadRun").toUTF8 do
-      throw <| IO.userError "Trainer.Session.loadRun: the run was saved with other settings"
+      | throw <| IO.userError s!"Trainer.Session.loadRun: {match Checkpoint.Blocks.decode bytes with
+          | none => Checkpoint.Blocks.refusal bytes
+          | some _ => "the file is no run checkpoint"}"
+    let own ← settings "loadRun"
+    unless snapshot.settings == own.toUTF8 do
+      let saved := (String.fromUTF8? snapshot.settings).getD ""
+      let differs := ((saved.splitOn "\n").zip (own.splitOn "\n")).find? fun (a, b) => a != b
+      throw <| IO.userError s!"Trainer.Session.loadRun: the run was saved with other settings\
+        {differs.elim "" fun (a, b) => s!": it has `{a.trimAscii}`, this session `{b.trimAscii}`"}"
     if snapshot.steps == 0 then
       throw <| IO.userError "Trainer.Session.loadRun: the run was saved before a step"
     -- Everything is read and checked before a value of the session changes.
@@ -694,8 +885,7 @@ def openSession {σ τ : Shape} {target : autograd.Model.Target} {α β : Type}
     (fun batch => lossStep (toBatch batch))
     (fun batch => stepper.stepBatch (toBatch batch))
     stepper.steps
-    (fun sample => do
-      readScalar (← runner.loss (cast sample) (mode := .eval)))
+    evalLoss
     predict
     readState
     (fun state => runner.setState (state.map castTensor))
@@ -742,9 +932,16 @@ inductive Session.Scalar : Type 1 where
   scalar.casesOn (motive := fun scalar => Storage scalar.Value)
     (show Storage Float from inferInstance) fun _ storage _ _ _ _ => storage
 
+/-- A session's scalar is written as the scalar type itself, as `trainer.open Float32` for a session
+that keeps `Float32` throughout. -/
+plain_options Session.Scalar where
+  | {α : Type} [Storage α] [Context α] [FromFloat α] [TensorTransfer α] [Checkpoint.Encoding α]
+      α => .cpu α
+
 /--
 Instantiate the model under the trainer's runtime settings and hand the optimizer loop to the
-caller, with `Float` at the boundary or, for `scalar := .cpu α`, the scalar `α` throughout.
+caller, with `Float` at the boundary or, for `scalar := α`, a scalar type `α`, that scalar
+throughout.
 
 The trainer's optimizer is bound at once, and `scheduler`, when given, sets its learning rate by
 completed step. `initialState?` supplies the parameters and buffers in the session's scalar;
@@ -758,11 +955,11 @@ rejects `complex` arithmetic. Binary16 and bfloat16 results carry no verifier. O
 runs each batch step (`ScalarTrainer.BatchStep`): the trainer's own by default, or one written
 from the parts of `TorchLean.NN.LibTorch.BatchStep`.
 
-For `.cpu α`, the scalar takes precedence over `RunConfig.arithmetic`, and a wider `α` gets no
-random digits beyond `Float` precision from the initializers. Optimizer and scheduler coefficients
-are configured in `Float` and converted into `α`. The session runs on the CPU runtime, rejects other
-devices and custom backend profiles before instantiating state, and never narrows tensors for
-native kernels. Finished results carry no lowered model, so `Result.verify` reports that
+For a scalar type `α`, the scalar takes precedence over `RunConfig.arithmetic`, and a wider `α` gets
+no random digits beyond `Float` precision from the initializers. Optimizer and scheduler
+coefficients are configured in `Float` and converted into `α`. The session runs on the CPU runtime,
+rejects other devices and custom backend profiles before instantiating state, and never narrows
+tensors for native kernels. Finished results carry no lowered model, so `Result.verify` reports that
 verification is unavailable.
 
 Example:
@@ -805,23 +1002,30 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
       if let some schedule := scheduler then
         IO.ofExcept <| schedule.validate
           (round := FromFloat.roundForValidation (α := BFloat16))
-    if trainer.runtime.toConfig.isCUDA && trainer.runtime.arithmetic != .native then
+    if trainer.runtime.toConfig.usesLibTorch && trainer.runtime.arithmetic != .native then
       throw <| IO.userError
-        "TorchLean.Trainer: CUDA execution requires --arithmetic native"
+        "TorchLean.Trainer: CUDA execution requires native arithmetic: set \
+          arithmetic := native (`--arithmetic native`), or backend := cpu"
     -- The loss scale is checked with the rest of the runtime settings when the session opens
     -- (`Session.Config.validateForExecution`), for either scalar.
-    let cuda := trainer.runtime.toConfig.isCUDA
+    let cuda := trainer.runtime.toConfig.usesLibTorch
     -- On CUDA a native step converts the binary64 samples as it uploads them (`Runner.Batch`).
     let binary64? : Option (target.Sample Float σ indices → target.Sample Float σ indices) :=
+      if cuda then some id else none
+    -- So do its evaluation-mode predictions (`Runner.forwardBinary64`).
+    let inputBinary64? :
+        Option (Tensor (Sample.Entry Float indices) σ → Tensor (Sample.Entry Float indices) σ) :=
       if cuda then some id else none
     if let some mixed := trainer.runtime.mixed then
       let mixedError (reason : String) : IO Unit :=
         throw <| IO.userError s!"TorchLean.Trainer: mixed precision {reason}"
-      unless cuda do mixedError "needs CUDA"
-      unless trainer.runtime.arithmetic == .native do mixedError "needs native arithmetic"
+      unless cuda do mixedError "needs CUDA: set backend := cuda, or mixed := none"
+      unless trainer.runtime.arithmetic == .native do
+        mixedError "needs native arithmetic: set arithmetic := native, or mixed := none"
       unless mixed.isStrictlyEmbeddedIn trainer.runtime.precision do
         mixedError s!"computes in a format narrower than the master format; {mixed} is not \
-          narrower than {trainer.runtime.precision}"
+          narrower than {trainer.runtime.precision}: set mixed to a narrower format, as \
+          mixed := some bfloat16 under precision := binary32"
     -- The optimizer, SOAP's QR factorization included, runs in the master format.
     let master := trainer.runtime.precision
     if cuda && (master == .binary16 || master == .bfloat16) then
@@ -833,7 +1037,8 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
       | _ => pure ()
     match trainer.runtime.arithmetic, trainer.runtime.precision with
     | .native, .binary32 =>
-        openSession (step := step) (binary64? := binary64?) (α := Float32) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (inputBinary64? := inputBinary64?)
+          (α := Float32) trainer scheduler
           (ofFloat (α := Float32)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map (Tensor.map (ofFloat (α := Float32))))
@@ -841,7 +1046,8 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
           (lower? := some fun state => .native (lowerState trainer state))
     -- Only binary32 has a lowering (`LoweredModel`): binary64 and the 16-bit formats carry none.
     | .native, .binary64 =>
-        openSession (step := step) (binary64? := binary64?) (α := Float) trainer scheduler id
+        openSession (step := step) (binary64? := binary64?) (inputBinary64? := inputBinary64?)
+          (α := Float) trainer scheduler id
           (fun tensor => pure tensor)
           pure initialState? (select := (·.nativeBinary64))
     | .ieee, .binary32 =>
@@ -860,13 +1066,15 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
           (initialState?.map fun state => state.map (Tensor.map ofFloat))
           (select := (·.ieeeBinary64))
     | .native, .binary16 =>
-        openSession (step := step) (binary64? := binary64?) (α := Half) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (inputBinary64? := inputBinary64?)
+          (α := Half) trainer scheduler
           (ofFloat (α := Half)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map TensorTransfer.halfOfFloat)
           (castTensor := TensorTransfer.halfOfFloat) (select := (·.nativeBinary16))
     | .native, .bfloat16 =>
-        openSession (step := step) (binary64? := binary64?) (α := BFloat16) trainer scheduler
+        openSession (step := step) (binary64? := binary64?) (inputBinary64? := inputBinary64?)
+          (α := BFloat16) trainer scheduler
           (ofFloat (α := BFloat16)) TensorTransfer.readFloatTensor
           TensorTransfer.toFloat
           (initialState?.map fun state => state.map TensorTransfer.bfloat16OfFloat)
@@ -892,7 +1100,8 @@ def «open» {σ τ : Shape} {target : autograd.Model.Target}
   | @Session.Scalar.cpu α _ _ _ _ _ => do
     unless trainer.runtime.device == .cpu do
       throw <| IO.userError
-        "TorchLean.Trainer.open: typed sessions require CPU; CUDA/custom devices are unsupported"
+        "TorchLean.Trainer.open: typed sessions require CPU; CUDA/custom devices are unsupported: \
+          set backend := cpu"
     if let .supplied _ := trainer.runtime.backend then
       throw <| IO.userError
         "TorchLean.Trainer.open: custom backend profiles are unsupported for typed sessions"

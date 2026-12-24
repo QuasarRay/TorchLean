@@ -8,6 +8,7 @@ module
 
 public import TorchLean.Tensor.Elementwise
 public import TorchLean.Tensor.Contract
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Optimizers
@@ -25,7 +26,7 @@ each update once, as a function, and its callers share it:
 - the runtime optimizers of `TorchLean.NN.Optimizer` lift that record to one state per parameter
   in a shape-indexed `Pack` (`optim.Optimizer.ofTensorOptimizer`), a typed analogue of a PyTorch
   optimizer object,
-- and proofs such as `TorchLean.Verify.RuntimeApprox.NF.Optimizers` compare the same equations
+- and proofs such as `TorchLean.Verify.Roundoff.NF.Optimizers` compare the same equations
   over ℝ and in the rounded-real model `NF`.
 
 `TorchLean.NN.Optimizer.Constructor` exposes the configurations `optim.sgd`, `optim.adam` and the
@@ -966,11 +967,16 @@ inductive Backend (α : Type) [Storage α] (s : Shape) where
   | custom (orthogonalizer : Orthogonalizer α s)
 
 /-- The orthogonalizer of a backend: `NewtonSchulz.orthogonalizer config s` for
-`.newtonSchulz config`. -/
+`Backend.newtonSchulz config`. -/
 def Backend.orthogonalizer {α : Type} [Storage α] [Context α] {s : Shape} :
     Backend α s → Orthogonalizer α s
   | .newtonSchulz config => NewtonSchulz.orthogonalizer config s
   | .custom orthogonalizer => orthogonalizer
+
+/-- A backend is written as its Newton-Schulz configuration or as the caller's orthogonalizer. -/
+plain_options {α : Type} [Storage α] {s : Shape} Backend α s where
+  | ↑(NewtonSchulz.Config α) => .newtonSchulz
+  | ↑(Orthogonalizer α s) => .custom
 
 /-- The Newton-Schulz configuration of a backend, `none` for a caller's backend. -/
 def Backend.config? {α : Type} [Storage α] {s : Shape} :
@@ -1013,7 +1019,7 @@ One Muon-style update:
   (`State.orthogonalizer`),
 - subtract the orthogonalized direction scaled by the learning rate.
 
-For actual Muon, the backend is `.newtonSchulz config`: Newton-Schulz for matrix shapes
+For actual Muon, the backend is `Backend.newtonSchulz config`: Newton-Schulz for matrix shapes
 (`NewtonSchulz.orthogonalizer config s`) and the momentum direction for the rest.
 
 With that backend and `nesterov := false` these are lines 4 to 6 of Algorithm 2 in Jordan et al.

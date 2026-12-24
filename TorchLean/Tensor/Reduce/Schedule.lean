@@ -806,17 +806,6 @@ theorem covers_reverse {s : ReductionSchedule} {m : ℕ} (h : s.CoversAt m) :
     (reverse s).CoversAt m :=
   ReductionTree.perm_range_map h _ (fun i hi => by omega) fun i hi j hj hij => by omega
 
-/-- A rotation evaluates the schedule at the rotated entries. -/
-theorem eval_rotate (k : ℕ) (s : ReductionSchedule) (m : ℕ) (combine : β → β → β)
-    (value : ℕ → β) :
-    (rotate k s m).eval combine value = (s m).eval combine fun i => value ((i + k) % m) :=
-  ReductionTree.eval_map _ _ _ _
-
-/-- A reversal evaluates the schedule at the entries read from the last. -/
-theorem eval_reverse (s : ReductionSchedule) (m : ℕ) (combine : β → β → β) (value : ℕ → β) :
-    (reverse s m).eval combine value = (s m).eval combine fun i => value (m - 1 - i) :=
-  ReductionTree.eval_map _ _ _ _
-
 @[simp] theorem depth_rotate (k : ℕ) (s : ReductionSchedule) (m : ℕ) :
     (rotate k s m).depth = (s m).depth :=
   ReductionTree.depth_map _ _

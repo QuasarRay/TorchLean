@@ -10,7 +10,7 @@ public import TorchLean.NN.Autograd.Function
 public import TorchLean.NN.Autograd.Model
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 
 /-!
 # Quickstart: Autograd
@@ -32,6 +32,7 @@ scripts/lake.sh exe torchlean quickstart_autograd
 
 namespace TorchLeanExamples.Quickstart.Autograd
 open TorchLean
+open TorchLean.Options.Words
 
 /-- Subcommand name, kept in one place so the usage text and the error messages agree. -/
 def exeName : String := "quickstart_autograd"

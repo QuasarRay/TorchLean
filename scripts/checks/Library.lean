@@ -7,50 +7,50 @@ Authors: TorchLean Team
 import Lean
 import TorchLean.CUDA.Kernel.Emit.Source
 import TorchLean.CUDA.Kernel.Map
+import TorchLean.CUDA.Kernel.Matmul.Spec
+import TorchLean.CUDA.LibTorch.Claim
+import TorchLean.CUDA.LibTorch.Host
 import TorchLean.NN.Attention.Adjoint
 import TorchLean.NN.Attention.KVCache
 import TorchLean.NN.Attention.PermutationEquivariance
+import TorchLean.NN.Autograd.Meaning
 import TorchLean.NN.Backend.Graph.Soundness
 import TorchLean.NN.Backend.Session
+import TorchLean.NN.Builder.EncoderDecoder
+import TorchLean.NN.Cost.Rank
 import TorchLean.NN.Dual.Rule
 import TorchLean.NN.Dual.Special
 import TorchLean.NN.FDeriv.MLP
 import TorchLean.NN.IR.CustomRule
 import TorchLean.NN.IR.Flow.Reals
 import TorchLean.NN.IR.Order
-import TorchLean.NN.IR.Program.Step
+import TorchLean.NN.IR.Program.Real
+import TorchLean.NN.IR.Program.Spec
 import TorchLean.NN.IR.ReducePrecision
+import TorchLean.NN.IR.Spec.Kernel
 import TorchLean.NN.IR.Table.Templates
 import TorchLean.NN.IR.TangentEval
+import TorchLean.NN.IR.Typed.Tangent
+import TorchLean.NN.Layer.Attention.Cache
 import TorchLean.NN.Layer.Attention.Correctness
 import TorchLean.NN.LearningTheory.DifferentialPrivacy
-import TorchLean.NN.LoRA
-import TorchLean.NN.MoE
+import TorchLean.NN.Models.LoRA
+import TorchLean.NN.Models.MoE
 import TorchLean.NN.Models.Autoencoder
 import TorchLean.NN.Models.Autoencoder.Sequential
 import TorchLean.NN.Models.Classifier
 import TorchLean.NN.Models.Diffusion.ForwardProcess.Gaussian
 import TorchLean.NN.Models.Diffusion.ImageDDIM.Training
-import TorchLean.NN.Models.Diffusion.Loss
 import TorchLean.NN.Models.Diffusion.Samplers
 import TorchLean.NN.Models.GAN.Loss
 import TorchLean.NN.Models.GAN.Sequential
 import TorchLean.NN.Models.GCN
 import TorchLean.NN.Models.GCN.Sequential
-import TorchLean.NN.Models.GMM
-import TorchLean.NN.Models.HMM
 import TorchLean.NN.Models.Hopfield.Convergence
 import TorchLean.NN.Models.Hopfield.Dynamics
-import TorchLean.NN.Models.KNN
-import TorchLean.NN.Models.LogisticRegression
-import TorchLean.NN.Models.NaiveBayes
-import TorchLean.NN.Models.PCA
-import TorchLean.NN.Models.RandomForest
 import TorchLean.NN.Models.Recurrent.Stack.Correctness
-import TorchLean.NN.Models.SVM
 import TorchLean.NN.Models.T5
 import TorchLean.NN.Models.Transformer
-import TorchLean.NN.Models.UNet
 import TorchLean.NN.Models.VAE.Autograd
 import TorchLean.NN.Models.VAE.Elbo
 import TorchLean.NN.Models.VQVAE.Loss
@@ -93,16 +93,17 @@ import TorchLean.NN.Robustness.Empirical
 import TorchLean.NN.StateSpace.Causality
 import TorchLean.NN.Tactic.Converges
 import TorchLean.NN.Tape.Lowering.BackwardDenseGraph
-import TorchLean.NN.Tape.RealNode.MSE
 import TorchLean.NN.Text.GPT2BPE.Merge
 import TorchLean.NN.TypedGraph.GraphM.Programs
 import TorchLean.NN.UniversalApproximation.CompactSet
 import TorchLean.NN.UniversalApproximation.Rate
 import TorchLean.NN.Widget.Docs
 import TorchLean.NN.Widget.RL.PPO
-import TorchLean.Tensor.AdjacentSwap.Adjoint
+import TorchLean.Tensor.Layout
+import TorchLean.Tensor.Movement.AdjacentSwap.Adjoint
 import TorchLean.Tensor.ConfiguredBinary.Order
-import TorchLean.Tensor.Einops.Lowering.Einsum.Order
+import TorchLean.Tensor.Einops.Elab.Pack
+import TorchLean.Tensor.Einops.Lowering.Expand
 import TorchLean.Tensor.Einops.Lowering.Reduce.Mean
 import TorchLean.Tensor.Factorization.RealSchur
 import TorchLean.Tensor.Factorization.Solve
@@ -111,119 +112,136 @@ import TorchLean.Tensor.Layers.RealFFT.Complex
 import TorchLean.Tensor.LinearAlgebra
 import TorchLean.Tensor.Numeric.Frexp
 import TorchLean.Tensor.Op.Bitcast
+import TorchLean.Tensor.Op.Semantics
 import TorchLean.Tensor.Op.Table.Compare
-import TorchLean.Tensor.Reduce.BlockedDot
+import TorchLean.Tensor.Options.Check
+import TorchLean.Tensor.Reduce.Chain
 import TorchLean.Tensor.Reduce.FusedDot
 import TorchLean.Tensor.Reduce.TreeError
 import TorchLean.Tensor.Reduce.WideSum
 import TorchLean.Tensor.Reduce.ZeroStart
 import TorchLean.Tensor.Rep.Fiber.Product.DualNumber
 import TorchLean.Tensor.Rep.Matrix
+import TorchLean.Tensor.Sort.Ties
 import TorchLean.Tensor.Special.Bessel
 import TorchLean.Tensor.Special.Fn
 import TorchLean.Tensor.Special.Gamma
 import TorchLean.Tensor.Special.GammaCDF
 import TorchLean.Tensor.Special.Hurwitz
 import TorchLean.Tensor.Special.Zeta
+import TorchLean.Tensor.Tactic.Einops.Report
 import TorchLean.Tensor.Tactic.ReduceOrder
 import TorchLean.Tensor.Tactic.Verify.Lowering
-import TorchLean.Verify.Approximation.FloatInterval.Semantics
+import TorchLean.Tensor.Trust
+import TorchLean.Verify.CROWN.Activation.Lines
+import TorchLean.Verify.Certificate.Robust
+import TorchLean.Verify.Floats.IEEE754.Grid
+import TorchLean.Verify.Floats.IEEE754.TwoSum
+import TorchLean.Verify.Run.Constants
+import TorchLean.Verify.Run.Softmax
+import TorchLean.Verify.UniversalApproximation.FloatInterval.Semantics
+import TorchLean.Verify.Axioms
+import TorchLean.Verify.Casing
+import TorchLean.Verify.Injectivity
 import TorchLean.Verify.CROWN.Conv.Affine
 import TorchLean.Verify.CROWN.FlatBox.Refinement
 import TorchLean.Verify.CROWN.FlatBox.Validity
 import TorchLean.Verify.CROWN.LayerNorm.DerivativeEnclosure
-import TorchLean.Verify.CROWN.MLP.Distillation
 import TorchLean.Verify.CROWN.Op.Alpha
 import TorchLean.Verify.CROWN.Op.BackwardRun
 import TorchLean.Verify.CROWN.Op.ExecCert
 import TorchLean.Verify.Capture.Error
+import TorchLean.Verify.Capture.Settings
 import TorchLean.Verify.Certificate.CROWNNode
 import TorchLean.Verify.Certificate.DecimalJSONFuel
 import TorchLean.Verify.Certificate.FiniteArtifact.Semantics
-import TorchLean.Verify.Coverage.Elementwise.Activation
-import TorchLean.Verify.Coverage.Elementwise.Arithmetic
-import TorchLean.Verify.Coverage.Elementwise.MulDivJet
-import TorchLean.Verify.Coverage.Elementwise.Rounding
-import TorchLean.Verify.Coverage.Elementwise.Selection
-import TorchLean.Verify.Coverage.Elementwise.Sigmoid
-import TorchLean.Verify.Coverage.Elementwise.Transcendental
-import TorchLean.Verify.Coverage.Indexing.Masking
-import TorchLean.Verify.Coverage.Indexing.Movement
-import TorchLean.Verify.Coverage.Indexing.Reduction
-import TorchLean.Verify.Coverage.Indexing.Signal
-import TorchLean.Verify.Coverage.Layers.Attention
-import TorchLean.Verify.Coverage.Layers.AttentionCallees
-import TorchLean.Verify.Coverage.Layers.BatchNorm
-import TorchLean.Verify.Coverage.Layers.Comparison
-import TorchLean.Verify.Coverage.Layers.Convolution
-import TorchLean.Verify.Coverage.Layers.LayerNorm
-import TorchLean.Verify.Coverage.Layers.Linear
-import TorchLean.Verify.Coverage.Layers.MultiheadAttention
-import TorchLean.Verify.Coverage.Layers.Ordering
-import TorchLean.Verify.Coverage.Layers.Pooling
-import TorchLean.Verify.Coverage.Layers.Random
-import TorchLean.Verify.Coverage.Layers.ScaledDotProductAttention
-import TorchLean.Verify.Coverage.Layers.ScaledMatmul
-import TorchLean.Verify.Coverage.Layers.Softmax
-import TorchLean.Verify.Coverage.Layers.Structure
-import TorchLean.Verify.Coverage.Losses.CrossEntropy
-import TorchLean.Verify.Coverage.Losses.Distillation
-import TorchLean.Verify.Coverage.Losses.Likelihood
-import TorchLean.Verify.Coverage.Losses.Margin
-import TorchLean.Verify.Coverage.Losses.Regression
-import TorchLean.Verify.Coverage.Ordering
-import TorchLean.Verify.Coverage.Pointwise.Arithmetic
-import TorchLean.Verify.Coverage.Pointwise.Comparison
-import TorchLean.Verify.Coverage.Pointwise.Rounding
-import TorchLean.Verify.Coverage.Pointwise.Selection
-import TorchLean.Verify.Coverage.Pointwise.Transcendental
-import TorchLean.Verify.Coverage.Structure
-import TorchLean.Verify.Coverage.TapeOperations
-import TorchLean.Verify.Coverage.TensorComposites.Attention
-import TorchLean.Verify.Coverage.TensorComposites.Embedding
-import TorchLean.Verify.Coverage.TensorComposites.Loss
-import TorchLean.Verify.Coverage.TensorComposites.Normalization
-import TorchLean.Verify.Coverage.TensorComposites.Positional
-import TorchLean.Verify.Coverage.TensorComposites.Routing
-import TorchLean.Verify.Coverage.TensorComposites.Softmax
-import TorchLean.Verify.Coverage.TensorOperations.Movement
-import TorchLean.Verify.Coverage.TensorOperations.Reduction
-import TorchLean.Verify.Coverage.TensorOperations.Window
-import TorchLean.Verify.Coverage.Training
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Activation
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Arithmetic
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.MulDivJet
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Rounding
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Selection
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Sigmoid
+import TorchLean.Verify.Roundoff.Coverage.Elementwise.Transcendental
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Masking
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Movement
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Reduction
+import TorchLean.Verify.Roundoff.Coverage.Indexing.Signal
+import TorchLean.Verify.Roundoff.Coverage.Layers.Attention
+import TorchLean.Verify.Roundoff.Coverage.Layers.AttentionCallees
+import TorchLean.Verify.Roundoff.Coverage.Layers.BatchNorm
+import TorchLean.Verify.Roundoff.Coverage.Layers.Comparison
+import TorchLean.Verify.Roundoff.Coverage.Layers.Convolution
+import TorchLean.Verify.Roundoff.Coverage.Layers.LayerNorm
+import TorchLean.Verify.Roundoff.Coverage.Layers.Linear
+import TorchLean.Verify.Roundoff.Coverage.Layers.MultiheadAttention
+import TorchLean.Verify.Roundoff.Coverage.Layers.Ordering
+import TorchLean.Verify.Roundoff.Coverage.Layers.Pooling
+import TorchLean.Verify.Roundoff.Coverage.Layers.Random
+import TorchLean.Verify.Roundoff.Coverage.Layers.ScaledDotProductAttention
+import TorchLean.Verify.Roundoff.Coverage.Layers.ScaledMatmul
+import TorchLean.Verify.Roundoff.Coverage.Layers.Softmax
+import TorchLean.Verify.Roundoff.Coverage.Layers.Structure
+import TorchLean.Verify.Roundoff.Coverage.Losses.CrossEntropy
+import TorchLean.Verify.Roundoff.Coverage.Losses.Distillation
+import TorchLean.Verify.Roundoff.Coverage.Losses.Likelihood
+import TorchLean.Verify.Roundoff.Coverage.Losses.Margin
+import TorchLean.Verify.Roundoff.Coverage.Losses.Regression
+import TorchLean.Verify.Roundoff.Coverage.Ordering
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Arithmetic
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Comparison
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Rounding
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Selection
+import TorchLean.Verify.Roundoff.Coverage.Pointwise.Transcendental
+import TorchLean.Verify.Roundoff.Coverage.Structure
+import TorchLean.Verify.Roundoff.Coverage.TapeOperations
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Attention
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Embedding
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Loss
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Normalization
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Positional
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Routing
+import TorchLean.Verify.Roundoff.Coverage.TensorComposites.Softmax
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Movement
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Reduction
+import TorchLean.Verify.Roundoff.Coverage.TensorOperations.Window
+import TorchLean.Verify.Roundoff.Coverage.Training
+import TorchLean.Verify.Dispatch
 import TorchLean.Verify.Floats.IEEE754.BlockedDot
+import TorchLean.Verify.Floats.IEEE754.Mixed
 import TorchLean.Verify.Floats.IEEE754.Native
 import TorchLean.Verify.Floats.IEEE754.Order
 import TorchLean.Verify.Floats.IEEE754.WideSum
-import TorchLean.Verify.Floats.IEEE754.ZeroStart
+import TorchLean.Verify.LibTorch.Adam
 import TorchLean.Verify.Lyapunov
 import TorchLean.Verify.Monotonicity.JSON
 import TorchLean.Verify.NumericalCertificate.NumericalPolicy
 import TorchLean.Verify.ODE
+import TorchLean.Verify.Reading.Derive
 import TorchLean.Verify.Reveal.Bound
 import TorchLean.Verify.Reveal.Command
-import TorchLean.Verify.Robustness.LipschitzCertified
-import TorchLean.Verify.Robustness.MLP
-import TorchLean.Verify.RuntimeApprox.Graph.Eager
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax.Binary32
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax.FDeriv
-import TorchLean.Verify.RuntimeApprox.RL.Checked
-import TorchLean.Verify.RuntimeApprox.RL.Intervals
-import TorchLean.Verify.RuntimeApprox.RL.PPORatio
-import TorchLean.Verify.RuntimeApprox.RL.Rollout
-import TorchLean.Verify.RuntimeApprox.Roundoff.Composites
-import TorchLean.Verify.RuntimeApprox.Roundoff.Contractions
-import TorchLean.Verify.RuntimeApprox.Roundoff.Convolution
-import TorchLean.Verify.RuntimeApprox.Roundoff.CrossEntropy
-import TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp
-import TorchLean.Verify.RuntimeApprox.Roundoff.MulDiv
-import TorchLean.Verify.RuntimeApprox.Roundoff.OnlineSoftmax
-import TorchLean.Verify.RuntimeApprox.Roundoff.Operators
-import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxAxes
-import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxReplay.Binary32
-import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxReplay.Bounds
-import TorchLean.Verify.RuntimeApprox.TransformerBlock.Ops
+import TorchLean.NN.Robustness.LipschitzCertified
+import TorchLean.NN.Robustness.MLP
+import TorchLean.Verify.Roundoff.Graph.Eager
+import TorchLean.Verify.Roundoff.OnlineSoftmax.Binary32
+import TorchLean.Verify.Roundoff.OnlineSoftmax.FDeriv
+import TorchLean.Verify.Roundoff.RL.Checked
+import TorchLean.Verify.Roundoff.RL.Intervals
+import TorchLean.Verify.Roundoff.RL.PPORatio
+import TorchLean.Verify.Roundoff.RL.Rollout
+import TorchLean.Verify.Roundoff.RoundSigned
+import TorchLean.Verify.Roundoff.Analysis.CrossEntropy
+import TorchLean.Verify.Roundoff.Analysis.CustomOp
+import TorchLean.Verify.Roundoff.Analysis.MulDiv
+import TorchLean.Verify.Roundoff.Analysis.OnlineSoftmax
+import TorchLean.Verify.Roundoff.Analysis.Operators
+import TorchLean.Verify.Roundoff.Analysis.SoftmaxReplay.Binary32
+import TorchLean.Verify.Roundoff.TransformerBlock.Ops
+import TorchLean.Verify.Stable.Certificate
+import TorchLean.Verify.Stable.Criterion
+import TorchLean.Verify.Stable.Once
 import TorchLean.Verify.UniversalApproximation.Binary
 import TorchLean.Verify.UniversalApproximation.BinaryMLP.Error
+import TorchLean.Verify.Witness
 import TorchLeanExamples.BugZoo.AttentionMask
 import TorchLeanExamples.BugZoo.AutogradDomain
 import TorchLeanExamples.BugZoo.Broadcasting
@@ -239,13 +257,11 @@ import TorchLeanExamples.DeepDives.Floats.LibraryBugs
 import TorchLeanExamples.DeepDives.Floats.LossBugs.FocalPower
 import TorchLeanExamples.DeepDives.Floats.ProbBugs.SurvivalComplement
 import TorchLeanExamples.DeepDives.Floats.RoundingBugs.SoftmaxSign
-import TorchLeanExamples.DeepDives.Floats.Stable.Exp
-import TorchLeanExamples.DeepDives.Floats.Stable.K3
-import TorchLeanExamples.DeepDives.Floats.Stable.Variance
 import TorchLeanExamples.DeepDives.Muon
 import TorchLeanExamples.DeepDives.Stability.RidgeRegression1D
 import TorchLeanExamples.DeepDives.TensorOperations
 import TorchLeanExamples.DeepDives.WidgetGallery
+import TorchLeanExamples.Models.Classical.KNN
 import TorchLeanExamples.Models.RL.GymnasiumRollout
 import TorchLeanExamples.Models.RL.PPOGridWorld.View
 import TorchLeanExamples.Models.Sequence.GPT2BlockBound
@@ -255,8 +271,23 @@ import TorchLeanExamples.Reveal.Sum
 import TorchLeanExamples.Runner
 import TorchLeanExamples.Transcendentals
 import TorchLeanExamples.Verification.CLI
-import TorchLeanExamples.Verification.ODE.ArithParseLanguage
+import TorchLeanExamples.Verification.Instances.CrossEntropy
+import TorchLeanExamples.Verification.Instances.Operators
 import TorchLeanExamples.Verification.RobustMLP
+import TorchLeanExamples.Zoo.CausalTransformer.Decode
+import TorchLeanExamples.Zoo.DeepONet
+import TorchLeanExamples.Zoo.Diffusion.Loss
+import TorchLeanExamples.Zoo.GMM
+import TorchLeanExamples.Zoo.HMM
+import TorchLeanExamples.Zoo.KNN
+import TorchLeanExamples.Zoo.LogisticRegression
+import TorchLeanExamples.Zoo.NaiveBayes
+import TorchLeanExamples.Zoo.PCA
+import TorchLeanExamples.Zoo.RandomForest
+import TorchLeanExamples.Zoo.SVM
+import TorchLeanExamples.Zoo.Transformer.Decode
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanTest.GPU.Checks
 import TorchLeanTest.Suite
 import TorchLeanTest.Tree.Suite
 
@@ -265,26 +296,129 @@ import TorchLeanTest.Tree.Suite
 
 `scripts/lake.sh lint` builds the libraries and then runs this file with `lean`. Its imports reach
 every module under `TorchLean/`, `TorchLeanExamples/` and `TorchLeanTest/` but the roots of the
-other executables, and `scripts/checks/dependency_audit.py` fails when they miss one. It reaches
-the test modules through `TorchLeanTest.Suite`, the root of the test executable, and
-`TorchLeanTest.Tree.Suite`, the device checks of `tree_tests`, which together import each of
-them. A module does not import the private theorems of the modules it reads, nor the bodies of
-their definitions that are not exposed, so this file is not a module.
+executables, and `scripts/checks/dependency_audit.py` fails when they miss one.
+It reaches the test modules through `TorchLeanTest.Suite`, the suite of the test executable,
+`TorchLeanTest.Tree.Suite`, the device checks of `tree_tests`, and `TorchLeanTest.GPU.Checks`, the
+checks of `gpu_checks`, which together import each of them. A module does not import the private
+theorems of the modules it reads, nor the bodies of their definitions that are not exposed, so this
+file is not a module.
 
 ## The environment linters
 
-The environment linters of Batteries and Mathlib (`#lint`) run over every declaration of the
-modules under `TorchLean/`: missing docstrings, simp lemmas whose left-hand side simp rewrites
-first, unused arguments and `have`s, instances that never apply, and the rest of the default set
-but `structureInType`, which in Lean 4.37 fails on a structure with private fields: it looks up
-their projections by public names. A deliberate exception carries `nolint` with its reason.
+The environment linters of Batteries and Mathlib (`#lint`) run over every declaration of the modules
+under `TorchLean/` and of the models under `TorchLeanExamples/Zoo/`: missing docstrings, simp lemmas
+whose left-hand side simp rewrites first, unused arguments and `have`s, instances that never apply,
+and the rest of the default set but `structureInType`, which in Lean 4.37 fails on a structure with
+private fields: it looks up their projections by public names. A deliberate exception carries
+`nolint` with its reason.
+
+## The trust check
+
+It reads every declaration of the modules under `TorchLean/`, `TorchLeanExamples/` and
+`TorchLeanTest/` with `@[extern]` or `@[implemented_by]`, whose compiled code Lean does not check,
+but those that Lean makes itself (the `ctorIdx` of each inductive type), and fails when one has no
+`@[trusted]` (`TorchLean/Tensor/Trust.lean`), when a declaration has `@[trusted]` but neither, when
+the Lean function an entry names does not resolve to one declaration, in the namespace and open
+declarations recorded with it, and at an `unsafe` term, whose auxiliary definitions no attribute
+describes. From these entries it generates the part "native declarations" of
+`docs/TRUST_BOUNDARIES.md`: each reason's sentence, then each declaration of that
+reason with its C symbol or implementation, the function it is trusted to compute and its claim of
+`TorchLean/CUDA/LibTorch/Claim.lean`, if it has one. It also generates the part "operator entries":
+for every constructor of `TorchLean.Op`, applied to free variables, the StableHLO form that
+`Op.stablehlo` reduces to and whether `LibTorch.OpKernel.ofOp` and `LibTorch.OpKernel.generated`
+reduce to an entry, each at every case of the attributes the reduction is stuck on that are values
+of a nonrecursive inductive type, taken through their constructors (`TrustCheck.cases`); one stuck
+on a number, a list or a shape is listed as depending on it. The check fails when a part of the
+file is not what it generates, and with `TORCHLEAN_WRITE_TRUST=1` in the environment it writes the
+parts instead.
+
+## The roundoff baseline
+
+`scripts/checks/roundoff_outcomes.tsv` records the outcome of every route that `#roundoff_coverage`
+analyzed in an imported module: the operator, the route, the scalar, the mode and the outcomes. The
+check fails when the analyses give other lines, and names the proved results that are lost, the
+other changed outcomes and the new analyses. With `TORCHLEAN_WRITE_ROUNDOFF=1` it writes the file
+instead, which a commit that changes outcomes includes.
 
 ## The axiom check
 
-It runs `Lean.collectAxioms`, the function behind `#print axioms`, on every theorem of the imported
-modules under those directories, including private theorems and the ones Lean generates, such as
-equation lemmas and the auxiliary theorems of a definition's proofs. It fails unless each depends on
-at most `propext`, `Classical.choice` and `Quot.sound`.
+`TorchLean.Axioms.check` runs `Lean.collectAxioms`, the function behind `#print axioms`, on every
+theorem of the imported modules under those directories, including private theorems and the ones
+Lean generates, such as equation lemmas and the auxiliary theorems of a definition's proofs. It
+fails unless each depends on at most `propext`, `Classical.choice` and `Quot.sound`. The Rust
+bridge runs the same check on its own libraries (`languages/rust/scripts/Axioms.lean`).
+
+## The statement dump
+
+With `TORCHLEAN_STATEMENTS=FILE` in the environment, the file also writes the public declarations of
+the modules under those directories to `FILE`, one line each, and `scripts/checks/statements.py`
+compares the dumps of two trees: no declaration of the first may be missing from the second or have
+another kind or type, unless a rename or an accepted change says so. A line has five fields
+separated by tabs: the name, the kind, the module, the origin and the type. The type is printed with
+full names, without notation, field notation or coercion arrows, with every implicit argument and
+universe explicit, each instance argument of an application as `_` and each proof inside it as `⋯`,
+so a statement keeps its text when the instances or proofs inside it change. A type with more than
+`StatementDump.printedNodes` nodes to print, as many theorems that `#roundoff_coverage` generates
+have, is written as `#digest:` and a 64-bit digest of its expression, instances and proofs
+included.
+
+The dump lists a declaration unless it is private, a recursor, or one that Lean generates from
+another (Lean's test `isAutoDeclOrPrivate_Internal`: matchers, auxiliary proofs, injectivity
+theorems, `casesOn` and the like) without a declaration range of its own. A name that Lean reserves
+and adds when a proof first asks for it, such as the equation lemma `f.eq_1`, is listed once when
+`f` is, with the module of `f` and the origin `reserved`. The origin of a theorem with a declaration
+range whose statement is that of an earlier one up to the names of bound variables, or of a
+definition with a declaration range whose type and value are those of an earlier one, is `=` and the
+earlier declaration's name; both comparisons read the matchers and auxiliary proofs that Lean made
+for a declaration as what they stand for, and a definition whose value is a literal, a named
+constant such as a batch size, is compared with none. Every other origin is `-`.
+`statements.py --duplicates` counts these copies (DUPTHM and DUPDEF).
+
+## The casing check
+
+`TorchLean.Casing.check` reads every inductive type of the modules under those directories whose
+type ends in `Prop`, with any parameters and indices, structures and classes of `Prop` included.
+Its constructors are proofs, named in snake_case as `Or.inl` and `Relation.ReflTransGen.tail` are,
+so the check fails on each constructor whose name after the inductive's has an uppercase letter,
+and gives its snake_case form.
+
+## The injectivity names check
+
+`TorchLean.Injectivity.check` reads every theorem of the modules under those directories whose
+name's conclusion ends in `inj` or `injective`. As in Mathlib's naming conventions, one that ends in
+`inj`, as `toInteger_inj`, states an iff, and one that ends in `injective` states
+`Function.Injective` (or another predicate named `Injective` or `Injective2`, or an iff whose left
+side is one), unless another word of the name or its namespace gives the head of its conclusion,
+as `Set.injOn_iff_injective` and `Fintype.not_injective_of_card_lt` do; an equation, as written or
+behind a reducible definition, is never right. So the check fails on each that concludes otherwise,
+and says which name its conclusion takes. A one-way fact `f a = f b → a = b` is stated as
+`Function.Injective f` where it can be, and is otherwise named after its conclusion and hypotheses,
+as `eq_of_toUInt64_eq`.
+
+## The dispatch check
+
+`TorchLean.Dispatch.check` reads every implementation table under `TorchLean/`
+(`TorchLean.Backend.Implementation`: the reference table, LibTorch's table and the generated one)
+and the definitions their values reach. It fails on each alternative of a match there whose result
+depends on the operator, as a kernel typed by its ports does, that binds an order site
+(`Tensor.ReduceOrder`) or a schedule site (`Softmax.Schedule`) of an operator (`TorchLean.Op`) and
+never reads it, which would pick the kernel of one order for every order. The build that the lint
+needs refuses the other way to pick one, a pattern that leaves an order out, with
+`linter.patternDefaults` (below), in every module that imports the operator table.
+
+## The pattern check
+
+`linter.patternDefaults` (`TorchLean.Tensor.Patterns`) makes a constructor pattern written with a
+leading dot that leaves out a field with a default an error, in every file that loads its module,
+whether the pattern was written by hand, by a macro or by an elaborator: Lean fills such a field in
+with its default, so `| .linear => ...` matches the left fold only. The build that the lint needs
+runs it in TorchLean's modules. `TorchLean.Patterns.check` reads every constructor of the modules
+under `TorchLean/` and `TorchLeanExamples/`, the libraries whose types other code names, and fails
+on each that has an explicit field with a default and is declared in a module that does not pass
+the linter's module on to its importers (a public import of it, directly or through public
+imports), since a file that matches on it would not run the linter. A test of `TorchLeanTest`
+declares two such constructors, one in a module without the linter and one in a module that
+imports it without `public`, to show that the check fails on both.
 
 ## The coverage check
 
@@ -348,37 +482,787 @@ each constructor of its attributes, such as the reduction of a pooling, the chec
 `NumericalCertificate.rangeTransfer?` and the `source` field of its entry at a node of the operator,
 and fails when they do not reduce or when an operator with an `enclosure` certificate has no
 transfer that derives the node's range from its parents. Its message counts the operators whose
-transfer derives a range, those of them with an `enclosure` certificate, and names the others. -/
+transfer derives a range, those of them with an `enclosure` certificate, and names the others.
+
+## The options check
+
+`TorchLean.Options.check` (`TorchLean.Tensor.Options.Check`) checks the user-facing files against
+the option tables that `plain_options` declares and the words of `TorchLean.Tensor.Options.Words`,
+in the namespace `TorchLean.Options.Words` that configuration code (the examples, guide pages and
+tests that open it, and the Lean blocks of the Markdown files) opens: the examples through their
+`.ilean` files, the guide pages whole, the code of the Markdown files, the comments of the libraries
+and the Python sources, and the tests' opens and, through their `.ilean` files, their proofs. It
+reads the opens, blocks and proofs of Lean code with Lean's parser, each open as Lean's `open`
+elaborates it. It fails on a value written with a leading dot, or with its type's name where it has
+a word or holds one of FloatLib's formats, on a format given by another name than FloatLib's, on an
+option type's namespace opened in a user-facing Lean file or in the configuration code of a test or
+of the Markdown, on a library module that opens the words namespace, on a declaration in it, on a
+word, a format or an option type's value given a second name by an `export`, or a word or a format
+by an open's `renaming`, on a proof (a theorem, a lemma or an example) of an example module, a test
+or a Lean block of a Markdown file that uses a word, on an open of configuration code that names no
+namespace the lint knows, on an ambiguous word, a word for a format and a value name that could be a
+word but is none, and on a type of a setting with a default that has no table and is not listed
+below as data. The guide's pages
+open Verso's namespaces, which the lint does not import, so their opens of those are left to the
+guide's generator, which checks the pages with their imports (`TorchLean.Options.checkPages`). With
+`TORCHLEAN_OPTIONS_TABLE` set to a path, it writes the table of spellings there: type, value and
+spelling, one row per value. -/
 
 open Lean Meta Elab Command
 
+/-- The roots of the libraries whose modules the trust check, the axiom check and the statement dump
+read. -/
+def libraryRoots : List Name := [`TorchLean, `TorchLeanExamples, `TorchLeanTest]
+
+namespace TrustCheck
+
+open TorchLean.Trust
+
+/-- The trust ledger, whose generated parts the check compares. -/
+def ledger : System.FilePath := "docs/TRUST_BOUNDARIES.md"
+
+/-- The line that opens the generated part `part` of the ledger. -/
+def opening (part : String) : String :=
+  s!"<!-- Generated: {part}. scripts/checks/Library.lean writes it \
+    (TORCHLEAN_WRITE_TRUST=1 scripts/lake.sh lint). -->"
+
+/-- The line that closes the generated part `part` of the ledger. -/
+def closing (part : String) : String := s!"<!-- End of the generated {part}. -->"
+
+/-- The lines of `text` between the lines `opening part` and `closing part`, and the lines before
+and after them, or none when `text` does not have both once and in that order. -/
+def split? (text part : String) : Option (List String × List String × List String) := do
+  let lines := text.splitOn "\n"
+  let i ← lines.idxOf? (opening part)
+  let j ← lines.idxOf? (closing part)
+  guard (i < j && lines.count (opening part) == 1 && lines.count (closing part) == 1)
+  return (lines.take (i + 1), (lines.drop (i + 1)).take (j - i - 1), lines.drop j)
+
+/-- `words` as lines of at most `width` columns, the first starting with `first` and the others with
+`rest`; a word longer than a line has a line of its own. -/
+def wrap (first rest : String) (words : List String) (width : Nat := 100) : List String :=
+  let (lines, last) := words.foldl (init := (([] : List String), first)) fun (lines, line) word =>
+    if line == first || line == rest then (lines, line ++ word)
+    else if line.length + 1 + word.length ≤ width then (lines, line ++ " " ++ word)
+    else (lines ++ [line], rest ++ word)
+  lines ++ [last]
+
+/-- The words of `text`, separated by spaces and line breaks. -/
+def words (text : String) : List String :=
+  (text.replace "\n" " ").splitOn " " |>.filter (· ≠ "")
+
+/-- A paragraph of `text`, wrapped at 100 columns. -/
+def paragraph (text : String) : List String :=
+  wrap "" "" (words text)
+
+/-- A bullet of `text`, wrapped at 100 columns with its later lines indented. -/
+def bullet (text : String) : List String :=
+  wrap "- " "  " (words text)
+
+/-- `name` as its users write it, without the private prefix. -/
+def shown (name : Name) : String :=
+  s!"`{privateToUserName name}`" ++ if isPrivateName name then " (private)" else ""
+
+/-! ## Native declarations -/
+
+/-- A declaration of the libraries whose compiled code Lean does not check. -/
+structure Native where
+  /-- The declaration. -/
+  name : Name
+  /-- Its module. -/
+  module : Name
+  /-- The line it starts on. -/
+  line : Nat
+  /-- The C symbol or inline C expression of its `@[extern]`, or the definition of its
+  `@[implemented_by]`. -/
+  code : String
+  /-- Whether it has a body of its own, which proofs see: not an `opaque`. -/
+  hasBody : Bool
+  /-- Its `@[trusted]` entry. -/
+  entry? : Option Entry
+
+/-- Whether Lean made `name` while elaborating another declaration: the `ctorIdx` of an inductive
+type, private ones included, whose `@[implemented_by]` Lean writes itself, or a name that
+`isAutoDeclOrPrivate_Internal` takes without its private prefix, as the auxiliary definitions of an
+`unsafe` term. -/
+def generated (name : Name) : CoreM Bool := do
+  if let .str parent "ctorIdx" := name then
+    if let some (.inductInfo _) := (← getEnv).find? parent then return true
+  isAutoDeclOrPrivate_Internal (privateToUserName name)
+
+/-- Whether `name` is an auxiliary definition of an `unsafe` term, whose compiled code is the
+term's unchecked one. -/
+def unsafeAuxiliary (name : Name) : Bool :=
+  match privateToUserName name with
+  | .str _ last => last.startsWith "unsafe_"
+  | _ => false
+
+/-- The declarations of the modules under `roots` with `@[extern]` or `@[implemented_by]` that
+Lean did not make itself (`generated`), by module and line; those with `@[trusted]` but neither;
+and the auxiliary definitions of `unsafe` terms among them. -/
+def natives (roots : List Name) : CoreM (Array Native × Array Name × Array Name) := do
+  let env ← getEnv
+  let mut found := #[]
+  let mut stray := #[]
+  let mut unsafes := #[]
+  for module in env.header.moduleNames, data in env.header.moduleData do
+    unless roots.any (·.isPrefixOf module) do continue
+    for name in data.constNames do
+      let entry? := trustedAttr.getParam? env name
+      let code? := if isExtern env name then
+          some <| match (getExternAttrData? env name).bind (getExternEntryFor · `c) with
+            | some (.inline _ pattern) => s!"the C expression `{pattern}`"
+            | _ => s!"`{(getExternNameFor env `c name).getD (toString name)}`"
+        else (Compiler.implementedByAttr.getParam? env name).map fun f =>
+          s!"implemented by `{privateToUserName f}`"
+      let some code := code? |
+        if entry?.isSome then stray := stray.push name
+        continue
+      if ← generated name then
+        if unsafeAuxiliary name then unsafes := unsafes.push name
+        continue
+      let line := ((← findDeclarationRanges? name).map (·.range.pos.line)).getD 0
+      let hasBody := match env.find? name with
+        | some (.opaqueInfo _) | some (.axiomInfo _) => false
+        | _ => true
+      found := found.push { name, module, line, code, hasBody, entry? }
+  let before (a b : Native) : Bool :=
+    a.module.toString < b.module.toString || (a.module == b.module && a.line < b.line)
+  return (found.qsort before, stray, unsafes)
+
+/-- The ledger's line of a native declaration whose entry resolves to `function?`: the
+declaration, its code and what that code is trusted to compute, and the claim `N.Claim.f` of a
+declaration `N.f` where one is declared. -/
+def Native.text (env : Environment) (n : Native) (function? : Option Name) : List String :=
+  let computes := match function?, n.hasBody with
+    | some f, _ => s!"`{privateToUserName f}`"
+    | none, true => "its own body"
+    | none, false => "no Lean model"
+  let user := privateToUserName n.name
+  let claim := match user with
+    | .str space last => if env.contains (space ++ `Claim ++ Name.mkSimple last) then
+        s!"; claim `{space ++ `Claim ++ Name.mkSimple last}`" else ""
+    | _ => ""
+  bullet s!"{shown n.name}, {n.code}: {computes}{claim}"
+
+/-- The generated part "native declarations" of the ledger from `natives`, each with the function
+its entry resolves to: a count, then each reason of `Reason.all` with its sentence and its
+declarations. -/
+def nativeSection (env : Environment) (natives : Array (Native × Entry × Option Name)) :
+    MetaM (List String) := do
+  let externs := (natives.filter fun (n, _) => !n.code.startsWith "implemented by").size
+  let how := if externs == natives.size then "every one calling C (`@[extern]`)" else
+    s!"{externs} calling C (`@[extern]`) and {natives.size - externs} another \
+      definition (`@[implemented_by]`)"
+  let mut lines := paragraph s!"{natives.size} declarations of the libraries compile to code that \
+    Lean does not check, {how}. Each says with \
+    `@[trusted]` (`TorchLean/Tensor/Trust.lean`) why that code is trusted, and the Lean function \
+    it is trusted to compute: a function named, its own body, or no Lean model for an `opaque`. \
+    A claim is the trusted premise of `TorchLean/CUDA/LibTorch/Claim.lean` about the declaration."
+  for reason in Reason.all do
+    let members := natives.filter fun (_, entry, _) => entry.reason == reason
+    if members.isEmpty then continue
+    let constructor := ``TorchLean.Trust.Reason ++ reason.name
+    let sentence := ((← findDocString? env constructor).getD "").trimAscii.toString
+    lines := lines ++ ["", s!"### `{reason.name}` ({members.size})", ""] ++ paragraph sentence ++
+      [""] ++ members.toList.flatMap fun (n, _, f) => n.text env f
+  return lines
+
+/-! ## Operator entries -/
+
+/-- Whether values of `type` are taken through their constructors one at a time: a nonrecursive
+inductive type without indices with at least two constructors, such as `Bool` or the rounding of
+a division, which is not a proposition. -/
+def splittable? (type : Expr) : MetaM (Option (List Name)) := do
+  if ← isProp type then return none
+  let .const name _ := (← whnf type).getAppFn | return none
+  let some (.inductInfo info) := (← getEnv).find? name | return none
+  if info.isRec || info.numIndices != 0 || info.ctors.length < 2 then return none
+  return some info.ctors
+
+/-- `e` with its head constant unfolded: a definition, a match (whose matcher `unfoldDefinition?`
+leaves alone) or a `casesOn`, applied to the arguments of `e`. -/
+def unfoldHead? (e : Expr) : MetaM (Option Expr) := do
+  if let some e ← unfoldDefinition? e then return some e
+  let .const name levels := e.getAppFn | return none
+  let some info := (← getEnv).find? name | return none
+  unless info.hasValue do return none
+  return some ((← instantiateValueLevelParams info levels).beta e.getAppArgs)
+
+/-- The free variable that `e`, in weak head normal form, is stuck on, at most `fuel` steps deep:
+a discriminant of a match or the major premise of a recursor that is one or is stuck itself, or
+else the one that the unfolded head is stuck on, so that a match on an attribute of a constructor
+is found through the `casesOn` of the constructor. -/
+partial def stuckOn? (e : Expr) : Nat → MetaM (Option Expr)
+  | 0 => pure none
+  | fuel + 1 => do
+    if e.isFVar then return some e
+    if let .proj _ _ s := e then return ← stuckOn? (← whnf s) fuel
+    if let some app ← matchMatcherApp? e then
+      for discriminant in app.discrs do
+        if let some x ← stuckOn? (← whnf discriminant) fuel then return some x
+    if let .const name _ := e.getAppFn then
+      if let some (.recInfo info) := (← getEnv).find? name then
+        if let some major := e.getAppArgs[info.getMajorIdx]? then
+          return ← stuckOn? (← whnf major) fuel
+    let some e ← unfoldHead? e | return none
+    stuckOn? (← whnfCore e) fuel
+
+/-- The answers of a reduction at the cases of the attributes it is stuck on: an answer, `none`
+where it is stuck on an attribute that is not taken through its constructors (a number, a list or
+a shape), or the constructors of the attribute it is stuck on, each with the answers there. -/
+inductive Answers (α : Type) where
+  /-- One answer for every value of the attributes left. -/
+  | leaf (answer : Option α)
+  /-- The answers at each constructor of the attribute named `name`. -/
+  | split (name : String) (branches : Array (String × Answers α))
+  deriving Inhabited
+
+/-- The answers of `answer` at the operator `op`, a constructor applied to free variables, at each
+case of the attributes it is stuck on that `splittable?` takes through their constructors, with a
+split where all the answers below are one answer replaced by it. -/
+partial def cases {α : Type} [BEq α] (answer : Expr → MetaM (Option α ⊕ Expr)) (op : Expr)
+    (fuel : Nat) : MetaM (Answers α) := do
+  match ← answer op with
+  | .inl a => return .leaf a
+  | .inr stuck =>
+    let some x ← stuckOn? stuck 24 | return .leaf none
+    let type ← whnf (← inferType x)
+    let some constructors ← splittable? type | return .leaf none
+    if fuel = 0 then return .leaf none
+    let name := (← x.fvarId!.getUserName).eraseMacroScopes
+    let mut branches : Array (String × Answers α) := #[]
+    for constructor in constructors do
+      let some (.ctorInfo info) := (← getEnv).find? constructor | continue
+      let head := mkAppN (.const constructor type.getAppFn.constLevels!)
+        (type.getAppArgs.extract 0 info.numParams)
+      let below ← forallTelescope (← inferType head) fun fields _ =>
+        cases answer (op.replaceFVar x (mkAppN head fields)) (fuel - 1)
+      branches := branches.push (constructor.getString!, below)
+    let leafOf (answers : Answers α) : Option (Option α) := match answers with
+      | .leaf a => some a
+      | .split .. => none
+    if let some (some first) := branches[0]?.map (leafOf ·.2) then
+      if branches.all (leafOf ·.2 == some first) then return .leaf first
+    return .split name.toString branches
+
+/-- `cases` with a heartbeat budget of its own, and none where it throws, as when the reduction
+runs out of heartbeats: the operator is then listed as not reduced. -/
+def casesOrNone {α : Type} [BEq α] (answer : Expr → MetaM (Option α ⊕ Expr)) (op : Expr) :
+    MetaM (Option (Answers α)) :=
+  tryCatchRuntimeEx (some <$> (withCurrHeartbeats <| withoutModifyingState <| cases answer op 6))
+    fun _ => pure none
+
+/-- The text of answers: an answer, `at some values`, or for a split the constructors with one
+text below together, as `` `policy := unclamped`: `stablehlo.sqrt`; `policy := clampNegative`:
+refused ``, with a split below in parentheses. -/
+partial def Answers.render {α : Type} (render : α → String) : Answers α → String
+  | .leaf a => (a.map render).getD "at some values"
+  | .split name branches =>
+    let texts := branches.map fun (constructor, below) => (constructor, match below with
+      | .leaf _ => below.render render
+      | .split .. => s!"({below.render render})")
+    let distinct := texts.foldl (fun all (_, text) => if all.contains text then all else
+      all.push text) #[]
+    "; ".intercalate <| distinct.toList.map fun text =>
+      let shown := (texts.filter (·.2 == text)).toList.map fun (c, _) => s!"`{name} := {c}`"
+      s!"{" or ".intercalate shown}: {text}"
+
+/-- How `Op.stablehlo` writes an operator: `stablehlo.<name>` for one operation, `composite` for a
+composite, `refused` (with the reason where it is a literal), or the term it is stuck on. -/
+def stablehloForm (op : Expr) : MetaM (Option String ⊕ Expr) := do
+  let settings ← mkFreshExprMVar (mkConst ``TorchLean.IR.StableHLO.Settings)
+  let e ← mkAppM ``TorchLean.Op.stablehlo #[op, settings]
+  let some e ← unfoldDefinition? e | return .inl none
+  let e ← whnfCore e
+  let literal (x : Expr) : Option String := match x with
+    | .lit (.strVal s) => some s
+    | _ => none
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.op then
+    return .inl ((literal e.getAppArgs[0]!).map (s!"`{·}`"))
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.compare then
+    return .inl ((literal e.getAppArgs[0]!).map (s!"`stablehlo.compare` {·}"))
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.single then return .inl (some "composite")
+  let e ← whnf e
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.plain then return .inl (some "one operation")
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.composite then return .inl (some "composite")
+  if e.isAppOf ``TorchLean.IR.StableHLO.Form.refused then
+    return .inl <| some <| match literal (← instantiateMVars e.getAppArgs[0]!) with
+      | some reason => s!"refused: {reason}"
+      | none => "refused"
+  return .inr e
+
+/-- Whether the CUDA table `table`, a function from an operator to `Option` of an entry, has an
+entry for `op`, or the term it is stuck on. -/
+def hasEntry (table : Name) (op : Expr) : MetaM (Option Bool ⊕ Expr) := do
+  let e ← whnf (← mkAppM table #[op])
+  if e.isAppOf ``Option.some then return .inl (some true)
+  if e.isAppOf ``Option.none then return .inl (some false)
+  return .inr e
+
+/-- The generated part "operator entries" of the ledger: for every constructor of `TorchLean.Op`,
+its StableHLO form and whether the CUDA tables of LibTorch and of generated kernels have an entry,
+each at every case of the attributes the answer depends on. -/
+def operatorSection : MetaM (List String) := do
+  let tables := [``TorchLean.LibTorch.OpKernel.ofOp, ``TorchLean.LibTorch.OpKernel.generated]
+  for name in ``TorchLean.Op.stablehlo :: tables do
+    unless (← getEnv).contains name do
+      throwError "the trust check: {name} is not declared, so the operator entries cannot be read"
+  let some (.inductInfo table) := (← getEnv).find? ``TorchLean.Op |
+    throwError "the trust check: no operator table"
+  let mut forms : Std.HashMap String (Array String) := {}
+  let mut formOrder : Array String := #[]
+  let mut varied : Array String := #[]
+  let mut entries : Array (Array String) := #[#[], #[], #[]]
+  let mut entryCases : Array String := #[]
+  let entry (b : Bool) : String := if b then "an entry" else "none"
+  for constructor in table.ctors do
+    let tag := s!"`{constructor.getString!}`"
+    let head ← mkConstWithFreshMVarLevels constructor
+    let (form, answers) ← forallTelescope (← inferType head) fun attributes _ => do
+      let op := mkAppN head attributes
+      return (← casesOrNone stablehloForm op,
+        ← tables.mapM fun table => casesOrNone (hasEntry table) op)
+    match form with
+    | some (.leaf (some form)) =>
+      let key := if form.startsWith "`" then "one operation" else form
+      let shown := if form.startsWith "`" then s!"{tag} ({form})" else tag
+      unless forms.contains key do formOrder := formOrder.push key
+      forms := forms.insert key ((forms.getD key #[]).push shown)
+    | some answers => varied := varied.push s!"{tag}: {answers.render id}"
+    | none => varied := varied.push s!"{tag}: not reduced by the check"
+    match answers with
+    | [some (.leaf (some true)), _] => entries := entries.modify 0 (·.push tag)
+    | [some (.leaf (some false)), some (.leaf (some true))] =>
+      entries := entries.modify 1 (·.push tag)
+    | [some (.leaf (some false)), some (.leaf (some false))] =>
+      entries := entries.modify 2 (·.push tag)
+    | [libtorch, generated] =>
+      let part (label : String) : Option (Answers Bool) → String
+        | some answers => s!"{label} {answers.render entry}"
+        | none => s!"{label} not reduced by the check"
+      entryCases := entryCases.push
+        s!"{tag}: {part "LibTorch" libtorch}; {part "generated" generated}"
+    | _ => pure ()
+  let list (words : Array String) := wrap "" "" (", ".intercalate words.toList |>.splitOn " ")
+  let mut lines := paragraph s!"The {table.ctors.length} constructors of `TorchLean.Op`, by \
+    their StableHLO form (`Op.stablehlo`: one operation of the StableHLO specification, a \
+    composite `torchlean.<tag>` holding the step, or refused with the reason given) and by their \
+    CUDA entries (LibTorch's, `LibTorch.OpKernel.ofOp`, and the generated one, \
+    `LibTorch.OpKernel.generated`). An operator whose answer depends on its attributes is listed \
+    with each case; \"at some values\" marks one that depends on a number, a list or a shape."
+  lines := lines ++ ["", "### StableHLO forms"]
+  let heading (key : String) : String :=
+    if key == "one operation" then "One operation of the specification:"
+    else if key == "composite" then "A composite `torchlean.<tag>`:"
+    else if key == "refused" then "Refused:"
+    else s!"Refused, as {(key.drop 9).toString}:"
+  for key in formOrder do
+    lines := lines ++ [""] ++ paragraph (heading key) ++ list (forms.getD key #[])
+  unless varied.isEmpty do
+    lines := lines ++ ["", "Depending on the attributes:", ""] ++ varied.toList.flatMap bullet
+  lines := lines ++ ["", "### CUDA entries", "", "LibTorch's entry:"] ++ list entries[0]! ++
+    ["", "No entry of LibTorch's, a generated entry:"] ++ list entries[1]! ++
+    ["", "No CUDA entry:"] ++ list entries[2]!
+  unless entryCases.isEmpty do
+    lines := lines ++ ["", "Depending on the attributes:", ""] ++ entryCases.toList.flatMap bullet
+  return lines
+
+/-! ## The check -/
+
+/-- The ledger with the generated part `part` replaced by `body`, or an error when it does not
+have the part's opening and closing lines. -/
+def replacePart (text part : String) (body : List String) : Except String String := do
+  let some (before, _, after) := split? text part |
+    throw s!"{ledger} has no generated part \"{part}\": the lines `{opening part}` and \
+      `{closing part}`, once each and in that order"
+  return "\n".intercalate (before ++ body ++ after)
+
+end TrustCheck
+
+open TrustCheck TorchLean.Trust in
 run_cmd do
   let env ← getEnv
   if env.header.isModule then
-    throwError "the axiom check reads private theorems, which a module does not import: run it \
-      in a file that is not a module"
-  let standard := #[``propext, ``Classical.choice, ``Quot.sound]
-  let roots := [`TorchLean, `TorchLeanExamples, `TorchLeanTest]
-  let mut modules : Nat := 0
-  let mut theorems : Nat := 0
-  let mut offenders := #[]
+    throwError "the trust check reads private declarations, which a module does not import: run \
+      it in a file that is not a module"
+  let (found, stray, unsafes) ← liftCoreM <| natives libraryRoots
+  let mut problems : Array String := #[]
+  for name in unsafes do
+    problems := problems.push s!"{privateToUserName name}: an `unsafe` term, whose compiled code \
+      no `@[trusted]` can describe: write it as a declaration with `@[implemented_by]` and \
+      `@[trusted]`"
+  let reasons := ", ".intercalate (Reason.all.map (s!"`{·.name}`"))
+  for name in stray do
+    problems := problems.push s!"{privateToUserName name} has `@[trusted]` but neither `@[extern]` \
+      nor `@[implemented_by]`: remove the attribute"
+  let mut resolved := #[]
+  for n in found do
+    let some entry := n.entry? |
+      problems := problems.push s!"{privateToUserName n.name} ({n.code}, {n.module}) has no \
+        `@[trusted]`: add `trusted <reason> <function>` to its attributes, with the reason one of \
+        {reasons} (TorchLean.Trust.Reason) and the Lean function its compiled code is trusted to \
+        compute, left out where that is its own body or no Lean definition describes it"
+    match entry.resolve env with
+    | .ok function? => resolved := resolved.push (n, entry, function?)
+    | .error message => problems := problems.push s!"{privateToUserName n.name}: the function of \
+        its `@[trusted]`: {message}"
+  unless problems.isEmpty do
+    throwError m!"the trust check:\n{"\n".intercalate problems.toList}"
+  let native ← liftTermElabM <| nativeSection env resolved
+  let operator ← liftTermElabM operatorSection
+  let text ← IO.FS.readFile ledger
+  let parts := [("native declarations", [""] ++ native ++ [""]),
+    ("operator entries", [""] ++ operator ++ [""])]
+  if (← IO.getEnv "TORCHLEAN_WRITE_TRUST").isSome then
+    let written ← parts.foldlM (init := text) fun text (part, body) =>
+      IO.ofExcept (replacePart text part body)
+    IO.FS.writeFile ledger written
+    logInfo m!"the trust check wrote the generated parts of {ledger}"
+  else
+    for (part, body) in parts do
+      let some (_, committed, _) := split? text part |
+        throwError "the trust check: {ledger} has no generated part \"{part}\": the lines \
+          `{opening part}` and `{closing part}`, once each and in that order"
+      unless committed == body do
+        let differs := (committed.zip body).findIdx? (fun (a, b) => a != b) |>.getD
+          (min committed.length body.length)
+        throwError "the trust check: the generated part \"{part}\" of {ledger} is not what the \
+          environment gives, from its line {differs + 1} on (committed \
+          `{committed[differs]?.getD ""}`, generated `{body[differs]?.getD ""}`): \
+          TORCHLEAN_WRITE_TRUST=1 scripts/lake.sh lint writes it"
+  let byReason := Reason.all.map fun r =>
+    s!"{(resolved.filter (·.2.1.reason == r)).size} {r.name}"
+  logInfo m!"the trust check: the {found.size} native declarations of the libraries have \
+    `@[trusted]` ({", ".intercalate byReason}), {(resolved.filter (·.2.2.isSome)).size} with a \
+    function, and the {parts.length} generated parts of {ledger} are what the environment gives"
+
+namespace RoundoffBaseline
+
+/-- The recorded outcome of every route analyzed with `#roundoff_coverage`. -/
+def baseline : System.FilePath := "scripts/checks/roundoff_outcomes.tsv"
+
+/-- The word of an outcome. -/
+def word : TorchLean.Roundoff.CoverageStatus → String
+  | .proved => "proved"
+  | .conditional => "conditional"
+  | .unsupported => "unsupported"
+  | .failed => "failed"
+
+/-- The baseline's lines of the analyses of the imported modules, sorted:
+the operator, the route (`-` for a declaration without one), the scalar, the mode and the outcomes
+of the analyses with these four, tab-separated. -/
+def lines (env : Environment) : List String := Id.run do
+  let mut outcomes : Std.HashMap String (Array String) := {}
+  for module in env.header.moduleNames do
+    let some index := env.getModuleIdx? module | continue
+    for entry in PersistentEnvExtension.getModuleEntries
+        TorchLean.Roundoff.coverageExtension env index do
+      let route := if entry.routeText.isEmpty then "-" else entry.routeText
+      let key := "\t".intercalate [toString entry.operator, route, entry.scalar, entry.mode]
+      outcomes := outcomes.insert key ((outcomes.getD key #[]).push (word entry.status))
+  return (outcomes.toList.map fun (key, words) =>
+    key ++ "\t" ++ ",".intercalate (words.qsort (· < ·)).toList).mergeSort (· ≤ ·)
+
+end RoundoffBaseline
+
+open RoundoffBaseline in
+run_cmd do
+  let current := lines (← getEnv)
+  let text := "\n".intercalate current ++ "\n"
+  if (← IO.getEnv "TORCHLEAN_WRITE_ROUNDOFF").isSome then
+    IO.FS.writeFile baseline text
+    logInfo m!"the roundoff baseline: wrote the {current.length} outcomes to {baseline}"
+    return
+  let recorded := ((← IO.FS.readFile baseline).splitOn "\n").filter (· ≠ "")
+  let keyOf (line : String) := "\t".intercalate ((line.splitOn "\t").take 4)
+  let outcomeOf (line : String) := ((line.splitOn "\t").drop 4).headD ""
+  let old : Std.HashMap String String :=
+    recorded.foldl (fun m line => m.insert (keyOf line) (outcomeOf line)) {}
+  let new : Std.HashMap String String :=
+    current.foldl (fun m line => m.insert (keyOf line) (outcomeOf line)) {}
+  let mut lost := #[]
+  let mut changed := #[]
+  for (key, before) in old.toList.mergeSort (fun a b => a.1 ≤ b.1) do
+    match new[key]? with
+    | none => lost := lost.push s!"{key}: {before}, now not analyzed"
+    | some now =>
+      if now != before then
+        let entry := s!"{key}: {before}, now {now}"
+        if (before.splitOn ",").count "proved" > (now.splitOn ",").count "proved" then
+          lost := lost.push entry
+        else changed := changed.push entry
+  let added := (current.filter fun line => !old.contains (keyOf line)).map
+    fun line => s!"{keyOf line}: {outcomeOf line}, not in the baseline"
+  unless lost.isEmpty && changed.isEmpty && added.isEmpty do
+    throwError m!"the roundoff baseline {baseline} differs from the analyses \
+      ({lost.size} proved results lost or routes gone, {changed.size} other outcomes changed, \
+      {added.length} new): a change that loses a proof needs a fix or a reason in the commit, \
+      which writes the baseline again with TORCHLEAN_WRITE_ROUNDOFF=1 scripts/lake.sh lint\n\
+      {"\n".intercalate (lost ++ changed ++ added.toArray).toList}"
+  logInfo m!"the roundoff baseline: the {current.length} outcomes of the analyses are those of \
+    {baseline}"
+
+run_cmd TorchLean.Axioms.check libraryRoots
+
+namespace StatementDump
+
+/-- The constant that `expand` applies to the statement of an auxiliary theorem it replaces, and
+that pairs a definition's type with its value in the key of `classify`. No declaration has this
+name. -/
+def marker : Name := `StatementDump.marker
+
+/-- Whether the constant `n`, which a type or a value names, is one that Lean made while elaborating
+a declaration: the matcher of a `match` (`f.match_1`, which declarations with the same `match`
+share), an auxiliary proof (`f.proof_1`) or another constant with an internal name that is not
+private (`f._unary`). -/
+def auxiliary (env : Environment) (n : Name) : Bool :=
+  isMatcherCore env n || (n.isInternal && !isPrivateName n) || match n with
+    | .str _ s => s.startsWith "proof_" && (s.drop 6).isNat
+    | _ => false
+
+/-- `e` with every auxiliary constant it names (`auxiliary`) replaced by what it stands for: a
+definition by its value, and a theorem by `marker` applied to its statement, since any two proofs
+of one statement are interchangeable. What is inserted is expanded in turn, `fuel` levels deep. Two
+declarations whose sources differ only in their names have equal expansions. -/
+partial def expand (env : Environment) (e : Expr) (fuel : Nat := 16) : Expr :=
+  if fuel == 0 then e else
+  e.replace fun
+    | .const n us =>
+      if !auxiliary env n then none else
+      match env.find? n with
+      | some (.thmInfo info) =>
+        some (.app (.const marker [])
+          (expand env (info.type.instantiateLevelParams info.levelParams us) (fuel - 1)))
+      | some info => info.value?.map fun v =>
+        expand env (v.instantiateLevelParams info.levelParams us) (fuel - 1)
+      | none => none
+    | _ => none
+
+/-- Declarations by the hash of a key, each key with the first declaration that had it. -/
+abbrev Classes := Std.HashMap UInt64 (Array (Expr × Name))
+
+/-- The first declaration of `classes` whose key is `key` (equal up to the names of bound variables
+and binder annotations), if there is one; otherwise `classes` records `name` as the first
+declaration with that key. -/
+def classify (classes : Classes) (key : Expr) (name : Name) : Option Name × Classes :=
+  let bucket := classes.getD key.hash #[]
+  match bucket.find? (·.1 == key) with
+  | some (_, first) => (some first, classes)
+  | none => (none, classes.insert key.hash (bucket.push (key, name)))
+
+/-- Whether a definition's value is a constant written as a literal: a number, string or character
+literal (also through `OfNat.ofNat`, `OfScientific.ofScientific` or `Neg.neg`) or a constructor
+without fields. Two definitions with such a value name one constant (a batch size, a format
+version), so `write` compares no such definition with another. -/
+partial def literal (env : Environment) (e : Expr) : Bool :=
+  match e with
+  | .lit _ => true
+  | .mdata _ b => literal env b
+  | _ =>
+    (e.isAppOfArity ``OfNat.ofNat 3 && (e.getArg! 1).isRawNatLit) ||
+    e.isAppOfArity ``OfScientific.ofScientific 5 ||
+    (e.isAppOfArity ``Neg.neg 3 && literal env (e.getArg! 2)) ||
+    (e.isAppOfArity ``Char.ofNat 1 && (e.getArg! 0).isRawNatLit) ||
+    match e.getAppFn with
+    | .const c _ => match env.find? c with
+      | some (.ctorInfo info) => info.numFields == 0
+      | _ => false
+    | _ => false
+
+/-- The binder annotations of the leading binders of a type. -/
+partial def binderInfos (type : Expr) (acc : Array BinderInfo := #[]) : Array BinderInfo :=
+  match type with
+  | .forallE _ _ b i => binderInfos b (acc.push i)
+  | _ => acc
+
+/-- The number of nodes of `e` that the dump's printer visits, as a tree: each shared subterm
+counted at each of its occurrences, and no instance argument of an application of a constant, which
+the printer shows as `_` (the binders of the constant's type say which arguments are instances). It
+is `bound + 1` if that is more. -/
+partial def printedSize (env : Environment) (bound : Nat) (e : Expr) :
+    StateM (ExprStructMap Nat) Nat := do
+  if let some n := (← get)[(e : ExprStructEq)]? then return n
+  let n : Nat ← match e with
+    | .app .. => do
+      let fn := e.getAppFn
+      let infos : Array BinderInfo := match fn with
+        | .const c _ => match env.find? c with
+          | some info => binderInfos info.type
+          | none => #[]
+        | _ => #[]
+      let mut total := 1 + (← printedSize env bound fn)
+      for arg in e.getAppArgs, i in [:e.getAppNumArgs] do
+        unless (infos[i]?.getD .default).isInstImplicit do
+          total := total + (← printedSize env bound arg)
+      pure total
+    | .lam _ t b _ | .forallE _ t b _ =>
+      pure (1 + (← printedSize env bound t) + (← printedSize env bound b))
+    | .letE _ t v b _ => pure (1 + (← printedSize env bound t) + (← printedSize env bound v) +
+      (← printedSize env bound b))
+    | .mdata _ b => printedSize env bound b
+    | .proj _ _ b => pure (1 + (← printedSize env bound b))
+    | _ => pure 1
+  let n := min n (bound + 1)
+  modify (·.insert e n)
+  return n
+
+/-- A digest of a universe level. -/
+def levelDigest : Level → UInt64
+  | .zero => 11
+  | .succ u => mixHash 13 (levelDigest u)
+  | .max u v => mixHash 17 (mixHash (levelDigest u) (levelDigest v))
+  | .imax u v => mixHash 19 (mixHash (levelDigest u) (levelDigest v))
+  | .param n => mixHash 23 (hash n)
+  | .mvar m => mixHash 29 (hash m.name)
+
+/-- A 64-bit digest of `e`: of its constants and their universe levels, its literals, bound
+variables, binder names and annotations, and its shape, with metadata left out as the printer
+leaves it out. Each shared subterm is digested once. -/
+partial def digest (e : Expr) : StateM (ExprStructMap UInt64) UInt64 := do
+  if let some d := (← get)[(e : ExprStructEq)]? then return d
+  let binder (tag : UInt64) (n : Name) (i : BinderInfo) (t b : UInt64) : UInt64 :=
+    mixHash tag (mixHash (mixHash (hash n) i.toUInt64) (mixHash t b))
+  let d : UInt64 ← match e with
+    | .bvar i => pure (mixHash 31 (hash i))
+    | .fvar x => pure (mixHash 37 (hash x.name))
+    | .mvar m => pure (mixHash 41 (hash m.name))
+    | .sort u => pure (mixHash 43 (levelDigest u))
+    | .const n us => pure (us.foldl (fun d u => mixHash d (levelDigest u)) (mixHash 47 (hash n)))
+    | .app f a => pure (mixHash 53 (mixHash (← digest f) (← digest a)))
+    | .lam n t b i => pure (binder 59 n i (← digest t) (← digest b))
+    | .forallE n t b i => pure (binder 61 n i (← digest t) (← digest b))
+    | .letE n t v b nondep =>
+      pure (mixHash 67 (mixHash (mixHash (hash n) (hash nondep))
+        (mixHash (← digest t) (mixHash (← digest v) (← digest b)))))
+    | .lit (.natVal v) => pure (mixHash 71 (hash v))
+    | .lit (.strVal s) => pure (mixHash 73 (hash s))
+    | .mdata _ b => digest b
+    | .proj s i b => pure (mixHash 79 (mixHash (hash s) (mixHash (hash i) (← digest b))))
+  modify (·.insert e d)
+  return d
+
+/-- The largest type, in the nodes that the printer visits (`printedSize`), that the dump prints.
+The types of the theorems that `#roundoff_coverage` generates are often larger, some by far (tens of
+millions of nodes as a tree, from a small graph of shared subterms that the printer writes out in
+full), and the dump writes their digest instead. -/
+def printedNodes : Nat := 10000
+
+/-- The type of a declaration as the dump writes it: printed under the options of the command that
+writes the dump, or `#digest:` and the 16 hexadecimal digits of `digest` if it has more than
+`printedNodes` nodes to print (`printedSize`). -/
+def typeText (type : Expr) : MetaM String := do
+  if Id.run ((printedSize (← getEnv) printedNodes type).run' {}) ≤ printedNodes then
+    return (← ppExpr type).pretty 1000000000
+  let hex := String.ofList (Nat.toDigits 16 (Id.run ((digest type).run' {})).toNat)
+  return "#digest:" ++ "".pushn '0' (16 - hex.length) ++ hex
+
+/-- The kind of a declaration, as the dump writes it. -/
+def kind : ConstantInfo → String
+  | .thmInfo _ => "theorem" | .defnInfo _ => "def" | .axiomInfo _ => "axiom"
+  | .opaqueInfo _ => "opaque" | .inductInfo _ => "inductive" | .ctorInfo _ => "constructor"
+  | .recInfo _ => "recursor" | .quotInfo _ => "quot"
+
+/-- Whether the dump lists the declaration `name`: it is public and no recursor, and it has a
+declaration range of its own or is not one that Lean generates from another declaration (Lean's
+test `isAutoDeclOrPrivate_Internal`: a matcher, an auxiliary proof, an injectivity theorem, the
+`casesOn` of an inductive type and the like). A name that Lean reserves, such as `f.eq_1`, is listed
+when its owner `f` is. -/
+partial def listed (name : Name) : CoreM Bool := do
+  let env ← getEnv
+  if isPrivateName name || name.isInternal || name.hasMacroScopes then return false
+  let some info := env.find? name | return false
+  if info matches .recInfo _ then return false
+  if isReservedName env name then return ← listed name.getPrefix
+  return (← findDeclarationRangesCore? name).isSome || !(← isAutoDeclOrPrivate_Internal name)
+
+/-- Write the declarations of the modules under `roots` that `listed` admits to `path`, one line
+each, as the section on the statement dump says, in the order of the modules and of their
+declarations. A name that several modules hold (an equation lemma made in each module that asked
+for it) is written once. Fails if a type does not print. -/
+def write (roots : List Name) (path : System.FilePath) : CommandElabM Unit := do
+  let env ← getEnv
+  let under (module : Name) := roots.any (·.isPrefixOf module)
+  let h ← IO.FS.Handle.mk path .write
+  let mut seen : NameSet := {}
+  let mut count := 0
+  let mut theorems : Classes := {}
+  let mut definitions : Classes := {}
+  let mut failed := #[]
   for module in env.header.moduleNames, data in env.header.moduleData do
-    unless roots.any (·.isPrefixOf module) do continue
-    let mut declared := 0
+    unless under module do continue
     for name in data.constNames do
-      let some (.thmInfo _) := env.find? name | continue
-      declared := declared + 1
-      let axioms ← collectAxioms name
-      unless axioms.all standard.contains do
-        offenders := offenders.push m!"{name} ({module}): {axioms}"
-    if declared > 0 then
-      modules := modules + 1
-      theorems := theorems + declared
-  unless offenders.isEmpty do
-    throwError m!"theorems with axioms other than propext, Classical.choice and Quot.sound:\n\
-      {MessageData.joinSep offenders.toList "\n"}"
-  logInfo m!"the {theorems} theorems of {modules} modules depend on at most propext, \
-    Classical.choice and Quot.sound"
+      if seen.contains name then continue
+      seen := seen.insert name
+      let some info := env.find? name | continue
+      let reserved := isReservedName env name
+      let home := if !reserved then module else
+        match env.getModuleIdxFor? name.getPrefix with
+        | some idx => env.header.moduleNames[idx.toNat]!
+        | none => module
+      unless under home do continue
+      try
+        let some (type, declared) ← liftTermElabM do
+            unless ← listed name do return none
+            let declared := (← findDeclarationRangesCore? name).isSome
+            return some (← typeText info.type, declared)
+          | continue
+        let mut origin := if reserved then "reserved" else "-"
+        if declared && !reserved then
+          let first? ← match info with
+            | .thmInfo _ => do
+              let (first?, classes) := classify theorems (expand env info.type) name
+              theorems := classes
+              pure first?
+            | .defnInfo value =>
+              if literal env value.value then pure none else do
+                let key := mkApp2 (.const marker []) (expand env value.type)
+                  (expand env value.value)
+                let (first?, classes) := classify definitions key name
+                definitions := classes
+                pure first?
+            | _ => pure none
+          if let some first := first? then origin := s!"={first}"
+        let type := (type.replace "\n" " ").replace "\t" " "
+        h.putStrLn s!"{name}\t{kind info}\t{home}\t{origin}\t{type}"
+        count := count + 1
+      catch e =>
+        failed := failed.push m!"{name}: {e.toMessageData}"
+  h.flush
+  unless failed.isEmpty do
+    throwError m!"the statement dump could not print these types:\n\
+      {MessageData.joinSep failed.toList "\n"}"
+  logInfo m!"{count} public declarations written to {path}"
+
+end StatementDump
+
+set_option pp.fullNames true in
+set_option pp.notation false in
+set_option pp.fieldNotation false in
+set_option pp.explicit true in
+set_option pp.instances false in
+set_option pp.universes true in
+set_option pp.coercions false in
+set_option pp.letVarTypes true in
+set_option pp.funBinderTypes true in
+set_option pp.piBinderTypes true in
+set_option pp.structureInstances false in
+set_option pp.deepTerms true in
+set_option pp.maxSteps 100000000 in
+set_option pp.unicode.fun true in
+run_cmd do
+  let some path ← IO.getEnv "TORCHLEAN_STATEMENTS" | return
+  StatementDump.write libraryRoots path
+
+run_cmd TorchLean.Casing.check libraryRoots
+
+run_cmd TorchLean.Injectivity.check libraryRoots
+
+run_cmd TorchLean.Patterns.check [`TorchLean, `TorchLeanExamples]
+
+run_cmd
+  TorchLean.Dispatch.check [`TorchLean] ``TorchLean.Backend.Implementation [``TorchLean.Op]
+    [``TorchLean.Tensor.ReduceOrder, ``TorchLean.Softmax.Schedule]
 
 namespace CoverageCheck
 
@@ -1306,5 +2190,41 @@ run_cmd do
 
 end CoverageCheck
 
+/-- The types of settings with defaults that are data, not options: each is filled in by the code
+that builds it, and no user chooses its values. -/
+def optionsData : List (Name × String) := [
+  (`TorchLean.Backend.ReductionPolicy, "the reduction policy a transfer entry of a certificate \
+    records"),
+  (`TorchLean.CROWN.ReLU.Phase, "the phase of a ReLU that a CROWN trace records"),
+  (`TorchLean.Cost.Term, "a term of the cost law that a chip's fit reports without a rate"),
+  (`TorchLean.Einops.AxisKey, "an axis of a parsed einops expression"),
+  (`TorchLean.IR.Choices.Accumulate, "the accumulation formats of an entry of the registry of \
+    order choices, which a spec declares"),
+  (`TorchLean.IR.Names.Phase, "the phase of an entry of the IR names registry"),
+  (`TorchLean.IR.Names.Role, "the role of an entry of the IR names registry"),
+  (`TorchLean.IR.Node, "a node of an IR graph, which the graph builders make"),
+  (`TorchLean.LibTorch.Contents, "what the entries of a buffer of the CUDA tape stand for, which \
+    the operator that made it says"),
+  (`TorchLean.Op.OrderRule, "the rule of an entry of the registry of order choices"),
+  (`TorchLean.Op.Ulps.Against, "the reference of a ULP column of the op table"),
+  (`TorchLean.Op.Ulps.Precision, "the precision of the op table's bounds that a stored format \
+    records"),
+  (`TorchLean.Profiler.Direction, "the direction of a copy that a device's tracer records"),
+  (`TorchLean.Profiler.Issue, "an issue that the profiler's analysis reports"),
+  (`TorchLean.Roundoff.AttributeChoice, "the attribute choice of a roundoff route's name"),
+  (`TorchLean.Roundoff.Observation, "an observation of a roundoff route"),
+  (`TorchLean.Roundoff.RecordedOutcome, "an outcome that the roundoff coverage analysis \
+    records"),
+  (`TorchLean.Widget.PyTorchTranslator.Layer, "a layer of the PyTorch translator's report")]
+
+run_meta do
+  TorchLean.Options.check [`TorchLean] ["TorchLeanExamples"]
+    ["README.md", "docs", "TorchLean", "languages"] (pages := ["home_page"])
+    (tests := ["TorchLeanTest"]) (elsewhere := ["home_page/blueprint"]) (data := optionsData)
+    (table? := (← IO.getEnv "TORCHLEAN_OPTIONS_TABLE").map System.FilePath.mk)
+
 #lint only checkType deprecatedNoSince docBlame impossibleInstance nonClassInstance
   simpComm simpNF synTaut unusedArguments unusedHavesSuffices in TorchLean
+
+#lint only checkType deprecatedNoSince docBlame impossibleInstance nonClassInstance
+  simpComm simpNF synTaut unusedArguments unusedHavesSuffices in TorchLeanExamples.Zoo

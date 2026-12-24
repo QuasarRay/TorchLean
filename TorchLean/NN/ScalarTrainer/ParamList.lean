@@ -90,7 +90,7 @@ def requiresGradArray {α : Type} [Storage α] :
   collect parameters #[]
 
 /-- Read parameter values after synchronizing any current device values to the host. -/
-def values {α : Type} [Storage α] [TensorTransfer α] :
+def values {α : Type} [Storage α] [Context α] [TensorTransfer α] :
     {ss : List Shape} → ParamList α ss → IO (TensorPack α ss)
   | [], .nil => pure .nil
   | shape :: shapes, .cons param params => do
@@ -103,7 +103,7 @@ as `Float` (`TensorTransfer.readFloatTensor`). A current device value is not cop
 the scalar is binary32 or binary64: the buffer is read with `Buffer.toFloatArray`, and a
 binary32 value goes through `Float.toFloat32` and back, as the host tensor's download and read
 would take it, in one unboxed pass. -/
-def flatValue {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
+def flatValue {α : Type} [Storage α] [Context α] [TensorTransfer α] {sh : Shape}
     (param : Param α sh) : IO FloatArray := do
   let dtype? := TensorTransfer.dtype? (α := α)
   let direct := (TensorTransfer.encoding? (α := α)).isNone &&
@@ -137,7 +137,7 @@ def flatValue {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
 (`flatValue`), one parameter at a time, so that only one parameter's values are held: a
 binary32 or binary64 parameter updated on a GPU is read from the device without building a host
 tensor, and an alias is read once per slot. -/
-def forFlatValues {α : Type} [Storage α] [TensorTransfer α] :
+def forFlatValues {α : Type} [Storage α] [Context α] [TensorTransfer α] :
     {ss : List Shape} → ParamList α ss → (FloatArray → IO Unit) → IO Unit
   | [], .nil, _ => pure ()
   | shape :: shapes, .cons param params, visit => do
@@ -242,7 +242,7 @@ def canonicalGradient {α : Type} [Storage α] (shape : Shape)
 /-- Give each parameter of `copies` the CUDA value of its parameter in `parameters`
 (`Param.getCUDAValue`), copied to CUDA device `device` without passing through the host
 (`Buffer.toDevice`). -/
-def copyTo {α : Type} [Storage α] [TensorTransfer α] (device : UInt32) :
+def copyTo {α : Type} [Storage α] [Context α] [TensorTransfer α] (device : UInt32) :
     {ss : List Shape} → ParamList α ss → ParamList α ss → IO Unit
   | [], .nil, .nil => pure ()
   | _ :: _, .cons parameter rest, .cons copy copies => do
@@ -251,11 +251,10 @@ def copyTo {α : Type} [Storage α] [TensorTransfer α] (device : UInt32) :
     copyTo device rest copies
 
 /-- The CUDA devices of the parameters' CUDA values (`Param.getCUDAValue`), in parameter order. -/
-def devices {α : Type} [Storage α] [TensorTransfer α] :
-    {ss : List Shape} → ParamList α ss → IO (Array UInt32)
-  | [], .nil => pure #[]
-  | _ :: _, .cons parameter rest => do
-    pure (#[(← Param.getCUDAValue parameter).buffer.device] ++ (← devices rest))
+def devices {α : Type} [Storage α] [Context α] [TensorTransfer α] {ss : List Shape}
+    (parameters : ParamList α ss) : IO (Array UInt32) :=
+  return (← Pack.mapM (G := fun _ => UInt32)
+    (fun parameter => return (← Param.getCUDAValue parameter).buffer.device) parameters).toArray
 
 end ParamList
 end TorchLean

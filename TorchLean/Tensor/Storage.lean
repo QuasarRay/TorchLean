@@ -6,15 +6,19 @@ Authors: TorchLean Team
 module
 
 public import Batteries.Data.Fin.Fold
+public import Batteries.Data.Float.Lemmas.Basic
+public import Mathlib.Data.List.FinRange
 public import Mathlib.Data.List.OfFn -- shake: keep
 import all Init.Data.FloatArray.Basic
+import TorchLean.Tensor.Trust
 
 /-!
 # Physical Tensor Storage
 
 `Storage α` selects the physical buffer used by tensors with scalar type `α`. Arbitrary scalar
 types keep ordinary `Array α` storage, `Float` uses Lean's unboxed `FloatArray` runtime
-representation and `UInt8` uses `ByteArray`.
+representation, `UInt8` uses `ByteArray` and `Float32` uses `Float32Array`, defined here: the bytes
+of the values, four each.
 
 The `toArray` laws are the proof boundary: proofs reason about an ordinary array observation,
 while compiled code calls the specialized buffer operations. The `Float` instance stores core's
@@ -203,7 +207,7 @@ Transpose a row-major `rows × columns` array into row-major `columns × rows` o
 
 Compiled code calls the tiled C loop `torchlean_array_transpose2d`, which moves entry pointers.
 -/
-@[extern "torchlean_array_transpose2d"]
+@[extern "torchlean_array_transpose2d", trusted host]
 def Native.arrayBufferTranspose2D
     {α : Type u} (source : Array α) (rows columns : @& Nat)
     (hSize : source.size = rows * columns) : Array α :=
@@ -225,7 +229,7 @@ Transpose a packed row-major `rows × columns` buffer into row-major `columns ×
 
 Compiled code calls the tiled C loop `torchlean_float_array_transpose2d`.
 -/
-@[extern "torchlean_float_array_transpose2d"]
+@[extern "torchlean_float_array_transpose2d", trusted host]
 def Native.floatBufferTranspose2D
     (source : @& FloatArray) (rows columns : @& Nat)
     (hSize : source.data.size = rows * columns) : FloatArray :=
@@ -511,6 +515,88 @@ private theorem toArray_fin_foldl_push
       rw [Fin.foldl_succ_last, Fin.foldl_succ_last,
         storage.toArray_push, inductionHypothesis]
 
+/-- Pushing the values of `v` in index order onto a buffer appends `Array.ofFn v` to it. -/
+theorem toArray_fin_foldl_push_append {α : Type u} [storage : Storage α] {n : Nat} (v : Fin n → α)
+    (init : storage.Buffer) :
+    storage.toArray (Fin.foldl n (fun out j => storage.push out (v j)) init) =
+      storage.toArray init ++ Array.ofFn v := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+      rw [Fin.foldl_succ_last, storage.toArray_push, ih, Array.ofFn_succ, Array.append_push]
+      rfl
+
+/-- Appending `rows` blocks of `n` values each gives the array of `v (o / n) (o % n)` over the
+`rows * n` row-major indices `o`. -/
+theorem fin_foldl_append_ofFn {α : Type u} {rows n : Nat} (v : Fin rows → Fin n → α)
+    (init : Array α) :
+    Fin.foldl rows (fun out r => out ++ Array.ofFn (v r)) init =
+      init ++ Array.ofFn fun o : Fin (rows * n) =>
+        v ⟨o.val / n, Nat.div_lt_of_lt_mul (by simp [Nat.mul_comm])⟩
+          ⟨o.val % n,
+            Nat.mod_lt _ (Nat.pos_of_ne_zero fun h => by simp [h] at o; exact o.elim0)⟩ := by
+  induction rows with
+  | zero => simp
+  | succ rows ih =>
+      rw [Fin.foldl_succ_last, ih, Array.append_assoc]
+      congr 1
+      apply Array.ext
+      · simp [Nat.succ_mul]
+      · intro i h₁ h₂
+        have hlt : i < (rows + 1) * n := by simpa using h₂
+        rw [Array.getElem_ofFn]
+        by_cases hi : i < rows * n
+        · rw [Array.getElem_append_left (by simpa using hi), Array.getElem_ofFn]
+          rfl
+        · rw [Array.getElem_append_right (by simpa using hi), Array.getElem_ofFn]
+          have hq : i / n = rows := Nat.div_eq_of_lt_le (by omega) hlt
+          have hr : i % n = i - rows * n := by
+            have := Nat.div_add_mod i n
+            rw [hq] at this
+            rw [Nat.mul_comm] at this
+            omega
+          congr 1
+          · exact Fin.ext (by simp [hq])
+          · exact Fin.ext (by simp [hr])
+
+/-- A fold of `rows` rows of `n` steps is one fold of the `rows * n` steps in row-major order. -/
+theorem fin_foldl_mul {β : Type*} {rows n : Nat} (f : β → Fin rows → Fin n → β) (init : β) :
+    Fin.foldl rows (fun acc r => Fin.foldl n (fun acc j => f acc r j) acc) init =
+      Fin.foldl (rows * n) (fun acc o =>
+        f acc ⟨o.val / n, Nat.div_lt_of_lt_mul (o.isLt.trans_eq (Nat.mul_comm _ _))⟩
+          ⟨o.val % n, Nat.mod_lt _ (Nat.pos_of_ne_zero fun h => by
+            have := o.isLt
+            simp [h] at this)⟩) init := by
+  induction rows with
+  | zero => simp
+  | succ rows ih =>
+    rw [Fin.foldl_succ_last, ih]
+    have hcast : (rows + 1) * n = rows * n + n := Nat.succ_mul rows n
+    have hfold : ∀ {a b : Nat} (e : a = b) (F : β → Fin a → β) (x : β),
+        Fin.foldl a F x = Fin.foldl b (fun acc o => F acc (o.cast e.symm)) x := by
+      rintro a _ rfl F x; rfl
+    rw [hfold hcast, Fin.foldl_add]
+    refine congrArg₂ (fun (F : β → Fin n → β) (x : β) => Fin.foldl n F x) ?_ rfl
+    funext acc j
+    have hn : 0 < n := Nat.zero_lt_of_lt j.isLt
+    congr 1
+    · exact Fin.ext (by
+        simp [Nat.add_comm (rows * n), Nat.add_mul_div_right _ _ hn, Nat.div_eq_of_lt j.isLt])
+    · exact Fin.ext (by
+        simp [Nat.add_comm (rows * n), Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt j.isLt])
+
+/-- Pushing, row by row, the values `v r j` of `rows` rows of `n` values appends the array of
+`v (o / n) (o % n)` over the `rows * n` row-major indices `o`. -/
+theorem toArray_fin_foldl_rows {α : Type u} [storage : Storage α] {rows n : Nat}
+    (v : (r : Fin rows) → Fin n → α) (init : storage.Buffer) :
+    storage.toArray (Fin.foldl rows (fun out r =>
+        Fin.foldl n (fun out j => storage.push out (v r j)) out) init) =
+      storage.toArray init ++ Array.ofFn fun o : Fin (rows * n) =>
+        v ⟨o.val / n, Nat.div_lt_of_lt_mul (by simp [Nat.mul_comm])⟩
+          ⟨o.val % n,
+            Nat.mod_lt _ (Nat.pos_of_ne_zero fun h => by simp [h] at o; exact o.elim0)⟩ := by
+  rw [fin_foldl_mul fun out r j => storage.push out (v r j), toArray_fin_foldl_push_append]
+
 /-- Pushing finite-indexed values in order constructs `Array.ofFn`. -/
 theorem fin_foldl_push_eq_ofFn
     {α : Type u} (length : Nat) (values : Fin length → α) :
@@ -598,6 +684,83 @@ theorem toArray_ofFn {α : Type u} [storage : Storage α]
   funext α storage length values
   exact storage.toArray_injective
     ((toArray_ofFn values).trans (toArray_fin_foldl_push_eq_ofFn length values).symm)
+
+/-- The entries `start` to `start + count` of `values`, pushed in order into a buffer with room for
+them: the part of `ofFnTasks` that one task builds. -/
+@[specialize]
+def ofFnRange {α : Type u} [storage : Storage α] {length : Nat} (values : Fin length → α)
+    (start count : Nat) (h : start + count ≤ length) : storage.Buffer :=
+  Fin.foldl count (fun output j => storage.push output (values ⟨start + j.val, by omega⟩))
+    (storage.emptyWithCapacity count)
+
+/-- The buffer of `ofFnRange` observes as the matching interval of `Array.ofFn values`. -/
+theorem toArray_ofFnRange {α : Type u} [storage : Storage α] {length : Nat}
+    (values : Fin length → α) (start count : Nat) (h : start + count ≤ length) :
+    storage.toArray (ofFnRange values start count h) =
+      (Array.ofFn values).extract start (start + count) := by
+  rw [ofFnRange, toArray_fin_foldl_push_eq_ofFn]
+  apply Array.ext
+  · simp
+    omega
+  · intro i h1 h2
+    simp
+
+/--
+Construct the buffer of a finite scalar function by tasks of `grain` entries, which run at once
+(`Task.spawn`), each into a buffer of its own (`ofFnRange`); the buffers are then copied in order
+into the result. A buffer of at most `grain` entries is one such part, built without a task. The
+buffer is that of `ofFn` at every grain (`ofFnTasks_eq_ofFn`). It is
+specialized at `values`, so that the tasks run a compiled loop and share no closure whose reference
+count they would all write.
+-/
+@[specialize]
+def ofFnTasks {α : Type u} [storage : Storage α] {length : Nat} (grain : Nat)
+    (values : Fin length → α) (_hgrain : 0 < grain) : storage.Buffer :=
+  if length ≤ grain then ofFnRange values 0 length (by omega)
+  else
+    let tasks := (List.range ((length + grain - 1) / grain)).map fun c =>
+      Task.spawn fun _ =>
+        ofFnRange values (min (c * grain) length) (min grain (length - min (c * grain) length))
+          (by omega)
+    tasks.foldl (fun output task =>
+      storage.appendSlice task.get 0 (storage.size task.get) output)
+      (storage.emptyWithCapacity length)
+
+/-- The parts of the first `m` tasks, copied in order, observe as the entries before `m * grain`. -/
+private theorem toArray_foldl_ofFnRange {α : Type u} [storage : Storage α] {length : Nat}
+    (values : Fin length → α) (grain m : Nat) :
+    storage.toArray ((List.range m).foldl (fun output c =>
+        let part := ofFnRange values (min (c * grain) length)
+          (min grain (length - min (c * grain) length)) (by omega)
+        storage.appendSlice part 0 (storage.size part) output)
+        (storage.emptyWithCapacity length)) =
+      (Array.ofFn values).extract 0 (min (m * grain) length) := by
+  induction m with
+  | zero => simp [storage.toArray_emptyWithCapacity]
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil,
+      storage.toArray_appendSlice, ih, ← storage.toArray_size, Array.extract_size,
+      toArray_ofFnRange, Array.extract_append_extract, Nat.succ_mul]
+    congr 1
+    omega
+
+/-- The tasks build the buffer of `ofFn`, at every grain. -/
+theorem ofFnTasks_eq_ofFn {α : Type u} [storage : Storage α] {length : Nat} (grain : Nat)
+    (values : Fin length → α) (hgrain : 0 < grain) :
+    ofFnTasks grain values hgrain = ofFn values := by
+  apply storage.toArray_injective
+  rw [toArray_ofFn]
+  unfold ofFnTasks
+  split
+  · rw [toArray_ofFnRange, Nat.zero_add]
+    exact Array.extract_eq_self_of_le (by simp)
+  · rw [List.foldl_map]
+    simp only [Task.spawn]
+    rw [toArray_foldl_ofFnRange]
+    refine Array.extract_eq_self_of_le ?_
+    have := Nat.lt_div_mul_add (a := length + grain - 1) hgrain
+    simp only [Array.size_ofFn]
+    omega
 
 /-- A buffer built by `ofFn` has `length` entries. -/
 @[simp] theorem size_ofFn {α : Type u} [storage : Storage α]
@@ -698,10 +861,6 @@ instance (priority := low) instArrayStorage (α : Type u) :
   toArray_appendSlice := Storage.arrayBufferAppendSlice_eq_extract
   toArray_transpose2D := by intros; rfl
   toArray_injective := Function.injective_id
-
-/-- Float32 retains ordinary array storage and exposes Lean's propositional carrier equality. -/
-instance instFloat32Storage : Storage Float32 :=
-  { instArrayStorage Float32 with decEq? := some inferInstance }
 
 namespace Storage
 
@@ -815,10 +974,10 @@ universe v
 Append the entries of `source` from `start` to `stop`, clamped as by `Array.extract`, to `output`.
 
 Compiled code calls the C bulk copy `torchlean_float_array_append_slice`, whose agreement with
-this body is a trust boundary that `TorchLeanTest/Tensor/Storage.lean` tests for order, aliasing
+this body is a trust boundary that the private test suite tests for order, aliasing
 and big-`Nat` bounds.
 -/
-@[extern "torchlean_float_array_append_slice"]
+@[extern "torchlean_float_array_append_slice", trusted host]
 def floatBufferAppendSlice
     (source : @& FloatArray) (start stop : @& Nat)
     (output : FloatArray) : FloatArray :=
@@ -920,5 +1079,356 @@ instance instStorageFloatUpdate :
     intro buffer index hBuffer value
     cases buffer
     rfl
+
+/-! ## Packed binary32 values -/
+
+namespace Float32Array
+
+/-- The four bytes of the bits of a binary32 value, least significant first. -/
+def encode (x : Float32) : List UInt8 :=
+  [x.toBits.toUInt8, (x.toBits >>> 8).toUInt8, (x.toBits >>> 16).toUInt8,
+    (x.toBits >>> 24).toUInt8]
+
+/-- The binary32 value whose bits are the four bytes, least significant first. -/
+def decode (b₀ b₁ b₂ b₃ : UInt8) : Float32 :=
+  Float32.ofBits (b₀.toUInt32 ||| b₁.toUInt32 <<< 8 ||| b₂.toUInt32 <<< 16 ||| b₃.toUInt32 <<< 24)
+
+/-- The four bytes of a word, each shifted back to its place, give the word. -/
+theorem word_eq (w : UInt32) :
+    w.toUInt8.toUInt32 ||| (w >>> 8).toUInt8.toUInt32 <<< 8 |||
+      (w >>> 16).toUInt8.toUInt32 <<< 16 ||| (w >>> 24).toUInt8.toUInt32 <<< 24 = w := by
+  apply UInt32.toBitVec_inj.mp
+  ext i hi
+  simp only [UInt32.toBitVec_or, UInt32.toBitVec_shiftLeft, UInt8.toBitVec_toUInt32,
+    UInt32.toBitVec_toUInt8, UInt32.toBitVec_shiftRight, BitVec.getElem_or, UInt32.toBitVec_ofNat]
+  rw [← BitVec.getLsbD_eq_getElem (x := w.toBitVec) hi]
+  by_cases h8 : i < 8
+  · simp [h8, show i < 16 by omega, show i < 24 by omega]
+  by_cases h16 : i < 16
+  · simp [h8, h16, show i < 24 by omega, show i - 8 < 8 by omega,
+      show 8 + (i - 8) = i by omega]
+  by_cases h24 : i < 24
+  · simp [h8, h16, h24, show ¬ i - 8 < 8 by omega, show i - 16 < 8 by omega,
+      show 16 + (i - 16) = i by omega]
+  · simp [h8, h16, h24, show ¬ i - 8 < 8 by omega, show ¬ i - 16 < 8 by omega,
+      show i - 24 < 8 by omega, show 24 + (i - 24) = i by omega]
+
+end Float32Array
+
+/-- An array of binary32 values stored unboxed, four bytes each, least significant first. The bytes
+are those of some list of values (`valid`), so their number is a multiple of four and every NaN has
+the one bit pattern `Float32.toBits` gives it: equal arrays of values are equal bytes
+(`Float32Array.toArray_injective`). `Storage Float32` keeps its tensors in it. Compiled code reads
+and writes the four bytes of a value as one C `float` on the little-endian targets TorchLean
+builds for (`csrc/cpu/torchlean_tensor.c` checks the byte order when it is compiled). -/
+structure Float32Array where
+  /-- The bytes of the values, in order. -/
+  bytes : ByteArray
+  /-- The bytes are the encodings of a list of values. -/
+  valid : ∃ values : List Float32, bytes.data.toList = values.flatMap Float32Array.encode
+
+namespace Float32Array
+
+/-- The encodings of `l` take four bytes a value. -/
+theorem length_flatMap_encode (l : List Float32) : (l.flatMap encode).length = 4 * l.length := by
+  induction l with
+  | nil => rfl
+  | cons x l ih => simp [encode, ih]; omega
+
+/-- Byte `4 * i + j` of the encodings of `l` is byte `j` of the encoding of value `i`. -/
+theorem getElem?_flatMap_encode (l : List Float32) (i j : Nat) (hj : j < 4) :
+    (l.flatMap encode)[4 * i + j]? = l[i]?.bind fun x => (encode x)[j]? := by
+  induction l generalizing i with
+  | nil => simp
+  | cons x l ih =>
+    have hx : (encode x).length = 4 := rfl
+    cases i with
+    | zero => rw [List.flatMap_cons, List.getElem?_append_left (by omega)]; simp
+    | succ i =>
+      rw [List.flatMap_cons, List.getElem?_append_right (by omega), hx,
+        show 4 * (i + 1) + j - 4 = 4 * i + j by omega, ih]
+      simp
+
+/-- The number of values. -/
+def size (a : Float32Array) : Nat := a.bytes.size / 4
+
+/-- An array holding the encodings of `l` has as many values as `l`. -/
+theorem size_eq {a : Float32Array} {l : List Float32}
+    (h : a.bytes.data.toList = l.flatMap encode) : a.size = l.length := by
+  rw [size, ← ByteArray.size_data, ← Array.length_toList, h, length_flatMap_encode]
+  omega
+
+/-- The four bytes of a value in bounds are in bounds. -/
+theorem four_mul_add_lt {a : Float32Array} {i : Nat} (h : i < a.size) (j : Nat) (hj : j < 4) :
+    4 * i + j < a.bytes.size := by
+  rw [size] at h
+  omega
+
+/-- The value at `i`. Compiled code reads one C `float`. -/
+@[extern c inline "((float*)lean_sarray_cptr(#1))[lean_unbox(#2)]", trusted host]
+def get (a : @& Float32Array) (i : @& Nat) (h : i < a.size) : Float32 :=
+  decode (a.bytes.get (4 * i) (four_mul_add_lt h 0 (by decide)))
+    (a.bytes.get (4 * i + 1) (four_mul_add_lt h 1 (by decide)))
+    (a.bytes.get (4 * i + 2) (four_mul_add_lt h 2 (by decide)))
+    (a.bytes.get (4 * i + 3) (four_mul_add_lt h 3 (by decide)))
+
+/-- The value at a platform-native index. Compiled code reads one C `float`. -/
+@[extern c inline "((float*)lean_sarray_cptr(#1))[#2]", trusted host]
+def uget (a : @& Float32Array) (i : USize) (h : i.toNat < a.size) : Float32 :=
+  a.get i.toNat h
+
+/-- An array holding the encodings of `l` reads the values of `l`. -/
+theorem get_eq {a : Float32Array} {l : List Float32}
+    (h : a.bytes.data.toList = l.flatMap encode) (i : Nat) (hi : i < a.size) :
+    a.get i hi = l[i]'(size_eq h ▸ hi) := by
+  have hl : i < l.length := size_eq h ▸ hi
+  have key (j : Nat) (hj : j < 4) (hb : 4 * i + j < a.bytes.size) :
+      a.bytes.get (4 * i + j) hb = (encode l[i])[j]'hj := by
+    have e := getElem?_flatMap_encode l i j hj
+    rw [← h, List.getElem?_eq_getElem hl, Option.bind_some,
+      List.getElem?_eq_getElem (l := encode l[i]) hj, Array.getElem?_toList] at e
+    exact Option.some.inj ((Array.getElem?_eq_getElem (xs := a.bytes.data) hb).symm.trans e)
+  have k0 := key 0 (by decide) (four_mul_add_lt hi 0 (by decide))
+  have k1 := key 1 (by decide) (four_mul_add_lt hi 1 (by decide))
+  have k2 := key 2 (by decide) (four_mul_add_lt hi 2 (by decide))
+  have k3 := key 3 (by decide) (four_mul_add_lt hi 3 (by decide))
+  simp only [Nat.add_zero] at k0
+  rw [get, k0, k1, k2, k3]
+  exact (congrArg Float32.ofBits (word_eq _)).trans (Float32.ofBits_toBits _)
+
+/-- The values as an ordinary array. -/
+def toArray (a : Float32Array) : Array Float32 :=
+  Array.ofFn fun i : Fin a.size => a.get i i.isLt
+
+/-- An array holding the encodings of `l` has the values of `l`. -/
+theorem toArray_eq {a : Float32Array} {l : List Float32}
+    (h : a.bytes.data.toList = l.flatMap encode) : a.toArray = l.toArray := by
+  apply Array.ext
+  · simp [toArray, size_eq h]
+  · intro i h₁ h₂
+    simp only [toArray, Array.getElem_ofFn, List.getElem_toArray]
+    exact get_eq h i _
+
+/-- The bytes of an array are the encodings of its values. -/
+theorem bytes_toArray (a : Float32Array) :
+    a.bytes.data.toList = a.toArray.toList.flatMap encode := by
+  obtain ⟨l, h⟩ := a.valid
+  rw [toArray_eq h, h]
+
+/-- An array is determined by its values. -/
+theorem toArray_injective : Function.Injective toArray := by
+  rintro ⟨⟨a⟩, ha⟩ ⟨⟨b⟩, hb⟩ h
+  have e : a.toList = b.toList :=
+    (bytes_toArray ⟨⟨a⟩, ha⟩).trans ((congrArg (fun v => v.toList.flatMap encode) h).trans
+      (bytes_toArray ⟨⟨b⟩, hb⟩).symm)
+  cases Array.toList_inj.mp e
+  rfl
+
+/-- The empty array, with room for `n` values. -/
+def emptyWithCapacity (n : Nat) : Float32Array :=
+  ⟨ByteArray.emptyWithCapacity (4 * n), [], rfl⟩
+
+/-- The empty array has no values. -/
+theorem toArray_emptyWithCapacity (n : Nat) :
+    (emptyWithCapacity n).toArray = Array.emptyWithCapacity n :=
+  toArray_eq (l := []) rfl
+
+/-- `x` after the values of `a`. Compiled code writes one C `float`, a NaN as the canonical one, in
+place where `a` is not shared and has room. -/
+@[extern "torchlean_float32_array_push", trusted host]
+def push (a : Float32Array) (x : Float32) : Float32Array :=
+  ⟨(((a.bytes.push x.toBits.toUInt8).push (x.toBits >>> 8).toUInt8).push
+      (x.toBits >>> 16).toUInt8).push (x.toBits >>> 24).toUInt8, by
+    obtain ⟨l, h⟩ := a.valid
+    refine ⟨l ++ [x], ?_⟩
+    rw [List.flatMap_append, ← h]
+    simp [ByteArray.push, encode]⟩
+
+/-- The values of a push. -/
+theorem toArray_push (a : Float32Array) (x : Float32) :
+    (a.push x).toArray = a.toArray.push x := by
+  obtain ⟨l, h⟩ := a.valid
+  rw [toArray_eq h, toArray_eq (l := l ++ [x])]
+  · simp
+  · rw [List.flatMap_append, ← h]
+    simp [push, ByteArray.push, encode]
+
+/-- The values of an ordinary array, packed: their encodings at once, which the kernel evaluates
+without a loop of `push`. Compiled code runs `ofArrayLoop` (`ofArray_eq_ofArrayLoop`). -/
+def ofArray (values : Array Float32) : Float32Array :=
+  ⟨⟨(values.toList.flatMap encode).toArray⟩, values.toList, rfl⟩
+
+/-- Packing keeps the values. -/
+theorem toArray_ofArray (values : Array Float32) : (ofArray values).toArray = values :=
+  toArray_eq (a := ofArray values) (l := values.toList) rfl
+
+/-- `ofArray` by one push per value into an array with room for all of them. -/
+def ofArrayLoop (values : Array Float32) : Float32Array :=
+  values.foldl push (emptyWithCapacity values.size)
+
+/-- Compiled code runs `ofArrayLoop` in place of `ofArray`. -/
+@[csimp] theorem ofArray_eq_ofArrayLoop : @ofArray = @ofArrayLoop := by
+  funext values
+  apply toArray_injective
+  have key : ∀ (l : List Float32) (a : Float32Array),
+      (l.foldl push a).toArray = a.toArray ++ l.toArray := by
+    intro l
+    induction l with
+    | nil => intro a; simp
+    | cons x l ih => intro a; rw [List.foldl_cons, ih, toArray_push]; simp
+  rw [toArray_ofArray, ofArrayLoop, ← Array.foldl_toList, key, toArray_emptyWithCapacity]
+  exact (Array.empty_append (xs := values)).symm
+
+/-- Writing the four bytes of `x` over those of value `i` gives the encodings of the list with `x`
+at `i`. -/
+theorem set_flatMap_encode (l : List Float32) (i : Nat) (x : Float32) (h : i < l.length) :
+    ((((l.flatMap encode).set (4 * i) x.toBits.toUInt8).set (4 * i + 1)
+      (x.toBits >>> 8).toUInt8).set (4 * i + 2) (x.toBits >>> 16).toUInt8).set (4 * i + 3)
+      (x.toBits >>> 24).toUInt8 = (l.set i x).flatMap encode := by
+  induction l generalizing i with
+  | nil => simp at h
+  | cons y l ih =>
+    cases i with
+    | zero => simp [encode]
+    | succ i =>
+      have := ih i (by simpa using h)
+      simp only [List.set_cons_succ, List.flatMap_cons, ← this]
+      simp [encode, Nat.mul_add, Nat.add_right_comm _ 4]
+
+/-- `a` with `x` at `i`. Compiled code writes one C `float`, a NaN as the canonical one, in place
+where `a` is not shared. -/
+@[extern "torchlean_float32_array_set", trusted host]
+def set (a : Float32Array) (i : @& Nat) (x : Float32) (h : i < a.size) : Float32Array :=
+  ⟨⟨(((a.bytes.data.set (4 * i) x.toBits.toUInt8 (four_mul_add_lt h 0 (by decide))).set
+      (4 * i + 1) (x.toBits >>> 8).toUInt8 (by simpa using four_mul_add_lt h 1 (by decide))).set
+      (4 * i + 2) (x.toBits >>> 16).toUInt8 (by simpa using four_mul_add_lt h 2 (by decide))).set
+      (4 * i + 3) (x.toBits >>> 24).toUInt8 (by simpa using four_mul_add_lt h 3 (by decide))⟩, by
+    obtain ⟨l, hl⟩ := a.valid
+    exact ⟨l.set i x, by simp [hl, set_flatMap_encode l i x (size_eq hl ▸ h)]⟩⟩
+
+/-- The values of a replacement. -/
+theorem toArray_set (a : Float32Array) (i : Nat) (x : Float32) (h : i < a.size) :
+    (a.set i x h).toArray = a.toArray.set i x (by simpa [toArray] using h) := by
+  obtain ⟨l, hl⟩ := a.valid
+  apply Array.toList_inj.mp
+  rw [toArray_eq (l := l.set i x), Array.toList_set, toArray_eq hl]
+  simp [set, hl, set_flatMap_encode l i x (size_eq hl ▸ h)]
+
+/-- Dropping `n` values drops their encodings. -/
+theorem drop_flatMap_encode (n : Nat) (l : List Float32) :
+    (l.flatMap encode).drop (4 * n) = (l.drop n).flatMap encode := by
+  induction l generalizing n with
+  | nil => simp
+  | cons x l ih =>
+    cases n with
+    | zero => rfl
+    | succ n => simpa [encode, Nat.mul_add] using ih n
+
+/-- Taking `n` values takes their encodings. -/
+theorem take_flatMap_encode (n : Nat) (l : List Float32) :
+    (l.flatMap encode).take (4 * n) = (l.take n).flatMap encode := by
+  induction l generalizing n with
+  | nil => simp
+  | cons x l ih =>
+    cases n with
+    | zero => rfl
+    | succ n => simpa [encode, Nat.mul_add] using ih n
+
+/-- The values of `source` from `start` to `stop`, clamped as by `Array.extract`, after those of
+`output`: one copy of their bytes. -/
+def appendSlice (source : Float32Array) (start stop : Nat) (output : Float32Array) :
+    Float32Array :=
+  ⟨Storage.byteBufferAppendSlice source.bytes (4 * start) (4 * stop) output.bytes, by
+    obtain ⟨l, h⟩ := source.valid
+    obtain ⟨m, k⟩ := output.valid
+    refine ⟨m ++ (l.take stop).drop start, ?_⟩
+    rw [Storage.data_byteBufferAppendSlice]
+    simp [h, k, List.extract_eq_take_drop, ← Nat.mul_sub, drop_flatMap_encode,
+      take_flatMap_encode, List.drop_take]⟩
+
+/-- The values of an appended slice. -/
+theorem toArray_appendSlice (source : Float32Array) (start stop : Nat) (output : Float32Array) :
+    (source.appendSlice start stop output).toArray =
+      output.toArray ++ source.toArray.extract start stop := by
+  obtain ⟨l, h⟩ := source.valid
+  obtain ⟨m, k⟩ := output.valid
+  rw [toArray_eq h, toArray_eq k, toArray_eq (l := m ++ (l.take stop).drop start)]
+  · simp [List.extract_eq_take_drop, List.drop_take]
+  · rw [appendSlice, Storage.data_byteBufferAppendSlice]
+    simp [h, k, List.extract_eq_take_drop, ← Nat.mul_sub, drop_flatMap_encode,
+      take_flatMap_encode, List.drop_take]
+
+/-- The number of values of the ordinary array. -/
+theorem size_toArray (a : Float32Array) : a.toArray.size = a.size := by
+  simp [toArray]
+
+/-- The transpose of the row-major `rows × columns` values into row-major `columns × rows` order.
+Compiled code runs a tiled C loop. -/
+@[extern "torchlean_float32_array_transpose2d", trusted host]
+def transpose2D (a : @& Float32Array) (rows columns : @& Nat) (h : a.size = rows * columns) :
+    Float32Array :=
+  ofArray (Native.arrayBufferTranspose2D a.toArray rows columns (a.size_toArray.trans h))
+
+/-- The left fold of `step` over the values in order. -/
+@[inline] def foldl {β : Type} (step : β → Float32 → β) (initial : β) (a : Float32Array) : β :=
+  Fin.foldl a.size (fun acc i => step acc (a.get i i.isLt)) initial
+
+/-- The fold over the values is the fold over the ordinary array. -/
+theorem foldl_eq {β : Type} (step : β → Float32 → β) (initial : β) (a : Float32Array) :
+    foldl step initial a = a.toArray.foldl step initial := by
+  rw [foldl, toArray, ← Array.foldl_toList, Array.toList_ofFn, Fin.foldl_eq_foldl_finRange,
+    List.ofFn_eq_map, List.foldl_map]
+
+end Float32Array
+/-- `Float32` tensors store their values unboxed, four bytes each, in a `Float32Array`, so a read
+allocates nothing and touches no reference count. Every law is that of `Float32Array`. -/
+instance instFloat32Storage : Storage Float32 where
+  decEq? := some inferInstance
+  Buffer := Float32Array
+  emptyWithCapacity := Float32Array.emptyWithCapacity
+  push := Float32Array.push
+  copyAt source index hIndex output := output.push (source.uget index hIndex)
+  -- We unfold `copyAt` in the class default, which saves the compiled instance one closure call
+  -- per gathered entry.
+  gather source length bound hBound sourceIndices hSourceIndices :=
+    Native.finFoldl length bound hBound
+      (fun output index hIndex =>
+        output.push (source.uget (sourceIndices index hIndex) (hSourceIndices index hIndex)))
+      (Float32Array.emptyWithCapacity length)
+  transpose2D := fun source rows columns _ _ hSize => source.transpose2D rows columns hSize
+  appendSlice := Float32Array.appendSlice
+  foldl := Float32Array.foldl
+  size := Float32Array.size
+  get buffer index hIndex := buffer.get index hIndex
+  uget buffer index hIndex := buffer.uget index hIndex
+  toArray := Float32Array.toArray
+  ofArray := Float32Array.ofArray
+  toArray_size := Float32Array.size_toArray
+  toArray_get := by
+    intro buffer index hBuffer hArray
+    exact Array.getElem_ofFn hArray
+  toArray_uget := by
+    intro buffer index hBuffer hArray
+    exact Array.getElem_ofFn hArray
+  toArray_emptyWithCapacity := Float32Array.toArray_emptyWithCapacity
+  toArray_push := Float32Array.toArray_push
+  toArray_copyAt := by
+    intro source index hBuffer output hArray
+    rw [Float32Array.toArray_push]
+    exact congrArg _ (Array.getElem_ofFn hArray).symm
+  toArray_transpose2D := by
+    intro source rows columns bound hBound hSize
+    exact Float32Array.toArray_ofArray _
+  toArray_appendSlice := Float32Array.toArray_appendSlice
+  toArray_foldl := Float32Array.foldl_eq
+  toArray_ofArray := Float32Array.toArray_ofArray
+  toArray_injective := Float32Array.toArray_injective
+
+/-- `Float32` tensors replace entries in their packed buffer with `Float32Array.set`. -/
+instance instFloat32StorageUpdate : @Storage.Update Float32 instFloat32Storage where
+  set buffer index hBuffer value := buffer.set index value hBuffer
+  toArray_set := by
+    intro buffer index hBuffer value
+    exact Float32Array.toArray_set buffer index value hBuffer
 
 end TorchLean

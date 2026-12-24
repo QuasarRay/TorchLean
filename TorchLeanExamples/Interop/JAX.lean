@@ -20,11 +20,11 @@ public import TorchLean.Tensor.Tactic.Init
 # From Jaxpr to a permutation-invariance proof
 
 The Python companion captures `sum(x * x)` and several other tensor computations as capture
-documents. `run` loads each with `TorchLean.JAX.load`, runs its flow of programs on the recorded
-arguments under the reference runtime and compares every output, bit for bit in its interchange
-format, with the recorded JAX output. For `sum(x * x)` we also build a graph in Lean and prove over
-the reals that it is invariant under permutations of its input vector, at every vector length.
-`check` reports each imported graph that equals this graph.
+documents. `run` reads each with the tensors file beside it, loads it with `TorchLean.JAX.load`,
+runs its flow of programs on the recorded arguments under the reference runtime and compares every
+output, bit for bit in its interchange format, with the recorded JAX output. For `sum(x * x)` we
+also build a graph in Lean and prove over the reals that it is invariant under permutations of its
+input vector, at every vector length. `check` reports each imported graph that equals this graph.
 
 The proof uses exact real addition, and a floating-point sum can round differently when its terms
 are reordered. Neither the proof nor the numerical checks certify the Python adapter or XLA.
@@ -34,6 +34,7 @@ are reordered. Neither the proof nor the numerical checks certify the Python ada
 
 namespace TorchLeanExamples.Interop.JAX
 open TorchLean
+open TorchLean.Options.Words
 
 open scoped BigOperators
 
@@ -42,7 +43,7 @@ elementwise product of the input with itself, and its sum over every axis withou
 def sumSquaresGraph (shape : Shape) : Except String IR.Graph :=
   let (b, x) := ({} : IR.Graph.Builder).input 0 (.value shape)
   let (b, p) := b.op (Op.mul (s := shape)) [x, x]
-  let (b, y) := b.op (Op.reduce (s := shape) .sum (List.finRange shape.rank) false
+  let (b, y) := b.op (Op.reduce (s := shape) Tensor.ReduceOp.sum (List.finRange shape.rank) false
     (fun h => absurd h (by decide))) p
   b.build y.toArray
 
@@ -71,7 +72,7 @@ with itself and the sum of that product over every axis, which is the graph's on
 theorem sumSquaresGraph_eq (shape : Shape) :
     sumSquaresGraph shape = .ok ⟨#[.input 0 (.value shape),
       .op ⟨_, _, Op.mul (s := shape)⟩ #[⟨0, 0⟩, ⟨0, 0⟩],
-      .op ⟨_, _, Op.reduce (s := shape) .sum (List.finRange shape.rank) false
+      .op ⟨_, _, Op.reduce (s := shape) Tensor.ReduceOp.sum (List.finRange shape.rank) false
         (fun h => absurd h (by decide))⟩ #[⟨1, 0⟩]], #[⟨2, 0⟩]⟩ := by
   refine IR.Graph.Builder.build_ok rfl ⟨fun i hi => ?_, fun r hr => ?_⟩
   · rcases i with _ | _ | _ | i
@@ -128,11 +129,11 @@ vector graph that `sumSquaresGraph_permutation` covers.
 This checks the recorded arguments, not all inputs or XLA's reduction schedule. The companion
 chooses arguments whose reductions are exact at their precision.
 -/
-def check (document : Lean.Json) : IO Unit := do
-  let (flow, fuel) ← IO.ofExcept (JAX.load document)
-  let arguments ← IO.ofExcept (IR.loadArguments .reference document)
+def check (document : Lean.Json) (tensors : IR.Tensors := ∅) : IO Unit := do
+  let (flow, fuel) ← IO.ofExcept (JAX.load document tensors)
+  let arguments ← IO.ofExcept (IR.loadArguments reference document tensors)
   let (outputs, flags) ← IO.ofExcept
-    ((flow.eval (IR.Flow.programs .reference) fuel arguments.toList).run {})
+    ((flow.eval (IR.Flow.programs reference) fuel arguments.toList).run {})
   let outputs := outputs.toArray
   let expected ← IO.ofExcept
     ((← IO.ofExcept (document.getObjVal? "reference_outputs")).getArr?)
@@ -144,12 +145,12 @@ def check (document : Lean.Json) : IO Unit := do
     let some referenceJson := expected[i]?
       | throw (IO.userError "Jaxpr example: missing reference output")
     let (dtype, shape, actual) ← IO.ofExcept (IR.Program.Value.words output)
-    let (dtype', shape', reference) ← IO.ofExcept
-      (IR.loadValue .reference referenceJson >>= IR.Program.Value.words)
+    let (dtype', shape', referenceWords) ← IO.ofExcept
+      (IR.loadValue reference referenceJson tensors >>= IR.Program.Value.words)
     unless dtype == dtype' && shape == shape' do
       throw (IO.userError
         s!"Jaxpr example: result {i} is {dtype} at {repr shape}, JAX's {dtype'} at {repr shape'}")
-    unless actual == reference do
+    unless actual == referenceWords do
       throw (IO.userError s!"Jaxpr example: result {i} differs in its interchange words")
     IO.println s!"  output {i}: {dtype} at shape {repr shape}, bit-for-bit match for this input"
   IO.println s!"  conversion flags: {repr flags}"
@@ -175,7 +176,7 @@ def main (paths : List String) : IO Unit := do
     throw (IO.userError usage)
   for path in paths do
     IO.println path
-    let document ← Json.readFile path
-    check document
+    let (document, tensors) ← IR.readDocument path
+    check document tensors
 
 end TorchLeanExamples.Interop.JAX

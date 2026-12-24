@@ -12,6 +12,7 @@ public import TorchLean.NN.RL.PolicyGradient.Autograd
 public import TorchLean.Tensor.Layers.Softmax
 public import TorchLean.Tensor.Operations
 public import TorchLean.Tensor.Random.Gamma
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Bandit Algorithms
@@ -290,3 +291,5 @@ def PreferenceState.update {nActions : Nat} [NeZero nActions] [TensorTransfer α
 end Bandits
 end RL
 end TorchLean
+
+plain_options TorchLean.RL.Bandits.Prior

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.CUDA.LibTorch.Buffer
+public import TorchLean.CUDA.LibTorch.Pointwise
 public import TorchLean.NN.Optimizer.Update
 
 /-!
@@ -21,12 +21,14 @@ Every constant is made for the buffer it meets (`Buffer.fullLike`), so a step ru
 its buffers, whatever device the thread selected.
 
 Each tensor operation of `optim.Lanes.tensor` is one buffer operation here, in the host's order:
-`Buffer.add`, `sub`, `mul`, `div`, `scale`, `sqrt` at `.clampNegative`, and the branches of
-`optim.Optimizer.weightedSquare` and of `normalizedUpdate` as `Buffer.select` on the same tests.
+`Buffer.add`, `sub`, `mul`, `div`, `scale`, `sqrt` at `.clampNegative`, the branches of
+`normalizedUpdate` as `Buffer.select` on the same tests, and `optim.Optimizer.weightedSquare` as
+the kernel of its formula (`Pointwise.Fused.weightedSquare`), which computes those operations and
+that selection in one launch.
 Where every buffer operation rounds as its host operation does (IEEE 754 arithmetic in the dtype,
 and binary16 and bfloat16 through binary32, which rounds as the format itself for these
 operations), the device update has the bits of the host update. That correspondence is trusted
-(`docs/TRUST_BOUNDARIES.md`) and tested (`TorchLeanTest.CUDA.EntrywiseOptimizer`), not proved.
+(`docs/TRUST_BOUNDARIES.md`) and tested (in the private test suite), not proved.
 
 `normalizedUpdate` keeps the host's range recovery: at an entry whose quotient or product loses
 range by the host's flags (`Numeric.NativeFormat.quotientFlags`, `productFlags`) and whose inputs
@@ -60,12 +62,10 @@ def exactWidth : DType → Option DType
 
 /-- `optim.Optimizer.weightedSquare` on a buffer: `(x * x) * w` where the square is finite and
 `(x * w) * x` elsewhere, the test being the host's `x * x - x * x == 0`, which holds exactly where
-that difference is not a NaN. -/
+that difference is not a NaN. One launch computes it on native buffers
+(`Pointwise.Fused.weightedSquare`), and encoded ones take its composition of buffer operations. -/
 def weightedSquare (x : Buffer) (w : Float) : Buffer :=
-  let squared := Buffer.mul x x
-  let difference := Buffer.sub squared squared
-  Buffer.select (Buffer.le difference difference) (Buffer.scale squared w)
-    (Buffer.mul (Buffer.scale x w) x)
+  Pointwise.Fused.weightedSquare.run #[x] #[w]
 
 /-- `optim.Optimizer.normalizedUpdate lr eps` on buffers, the module docstring's computation:
 `(m / (σ + ε)) lr`, and with `recover` the exact value rounded once at every entry that loses

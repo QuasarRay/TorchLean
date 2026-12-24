@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Tactic.Autograd.Scalar
-public import TorchLean.NN.Tape.RealNode.Arithmetic
+public import TorchLean.NN.Tape.RealNode.Context
 public import TorchLean.NN.Tape.RealNode.Arm
 public import TorchLean.NN.Tape.RealNode.Elementwise
 public import TorchLean.NN.Op.Pointwise.Everywhere
@@ -72,7 +72,6 @@ attribute [aesop safe apply (rule_sets := [AutogradDeriv]) (index := [unindexed]
 
 attribute [aesop safe apply (rule_sets := [Autograd])]
   LawfulNode.elemwiseFDeriv LawfulNode.elemwiseFDerivAt
-  LawfulNode.affineFDeriv
 
 namespace TorchLean
 

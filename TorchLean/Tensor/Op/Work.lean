@@ -141,11 +141,11 @@ def Op.cost : {ins outs : List Port} → Op ins outs → Option Nat × Nat
   | _, _, .elu (s := s) => each s.size 5 1
   | _, _, .leakyReLU (s := s) => each s.size 3 0
   -- The maximum, a subtraction, an exponential, the sum and a division.
-  | _, _, .softmax (s := s) dim => (some (2 * along dim + 2 * s.size), s.size)
+  | _, _, .softmax (s := s) dim _ => (some (2 * along dim + 2 * s.size), s.size)
   -- The maximum, a subtraction, an exponential, the sum, a logarithm per fiber, a subtraction.
-  | _, _, .logSoftmax (s := s) dim =>
+  | _, _, .logSoftmax (s := s) dim _ =>
       (some (2 * along dim + 2 * s.size), s.size + s.size / s.extent dim)
-  | _, _, .linear (lead := lead) (inDim := i) (outDim := o) => (some (2 * lead.size * i * o), 0)
+  | _, _, .linear (lead := lead) (inDim := i) (outDim := o) _ => (some (2 * lead.size * i * o), 0)
   | _, _, .attentionFromScores (batch := b) (rows := r) (keys := k) (width := w) .. =>
       (some (2 * b.size * r * k * w), b.size * r * k)
   | _, _, .sort dim .. => (some (sorting dim), 0)
@@ -223,11 +223,11 @@ def Op.cost : {ins outs : List Port} → Op ins outs → Option Nat × Nat
   | _, _, .binaryCrossEntropyWithLogits (s := s) => each s.size 6 2
   -- Three products summed per entry; two roots, a guard, a product, a division and `1 -` per
   -- fiber.
-  | _, _, .cosineLoss (s := s) dims keepdim =>
+  | _, _, .cosineLoss (s := s) dims keepdim _ =>
       (some (6 * s.size + 5 * (s.reduce dims keepdim).size), 2 * (s.reduce dims keepdim).size)
   -- `logSoftmax` of the logits, or the clamp and logarithm of the probabilities, then the product
   -- with the target and the sum.
-  | _, _, .crossEntropy (s := s) dim _ input =>
+  | _, _, .crossEntropy (s := s) dim _ input .. =>
       let logits := match input with | .logits => true | .probabilities => false
       (some (if logits then 2 * along dim + 4 * s.size else 4 * s.size),
         if logits then s.size + s.size / s.extent dim else s.size)
@@ -264,7 +264,7 @@ def Op.cost : {ins outs : List Port} → Op ins outs → Option Nat × Nat
   -- Per entry the mean, the centering, the square, the variance, the normalization, the scale
   -- and the shift; per row two divisions and the epsilon; one reciprocal root per row.
   | _, _, .layerNorm (seqLen := rows) (x := x) .. => (some (7 * x.size + 3 * rows), rows)
-  | _, _, .batchNorm (s := s) dim => (some (7 * s.size + 3 * s.extent dim), s.extent dim)
+  | _, _, .batchNorm (s := s) dim .. => (some (7 * s.size + 3 * s.extent dim), s.extent dim)
   | _, _, .batchNormRunning (s := s) dim => (some (4 * s.size + s.extent dim), s.extent dim)
   -- Three input projections, the scores, the weighted values and the output projection.
   | _, _, .multiheadAttention (batch := b) (n := n) (numHeads := h) (dModel := d)
@@ -318,7 +318,7 @@ def Op.cost : {ins outs : List Port} → Op ins outs → Option Nat × Nat
   | _, _, .contract (s := s) (t := t) dims batchDims .. =>
       (some (2 * (s.contract t dims batchDims).size * size ((dims.map Prod.fst).map s.extent)), 0)
   -- `softmax` of the allowed entries, with a selection per entry.
-  | _, _, .maskedSoftmax (s := s) dim => (some (2 * along dim + 3 * s.size), s.size)
+  | _, _, .maskedSoftmax (s := s) dim _ => (some (2 * along dim + 3 * s.size), s.size)
   | _, _, .slice .. => (some 0, 0)
   | _, _, .pad .. => (some 0, 0)
   | _, _, .indexAt .. => (some 0, 0)

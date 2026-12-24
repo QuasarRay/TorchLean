@@ -455,52 +455,136 @@ theorem get_eq_toArray_getElem {α : Type u} [storage : Storage α] {s : Shape}
   (storage.toArray_get x.buffer _
     (by simpa only [x.size_eq] using (Coord.linearize i).isLt) _).symm
 
-/-- Observing a finite physical-buffer fold commutes with slice appends. -/
-private theorem toArray_fin_foldl_appendSlice {α : Type u} [storage : Storage α] {n : Nat}
-    (sources : Fin n → storage.Buffer) (start stop : Nat) (initial : storage.Buffer) :
+/-- Observing a finite physical-buffer fold of slice appends: the extracts of the slices appended in
+order to the observation of the initial buffer. -/
+theorem toArray_fin_foldl_appendSlice {α : Type u} [storage : Storage α] {n : Nat}
+    (sources : Fin n → storage.Buffer) (start stop : Fin n → Nat) (initial : storage.Buffer) :
     storage.toArray
-        (Fin.foldl n (fun output i => storage.appendSlice (sources i) start stop output)
+        (Fin.foldl n (fun output i => storage.appendSlice (sources i) (start i) (stop i) output)
           initial) =
-      Fin.foldl n (fun output i => output ++ (storage.toArray (sources i)).extract start stop)
+      Fin.foldl n
+        (fun output i => output ++ (storage.toArray (sources i)).extract (start i) (stop i))
         (storage.toArray initial) := by
   induction n with
   | zero => rfl
   | succ n ih => rw [Fin.foldl_succ_last, Fin.foldl_succ_last, storage.toArray_appendSlice, ih]
 
-/-- Appending `n` arrays of length `m` adds `m * n` entries. -/
-private theorem size_fin_foldl_append {α : Type u} {n m : Nat} (blocks : Fin n → Array α)
-    (hBlocks : ∀ i, (blocks i).size = m) (initial : Array α) :
-    (Fin.foldl n (fun output i => output ++ blocks i) initial).size = initial.size + m * n := by
+/-- Appending arrays in order to `initial` appends to it what appending them to `#[]` gives. -/
+theorem fin_foldl_append_eq_append {α : Type u} {n : Nat} (blocks : Fin n → Array α)
+    (initial : Array α) :
+    Fin.foldl n (fun output i => output ++ blocks i) initial =
+      initial ++ Fin.foldl n (fun output i => output ++ blocks i) #[] := by
   induction n with
   | zero => simp
   | succ n ih =>
-      rw [Fin.foldl_succ_last, Array.size_append, ih (fun i => blocks i.castSucc)
-        (fun i => hBlocks _), hBlocks, Nat.mul_succ, Nat.add_assoc]
+      rw [Fin.foldl_succ_last, Fin.foldl_succ_last, ih (fun i => blocks i.castSucc),
+        Array.append_assoc]
 
-/-- Appending `n` arrays of length `m` to `#[]` puts entry `j` of array `i` at `j + m * i`. -/
-private theorem getElem_fin_foldl_append {α : Type u} {n m : Nat} (blocks : Fin n → Array α)
-    (hBlocks : ∀ i, (blocks i).size = m) (i : Fin n) (j : Nat) (hj : j < m)
-    (h : j + m * i.val < (Fin.foldl n (fun output i => output ++ blocks i) #[]).size) :
-    (Fin.foldl n (fun output i => output ++ blocks i) #[])[j + m * i.val] =
-      (blocks i)[j]'(by rw [hBlocks]; exact hj) := by
+/-- Observing nested folds of slice appends, one inner fold per row: the rows' extracts appended
+row by row, each row the extracts of its slices in order. -/
+theorem toArray_fin_foldl_rows_appendSlice {α : Type u} [storage : Storage α] {rows n : Nat}
+    (sources : Fin n → storage.Buffer) (start stop : Fin rows → Fin n → Nat)
+    (initial : storage.Buffer) :
+    storage.toArray
+        (Fin.foldl rows (fun output r => Fin.foldl n
+          (fun output i => storage.appendSlice (sources i) (start r i) (stop r i) output) output)
+          initial) =
+      Fin.foldl rows (fun output r => output ++ Fin.foldl n
+          (fun output i => output ++ (storage.toArray (sources i)).extract (start r i) (stop r i))
+          #[])
+        (storage.toArray initial) := by
+  induction rows with
+  | zero => rfl
+  | succ rows ih =>
+      rw [Fin.foldl_succ_last, Fin.foldl_succ_last, toArray_fin_foldl_appendSlice,
+        ih (fun r => start r.castSucc) (fun r => stop r.castSucc), fin_foldl_append_eq_append]
+
+/-- Appending arrays in order adds their sizes. -/
+theorem size_fin_foldl_append {α : Type u} {n : Nat} (blocks : Fin n → Array α)
+    (initial : Array α) :
+    (Fin.foldl n (fun output i => output ++ blocks i) initial).size =
+      initial.size + (List.ofFn fun i => (blocks i).size).sum := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+      rw [Fin.foldl_succ_last, Array.size_append, ih (fun i => blocks i.castSucc),
+        List.ofFn_succ_last, List.sum_append, List.sum_singleton, Nat.add_assoc]
+
+/-- Appending arrays in order to `#[]` puts entry `j` of array `i` after the entries of the arrays
+before it. -/
+theorem getElem_fin_foldl_append {α : Type u} {n : Nat} (blocks : Fin n → Array α)
+    (i : Fin n) (j : Nat) (hj : j < (blocks i).size)
+    (h : ((List.ofFn fun k => (blocks k).size).take i.val).sum + j <
+      (Fin.foldl n (fun output i => output ++ blocks i) #[]).size) :
+    (Fin.foldl n (fun output i => output ++ blocks i) #[])[
+        ((List.ofFn fun k => (blocks k).size).take i.val).sum + j] =
+      (blocks i)[j] := by
   induction n with
   | zero => exact i.elim0
   | succ n ih =>
-      have hPrefix := size_fin_foldl_append (fun i : Fin n => blocks i.castSucc)
-        (fun i => hBlocks _) #[]
+      have hPrefix := size_fin_foldl_append (fun i : Fin n => blocks i.castSucc) #[]
       rw [Array.size_empty, Nat.zero_add] at hPrefix
+      have hList : (List.ofFn fun k : Fin (n + 1) => (blocks k).size) =
+          (List.ofFn fun k : Fin n => (blocks k.castSucc).size) ++ [(blocks (Fin.last n)).size] :=
+        List.ofFn_succ_last
       cases i using Fin.lastCases with
       | last =>
+          have hTake :
+              ((List.ofFn fun k : Fin (n + 1) => (blocks k).size).take (Fin.last n).val).sum =
+                (List.ofFn fun k : Fin n => (blocks k.castSucc).size).sum := by
+            rw [hList, Fin.val_last, List.take_append_of_le_length (by simp),
+              List.take_of_length_le (by simp)]
           simp only [Fin.foldl_succ_last]
-          rw [Array.getElem_append_right (by rw [hPrefix, Fin.val_last]; omega)]
-          simp only [hPrefix, Fin.val_last, Nat.add_sub_cancel]
+          rw [Array.getElem_append_right (by rw [hPrefix, hTake]; omega)]
+          simp only [hPrefix, hTake, Nat.add_sub_cancel_left]
       | cast i =>
-          have hStep := Nat.mul_le_mul_left m (Nat.succ_le_of_lt i.isLt)
-          rw [Nat.mul_succ] at hStep
+          have hTake :
+              ((List.ofFn fun k : Fin (n + 1) => (blocks k).size).take i.castSucc.val).sum =
+                ((List.ofFn fun k : Fin n => (blocks k.castSucc).size).take i.val).sum := by
+            rw [hList, Fin.val_castSucc, List.take_append_of_le_length (by simp)]
+          have hle : ((List.ofFn fun k : Fin n => (blocks k.castSucc).size).take i.val).sum + j <
+              (List.ofFn fun k : Fin n => (blocks k.castSucc).size).sum := by
+            have hsplit := List.sum_take_add_sum_drop
+              (List.ofFn fun k : Fin n => (blocks k.castSucc).size) i.val
+            have hdrop : (blocks i.castSucc).size ≤
+                ((List.ofFn fun k : Fin n => (blocks k.castSucc).size).drop i.val).sum := by
+              rw [List.drop_eq_getElem_cons (by simp), List.sum_cons]
+              simp
+            omega
           simp only [Fin.foldl_succ_last]
-          rw [Array.getElem_append_left (by rw [hPrefix, Fin.val_castSucc]; omega)]
-          simp only [Fin.val_castSucc]
-          exact ih (fun i => blocks i.castSucc) (fun i => hBlocks _) i _
+          rw [Array.getElem_append_left (by rw [hPrefix, hTake]; exact hle)]
+          simp only [hTake]
+          exact ih (fun i => blocks i.castSucc) i hj _
+
+/-- In rows of one size `width`, each the concatenation of its blocks, entry `j` of block `q` of
+row `r` sits after the `r` rows before it and the blocks before `q` in its row. -/
+theorem getElem_fin_foldl_rows_append {α : Type u} {rows n : Nat}
+    (blocks : Fin rows → Fin n → Array α) (width : Nat)
+    (hWidth : ∀ r, (Fin.foldl n (fun output i => output ++ blocks r i) #[]).size = width)
+    (r : Fin rows) (q : Fin n) (j : Nat) (hj : j < (blocks r q).size)
+    (h : r.val * width + (((List.ofFn fun i => (blocks r i).size).take q.val).sum + j) <
+      (Fin.foldl rows (fun output r =>
+        output ++ Fin.foldl n (fun output i => output ++ blocks r i) #[]) #[]).size) :
+    (Fin.foldl rows (fun output r =>
+        output ++ Fin.foldl n (fun output i => output ++ blocks r i) #[]) #[])[
+        r.val * width + (((List.ofFn fun i => (blocks r i).size).take q.val).sum + j)] =
+      (blocks r q)[j] := by
+  have hRow : ((List.ofFn fun i =>
+      (Fin.foldl n (fun output k => output ++ blocks i k) #[]).size).take r.val).sum =
+        r.val * width := by
+    simp only [hWidth, List.ofFn_const, List.take_replicate, List.sum_replicate, smul_eq_mul]
+    rw [Nat.min_eq_left (Nat.le_of_lt r.isLt)]
+  have hInner : ((List.ofFn fun i => (blocks r i).size).take q.val).sum + j <
+      (Fin.foldl n (fun output i => output ++ blocks r i) #[]).size := by
+    have hsplit := List.sum_take_add_sum_drop (List.ofFn fun i => (blocks r i).size) q.val
+    have hdrop : (blocks r q).size ≤ ((List.ofFn fun i => (blocks r i).size).drop q.val).sum := by
+      rw [List.drop_eq_getElem_cons (by simp), List.sum_cons]
+      simp
+    rw [size_fin_foldl_append, Array.size_empty]
+    omega
+  rw [getElem_congr_idx (congrArg (· + _) hRow.symm),
+    getElem_fin_foldl_append (fun r => Fin.foldl n (fun output i => output ++ blocks r i) #[]) r
+      _ hInner, getElem_fin_foldl_append (blocks r) q j hj]
 
 /--
 Native implementation of leading-axis stacking.
@@ -544,9 +628,17 @@ def stackLeadingFast {α : Type u} [storage : Storage α] {n : Nat} {s : Shape}
       simp only [stackLeading_apply]
       rw [get_eq_toArray_getElem (components component) coordinate,
         get_eq_toArray_getElem (⟨_, hSize⟩ : Tensor α (n :: s)) (component, coordinate)]
-      simp only [toArray_fin_foldl_appendSlice, storage.toArray_emptyWithCapacity,
+      simp only [toArray_fin_foldl_appendSlice (start := fun _ => 0)
+          (stop := fun _ => Shape.size s), storage.toArray_emptyWithCapacity,
         Array.emptyWithCapacity_eq, Coord.linearize_cons_val]
-      rw [getElem_fin_foldl_append _ hBlocks component _ (Coord.linearize coordinate).isLt]
+      have hPrefix : ((List.ofFn fun k =>
+          ((storage.toArray (components k).buffer).extract 0 (Shape.size s)).size).take
+            component.val).sum = Shape.size s * component.val := by
+        simp only [hBlocks, List.ofFn_const, List.take_replicate, List.sum_replicate,
+          smul_eq_mul, Nat.min_eq_left (Nat.le_of_lt component.isLt), Nat.mul_comm]
+      rw [getElem_congr_idx (Nat.add_comm _ _ |>.trans (congrArg (· + _) hPrefix.symm)),
+        getElem_fin_foldl_append _ component _
+          (by rw [hBlocks]; exact (Coord.linearize coordinate).isLt)]
       simp only [Array.getElem_extract, Nat.zero_add]
     · rfl
 

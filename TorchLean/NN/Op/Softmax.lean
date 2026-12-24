@@ -10,6 +10,7 @@ public import TorchLean.NN.Softmax.Correctness
 public import TorchLean.NN.FDeriv.TensorCoordinates
 public import TorchLean.Tensor.Op.Table
 public import TorchLean.Tensor.Op.Cert
+public import TorchLean.NN.IR.Order
 
 /-!
 # Derivative certificates of softmax and log-softmax along any axis
@@ -245,21 +246,32 @@ noncomputable section
 variable {s : Shape} {n : Nat} {ι : Type}
 
 /-- At every shape and axis, the softmax forward map has at `x` the derivative that acts on each
-fiber along `dim` by `softmaxDerivCLM` at the matching fiber of `x`, and its pullback is the
-adjoint of that derivative. -/
+fiber along `dim` by `softmaxDerivCLM` at the matching fiber of `x`, and its pullback is the adjoint
+of that derivative. It holds in every order of the sums of `Op.softmax` that `Op.check` admits,
+since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.softmax derivative]
-theorem softmax_backward_eq_adjoint (dim : Fin s.rank) (x δ : Tensor ℝ s) :
-    HasFDerivAt (fun y => (((Op.softmax dim).rule? (α := ℝ) |>.get rfl).forward (y, ())).1)
+theorem softmax_backward_eq_adjoint (dim : Fin s.rank) (x δ : Tensor ℝ s)
+    (denominatorOrder : Tensor.ReduceOrder := .leftFold)
+    (hc : (Op.softmax dim (denominator := denominatorOrder)).check = .ok () := by rfl) :
+    HasFDerivAt (fun y => (((Op.softmax dim (denominator := denominatorOrder)).rule? (α := ℝ)
+        |>.get rfl).forward (y, ())).1)
         (Tensor.fiberwiseCLM (Coord.axisEquiv dim (shape := s)) fun r =>
           softmaxDerivCLM (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r x)) x ∧
-      (((Op.softmax dim).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 =
-        (fderiv ℝ (fun y => (((Op.softmax dim).rule? (α := ℝ) |>.get rfl).forward
-          (y, ())).1) x).adjoint δ :=
-  fiberwise_backward_eq_adjoint _ _ Vec.softmax _
-    (fun r => softmaxJVP (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r x)) x δ _
-    (fun y c => Tensor.softmax_apply_vec_softmax y dim c) (fun _ => Vec.hasFDerivAt_softmax _)
-    (fun _ u w => by rw [← softmaxJVP_eq_deriv]; exact inner_softmaxJVP_comm _ u w)
-    (fun c => Tensor.softmaxBackward_apply_softmaxJVP x δ dim c)
+      (((Op.softmax dim (denominator := denominatorOrder)).rule? (α := ℝ) |>.get rfl).backward
+          (x, ()) (δ, ())).1 =
+        (fderiv ℝ (fun y => (((Op.softmax dim (denominator := denominatorOrder)).rule? (α := ℝ)
+            |>.get rfl).forward
+          (y, ())).1) x).adjoint δ := by
+  have e : (Op.softmax dim (denominator := denominatorOrder)).rule? (α := ℝ) =
+      (Op.softmax dim).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.softmax dim (denominator := denominatorOrder)) (.inr hc)
+  simp only [e]
+  exact
+    fiberwise_backward_eq_adjoint _ _ Vec.softmax _
+      (fun r => softmaxJVP (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r x)) x δ _
+      (fun y c => Tensor.softmax_apply_vec_softmax y dim c) (fun _ => Vec.hasFDerivAt_softmax _)
+      (fun _ u w => by rw [← softmaxJVP_eq_deriv]; exact inner_softmaxJVP_comm _ u w)
+      (fun c => Tensor.softmaxBackward_apply_softmaxJVP x δ dim c)
 
 /-- At every shape and axis, the forward-mode rule of softmax is adjoint to its pullback: both
 apply `softmaxJVP` at the fibers of `x`, which is symmetric. -/
@@ -347,24 +359,35 @@ namespace TorchLean.Op
 noncomputable section
 variable {s : Shape} {n : Nat} {ι : Type}
 
-/-- At every shape and axis, the log-softmax forward map has at `x` the derivative that acts on
-each fiber along `dim` by `logSoftmaxDerivCLM` at the matching fiber of `x`. Its pullback, which
-reads the forward output, is the adjoint of that derivative. -/
+/-- At every shape and axis, the log-softmax forward map has at `x` the derivative that acts on each
+fiber along `dim` by `logSoftmaxDerivCLM` at the matching fiber of `x`. Its pullback, which reads
+the forward output, is the adjoint of that derivative. It holds in every order of the sums of
+`Op.logSoftmax`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.logSoftmax derivative]
-theorem logSoftmax_backward_eq_adjoint (dim : Fin s.rank) (x δ : Tensor ℝ s) :
-    HasFDerivAt (fun y => (((Op.logSoftmax dim).rule? (α := ℝ) |>.get rfl).forward (y, ())).1)
+theorem logSoftmax_backward_eq_adjoint (dim : Fin s.rank) (x δ : Tensor ℝ s)
+    (denominatorOrder : Tensor.ReduceOrder := .leftFold) :
+    HasFDerivAt (fun y => (((Op.logSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ)
+        |>.get rfl).forward (y, ())).1)
         (Tensor.fiberwiseCLM (Coord.axisEquiv dim (shape := s)) fun r =>
           logSoftmaxDerivCLM (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r x)) x ∧
-      (((Op.logSoftmax dim).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, ())).1 =
-        (fderiv ℝ (fun y => (((Op.logSoftmax dim).rule? (α := ℝ) |>.get rfl).forward
-          (y, ())).1) x).adjoint δ :=
-  fiberwise_backward_eq_adjoint _ _ Vec.logSoftmax _
-    (fun r => Vec.logSoftmaxBackward (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r x)) x δ _
-    (fun y c => Tensor.logSoftmax_apply_vec_logSoftmax y dim c)
-        (fun _ => Vec.hasFDerivAt_logSoftmax _)
-    (fun _ u w => by
-        rw [← logSoftmaxJVP_eq_deriv]; exact inner_logSoftmaxJVP_logSoftmaxBackward _ u w)
-    (fun c => Tensor.logSoftmaxBackward_apply_vecLogSoftmaxBackward x δ dim c)
+      (((Op.logSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ) |>.get rfl).backward
+          (x, ()) (δ, ())).1 =
+        (fderiv ℝ (fun y => (((Op.logSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ)
+            |>.get rfl).forward
+          (y, ())).1) x).adjoint δ := by
+  have e : (Op.logSoftmax dim (denominator := denominatorOrder)).rule? (α := ℝ) =
+      (Op.logSoftmax dim).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.logSoftmax dim (denominator := denominatorOrder)) (.inl rfl)
+  simp only [e]
+  exact
+    fiberwise_backward_eq_adjoint _ _ Vec.logSoftmax _
+      (fun r => Vec.logSoftmaxBackward (Tensor.fiberCLM (Coord.axisEquiv dim (shape := s)) r
+          x)) x δ _
+      (fun y c => Tensor.logSoftmax_apply_vec_logSoftmax y dim c)
+          (fun _ => Vec.hasFDerivAt_logSoftmax _)
+      (fun _ u w => by
+          rw [← logSoftmaxJVP_eq_deriv]; exact inner_logSoftmaxJVP_logSoftmaxBackward _ u w)
+      (fun c => Tensor.logSoftmaxBackward_apply_vecLogSoftmaxBackward x δ dim c)
 
 /-- At every shape and axis, the forward-mode rule of log-softmax is adjoint to its pullback: on
 each fiber they are `Vec.logSoftmaxJVP` and `Vec.logSoftmaxBackward` at the fiber of `x`. -/

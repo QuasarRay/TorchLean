@@ -55,6 +55,7 @@ checkpoint, converts it into runtime handles, and samples text.
 
 namespace TorchLeanExamples.Models.Sequence.GPT2Saved
 open TorchLean
+open TorchLean.Options.Words
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "gpt2_saved"
@@ -108,7 +109,7 @@ def sampleCheckpoint
     (load : Options) (runtime : Session.Config := {}) :
     IO String := do
   let trainer := Trainer.create Sequence.GPT2.model
-    { runtime with objective := .mse }
+    { runtime with objective := mse }
   let session ← trainer.open
   session.load load.checkpointPath
   let predict : Sequence.GPT2.Predictor := fun input => session.predict input

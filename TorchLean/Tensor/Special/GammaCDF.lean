@@ -22,8 +22,8 @@ Mathlib's beta law, so on `[0, 1]` the
 regularized incomplete beta function `I_x(a, b)`, `TorchLean.betainc a b x`, is the distribution
 function of `ProbabilityTheory.betaMeasure a b` (`betainc_eq_cdf_betaMeasure`). The facts Mathlib
 proves for every distribution function then hold for both: their values lie in `[0, 1]`
-(`igamma_mem_Icc`, `betainc_mem_Icc`), `igamma a` is monotone on `x ≥ 0` (`monotoneOn_igamma`) and
-`betainc a b` is monotone on `[0, 1]` (`monotoneOn_betainc`).
+(`igamma_mem_Icc`, `betainc_mem_Icc`), `igamma a` is monotone on `x ≥ 0` (`igamma_monotoneOn`) and
+`betainc a b` is monotone on `[0, 1]` (`betainc_monotoneOn`).
 
 This is a module of its own because Mathlib's distribution functions bring in the conditional
 distribution machinery of `Mathlib.Probability.CDF`, which the operator table does not need.
@@ -62,7 +62,7 @@ theorem igamma_mem_Icc {a x : ℝ} (ha : 0 < a) (hx : 0 ≤ x) : igamma a x ∈ 
   exact ⟨cdf_nonneg _ x, cdf_le_one _ x⟩
 
 /-- For `a > 0`, `P(a, ·)` is monotone on `x ≥ 0`. -/
-theorem monotoneOn_igamma {a : ℝ} (ha : 0 < a) : MonotoneOn (igamma a) (Ici 0) :=
+theorem igamma_monotoneOn {a : ℝ} (ha : 0 < a) : MonotoneOn (igamma a) (Ici 0) :=
   fun x hx y hy hxy => by
     rw [igamma_eq_cdf_gammaMeasure ha hx, igamma_eq_cdf_gammaMeasure ha hy]
     exact monotone_cdf _ hxy
@@ -101,7 +101,7 @@ theorem betainc_mem_Icc {a b x : ℝ} (ha : 0 < a) (hb : 0 < b) (hx : x ∈ Icc 
   exact ⟨cdf_nonneg _ x, cdf_le_one _ x⟩
 
 /-- For positive `a` and `b`, `I_x(a, b)` is monotone in `x` on `[0, 1]`. -/
-theorem monotoneOn_betainc {a b : ℝ} (ha : 0 < a) (hb : 0 < b) :
+theorem betainc_monotoneOn {a b : ℝ} (ha : 0 < a) (hb : 0 < b) :
     MonotoneOn (betainc a b) (Icc 0 1) :=
   fun x hx y hy hxy => by
     rw [betainc_eq_cdf_betaMeasure ha hb hx, betainc_eq_cdf_betaMeasure ha hb hy]

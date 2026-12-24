@@ -142,14 +142,16 @@ the input tangent goes through the row differential of LayerNorm
 `dxhat = inv_std * (dx - mean(dx) - xhat * mean(dx*xhat))`.
 
 Affine tangents contribute `xhat * dgamma + dbeta` channel-wise. The normalized input and inverse
-standard deviations are the forward's (`normalizedRows` with `recenter` false), with the statistics
-summed in `order`. The sums of the tangents are left folds.
+standard deviations are the forward's (`normalizedRows` with `recenter` false), with the means
+summed in `order` and the variances in `varianceOrder`, `order` unless it is given. The sums of the
+tangents are left folds.
 -/
 def BatchNorm.jvp
   {channels : Nat} {sSpatial : Shape}
   (x tangent : Tensor α (channels :: sSpatial))
   (gamma dgamma _beta dbeta : Tensor α [channels])
-  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold) :
+  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold)
+  (varianceOrder : ReduceOrder := order) :
   Tensor α (channels :: sSpatial) :=
   let spatialSize := Shape.size sSpatial
   let sFlat : Shape := [channels, spatialSize]
@@ -158,7 +160,7 @@ def BatchNorm.jvp
   let xFlat : Tensor α sFlat := Tensor.reshape x _ hReshape
   let tangentFlat : Tensor α sFlat := Tensor.reshape tangent _ hReshape
   let normalized :=
-    normalizedRows (rows := channels) (cols := spatialSize) xFlat epsilon false order
+    normalizedRows (rows := channels) (cols := spatialSize) xFlat epsilon false order varianceOrder
   let yFlat := BatchNorm.normalizedJVP tangentFlat normalized.1 normalized.2 gamma dgamma dbeta
   Tensor.reshape yFlat _ hReshape.symm
 
@@ -166,14 +168,16 @@ def BatchNorm.jvp
 Backward/VJP of `Tensor.batchNorm` along the leading channel axis with batch statistics.
 
 Statistics and affine-parameter gradients are reduced over every spatial axis, independently for
-each channel, the statistics in `order` and the gradients in the left fold.
+each channel, the means in `order`, the variances in `varianceOrder` (`order` unless it is given)
+and the gradients in the left fold.
 -/
 def BatchNorm.backward
   {channels : Nat} {sSpatial : Shape}
   (x : Tensor α (channels :: sSpatial))
   (gamma : Tensor α [channels])
   (gradOutput : Tensor α (channels :: sSpatial))
-  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold) :
+  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold)
+  (varianceOrder : ReduceOrder := order) :
   Normalization.Gradients α (channels :: sSpatial) [channels] :=
   let spatialSize := Shape.size sSpatial
   let sFlat : Shape := [channels, spatialSize]
@@ -182,7 +186,7 @@ def BatchNorm.backward
   let xFlat : Tensor α sFlat := Tensor.reshape x _ hReshape
   let gradFlat : Tensor α sFlat := Tensor.reshape gradOutput _ hReshape
   let normalized :=
-    normalizedRows (rows := channels) (cols := spatialSize) xFlat epsilon false order
+    normalizedRows (rows := channels) (cols := spatialSize) xFlat epsilon false order varianceOrder
   let (flatInputGradient, scaleGradient, biasGradient) :=
     BatchNorm.normalizedBackward gradFlat normalized.1 normalized.2 gamma
   { input := Tensor.reshape flatInputGradient _ hReshape.symm

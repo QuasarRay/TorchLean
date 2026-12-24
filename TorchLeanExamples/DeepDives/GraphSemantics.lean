@@ -127,7 +127,7 @@ def graph : Except String IR.Graph :=
   let (b, outputBias) := b.const (.value [3])
   let (b, output) := b.op (Op.linear (lead := []) (inDim := 5) (outDim := 3))
     ([outputWeight, outputBias] ++ activation)
-  let (b, total) := b.op (Op.reduce (s := [3]) .sum [⟨0, by decide⟩] false
+  let (b, total) := b.op (Op.reduce (s := [3]) ReduceOp.sum [⟨0, by decide⟩] false
     (by decide)) output
   let (b, result) := b.op (Op.tanh (s := [])) total
   b.build result.toArray

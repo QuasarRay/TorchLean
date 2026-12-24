@@ -11,7 +11,7 @@ public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Op.Table.Attention
 public import TorchLean.Tensor.Op.Table.Linear
 public import TorchLean.Tensor.Op.Table.Movement
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 
 /-!
 # Composed and fused multi-head attention agree over the reals

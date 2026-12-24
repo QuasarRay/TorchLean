@@ -20,15 +20,18 @@ two adjacent variables, its tangent and then its primal. `Expr.primal` recompute
 scope. A `let` binds the tangent of its value next to the primal, a conditional keeps the primal
 predicate, and the tangent of a product or a quotient is the product or quotient rule in kernel
 arithmetic. The tangent of a fused multiply-add `x * y + z` is `x' * y + (x * y' + z')`, computed
-by two fused multiply-adds. A fold carries the tangent accumulator. When the tangent of the fold
-body reads the primal accumulator, as for a product or for a `let` of a value computed from the
-accumulator, each step recomputes the primal accumulator with a fold over the earlier steps, so the
-tangent fold takes time quadratic in the count. A fold whose body adds a term to its accumulator,
-as `acc + x * y` for a dot product, keeps its linear cost.
+by two fused multiply-adds. The tangent of a function of one scalar is its derivative times the
+tangent of its argument (`Expr.unaryTangent`), and a test is recomputed from the primal. A fold
+carries the tangent accumulator. When the tangent of the fold body reads the primal accumulator, as
+for a product or for a `let` of a value computed from the accumulator, each step recomputes the
+primal accumulator with a fold over the earlier steps, so the tangent fold takes time quadratic in
+the count. A fold whose body adds a term to its accumulator, as `acc + x * y` for a dot product,
+keeps its linear cost.
 
 `Expr.eval_primal` shows that the primal translation computes the value of the expression, for any
 arithmetic, wherever the evaluation of the expression succeeds. The theorem that the tangent
-computes the real derivative is in `TorchLean.CUDA.Kernel.Tangent.FDeriv`.
+computes the real derivative is in `TorchLean.CUDA.Kernel.Tangent.FDeriv`; it covers expressions
+without functions or tests of one scalar, whose derivative rules are not proved.
 -/
 
 @[expose] public section
@@ -91,6 +94,8 @@ def isVariableRead : {Γ : List Ty} → {s t : Ty} → Var Γ s → Expr α Γ t
   | _, _, _, v, .letIn value body => isVariableRead v value || isVariableRead v.succ body
   | _, _, _, v, .fold count initial body =>
       isVariableRead v count || isVariableRead v initial || isVariableRead v.succ.succ body
+  | _, _, _, v, .unary _ x => isVariableRead v x
+  | _, _, _, v, .test _ x => isVariableRead v x
 
 /-- Bind a value in a dual scope: a scalar `value` together with its `tangent` on top, a value of
 another type alone. -/
@@ -117,6 +122,8 @@ def primal : {Γ : List Ty} → {t : Ty} → Expr α Γ t → Expr α (dualScope
   | _, _, @letIn _ _ s _ value body => bindDual s value.primal (.var .zero) body.primal
   | _, _, .fold count initial body =>
       .fold count.primal initial.primal (.letIn (.var .zero) body.primal)
+  | _, _, .unary op x => .unary op x.primal
+  | _, _, .test kind x => .test kind x.primal
 
 /-- The step of a tangent fold whose body has tangent `body'` (accumulator tangent, accumulator,
 index, then the dual scope). If `body'` reads the primal accumulator, the step first recomputes it
@@ -135,6 +142,29 @@ def foldTangent {Γ : List Ty} (initial : Expr α (dualScope Γ) .scalar)
   else .letIn (.var .zero) body'
 
 variable [OfNat α 0]
+
+/-- The tangent of the function `op` at `x`, whose tangent is `dx`, in kernel arithmetic: the
+derivative of the function times `dx`. The absolute value and the square root, which a device runs,
+take the rules of their CPU tape entries (`Op.rule?`): `Context.sign x * dx` as `dx` where `x > 0`,
+`-dx` where `x < 0` and `x * dx` at a zero or a NaN, and `dx / (2 |sqrt x|)` with `2 |sqrt x|`
+computed as `|sqrt x| + |sqrt x|`, so `+inf * dx` at either zero. The logarithm divides `dx` by
+`x`, `log (1 + x)` multiplies it by `exp (-(log (1 + x)))`, `exp x - 1` by `exp x`, and the
+hyperbolic tangent gives `dx - tanh x * tanh x * dx`. The only constant it inserts is zero. -/
+def unaryTangent {Γ : List Ty} (op : UnaryOp) (x dx : Expr α Γ .scalar) : Expr α Γ .scalar :=
+  match op with
+  | .abs => .cond (.compare .lt (.scalar 0) x) dx
+      (.cond (.compare .lt x (.scalar 0)) (.neg dx) (.binary .mul x dx))
+  | .sqrt => .binary .div dx
+      (.binary .add (.unary .abs (.unary .sqrt x)) (.unary .abs (.unary .sqrt x)))
+  | .exp => .binary .mul (.unary .exp x) dx
+  | .log => .binary .div dx x
+  | .log1p => .binary .mul (.unary .exp (.neg (.unary .log1p x))) dx
+  | .tanh => .binary .sub dx (.binary .mul (.binary .mul (.unary .tanh x) (.unary .tanh x)) dx)
+  | .sin => .binary .mul (.unary .cos x) dx
+  | .cos => .neg (.binary .mul (.unary .sin x) dx)
+  | .sinh => .binary .mul (.unary .cosh x) dx
+  | .cosh => .binary .mul (.unary .sinh x) dx
+  | .expm1 => .binary .mul (.unary .exp x) dx
 
 /-- The forward-mode derivative of an expression that reads `k` inputs, in the dual scope: the
 tangent of a scalar expression, and the value of an index or predicate expression. The tangent of
@@ -166,6 +196,8 @@ def tangent (k : Nat) : {Γ : List Ty} → {t : Ty} → Expr α Γ t → Expr α
   | _, _, .fold count initial body =>
       .fold count.primal (initial.tangent k)
         (foldTangent initial.primal body.primal (body.tangent k))
+  | _, _, .unary op x => unaryTangent op x.primal (x.tangent k)
+  | _, _, .test kind x => .test kind x.primal
 
 end Expr
 
@@ -227,7 +259,7 @@ theorem eval_primal (arithmetic : Arithmetic α) {read dread : Reader α}
       obtain ⟨b, hb, h⟩ := except_bind_eq_ok.mp h
       rw [hx henv ha, hy henv hb]
       exact h
-  | neg x hx =>
+  | neg x hx | unary _ x hx | test _ x hx =>
       simp only [eval, primal] at h ⊢
       obtain ⟨a, ha, h⟩ := except_bind_eq_ok.mp h
       rw [hx henv ha]

@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CLIP
+public import TorchLeanExamples.Zoo.CLIP
 public import TorchLean.NN.CLI.Trainer
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
@@ -29,6 +29,8 @@ own text highest.
 
 namespace TorchLeanExamples.Models.Multimodal.CLIP
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- Pairs per batch. -/
 abbrev pairs : Nat := 16
@@ -66,7 +68,7 @@ def batch (b : Nat) : Tensor Float [pairs, imageFeatures + textFeatures] :=
 /-- The training batches, against no target (`Loss.clip` takes the matching pairs from the
 batch order). -/
 def samples :
-    Array (autograd.Model.Target.Sample Float [pairs, imageFeatures + textFeatures] .none) :=
+    Array (Target.Sample Float [pairs, imageFeatures + textFeatures] Target.none) :=
   (Array.range batches).map fun b => { input := batch b, target := Tensor.scalar 0 }
 
 /-- The model: two MLPs with one hidden layer of 32 onto 16 dimensions. -/
@@ -76,16 +78,16 @@ def model : nn.Builder (nn.Sequential [pairs, imageFeatures + textFeatures] [pai
   pure (nn.clip image text)
 
 /-- `Loss.clip` as the trainer objective, against no target. -/
-def objective : autograd.Model.Loss [pairs, pairs] .none :=
-  .custom "clip contrastive loss" fun {_} _ _ => fun {_} _ _ => fun logits => Loss.clip logits
+def objective : autograd.Model.Loss [pairs, pairs] Target.none :=
+  custom "clip contrastive loss" fun {_} _ _ => fun {_} _ _ => fun logits => Loss.clip logits
 
 /-- Default run settings: Adam at rate `0.005`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.005 } }
 
 /-- The trainer of `model` under `Loss.clip`. -/
 def trainer (runtime : Trainer.RunConfig) :
-    TorchLean.Trainer [pairs, imageFeatures + textFeatures] [pairs, pairs] .none :=
-  Trainer.create model { runtime with target := .none, objective }
+    TorchLean.Trainer [pairs, imageFeatures + textFeatures] [pairs, pairs] Target.none :=
+  Trainer.create model { runtime with target := Target.none, objective }
 
 /-- The images whose own text scores highest in `logits`. -/
 def matched (logits : Tensor Float [pairs, pairs]) : Nat :=

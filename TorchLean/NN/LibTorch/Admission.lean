@@ -13,10 +13,11 @@ public import TorchLean.CUDA.LibTorch.Controls
 # Admission of the linked LibTorch backend
 
 The native capsules that `Backend.Admission` excludes on the backend this process links. The
-backend is identified by its GPU runtime and release and by its torch release, as the LibTorch
-bridge reports them (`LibTorch.platform`, `LibTorch.version`), and `Backend.Admission.refusals`
-returns the capsules that the recorded runs of the GPU checks reject there. A CUDA session adds
-them to its configured refusals when it opens (`Session.create`).
+backend is identified by its GPU runtime and release, or `CPU` where a session runs on the CPU, and
+by its torch release, as the LibTorch bridge reports them (`LibTorch.platform`, `LibTorch.version`),
+and `Backend.Admission.refusals` returns the capsules that the recorded runs of the GPU checks
+reject there. A CUDA or `libTorch` session adds them to its configured refusals when it opens
+(`Session.create`).
 -/
 
 public section
@@ -25,18 +26,21 @@ namespace TorchLean
 namespace Backend
 namespace Admission
 
-/-- Whether `current` has warned that its backend has no run of its own. -/
-private initialize unrecordedWarned : IO.Ref Bool ← IO.mkRef false
+/-- The platforms for which `current` has warned that they have no run of their own. -/
+private initialize unrecordedWarned : IO.Ref (List String) ← IO.mkRef []
 
-/-- The refusals of the linked backend (`LibTorch.platform` with `LibTorch.version`). When no run
-is recorded for this exact backend, the refusals are those of every recorded run of the same GPU
-runtime, and the first call warns on standard error that any other capsule selected here runs
-without a recorded pass of the checks. -/
-def current : IO (Array Backend.Refusal) := do
-  let platform ← LibTorch.platform
+/-- The refusals of the linked LibTorch on a CUDA device (`LibTorch.platform`), or with `host` on
+the CPU (the platform `CPU`), at its release (`LibTorch.version`). When no run is recorded for this
+exact backend, the refusals are those of every recorded run of the same runtime, and the first call
+for the platform warns on standard error that any other capsule selected here runs without a
+recorded pass of the checks. -/
+def current (host : Bool := false) : IO (Array Backend.Refusal) := do
+  let platform ← if host then pure "CPU" else LibTorch.platform
   let torch ← LibTorch.version
   if (run? platform torch).isNone then
-    unless ← unrecordedWarned.swap true do
+    let warned ← unrecordedWarned.modifyGet fun platforms =>
+      (platforms.contains platform, platform :: platforms)
+    unless warned do
       IO.eprintln s!"torch: {platform} with torch {torch} has no checked run in \
         `Backend.Admission.runs`, so the capsules that runs of {runtime platform} refuse are \
         refused, and a selected capsule they do not refuse runs without a recorded pass; run the \

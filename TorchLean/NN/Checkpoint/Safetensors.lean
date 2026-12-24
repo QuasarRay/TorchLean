@@ -6,15 +6,17 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Checkpoint.Safetensors.Fields
 public import TorchLean.NN.Checkpoint.Safetensors.Header
 public import TorchLean.Tensor.List.Nodup
 public import TorchLean.NN.Checkpoint.Format
 public import TorchLean.Tensor.Bytes
+public import TorchLean.Tensor.Numeric.Quotient
 public import TorchLean.Tensor.Shape.Coord
 public import TorchLean.NN.Checkpoint.Blocks
-public import FloatLib.Floats.Formats.BinaryInterchange.KernelPath.Exact
 public import FloatLib.Floats.Formats.BinaryInterchange.Format.Catalog
 public import FloatLib.Numerics.Exact.Dyadic.Order
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Safetensors files
@@ -65,7 +67,8 @@ converted.
 
 namespace TorchLean.Checkpoint.Safetensors
 
-open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat)
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat Model)
+open TorchLean.Numeric (shiftRight_eq_zero_iff)
 
 /-- The element types of safetensors 0.8.0 (`safetensors::Dtype`). -/
 inductive DType where
@@ -622,7 +625,7 @@ theorem encode_decode {b : ByteArray} (hb : Canonical b) :
   exact ⟨f, decode_encode f hf hfits, rfl⟩
 
 /-- `encode` is injective on valid files whose header fits. -/
-theorem encode_injective {f g : File} (hf : f.Valid) (hfits : f.Fits) (hg : g.Valid)
+theorem eq_of_encode_eq {f g : File} (hf : f.Valid) (hfits : f.Fits) (hg : g.Valid)
     (hgfits : g.Fits) (h : encode f = encode g) : f = g := by
   have := decode_encode f hf hfits
   rw [h, decode_encode g hg hgfits] at this
@@ -889,13 +892,21 @@ def Same : Elem → Elem → Prop
   | .nan s x, .nan t y => s = t ∧ x.toRat = y.toRat
   | _, _ => False
 
-/-- `Same` is decided by FloatLib's comparison of dyadics (`Dyadic.isEqual`), which builds no
-rational. -/
+/-- `Same` is decided by the fields of the dyadics when they are equal, and otherwise by FloatLib's
+comparison (`Dyadic.isEqual`), which builds no rational. -/
 instance (a b : Elem) : Decidable (a.Same b) :=
   match a, b with
   | .num x, .num y =>
-    decidable_of_iff (x.isEqual y = true ∧ x.negative = y.negative) <| by
-      rw [FloatLib.Numerics.Dyadic.isEqual_eq_decide, decide_eq_true_iff]; rfl
+    decidable_of_iff (x.negative = y.negative ∧
+        (x.significand = y.significand ∧ x.exponent = y.exponent ∨ x.isEqual y = true)) <| by
+      rw [FloatLib.Numerics.Dyadic.isEqual_eq_decide, decide_eq_true_iff]
+      obtain ⟨a, b, c⟩ := x
+      obtain ⟨a', b', c'⟩ := y
+      constructor
+      · rintro ⟨rfl, ⟨rfl, rfl⟩ | h⟩
+        · exact ⟨rfl, rfl⟩
+        · exact ⟨h, rfl⟩
+      · exact fun ⟨h, hneg⟩ => ⟨hneg, .inr h⟩
   | .inf s, .inf t => inferInstanceAs (Decidable (s = t))
   | .nan s x, .nan t y =>
     decidable_of_iff (s = t ∧ x.isEqual y = true) <| by
@@ -903,9 +914,9 @@ instance (a b : Elem) : Decidable (a.Same b) :=
   | .num _, .inf _ | .num _, .nan .. | .inf _, .num _ | .inf _, .nan .. | .nan .., .num _
   | .nan .., .inf _ => isFalse nofun
 
-/-- The value FloatLib reads from the word `w` of the format `fmt` (`KernelPath.exactValue`). -/
+/-- The value FloatLib reads from the word `w` of the format `fmt` (`exactValue_eq`). -/
 def ofFormat (fmt : FloatFormat) (w : Nat) : Elem :=
-  match FloatLib.Floats.Formats.BinaryInterchange.KernelPath.exactValue fmt w with
+  match exactValue fmt w with
   | .finite x => .num x
   | .infinity s => .inf s
   | .nan s _ fraction => .nan s ⟨false, fraction, -(fmt.fracWidth : Int)⟩
@@ -918,28 +929,50 @@ def integer? (x : FloatLib.Numerics.Dyadic) : Option Int :=
     some (sign (x.significand / 2 ^ (-x.exponent).toNat))
   else none
 
+/-- `integer?` by shifts, with no power of two formed (`integer?_eq_integer?Fast`). -/
+def integer?Fast (x : FloatLib.Numerics.Dyadic) : Option Int :=
+  let sign (n : Nat) : Int := if x.negative then -(n : Int) else n
+  match x.exponent with
+  | .ofNat k => some (sign (x.significand <<< k))
+  | .negSucc k =>
+    let n := x.significand >>> (k + 1)
+    if n <<< (k + 1) = x.significand then some (sign n) else none
+
+/-- Compiled code takes the shifts for `integer?`. -/
+@[csimp] theorem integer?_eq_integer?Fast : @integer? = @integer?Fast := by
+  funext ⟨negative, m, e⟩
+  cases e with
+  | ofNat k => simp [integer?, integer?Fast, Nat.shiftLeft_eq]
+  | negSucc k =>
+    have hneg : ¬ (0 : Int) ≤ Int.negSucc k := by omega
+    have hk : (-Int.negSucc k).toNat = k + 1 := by omega
+    have hiff : m / 2 ^ (k + 1) * 2 ^ (k + 1) = m ↔ m % 2 ^ (k + 1) = 0 := by
+      have := Nat.div_add_mod' m (2 ^ (k + 1))
+      omega
+    simp only [integer?, integer?Fast, hneg, ite_false, hk, Nat.shiftLeft_eq,
+      Nat.shiftRight_eq_div_pow, hiff]
+
 /-- The word with the sign `negative`, the exponent field `exp` and the fraction field `frac` of
 the format `fmt`. -/
 def fields (fmt : FloatFormat) (negative : Bool) (exp frac : Nat) : Nat :=
-  (if negative then 2 ^ (fmt.expWidth + fmt.fracWidth) else 0) + exp * 2 ^ fmt.fracWidth + frac
+  ((if negative then 1 <<< fmt.expWidth else 0) + exp) <<< fmt.fracWidth + frac
 
 /-- The exponent field of the NaNs of the format `fmt`, by its encoding (`FloatFormat.Encoding`):
 all ones for an IEEE format and for one whose NaN is the word of all-ones fields (E4M3), zero for
 one whose NaN is the word of `-0` (E4M3FNUZ, E5M2FNUZ), and `none` for a format with no NaN. -/
 def nanExponent? (fmt : FloatFormat) : Option Nat :=
   match fmt.encoding with
-  | .ieee | .finiteMaxNaN => some (2 ^ fmt.expWidth - 1)
+  | .ieee | .finiteMaxNaN => some (1 <<< fmt.expWidth - 1)
   | .finiteUnsignedZero => some 0
   | .finite => none
 
 /-- The one word of the format `fmt` that can stand for a value: the nearest-even rounding of a
-number (FloatLib's `KernelPath.roundDyadic`); in a format with infinities, the all-ones exponent
+number (FloatLib's `Model.roundDyadic`); in a format with infinities, the all-ones exponent
 with the sign of an infinity; and the sign and the fraction of a NaN, in the exponent field of
 `fmt`'s NaNs (`nanExponent?`), when its fraction is a whole number of `fmt`'s bits. -/
 def candidate (fmt : FloatFormat) : Elem → Option Nat
-  | .num x =>
-    some (FloatLib.Floats.Formats.BinaryInterchange.KernelPath.roundDyadic fmt .nearest x)
-  | .inf s => if fmt.supportsInfinity then some (fields fmt s (2 ^ fmt.expWidth - 1) 0) else none
+  | .num x => some (Model.roundDyadic fmt x).toNatBits
+  | .inf s => if fmt.supportsInfinity then some (fields fmt s (1 <<< fmt.expWidth - 1) 0) else none
   | .nan s f => (nanExponent? fmt).bind fun exp =>
     (integer? ⟨false, f.significand, f.exponent + fmt.fracWidth⟩).map fun frac =>
       fields fmt s exp frac.toNat
@@ -956,7 +989,8 @@ def DType.value? (d : DType) (w : Nat) : Option Elem :=
   match d.format?, d.signed?, d with
   | some fmt, _, _ => some (.ofFormat fmt w)
   | none, some true, _ =>
-    some (.num (if 2 ^ (d.bits - 1) ≤ w then ⟨true, 2 ^ d.bits - w, 0⟩ else ⟨false, w, 0⟩))
+    -- The two's complement of a word whose sign bit is set.
+    some (.num (if w >>> (d.bits - 1) = 0 then ⟨false, w, 0⟩ else ⟨true, 1 <<< d.bits - w, 0⟩))
   | none, some false, _ => some (.num ⟨false, w, 0⟩)
   | none, none, .bool => if w ≤ 1 then some (.num ⟨false, w, 0⟩) else none
   | none, none, .f8e8m0 =>
@@ -974,7 +1008,7 @@ def DType.candidate (d : DType) (v : Elem) : Option Nat :=
   | none, .f8e8m0, .num x => some (x.exponent + Nat.log2 x.significand + 127).toNat
   | none, .f8e8m0, .nan .. => some 255
   | none, _, .num x =>
-    (Elem.integer? x).map fun n => if n < 0 then (2 ^ d.bits + n).toNat else n.toNat
+    (Elem.integer? x).map fun n : Int => if n < 0 then 1 <<< d.bits - n.natAbs else n.toNat
   | none, _, _ => none
 
 /-- The word of `d` that stands for `v`, if one does: its `candidate`, kept when it is a word of
@@ -982,6 +1016,56 @@ def DType.candidate (d : DType) (v : Elem) : Option Nat :=
 def DType.word? (d : DType) (v : Elem) : Option Nat :=
   (d.candidate v).filter fun w =>
     decide (w < 2 ^ d.bits) && (d.value? w).any fun v' => decide (v'.Same v)
+
+/-- `DType.word?` with the bits of the word compared by a shift, and with the word of a number of an
+IEEE format from its fields (`exactWord?`), which needs no check, where they give one
+(`DType.word?_eq_word?Fast`). -/
+def DType.word?Fast (d : DType) (v : Elem) : Option Nat :=
+  let checked (_ : Unit) := (d.candidate v).filter fun w =>
+    decide (w >>> d.bits = 0) && (d.value? w).any fun v' => decide (v'.Same v)
+  match if d = .c64 then some .binary32 else d.format?, v with
+  | some fmt, .num x =>
+    match fmt.encoding with
+    | .ieee => (exactWord? fmt x).or (checked ())
+    | _ => checked ()
+  | _, _ => checked ()
+
+/-- The word `exactWord?` gives for a number is that of a dtype whose words are those of `fmt`. -/
+private theorem DType.word?_eq_some {d : DType} {fmt : FloatFormat} (hfmt : fmt.isIEEE = true)
+    {x : FloatLib.Numerics.Dyadic} {w : Nat} (h : exactWord? fmt x = some w)
+    (hcandidate : d.candidate (.num x) = Elem.candidate fmt (.num x))
+    (hbits : fmt.bitWidth ≤ d.bits)
+    (hvalue : ∀ w < 2 ^ fmt.bitWidth, d.value? w = some (.ofFormat fmt w)) :
+    d.word? (.num x) = some w := by
+  obtain ⟨rfl, v, hv, hrat, hneg⟩ := exactWord?_spec hfmt h
+  have hlt := Model.toNatBits_lt_two_pow (Model.roundDyadic fmt x)
+  have hsame : (Elem.num v).Same (.num x) := ⟨hrat, hneg⟩
+  simp [DType.word?, hcandidate, Elem.candidate, hvalue _ hlt, Elem.ofFormat, exactValue_eq, hv,
+    hsame, Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by decide) hbits)]
+
+/-- Compiled code takes the shifts for `DType.word?`. -/
+@[csimp] theorem DType.word?_eq_word?Fast : @DType.word? = @DType.word?Fast := by
+  funext d v
+  have hchecked : d.word? v = (d.candidate v).filter fun w =>
+      decide (w >>> d.bits = 0) && (d.value? w).any fun v' => decide (v'.Same v) := by
+    simp only [DType.word?, shiftRight_eq_zero_iff]
+  unfold DType.word?Fast
+  dsimp only
+  rw [← hchecked]
+  split
+  · next fmt x hd =>
+    split
+    · next hieee =>
+      cases h : exactWord? fmt x with
+      | none => rfl
+      | some w =>
+        cases d <;> simp only [reduceCtorEq, ite_true, ite_false, DType.format?,
+          Option.some.injEq] at hd <;> subst hd <;> first
+        | exact DType.word?_eq_some rfl h rfl (by decide) fun w hw => by
+            first | rfl | exact ite_eq_left (shiftRight_eq_zero_iff.2 hw)
+        | cases hieee
+    · rfl
+  · rfl
 
 /-- The word of `dst` with the value of the word `w` of `src` (`DType.value?`, `DType.word?`):
 `none` when `w` has no value here or its value has no `dst` word. This converts exactly between
@@ -1266,3 +1350,20 @@ def write (path : System.FilePath) (f : File) : IO Unit := do
   writeAtomically path fun handle => handle.write bytes
 
 end TorchLean.Checkpoint.Safetensors
+
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat) in
+/-- A dtype that holds one of FloatLib's formats is written as FloatLib's name of the format
+(`DType.format?`, and `e2m3`, `e3m2` and `e2m1` for the 6- and 4-bit dtypes); the integers, `bool`,
+`c64` and `f8e8m0`, whose formats FloatLib gives no name, keep their type's name. -/
+plain_options TorchLean.Checkpoint.Safetensors.DType where
+  | FloatFormat.binary16 => .f16
+  | FloatFormat.bfloat16 => .bf16
+  | FloatFormat.binary32 => .f32
+  | FloatFormat.binary64 => .f64
+  | FloatFormat.e5m2 => .f8e5m2
+  | FloatFormat.e4m3 => .f8e4m3
+  | FloatFormat.e4m3fnuz => .f8e4m3fnuz
+  | FloatFormat.e5m2fnuz => .f8e5m2fnuz
+  | FloatFormat.e2m3 => .f6e2m3
+  | FloatFormat.e3m2 => .f6e3m2
+  | FloatFormat.e2m1 => .f4

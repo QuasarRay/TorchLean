@@ -23,9 +23,9 @@ runtime modules do not import.
   tape of `GraphData.toTape`.
 - `TorchLean.TypedGraph.compileChecked_context`: a successful compilation holds the context
   `GraphData.eval`.
-- `TorchLean.TypedGraph.Compiled.backwardDenseFrom_eq`: its dense pass returns the
+- `TorchLean.TypedGraph.Execution.backwardDenseFrom_eq`: its dense pass returns the
   gradients of `GraphData.backpropAllCtx`.
-- `TorchLean.TypedGraph.Compiled.backwardDenseFrom_eq_tape`: the dense pass agrees with
+- `TorchLean.TypedGraph.Execution.backwardDenseFrom_eq_tape`: the dense pass agrees with
   `Tape.backwardDenseFrom` on the lowered tape.
 - `TorchLean.TypedGraph.vjpChecked_eq_of_ofGraphChecked`: a successful domain
   check returns the output and VJP of pure evaluation.

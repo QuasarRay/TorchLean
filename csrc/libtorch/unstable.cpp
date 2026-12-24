@@ -9,13 +9,15 @@
 // through their inline accessors, which depend on the layout of `TensorImpl` and `StorageImpl`.
 // Exceptions propagate unchanged, and the bridge's `io` reports them as Lean errors.
 #include "unstable.h"
+#include "host.h"
 
 #include <ATen/Context.h>
 #include <ATen/core/CachingHostAllocator.h>
 #include <ATen/core/Tensor.h>
 // A ROCm torch keeps the CUDA names, `c10::cuda` and `at::cuda`, in headers made from the CUDA
-// ones, with HIP's types.
-#if defined(TORCHLEAN_ROCM)
+// ones, with HIP's types. A build for the CPU alone (`TORCHLEAN_CPU`) has none of them.
+#if defined(TORCHLEAN_CPU)
+#elif defined(TORCHLEAN_ROCM)
 #include <ATen/hip/HIPContextLight.h>
 #include <ATen/hip/MemPool.h>
 #include <ATen/hip/PeerToPeerAccess.h>
@@ -45,6 +47,8 @@
 
 namespace torchlean __attribute__((visibility("hidden"))) {
 namespace unstable {
+
+#if !defined(TORCHLEAN_CPU)
 namespace {
 
 namespace allocator = c10::cuda::CUDACachingAllocator;
@@ -69,6 +73,7 @@ void check_allocator_abi() {
 }
 
 }  // namespace
+#endif
 
 void initialize(bool deterministic) {
   auto& context = at::globalContext();
@@ -81,7 +86,10 @@ void initialize(bool deterministic) {
   context.setAllowFP16BF16ReductionMathSDP(false);
   context.setBenchmarkCuDNN(false);
   context.setDeterministicAlgorithms(deterministic, false);
-  context.setDeterministicCuDNN(deterministic);
+  // cuDNN runs its deterministic algorithms in every mode: a convolution's backward then gives the
+  // same words on every run, which a replay's first-replay check compares, so models with
+  // convolutions replay by default too.
+  context.setDeterministicCuDNN(true);
   // Deterministic mode would also fill every fresh allocation with NaN, one launch each. A fill
   // shows only in values read from storage never written, and the runtime writes what it reads:
   // ATen operations write the outputs they allocate; the one unwritten tensor given to ATen,
@@ -115,7 +123,6 @@ void set_setting(std::uint32_t id, bool value) {
     case 1: context.setAllowTF32CuDNN(value); break;
     case 2:
       context.setDeterministicAlgorithms(value, false);
-      context.setDeterministicCuDNN(value);
       if (value) context.setBenchmarkCuDNN(false);
       break;
     case 3:
@@ -136,7 +143,48 @@ void set_setting(std::uint32_t id, bool value) {
 
 bool deterministic() { return at::globalContext().deterministicAlgorithms(); }
 
+tensor_identity identity(void* tensor) {
+  const auto& value = *static_cast<const at::Tensor*>(tensor);
+  const auto& storage = value.storage();
+  return {value.unsafeGetTensorImpl(), storage.unsafeGetStorageImpl(), value.use_count(),
+          storage.use_count(), value.is_neg() || value.is_conj()};
+}
+
+#if defined(TORCHLEAN_CPU)
+
+// The functions of CUDA's allocators in a build without CUDA: no operation of the CPU calls them,
+// but to read the allocator's statistics and to record a tensor's stream, which it has none of.
+namespace {
+[[noreturn]] void no_cuda() {
+  throw std::runtime_error("LibTorch: the bridge is built for the CPU alone");
+}
+}  // namespace
+device_stats allocator_stats(std::int32_t) { return {}; }
+void empty_cache() {}
+double memory_fraction(std::int32_t) { no_cuda(); }
+void set_memory_fraction(double, std::int32_t) { no_cuda(); }
+void reset_peak_stats(std::int32_t) {}
+void record_stream(void*, void*, std::int32_t) {}
+void enable_peer_access(std::int32_t, std::int32_t) { no_cuda(); }
+const char* graphs_unsupported() { return "a bridge built for the CPU alone"; }
+pool_id new_graph_pool() { no_cuda(); }
+void begin_device_pool(std::int32_t, pool_id, stream_filter) { no_cuda(); }
+void end_device_pool(std::int32_t, pool_id) { no_cuda(); }
+void release_device_pool(std::int32_t, pool_id) { no_cuda(); }
+int device_pool_uses(std::int32_t, pool_id) { no_cuda(); }
+std::optional<std::size_t> held_bytes(std::int32_t, pool_id, void*,
+                                      const std::vector<const void*>&) { return std::nullopt; }
+void mark_capture(std::int32_t, bool) { no_cuda(); }
+void begin_host_pool(pool_id, stream_filter) { no_cuda(); }
+void end_host_pool(pool_id) { no_cuda(); }
+void release_host_pool(pool_id) { no_cuda(); }
+void prepare_blas_lt() { no_cuda(); }
+void clear_blas_workspaces(void*) { no_cuda(); }
+
+#else
+
 device_stats allocator_stats(std::int32_t device) {
+  if (device == host_index) return {};
   check_allocator_abi();
   const auto stats = allocator::getDeviceStats(static_cast<c10::DeviceIndex>(device));
   constexpr auto all = static_cast<std::size_t>(c10::CachingAllocator::StatType::AGGREGATE);
@@ -167,6 +215,7 @@ void reset_peak_stats(std::int32_t device) {
 }
 
 void record_stream(void* tensor, void* stream, std::int32_t device) {
+  if (device == host_index) return;
   // A handle of the Stable ABI points at an `at::Tensor`
   // (torch's `tensor_handle_to_tensor_pointer`).
   const auto& value = *static_cast<const at::Tensor*>(tensor);
@@ -177,13 +226,6 @@ void record_stream(void* tensor, void* stream, std::int32_t device) {
 void enable_peer_access(std::int32_t device, std::int32_t peer) {
   (void)at::cuda::get_p2p_access(static_cast<c10::DeviceIndex>(device),
                                  static_cast<c10::DeviceIndex>(peer));
-}
-
-tensor_identity identity(void* tensor) {
-  const auto& value = *static_cast<const at::Tensor*>(tensor);
-  const auto& storage = value.storage();
-  return {value.unsafeGetTensorImpl(), storage.unsafeGetStorageImpl(), value.use_count(),
-          storage.use_count(), value.is_neg() || value.is_conj()};
 }
 
 const char* graphs_unsupported() {
@@ -288,6 +330,8 @@ void prepare_blas_lt() {
 void clear_blas_workspaces(void* stream) {
   at::cuda::clearCublasWorkspacesForStream(static_cast<device_stream>(stream));
 }
+
+#endif
 
 }  // namespace unstable
 }  // namespace torchlean

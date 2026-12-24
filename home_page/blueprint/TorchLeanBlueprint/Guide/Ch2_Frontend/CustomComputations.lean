@@ -12,12 +12,13 @@ import TorchLean.NN.Session.Random
 import TorchLean.CUDA.Tree.Elab
 import TorchLean.CUDA.Tree.Run
 import TorchLean.NN.CustomOp
-import TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp
+import TorchLean.Verify.Roundoff.Analysis.CustomOp
 import Mathlib.Analysis.Calculus.Deriv.Mul
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device
+open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: custom tensor computations on the tape. -/
@@ -611,7 +612,7 @@ for the native formats; the runtime compiler and the execution on the device sta
 `custom_op` declares an operator from its formula on one scalar. The formula becomes a function at
 every scalar type with a `Context`, exact at `ℝ` and bit for bit in the FloatLib formats, and the
 command adds its tape recording, a layer, its GPU kernel, an IR operator and, with
-`TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp` imported, its roundoff bound:
+`TorchLean.Verify.Roundoff.Analysis.CustomOp` imported, its roundoff bound:
 
 ```lean (name := customOpRun)
 custom_op softsign (x : α) : α := x / (1 + Algebraic.abs x)
@@ -685,8 +686,10 @@ where
 [12.000000, 3.000000, 27.000000]
 ```
 
-The kernel language has `+`, `-`, `*`, `/`, negation, `fma`, comparisons and `if`. A formula
-that uses `abs`, `exp` or `sigmoid` has no kernel, and its `kernel` field holds the reason:
+The kernel language has `+`, `-`, `*`, `/`, negation, `fma`, comparisons, `if`, the Boolean
+connectives, `abs`, `sqrt`, the NaN test and the sign of a number. A formula that uses `exp` or
+`sigmoid` has no kernel, since the device's math library need not give the CPU's results, and its
+`kernel` field holds the reason:
 
 ```lean (name := customOpKernels)
 custom_op swish (x : α) : α := x * Context.sigmoid x

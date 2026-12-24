@@ -154,12 +154,6 @@ def concreteParseShape
         including literal and unit-length requirements.",
      "Filter named non-wildcard positions in source order to produce the \
         public metadata list."]
-  let workEstimate :=
-    [s!"Structural positions checked: {inputShape.length}.",
-     s!"Returned metadata bindings: {bindings.length}.",
-     "Scalar reads: 0.",
-     "Output buffers: 0.",
-     "Only the returned metadata list is constructed."]
   return some <| String.intercalate "\n" <|
     ["parse_shape"] ++
       typeCheckSection typeEntries ++
@@ -167,11 +161,7 @@ def concreteParseShape
        s!"  Expanded positions: \
           {String.intercalate ", " expandedAxes}"] ++
       formatSection "Discharged obligations" obligations ++
-      ["  Verified logical stages:"] ++
-      numberedStageLines 1 logicalStages ++
-      formatSection "Generated execution strategy"
-        ["metadata-only construction; tensor elements are never inspected."] ++
-      formatSection "Shape-derived work estimate" workEstimate ++
+      stageSection logicalStages ++
       formatSection "Correctness"
         [s!"{Report.relativeName ``ParseShape.check_axes_match} certifies lockstep \
             dimension agreement.",
@@ -180,10 +170,7 @@ def concreteParseShape
          s!"{Report.relativeName ``ParseShape.check_names_nodup} certifies unique \
             returned names.",
          s!"{Report.relativeName ``ParseShape.check_dimension_agreement} certifies every \
-            returned name-length pair."] ++
-      formatSection "Performance note"
-        ["parse_shape has no tensor data kernel; its runtime result contains \
-            shape metadata only.",
-         "`einops?` inspects certificates and never evaluates user terms."]
+            returned name-length pair.",
+         "parse_shape reads no tensor entry; its result is shape metadata only."]
 
 end TorchLean.Einops.Report

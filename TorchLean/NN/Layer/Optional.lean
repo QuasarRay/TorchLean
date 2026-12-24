@@ -15,7 +15,7 @@ A layer state slot that exists only when an option is enabled, such as a bias, a
 table, has one shape list (`optionalShapes`), one initialization plan (`optionalInit`), one role
 (`optionalRole`) and one split off a reference list (`takeOptional`). Multi-head attention, the
 transformer blocks of `TorchLean.NN.Builder.Sequential` and graph attention
-(`TorchLean.NN.Models.GAT`) lay out their optional parameters with these four, so no layer needs
+(`TorchLeanExamples.Zoo.GAT`) lay out their optional parameters with these four, so no layer needs
 another layer's namespace for them.
 -/
 
@@ -30,9 +30,10 @@ def optionalShapes (enabled : Bool) (shape : Shape) : List Shape :=
 
 /--
 The initialization plan of an optional state slot, over the shapes of `optionalShapes`: `init`
-when the option is enabled and nothing otherwise.
+when the option is enabled and nothing otherwise. It is inlined (`@[macro_inline]`), so compiled
+code computes `init`, such as a rotary table, only when the option is enabled.
 -/
-def optionalInit (enabled : Bool) (shape : Shape) (init : Init.Source shape) :
+@[macro_inline] def optionalInit (enabled : Bool) (shape : Shape) (init : Init.Source shape) :
     Init.Plan (optionalShapes enabled shape) :=
   match enabled with
   | true => .cons init .nil

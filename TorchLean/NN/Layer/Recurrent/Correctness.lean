@@ -7,10 +7,10 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Layer.Recurrent
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.Tensor.Layers.LSTM
 public import TorchLean.NN.Op.Arms
-public import TorchLean.NN.Ops.Tensor
+public import TorchLean.NN.Program.Ops.Tensor
 
 /-!
 # The affine layer and the recurrent cells under the pure interpreter

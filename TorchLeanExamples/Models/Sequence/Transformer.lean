@@ -8,7 +8,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -32,6 +32,8 @@ scripts/lake.sh -Kcuda=true exe torchlean transformer --device cuda --tiny-shake
 namespace TorchLeanExamples.Models.Sequence.Transformer
 open TorchLean
 open TorchLeanExamples.Models.RealData
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "transformer"
@@ -99,8 +101,8 @@ def train (runtime : Session.Config) (data : Corpus.Options)
     Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          target := .labels (inputShape batch) [] modelWidth
-          objective := .crossEntropy 2 }
+          target := Target.labels (inputShape batch) [] modelWidth
+          objective := crossEntropy 2 }
   let trainData :=
     Data.batch batch (Data.fromIndexStream (samples corpus data.windows)) (shuffle := false)
   let trained ← trainer.train

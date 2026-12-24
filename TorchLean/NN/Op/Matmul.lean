@@ -7,12 +7,14 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Attention.Adjoint
+public import TorchLean.NN.Op.Adjoint
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.Tensor.Op.Table.Linear
-public import TorchLean.NN.Gradients.Linear
+public import TorchLean.NN.FDeriv.Linear
 public import TorchLean.NN.Op.Certificates
 public import TorchLean.Tensor.Op.Cert
 public import TorchLean.Tensor.Operations
+public import TorchLean.NN.IR.Order
 
 /-!
 # Pullbacks of matrix products
@@ -22,7 +24,8 @@ adjoints of the derivatives of their forward maps. The derivative is taken joint
 of `Op.matmul` and `Op.scaledMatmul`, with the scale of `Op.scaledMatmul` held fixed, and jointly in
 the weights, the bias and the input of `Op.linear`. Each product is a continuous bilinear map,
 built from two transpose identities that pair the product with a component of the stored backward
-map, and `HasPullbackAt.bilin` turns each such map into a `fun_prop` composition rule.
+map (`clm₂OfTranspose` of `TorchLean.NN.Op.Adjoint`), and `HasPullbackAt.bilin` turns each such map
+into a `fun_prop` composition rule.
 
 For `Op.matmul` and `Op.scaledMatmul` the transpose identities reduce to the matrix identities
 `dot_matmul_right_adjoint` and `dot_matmul_left_adjoint` by induction on the batch prefix,
@@ -39,11 +42,13 @@ three pullbacks at every leading shape (`Op.linear_jvp_adjoint`, `algebraic`).
 
 The same construction gives continuous bilinear maps and `fun_prop` rules for the common-batch
 product `matmulCommonBatch` and for the general contraction `Tensor.contract`, and the joint
-certificate of `Op.contract` in both operands. The `op_deriv_simps` lemmas state that
-`batchMatmulBackward`, `Linear.backwardInput` and `Linear.batchBackwardWeight` are linear in
-the cotangent, each by the laws of `linearOfTranspose` at the transpose identity of its component.
-The two-dimensional copies, with the broadcast `Shape.CanBroadcastTo.refl .scalar`, are instances
-of the batched lemmas kept for `simp`, which does not unify `.scalar ++ [m, n]` with `[m, n]`.
+certificate of `Op.contract` in both operands. The transpose identities of `Tensor.contract` read
+through the bijections of `Shape.ContractValid` (`Tensor.inner_eq_of_cells`). The `op_deriv_simps`
+lemmas state that `batchMatmulBackward`, `Linear.backwardInput` and `Linear.batchBackwardWeight` are
+linear in the cotangent, each by the laws of `linearOfTranspose` at the transpose identity of its
+component. The two-dimensional copies, with the broadcast `Shape.CanBroadcastTo.refl .scalar`, are
+instances of the batched lemmas kept for `simp`, which does not unify `.scalar ++ [m, n]` with
+`[m, n]`.
 -/
 
 @[expose] public section
@@ -51,48 +56,6 @@ of the batched lemmas kept for `simp`, which does not unify `.scalar ++ [m, n]` 
 open scoped RealInnerProductSpace
 
 namespace TorchLean
-
-section Builders
-
-variable {F G H : Type*} [NormedAddCommGroup F] [InnerProductSpace ℝ F]
-  [NormedAddCommGroup G] [InnerProductSpace ℝ G] [NormedAddCommGroup H] [InnerProductSpace ℝ H]
-
-/-- A map `L` with a transpose `T` (`⟪L u, δ⟫ = ⟪u, T δ⟫`) on a finite-dimensional space, as a
-continuous linear map: `L` is the linear map `linearOfTranspose` of `T`, whose transpose it is. -/
-noncomputable def clmOfTranspose [FiniteDimensional ℝ F] (L : F → G) (T : G → F)
-    (h : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫) : F →L[ℝ] G :=
-  let linear := linearOfTranspose T L fun δ u => by rw [real_inner_comm, ← h, real_inner_comm]
-  ⟨linear, linear.continuous_of_finiteDimensional⟩
-
-/-- `clmOfTranspose L T h` applied to `u` is `L u`. -/
-@[simp] theorem clmOfTranspose_apply [FiniteDimensional ℝ F] (L : F → G) (T : G → F)
-    (h : ∀ u δ, ⟪L u, δ⟫ = ⟪u, T δ⟫) (u : F) : clmOfTranspose L T h u = L u :=
-  rfl
-
-/-- A map `B` of two arguments with transposes `TL` and `TR` in each of them, on
-finite-dimensional spaces, as a continuous bilinear map. -/
-noncomputable def clm₂OfTranspose [FiniteDimensional ℝ F] [FiniteDimensional ℝ G]
-    (B : F → G → H) (TL : G → H → F) (TR : F → H → G)
-    (hL : ∀ u v δ, ⟪B u v, δ⟫ = ⟪u, TL v δ⟫) (hR : ∀ u v δ, ⟪B u v, δ⟫ = ⟪v, TR u δ⟫) :
-    F →L[ℝ] G →L[ℝ] H :=
-  let linear : F →ₗ[ℝ] G →L[ℝ] H :=
-    { toFun := fun u => clmOfTranspose (B u) (TR u) (hR u)
-      map_add' := fun u u' => ContinuousLinearMap.ext fun v => ext_inner_right ℝ fun δ => by
-        rw [IsAddApply.add_apply, clmOfTranspose_apply, clmOfTranspose_apply, clmOfTranspose_apply,
-          inner_add_left, hL, hL, hL, inner_add_left]
-      map_smul' := fun c u => ContinuousLinearMap.ext fun v => ext_inner_right ℝ fun δ => by
-        rw [RingHom.id_apply, IsSMulApply.smul_apply, clmOfTranspose_apply, clmOfTranspose_apply,
-          real_inner_smul_left, hL, hL, real_inner_smul_left] }
-  ⟨linear, linear.continuous_of_finiteDimensional⟩
-
-/-- `clm₂OfTranspose B TL TR hL hR` applied to `u` and `v` is `B u v`. -/
-@[simp] theorem clm₂OfTranspose_apply [FiniteDimensional ℝ F] [FiniteDimensional ℝ G]
-    (B : F → G → H) (TL : G → H → F) (TR : F → H → G)
-    (hL : ∀ u v δ, ⟪B u v, δ⟫ = ⟪u, TL v δ⟫) (hR : ∀ u v δ, ⟪B u v, δ⟫ = ⟪v, TR u δ⟫) (u : F)
-    (v : G) : clm₂OfTranspose B TL TR hL hR u v = B u v :=
-  rfl
-
-end Builders
 
 namespace Tensor
 
@@ -763,7 +726,7 @@ theorem matmul_prod_backward_eq_adjoint {batchA batchB batch : Shape} {m n p : N
           |>.get (by cases order <;> rfl)).forward
           (q.fst, q.snd, ())).1)
         (WithLp.toLp 2 (a, b))).adjoint δ := by
-  op_deriv [Tensor.batchMatmul_eq_leftFold _ _ _ _ hcov]
+  op_deriv [Tensor.batchMatmul_eq_leftFold _ _ _ _ (.inl hcov)]
 
 /-- The forward map of `Op.scaledMatmul` with a frozen scale `s` is differentiable in both operands
 jointly, and its stored pullback is the adjoint of that derivative, for vector or matrix operands,
@@ -797,31 +760,44 @@ theorem scaledMatmul_prod_backward_eq_adjoint {batchA batchB batch : Shape} {m n
         (WithLp.toLp 2 (a, b))).adjoint δ := by
   op_deriv [Attention.scaledMatmul_eq_leftFold_real _ _ _ _ _ hcov]
 
-/-- The forward map of `Op.linear` is differentiable in the weights, the bias and the input
-jointly, and its stored pullback is the adjoint of that derivative, at every leading shape
-`lead`. -/
+/-- The forward map of `Op.linear` is differentiable in the weights, the bias and the input jointly,
+and its stored pullback is the adjoint of that derivative, at every leading shape `lead`. It holds
+in every order of the sums of `Op.linear`, since over `ℝ` each has the left fold's rule
+(`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.linear derivative 0 1 2]
 theorem linear_prod_backward_eq_adjoint {lead : Shape} {inDim outDim : Nat}
     (W : Tensor ℝ [outDim, inDim]) (b : Tensor ℝ [outDim]) (x : Tensor ℝ (lead ++ [inDim]))
-    (δ : Tensor ℝ (lead ++ [outDim])) :
+    (δ : Tensor ℝ (lead ++ [outDim]))
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun q : WithLp 2 (Tensor ℝ [outDim, inDim] ×
           WithLp 2 (Tensor ℝ [outDim] × Tensor ℝ (lead ++ [inDim]))) =>
-        (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
-          rule?_linear_isSome).forward (q.fst, q.snd.fst, q.snd.snd, ())).1)
+        (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim) (order := order)).rule?
+            (α := ℝ) |>.get
+          (rule?_linear_isSome order)).forward (q.fst, q.snd.fst, q.snd.snd, ())).1)
       (WithLp.toLp 2 (W, WithLp.toLp 2 (b, x))) ∧
     WithLp.toLp 2
-        ((((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
-          rule?_linear_isSome).backward (W, b, x, ()) (δ, ())).1,
+        ((((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim) (order := order)).rule?
+            (α := ℝ) |>.get
+          (rule?_linear_isSome order)).backward (W, b, x, ()) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
-            rule?_linear_isSome).backward (W, b, x, ()) (δ, ())).2.1,
-          (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
-            rule?_linear_isSome).backward (W, b, x, ()) (δ, ())).2.2.1)) =
+          ((((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim) (order := order)).rule?
+              (α := ℝ) |>.get
+            (rule?_linear_isSome order)).backward (W, b, x, ()) (δ, ())).2.1,
+          (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim) (order := order)).rule?
+              (α := ℝ) |>.get
+            (rule?_linear_isSome order)).backward (W, b, x, ()) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun q : WithLp 2 (Tensor ℝ [outDim, inDim] ×
           WithLp 2 (Tensor ℝ [outDim] × Tensor ℝ (lead ++ [inDim]))) =>
-        (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)).rule? (α := ℝ) |>.get
-          rule?_linear_isSome).forward (q.fst, q.snd.fst, q.snd.snd, ())).1)
+        (((Op.linear (lead := lead) (inDim := inDim) (outDim := outDim) (order := order)).rule?
+            (α := ℝ) |>.get
+          (rule?_linear_isSome order)).forward (q.fst, q.snd.fst, q.snd.snd, ())).1)
         (WithLp.toLp 2 (W, WithLp.toLp 2 (b, x)))).adjoint δ := by
+  have e : (Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)
+      (order := order)).rule? (α := ℝ) = (Op.linear (lead := lead) (inDim := inDim)
+          (outDim := outDim)).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.linear (lead := lead) (inDim := inDim) (outDim := outDim)
+        (order := order)) (.inl rfl)
+  simp only [e]
   simp only [Op.rule?_linear, Option.get_some]
   apply HasPullbackAt.derivCert
   · fun_prop
@@ -877,7 +853,7 @@ theorem contract_prod_backward_eq_adjoint {s t : Shape}
         (((Op.contract dims batchDims h order).rule? (α := ℝ)
           |>.get (by cases order <;> rfl)).forward
           (q.fst, q.snd, ())).1) (WithLp.toLp 2 (x, y))).adjoint δ := by
-  op_deriv [Tensor.contract_eq_leftFold _ _ dims batchDims _ h _ hcov]
+  op_deriv [Tensor.contract_eq_leftFold _ _ dims batchDims _ h _ (.inl hcov)]
 
 end Op
 

@@ -9,12 +9,14 @@ names in the checkpoint to the names in our model.
 | `TorchLean/Tensor/List/Nodup.lean` | `nodupB`, `List.Nodup` decided in linear time with a hash set; `nodupKeys`, a check of distinct entries that the kernel evaluates |
 | `TorchLean/NN/Checkpoint/Safetensors/Json.lean` | JSON readers specified on lists, run on byte arrays (`Reader.agrees`), their round trips; any JSON value with `serde_json`'s number range and nesting limit |
 | `TorchLean/NN/Checkpoint/Safetensors/Header.lean` | The JSON of a header: reader, writer into a byte array, round trip |
+| `TorchLean/NN/Checkpoint/Safetensors/Fields.lean` | The exact value of a float word, and the IEEE word of an exact value, by their fields, proved equal to FloatLib's |
 | `TorchLean/NN/Checkpoint/Safetensors.lean` | Dtypes, files, the validator, `encode`/`decode`, their theorems, exact float conversions, `read`/`write` |
 | `TorchLean/NN/PyTorch/Import/Safetensors.lean` | Model states (`PyTorch.StateEntry` signatures, `TensorPack`s) as files |
 | `TorchLean/NN/PyTorch/Import/Names.lean` | Name maps, layout steps, their round trip for plain maps (no step, mirror or zero slot, no name written twice) |
 | `TorchLean/NN/PyTorch/Import/Conventions.lean` | Each architecture described once, each convention's naming rule |
 | `TorchLeanExamples/Interop/Safetensors.lean` | `torchlean safetensors`: Hugging Face GPT-2, BERT and LLaMA in TorchLean, `inspect`, `copy` |
-| `TorchLeanTest/Interop/Safetensors.lean` | Malformed files, conversions, maps, and the checks against Python |
+| The private test suite | Malformed files, conversions, maps, and the checks against Python |
+| `TorchLean/NN/IR/Tensors.lean` | The tensors of a capture document as entries of the file beside it, read as words |
 
 ## The format
 
@@ -101,11 +103,11 @@ For every file and every list of tensors (`TorchLean/NN/Checkpoint/Safetensors.l
   inverts `decode`. A file written another way (key order, whitespace, escapes, padding) is not
   canonical, and `encode (decode b)` is its canonical form, not `b`. That is the strongest true
   statement for arbitrary files.
-- `encode_injective` on valid files whose header fits.
+- `eq_of_encode_eq : encode f = encode g → f = g` for valid files whose headers fit.
 - `convertWord_same : convertWord src dst w = some w' → w' < 2 ^ dst.bits ∧ ∃ v v', src.value? w
   = some v ∧ dst.value? w' = some v' ∧ v'.Same v`: a converted element is a word of the
   destination with the value of the element it came from, for every pair of dtypes; the values are
-  FloatLib's exact values of float words (`KernelPath.exactValue`) and the integers of integer and
+  FloatLib's exact values of float words (`Model.exactValue`) and the integers of integer and
   Boolean words (`DType.value?`).
 - `Entry.valid_convert : e.convert dst = .ok e' → e.Valid ∧ e'.Valid ∧ e'.name = e.name ∧
   e'.shape = e.shape ∧ e'.dtype = dst`: the exact conversion between dtypes accepts only a valid
@@ -218,7 +220,9 @@ refused, not converted. A tensor of `2 ^ 16` elements or more converts in eight 
 (`convertUnits`). A source of 8 or 16 bits converts through a table of `convertWord` of its words,
 and a destination of 8 or 16 bits through the source words of its words, each found word checked
 against that table (`Converter.convert_same`). A conversion between two dtypes of 32 or 64 bits
-runs FloatLib's word code for every element, a few microseconds each.
+reads a finite number from the fields of its word and writes it from the fields of the IEEE word, by
+shifts (`exactValue_eq`, `exactWord?_spec`), a fraction of a microsecond each. An infinity or a NaN
+goes through FloatLib's reference functions, about a microsecond each.
 
 ## Name maps
 
@@ -339,9 +343,23 @@ GELU on its weights. A LLaMA configuration with `rope_scaling`, attention or MLP
 activation than `silu` is refused. `torchlean safetensors inspect FILE [--hash]` prints a file as
 JSON, and `copy IN OUT` writes its canonical encoding.
 
+## Capture documents
+
+A capture document of version 2 keeps its tensors in a safetensors file beside its JSON
+([IR reference](IR.md#capture-documents)). The Python captures write each tensor once, at its own
+dtype where safetensors has one and at the unsigned dtype of its width otherwise, so
+`safetensors.numpy.load_file` or any other reader gives back the tensors of the document.
+`TorchLean.IR.Tensors.ofBytes` reads the file with `decode`, and `Tensors.words` reads an entry,
+whose dtype and shape must be those the document declares for the tensor (`IR.holds`), as
+little-endian words of the width of its dtype (`wordsOfBytes`, compiled through 64-bit
+machine words by `Bytes.wordFromLE_eq_wordFromLEFast`). `wordsOfBytes_pushWords` proves that the
+bytes of words `ws` read back as `ws`, and `Tensors.words_entry` that an entry written so reads as the words the
+document's array form holds. A complex entry (`C64`) and the 4- and 6-bit floats are refused: the
+captures write a complex tensor as its real and imaginary parts.
+
 ## What was checked
 
-The permanent test (`TorchLeanTest/Interop/Safetensors.lean`, in `lake test`):
+The permanent test, in the private test suite:
 
 - the malformed files and accepted forms of its `#guard`s, each with its message, and the Rust
   reader rejecting its 12 malformed files;

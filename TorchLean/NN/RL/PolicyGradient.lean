@@ -32,7 +32,7 @@ the same programs: `logProb`, `entropy`, `reinforceLoss` and `PPO.loss` run `Aut
 `Autograd.entropy`, `Autograd.reinforceLoss` and `PPO.Autograd.loss` through the pure interpreter
 on a batch of one, so they compute the policy's log-probabilities as the tape does, with the
 `LogPolicy` they are given (unclamped by default), and `PPO.loss` takes the configuration
-`PPO.Autograd.LossConfig` with the tape's defaults. `.clampProbability epsilon` is an optional
+`PPO.Autograd.LossConfig` with the tape's defaults. `clampProbability epsilon` is an optional
 guard: the softmax probability clamped into `[epsilon, 1 - epsilon]` before the logarithm, which
 at `epsilon = 1e-6` reads a probability of `1e-10` as $\log 10^{-6} \approx -13.8$, where the
 unclamped value is $-23.0$, and logits `[0, -1000]` at action `1` as $\log 10^{-6}$, where it is
@@ -46,7 +46,7 @@ term $-A \log \pi$, the squared error $(R - V)^2$ of their Algorithm S3, and an 
 weight their Atari runs set to 0.01 and our default sets to 0. The tape's A2C has the unclipped
 surrogate $-r A$ in place of $-A \log \pi$: with the unclamped logarithm the two have the same
 policy gradient at the parameters that collected the batch, where $r = 1$, and differ elsewhere.
-Under `.clampProbability epsilon`, `actorCriticLoss` has that gradient there only while the
+Under `clampProbability epsilon`, `actorCriticLoss` has that gradient there only while the
 selected probability lies strictly inside `[epsilon, 1 - epsilon]`; where the clamp saturates, its
 policy term has derivative zero.
 
@@ -109,7 +109,7 @@ def probabilities {nActions : Nat} (logits : Tensor α [nActions]) :
 `log_softmax(logits)[action]`, unclamped: `Autograd.logProb` run by the pure interpreter on a batch
 of one. `PPO.collect` caches the unclamped value and `PPO.objectiveFromLogits` recomputes it.
 `PPO.Autograd.objective` records the same program, and its docstring states when its interpreter
-reproduces the value bit for bit. `.clampProbability epsilon` is `log (clamp p epsilon
+reproduces the value bit for bit. `clampProbability epsilon` is `log (clamp p epsilon
 (1 - epsilon))` of the selected probability `p`, where a NaN `p` stays NaN and `1 - epsilon` wins
 when `epsilon > 1 - epsilon`. -/
 def logProb {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
@@ -122,7 +122,7 @@ def logProb {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
 
 /-- Entropy bonus `-Σ_a w(a) ℓ(a)` of the policy `softmax logits` under `policy` (`LogPolicy`):
 `Autograd.entropy` run by the pure interpreter on a batch of one. Unclamped, the default, it is the
-Shannon entropy with `0 log 0 = 0`; `.clampProbability epsilon` weighs and takes the logarithm of
+Shannon entropy with `0 log 0 = 0`; `clampProbability epsilon` weighs and takes the logarithm of
 the clamped probabilities, not renormalized, so for positive `epsilon` the result can differ from
 the Shannon entropy. -/
 def entropy {nActions : Nat} [NeZero nActions] (logits : Tensor α [nActions])
@@ -200,9 +200,9 @@ def maxShifted {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
     Tensor α [nActions] :=
   t - Tensor.full _ (t.getScalar (Softmax.pivot t h))
 
-/-- A quarter of `t`, `centered`: `t / 4` less its largest entry. Its entries lie between minus half
-the largest finite value and `0`, so the difference of two of them is finite, and so is that
-difference `centered` again. -/
+/-- A quarter of `t`, `maxShifted`: `t / 4` less its largest entry. Its entries lie between minus
+half the largest finite value and `0`, so the difference of two of them is finite, and so is that
+difference `maxShifted` again. -/
 def quarterMaxShifted {nActions : Nat} (t : Tensor α [nActions]) (h : 0 < nActions) :
     Tensor α [nActions] :=
   maxShifted (t / Tensor.full _ (4 : α)) h
@@ -218,31 +218,29 @@ error can then exceed the divergence and make it negative. Here each term is `we
 which is `p(a) * Context.expm1x (s(a))` from `s(a) = -2` to `1`. Amos centers `δ` by its mean
 `Σ_a p(a) * δ(a)`, where `expm1` overflows once the two policies are far apart (binary32 logits
 `[0, 0]` and `[-100, 100]`) or a weight is far below the rounding unit (`kl` in binary16 with its
-default `epsilon`). This form instead takes `d = 4 * centered (quarterCentered a - quarterCentered
-b)`, which is at most `0`, and `gap = Σ_a p(a) * expm1 (d(a))`. When `gap` is above `-1/2`, `t`
-is `0`; otherwise `t` is the first strict maximum of `d + l`. Then `e = (d - t) + l`, rounded once
-in that order, the parts `(u, r)` of `logWeightedMass gap e`, and `s = ((d - t) - u) - r`. A
-quarter of `d` is finite for any finite `a` and `b`, while `d` itself may overflow to `-∞`, and
-then `weightedExpm1x` takes the term's linear part from the quarter. The weights enter by their
-logarithms, so a weight that underflows to zero keeps its share `exp ((e - u) - r)` of the mass.
-That exponent `l + s` comes from the same rounded `e` whose largest entry `logWeightedMass` takes as
-`u`, so in the log-sum-exp branch each entry of `e` is at most `u` and `r` is the logarithm of a
-sum with the term `exp 0 = 1`, and the exponent is at most `0`; in the `log1p` branch, where `t`
-and `u` are `0`, it is at most about `log 2`. That is an argument about the rounding, not a
-theorem. `d - t` is exact where `d` is near `t`, so `e` keeps `l` at the precision of the term's
-own exponent, not at that of `d`. Two other orders failed: `(d - t) + l - r` with `u` left out
-could be positive by about half a unit in the last place of an entry of `d` (binary32
-`klFromLogits [0, -384, -2^33] [0, 2^33, 2^32]` gave `+∞`, where the divergence rounds to
+default `epsilon`). This form instead takes `d = 4 * maxShifted (quarterMaxShifted a -
+quarterMaxShifted b)`, which is at most `0`, and `gap = Σ_a p(a) * expm1 (d(a))`. When `gap` is
+above `-1/2`, `t` is `0`; otherwise `t` is the first strict maximum of `d + l`. Then
+`e = (d - t) + l`, rounded once in that order, the parts `(u, r)` of `logWeightedMass gap e`, and
+`s = ((d - t) - u) - r`. A quarter of `d` is finite for any finite `a` and `b`, while `d` itself may
+overflow to `-∞`, and then `weightedExpm1x` takes the term's linear part from the quarter. The
+weights enter by their logarithms, so a weight that underflows to zero keeps its share
+`exp ((e - u) - r)` of the mass. That exponent `l + s` comes from the same rounded `e` whose largest
+entry `logWeightedMass` takes as `u`, so in the log-sum-exp branch each entry of `e` is at most `u`
+and `r` is the logarithm of a sum with the term `exp 0 = 1`, and the exponent is at most `0`; in the
+`log1p` branch, where `t` and `u` are `0`, it is at most about `log 2`. That is an argument about
+the rounding, not a theorem. `d - t` is exact where `d` is near `t`, so `e` keeps `l` at the
+precision of the term's own exponent, not at that of `d`. Two other orders failed: `(d - t) + l - r`
+with `u` left out could be positive by about half a unit in the last place of an entry of `d`
+(binary32 `klFromLogits [0, -384, -2^33] [0, 2^33, 2^32]` gave `+∞`, where the divergence rounds to
 `2^33`), and `(d + l - t) - r` lost `l` at the precision of `d`, so `exp (l + s)` could fall below
 the linear part `exp l * (1 + s)` (`[0.5625, 0, -2^26]` against `[0.5625, 2.25, -2^25]` gave about
-`-0.214`). The value of the form does not depend on the centering. Over ℝ, for log-weights
-whose exponentials sum to one, the value is `log (Σ_a p(a) * exp (δ(a))) - Σ_a p(a) * δ(a)`
-(`RL.PolicyGradient.klTilted_eq_log_sum_exp`). An empty vector gives `0`.
-
-In floating point no theorem bounds the result. `d` is rounded at the magnitude of its entries
-and of the centered quarters of `a` and `b`, so a part of the shift below about half a unit in
-the last place of those values is lost; `klFromLogits` gives two such inputs.
--/
+`-0.214`). The value of the form does not depend on the centering. Over ℝ, for log-weights whose
+exponentials sum to one, the value is `log (Σ_a p(a) * exp (δ(a))) - Σ_a p(a) * δ(a)`
+(`RL.PolicyGradient.klTilted_eq_log_sum_exp`). An empty vector gives `0`. In floating point no
+theorem bounds the result. `d` is rounded at the magnitude of its entries and of the centered
+quarters of `a` and `b`, so a part of the shift below about half a unit in the last place of those
+values is lost; `klFromLogits` gives two such inputs. -/
 def klTilted {nActions : Nat} (logWeights a b : Tensor α [nActions]) : α :=
   if h : 0 < nActions then
     let quarter := maxShifted (quarterMaxShifted a h - quarterMaxShifted b h) h
@@ -289,10 +287,10 @@ def kl {nActions : Nat}
 /--
 Categorical KL divergence `KL(softmax old || softmax new)` from logits: `klTilted` of the old
 policy's log-softmax and the shift `new - old`, which `klTilted` forms from a quarter of each logit
-vector, first `centered` at its own largest entry. `klTilted` does not change when a constant is
-added to the shift, so the difference stands in for the log-ratios without either softmax's
-normalizer, and nothing is clamped. The old weights enter as the log-softmax, so an old
-probability that underflows keeps its share of the mass.
+vector, first `maxShifted`, so its largest entry is `0`. `klTilted` does not change when a constant
+is added to the shift, so the difference stands in for the log-ratios without either softmax's
+normalizer, and nothing is clamped. The old weights enter as the log-softmax, so an old probability
+that underflows keeps its share of the mass.
 
 In floating point nothing is proved. `TorchLeanTest.RL.PolicyKL` compares these binary32 inputs,
 and only these, with 100-digit values: equal policies at a common offset (`[2^127, 2^127]`
@@ -437,18 +435,18 @@ variable {α : Type} [Storage α] [Context α]
 Sample a categorical action from probability weights, or from logits (`logits := true`), and
 return it with the next counter `counter + 1`.
 
-The draw `u` is the scalar `Random.uniform` keyed by `(seed, counter)`. It lies in `[0, 1]`,
-because rounding can return the endpoint `1`. The result is `Random.sampleIndex` of the weights at
-`u`: the first action whose cumulative weight exceeds `u`, and when none does, as at `u = 1`, the
-last action of positive weight, so an action of weight zero is drawn only when no weight is
-positive. The weights are used as given, without validation or normalization.
+The 32-bit draw `u` of the key `(seed, counter)`, the one the scalar `Random.uniform` of that key
+rounds, is compared as an exact fraction `u / 2^32`. The result is `Random.sampleIndex` of the
+weights at `u`: the first action whose cumulative weight is above `u / 2^32`, and when none is, as
+where the cumulative weights round below `1`, the last action of positive weight, so an action of
+weight zero is drawn only when no weight is positive. The weights are used as given, without
+validation or normalization.
 -/
 def sample {nActions : Nat} [NeZero nActions]
     (seed counter : Nat) (values : Tensor α [nActions]) (logits : Bool := false) :
     Nat × Fin nActions :=
   let probs := if logits then probabilities (α := α) values else values
-  let u : α :=
-    Tensor.item (Random.uniform (α := α) (Random.keyOf seed counter) (s := Shape.scalar))
+  let u := Random.sampleNat (Random.keyOf seed counter) 0
   (counter + 1, Random.sampleIndex (Nat.pos_of_ne_zero (NeZero.ne nActions)) probs.getScalar u)
 
 end PolicyGradient

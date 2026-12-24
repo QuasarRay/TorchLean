@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,8 +37,10 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Shape (rank size)
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
+open autograd.Model (Target)
 
 /-! Guide page: a short introduction to Lean for readers of the guide. -/
 
@@ -177,16 +179,16 @@ Lean infers the arguments in curly braces, including the shapes, and finds the `
 square brackets by instance search. That instance connects this model representation to the trainer.
 The `.{u}` is a universe parameter, which lets `Model` live in any universe.
 
-The configuration has a default. The source writes it as `{}`, and Lean prints
-`{ objective := autograd.Model.Loss.mse }` because the default of the `objective` field is a tactic,
-`by exact .mse`, which runs when `{}` is elaborated, while the other fields keep their declared
-default values. So `Trainer.create model` is a complete call, with mean squared error as the
-objective. The index `config.target` of the result is what
-the objective compares the output with: a tensor of the output's shape by default, or class
-indices when the configuration sets `target := .labels ...`. The last index, `indices`, is what the
-model reads, which the `ToModel` instance fixes: `none` for a sequential model of a tensor, `some n`
-for a model of token ids in `Fin n`; the last instance argument, `Trainer.Accepts`, checks that the
-target suits that input.
+The configuration has a default. The source writes it as `{}`, and Lean prints the loss of that
+default under its full name, `autograd.Model.Loss.mse`, because the default of the `objective` field
+is a tactic that gives the mean squared error, run when `{}` is elaborated, while the other fields
+keep their declared default values. So `Trainer.create model` is a complete call, with mean squared
+error as the objective. The index `config.target` of the result is what the objective compares the
+output with: a tensor of the output's shape by default, or class indices when the configuration sets
+`target := Target.labels ...`. The last index, `indices`, is what the model reads, which the
+`ToModel` instance fixes: `none` for a sequential model of a tensor, `some n` for a model of token
+ids in `Fin n`; the last instance argument, `Trainer.Accepts`, checks that the target suits that
+input.
 
 # Definitions
 
@@ -688,7 +690,7 @@ Third, composed layers carry the same requirement. This model connects matching 
 def primerModel : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -699,7 +701,7 @@ def primerModel : nn.Builder (nn.Sequential [2] [1]) :=
 nn.build 2026 primerModel : nn.Sequential [2] [1]
 ```
 
-The first linear layer maps a length-two vector to length eight, `nn.op .relu` preserves that
+The first linear layer maps a length-two vector to length eight, `nn.op Op.relu` preserves that
 shape, and the second layer maps length eight to length one. Changing `8` to `7` in the final
 layer:
 
@@ -709,7 +711,7 @@ layer:
 def badModel : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 7 1
   ]
 ```
@@ -720,7 +722,7 @@ Change layer 2's input shape or insert a layer that converts [8] to [7].
 ```
 
 The diagnostic names the composition boundary with incompatible shapes: layer 1 outputs `[8]` and
-layer 2 expects `[7]`. Since `nn.op .relu` preserves its input shape, the width `7` of the final
+layer 2 expects `[7]`. Since `nn.op Op.relu` preserves its input shape, the width `7` of the final
 layer also constrains the shape of the activation. Changing widths requires an operation whose type
 connects them.
 
@@ -802,14 +804,17 @@ A trainer configuration uses the same record syntax:
 ```
 -- The loss, the Adam learning rate and the initialization
 -- seed.
-{ objective := .mse
+{ objective := mse
   optimizer := optim.adam { lr := 0.03 }
   seed := 2026 }
 ```
 
-Lean recovers the type of this literal from the expected type at the call site. The same expected
-type lets `.mse` name the loss: Lean looks up `mse` in `autograd.Model.Loss`, the type of the
-`objective` field, just as `.cuda` names `Backend.Device.cuda` where a device is expected.
+Lean recovers the type of this literal from the expected type at the call site. The loss keeps its
+type's name, `autograd.Model.Loss.mse`, since `mse` is also the loss function `Loss.mse`. Lean also
+has a shorter form, a leading dot, which looks a name up in the namespace of the expected type, but
+TorchLean's examples write option values without it: a value with a word is the word, as
+`backend := cuda`, which a coercion turns into the selection of `Backend.Device.cuda` where a
+backend is expected.
 
 # Inductive Types
 

@@ -81,6 +81,20 @@ def equationBody (source : Lean.Expr) (equations : Array Name) :
     catch _ => saved.restore
   throwError "Program.of: no constructor equation for {source}"
 
+/-- `e` with every abbreviation unfolded, every application of a reducible definition that is
+neither an instance nor a projection, so that a recurrence's step reads as the reified expression
+evaluates: the reifier sees through an abbreviation, and the bridge of the recurrence must match
+the evaluated loop's step. -/
+private def unfoldAbbreviations (e : Lean.Expr) : MetaM Lean.Expr :=
+  Meta.transform e (pre := fun term => do
+    let some name := term.getAppFn.constName? | return .continue
+    let env ← getEnv
+    unless (← getReducibilityStatus name) == .reducible do return .continue
+    if isInstanceCore env name || (env.getProjectionFnInfo? name).isSome then return .continue
+    match ← Meta.unfoldDefinition? term with
+    | some unfolded => return .visit unfolded.headBeta
+    | none => return .continue)
+
 /-- Recognize a fixed-parameter scalar recurrence from its zero and successor equations.
 
 The recursive argument must be last, and every recursive call in the successor equation must use
@@ -108,10 +122,12 @@ private def recurrence? (α : Lean.Expr) (source : Lean.Expr) :
       some value] else pure value
   let (zero, zeroEquation, _) ← equationBody (apply (mkNatLit 0)) equations
   withLocalDeclD `n (mkConst ``Nat) fun n => do
-    let previous := apply n
+    -- The recursive call as the successor equation reads after its abbreviations are unfolded.
+    let previous ← unfoldAbbreviations (apply n)
     let (successor, succEquation, _) ← equationBody (apply (← mkAppM ``Nat.succ #[n])) equations
     -- Only recursive helper functions need the recurrence bridge, so this one unfolds normally.
     unless (successor.find? (·.isConstOf name)).isSome do return none
+    let successor ← unfoldAbbreviations successor
     withLocalDeclD `i (mkConst ``UInt64) fun i => do
       withLocalDeclD `acc α fun acc => do
         let replacement ← if pureResult then pure acc else
@@ -162,6 +178,19 @@ private def recurrence? (α : Lean.Expr) (source : Lean.Expr) :
         synthesizeSyntheticMVarsNoPostponing
         let lowered ← instantiateMVars lowered
         return some (lowered, bridge)
+
+/-- The functions of one scalar of `Float32` and `Float` that `Program.of` reads as
+`Expr.unary`, with the `UnaryOp` of each: the functions of their `ScalarFunctions` instances. -/
+def nativeFunctions : List (Name × Name) :=
+  [(``Float32.abs, ``UnaryOp.abs), (``Float.abs, ``UnaryOp.abs),
+    (``Float32.sqrt, ``UnaryOp.sqrt), (``Float.sqrt, ``UnaryOp.sqrt),
+    (``Float32.exp, ``UnaryOp.exp), (``Float.exp, ``UnaryOp.exp),
+    (``Float32.log, ``UnaryOp.log), (``Float.log, ``UnaryOp.log),
+    (``Float32.tanh, ``UnaryOp.tanh), (``Float.tanh, ``UnaryOp.tanh),
+    (``Float32.sin, ``UnaryOp.sin), (``Float.sin, ``UnaryOp.sin),
+    (``Float32.cos, ``UnaryOp.cos), (``Float.cos, ``UnaryOp.cos),
+    (``Float32.sinh, ``UnaryOp.sinh), (``Float.sinh, ``UnaryOp.sinh),
+    (``Float32.cosh, ``UnaryOp.cosh), (``Float.cosh, ``UnaryOp.cosh)]
 
 /-- The constant of an expression-language type. -/
 def typeExpr : Ty → Lean.Expr
@@ -249,6 +278,28 @@ def reify (α read : Lean.Expr) (ctx : Scope) (type : Ty) :
       let no ← reify α read ctx type fuel args[4]!
       return ← mkAppOptM ``Expr.cond
         #[some α, some Γ, some (typeExpr type), some predicate, some yes, some no]
+    -- `bif p then yes else no` is the conditional itself; reading it before it unfolds keeps the
+    -- predicate's own definition, such as a NaN test, from being reduced.
+    if name == some ``cond && args.size == 4 then
+      return ← mkAppOptM ``Expr.cond
+        #[some α, some Γ, some (typeExpr type), some (← reify α read ctx .predicate fuel args[1]!),
+          some (← reify α read ctx type fuel args[2]!),
+          some (← reify α read ctx type fuel args[3]!)]
+    -- The Boolean connectives are conditionals: `p && q` is `bif p then q else false`, `p || q`
+    -- is `bif p then true else q` and `!p` is `bif p then false else true`.
+    if type == .predicate then
+      let predicate (value : Bool) := construct ``Expr.predicate #[toExpr value]
+      let condition (p yes no : Lean.Expr) := mkAppOptM ``Expr.cond
+        #[some α, some Γ, some (typeExpr .predicate), some p, some yes, some no]
+      if name == some ``and && args.size == 2 then
+        return ← condition (← reify α read ctx .predicate fuel args[0]!)
+          (← reify α read ctx .predicate fuel args[1]!) (← predicate false)
+      if name == some ``or && args.size == 2 then
+        return ← condition (← reify α read ctx .predicate fuel args[0]!) (← predicate true)
+          (← reify α read ctx .predicate fuel args[1]!)
+      if name == some ``not && args.size == 1 then
+        return ← condition (← reify α read ctx .predicate fuel args[0]!) (← predicate false)
+          (← predicate true)
     if let some matcher ← matchMatcherApp? source (alsoCasesOn := true) then
       if matcher.discrs.size == 1 && matcher.alts.size == 2 &&
           (← isDefEq (← inferType matcher.discrs[0]!) (mkConst ``Bool)) then
@@ -333,6 +384,19 @@ def reify (α read : Lean.Expr) (ctx : Scope) (type : Ty) :
           ← reify α read ctx type fuel args.back!]
     if name == some ``Neg.neg && type == .scalar then
       return ← construct ``Expr.neg #[← reify α read ctx type fuel args.back!]
+    -- A function or test of one scalar: the class's own, or one of `Float32` and `Float`.
+    if type == .scalar then
+      if name == some ``ScalarFunctions.unary && args.size == 4 then
+        return ← construct ``Expr.unary #[args[2]!, ← reify α read ctx .scalar fuel args[3]!]
+      if let some (_, op) := nativeFunctions.find? fun entry => name == some entry.1 then
+        if args.size == 1 then
+          return ← construct ``Expr.unary #[mkConst op, ← reify α read ctx .scalar fuel args[0]!]
+    if type == .predicate then
+      if name == some ``ScalarFunctions.test && args.size == 4 then
+        return ← construct ``Expr.test #[args[2]!, ← reify α read ctx .scalar fuel args[3]!]
+      if (name == some ``Float32.isNaN || name == some ``Float.isNaN) && args.size == 1 then
+        return ← construct ``Expr.test
+          #[mkConst ``Test.nan, ← reify α read ctx .scalar fuel args[0]!]
     if name == some ``FMA.fma && type == .scalar && args.size == 5 then
       return ← construct ``Expr.fma #[← reify α read ctx type fuel args[2]!,
         ← reify α read ctx type fuel args[3]!, ← reify α read ctx type fuel args[4]!]
@@ -421,7 +485,14 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
       let reference ← mkLambdaFVars locals body
       let (expression, bridges) ← (reify α read [(index, .index)] .scalar 4096 body).run #[]
       let arithmeticType ← mkAppM ``Arithmetic #[α]
-      let arithmetic ← elabTermEnsuringType (← `(Arithmetic.ofOps)) (some arithmeticType)
+      -- A type with functions of one scalar computes with them (`Arithmetic.ofFunctions`).
+      let functions ← try
+          discard <| synthInstance (← mkAppM ``ScalarFunctions #[α])
+          pure true
+        catch _ => pure false
+      let arithmetic ← elabTermEnsuringType
+        (← if functions then `(Arithmetic.ofFunctions) else `(Arithmetic.ofOps))
+        (some arithmeticType)
       synthesizeSyntheticMVarsNoPostponing
       let arithmetic ← instantiateMVars arithmetic
       let deviceArithmetic ← mkAppOptM ``Scalar.arithmetic #[some α, some scalar]
@@ -436,7 +507,8 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
             let remaining ← Lean.Elab.Tactic.run goal.mvarId! <|
               Lean.Elab.Tactic.withoutRecover do
                 Lean.Elab.Tactic.evalTactic (← `(tactic| (
-                  dsimp only [Scalar.arithmetic, instScalarConfigured, Arithmetic.ofOps]
+                  dsimp only [Scalar.arithmetic, instScalarLimbs, instScalarStored,
+                    instScalarConfigured, Arithmetic.ofOps]
                   congr 1 <;> first
                   | funext operation x y
                     cases operation <;>
@@ -451,7 +523,7 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
                         FloatLib.Floats.ExecFloat.Div.spec] <;>
                       rfl
                   | funext x y z
-                    simp only [FMA.fma, configuredBinaryFMA,
+                    simp only [FMA.fma, configuredBinaryFMA, FloatLib.Floats.ExecFloat.Binary.fma,
                       FloatLib.Floats.Formats.BinaryInterchange.Configured.Spec.fma,
                       FloatLib.Floats.ExecFloat.Proof.fma_eq_spec,
                       FloatLib.Floats.ExecFloat.Spec.fma, FloatLib.Floats.ExecFloat.Fma.spec]
@@ -466,7 +538,9 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
               use CPU execution for overridden operations"
       let native ← mkExpectedTypeHint native nativeType
       let evaluation ← mkAppM ``Expr.evalAt #[arithmetic, expression, read, index]
-      let equality ← mkEq evaluation body
+      -- The certificate is proved for the body with its abbreviations unfolded, as the reifier
+      -- read it, and states the body as written, which is the same term up to unfolding.
+      let equality ← mkEq evaluation (← unfoldAbbreviations body)
       -- Recursive equations provide the proof without speculative definitional evaluation. A
       -- branch on a lane value is not definitionally its `cond`, and the failing check can take
       -- exponential time in nested branches, so branching source goes straight to the proof.
@@ -477,20 +551,42 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
           mkExpectedTypeHint (← mkEqRefl evaluation) equality
         else do
           let goal ← mkFreshExprSyntheticOpaqueMVar equality
-          let bridges ← bridges.mapM fun bridge => do
-            let term ← exprToSyntax bridge
-            `(Parser.Tactic.simpLemma| $term:term)
-          -- Lookup lemmas keep dependent environments and captured scalar values opaque. Branches
-          -- are split rather than distributed with `apply_ite`, which takes `ite p a` for its
-          -- function on `if p then a else if q then b else c` and never stops rewriting.
+          -- Each recurrence's bridge is a hypothesis of its own, normalized by the lemmas that
+          -- normalize the goal, so that its loop, whose step may branch, is the goal's loop in
+          -- the same normal form: simp rewrites a step's `cond` before it reaches the loop.
+          let names := (List.range bridges.size).toArray.map fun k =>
+            mkIdent (Name.mkSimple s!"recurrence{k}")
+          let bridgeTerms ← bridges.mapM exprToSyntax
+          let hypotheses ← names.mapM fun name =>
+            `(Parser.Tactic.simpLemma| $name:ident)
           let remaining ← withTransparency .reducible <| Lean.Elab.Tactic.run goal.mvarId! do
+            for (name, term) in names.zip bridgeTerms do
+              Lean.Elab.Tactic.evalTactic (← `(tactic| have $name:ident := $term:term))
+            -- Lookup lemmas keep dependent environments and captured scalar values opaque.
+            -- Branches are split rather than distributed with `apply_ite`, which takes `ite p a`
+            -- for its function on `if p then a else if q then b else c` and never stops
+            -- rewriting.
+            unless names.isEmpty do
+              Lean.Elab.Tactic.evalTactic (← `(tactic|
+                simp -failIfUnchanged only
+                  [Expr.evalAt, Expr.eval, Env.get_output, Env.get_push_zero, Env.get_push_succ,
+                  Arithmetic.ofOps, Arithmetic.ofFunctions, ScalarFunctions.unary,
+                  ScalarFunctions.test, instScalarFunctionsFloat32, instScalarFunctionsFloat,
+                  Compare.isTrueForIndices, IndexOp.eval, Bind.bind, Pure.pure,
+                  Except.instMonad, Except.bind, Except.pure, BEq.beq, instBEqOfDecidableEq,
+                  Bool.cond_decide, Bool.cond_eq_ite] at $[$names]*))
+            -- The loops are rewritten by then; their bridges would only slow the branches.
+            let clearBridges ← if names.isEmpty then `(tactic| skip)
+              else `(tactic| try clear $[$names]*)
             Lean.Elab.Tactic.evalTactic (← `(tactic|
               simp only
                 [Expr.evalAt, Expr.eval, Env.get_output, Env.get_push_zero, Env.get_push_succ,
-                Arithmetic.ofOps,
+                Arithmetic.ofOps, Arithmetic.ofFunctions, ScalarFunctions.unary,
+                ScalarFunctions.test, instScalarFunctionsFloat32, instScalarFunctionsFloat,
                 Compare.isTrueForIndices, IndexOp.eval, Bind.bind, Pure.pure,
                 Except.instMonad, Except.bind, Except.pure, BEq.beq, instBEqOfDecidableEq,
-                Bool.cond_decide, Bool.cond_eq_ite, $[$bridges],*] <;>
+                Bool.cond_decide, Bool.cond_eq_ite, $[$hypotheses],*] <;>
+                $clearBridges <;>
                 repeat' first
                 | simp_all [UInt64.lt_iff_toNat_lt, UInt64.le_iff_toNat_le, ite_eq_iff']
                 | split
@@ -499,7 +595,7 @@ def checkedProgram (source : Syntax) (expectedType? : Option Lean.Expr) : TermEl
             let diagnostic ← Lean.Meta.ppGoal remaining.head!
             throwError "Program.of: could not certify source equivalence; {diagnostic}"
           instantiateMVars goal
-      let evidence ← mkExpectedTypeHint evidence equality
+      let evidence ← mkExpectedTypeHint evidence (← mkEq evaluation body)
       -- Carry the certificate along `native` to the arithmetic of the scalar type.
       let motive ← withLocalDeclD `arithmetic arithmeticType fun A => do
         mkLambdaFVars #[A] (← mkEq (← mkAppM ``Expr.evalAt #[A, expression, read, index]) body)

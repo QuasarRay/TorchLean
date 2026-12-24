@@ -32,20 +32,22 @@ back to samples.
 
 namespace TorchLeanExamples.Models.Generative.NormalizingFlow
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The negative log-likelihood of the flow's `logProb` as the trainer objective, against no
 target (`Target.none`). -/
-def objective {batchShape : Shape} : autograd.Model.Loss batchShape .none :=
-  .custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb =>
+def objective {batchShape : Shape} : autograd.Model.Loss batchShape Target.none :=
+  custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb =>
     Loss.negativeLogLikelihood logProb
 
 /-- Train `flow`'s `logProb` on the batches `samples` for `steps` steps, then print the losses,
 the round-trip error on the first batch and the first `draws` samples of the trained flow. -/
 def fitAndSample {batchShape event : Shape} (name : String) (runtime : Trainer.RunConfig)
     (flow : nn.NormalizingFlow batchShape event)
-    (samples : Array (autograd.Model.Target.Sample Float (batchShape ++ event) .none))
+    (samples : Array (Target.Sample Float (batchShape ++ event) Target.none))
     (steps draws : Nat) : IO Unit := do
-  let trainer := Trainer.create flow.logProb { runtime with target := .none, objective }
+  let trainer := Trainer.create flow.logProb { runtime with target := Target.none, objective }
   let session ← trainer.open
   let (before, after) ← session.fullBatch samples steps
   IO.println s!"{name} (device={runtime.device.cliName}): {samples.size * batchShape.size} \
@@ -81,7 +83,7 @@ def moon (i c : Nat) : Float :=
   (if c == 0 then x else y) + 0.05 * Random.normalScalar 7 (2 * i + c)
 
 /-- The points as one batch, against no target. -/
-def moons : Array (autograd.Model.Target.Sample Float [points, 2] .none) :=
+def moons : Array (Target.Sample Float [points, 2] Target.none) :=
   #[{ input := Tensor.ofCoordFn fun (⟨i, _⟩, ⟨c, _⟩, _) => moon i c
       target := Tensor.scalar 0 }]
 
@@ -114,7 +116,7 @@ def image (k c i j : Nat) : Float :=
   sign * stripe + 0.1 * Random.normalScalar 23 (((k * 2 + c) * 4 + i) * 4 + j)
 
 /-- The images as one batch, against no target. -/
-def stripes : Array (autograd.Model.Target.Sample Float [images, 2, 4, 4] .none) :=
+def stripes : Array (Target.Sample Float [images, 2, 4, 4] Target.none) :=
   #[{ input := Tensor.ofCoordFn fun (⟨k, _⟩, ⟨c, _⟩, ⟨i, _⟩, ⟨j, _⟩, _) => image k c i j
       target := Tensor.scalar 0 }]
 

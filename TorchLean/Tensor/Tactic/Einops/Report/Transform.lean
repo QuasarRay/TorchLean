@@ -11,10 +11,9 @@ public import TorchLean.Tensor.Tactic.Einops.Report.Decode
 /-!
 # Transform reports
 
-The `einops?` report for a concrete `rearrange`, `expand` or `reduce` certificate.
-
-Work estimates count the generated traversal and calls to supplied reducers, fold steps, and
-finalizers. They exclude work and allocations performed inside those user functions.
+The `einops?` report for a concrete `rearrange`, `expand` or `reduce` certificate: the checked axes
+and lengths, the obligations the certificate discharges, and the stages of the program on the
+operator table that the plan runs.
 -/
 
 public meta section
@@ -23,16 +22,34 @@ namespace TorchLean.Einops.Report
 
 open Lean Lean.Elab Tactic Meta
 
+/-- The program that a checked transformation runs. -/
+inductive TransformProgram where
+  /-- `OpTable.rearrange`. -/
+  | rearrange
+  /-- `OpTable.expand`. -/
+  | expand
+  /-- `OpTable.reduce` with the `ReduceOp` named `op`. -/
+  | reduce (op : String)
+  /-- `OpTable.mean`. -/
+  | mean
+  /-- `OpTable.reduceFold`, a fold from a seed with a finalizer. -/
+  | fold
+  /-- `OpTable.reduceNonemptyFold`, a fold from the first entry of each fiber. -/
+  | nonemptyFold
+  /-- `OpTable.reduceWith`, a multiset aggregate. -/
+  | aggregate
+
 /--
-Decode a concrete rearrange, expand, or reduce certificate into its normalized
-axes, verified logical stages, and native execution strategy.
+Decode a concrete rearrange, expand, or reduce certificate into its normalized axes, discharged
+obligations and the stages of its program `program`.
 -/
-def concreteTransform (operation : String)
+def concreteTransform (operation : String) (program : TransformProgram)
     (checked inputScalarType outputScalarType : Expr)
     (supplementaryTypeEntries : List (String × String))
-    (nativeExecution correctnessTheorem denotation : String)
-    (nonemptyReduction := false) (foldReduction := false) :
+    (correctnessTheorem denotation : String)
+    (nonemptyReduction := false) :
     MetaM (Option String) := do
+  let checked ← whnfR checked
   let some checkedFields :=
       constructorFields? checked ``Transform.mk 4
     | return none
@@ -128,98 +145,60 @@ def concreteTransform (operation : String)
     obligations := obligations ++
       [s!"Nonempty reduction: fiber shape {reducedShape} has \
           certified positive size {reducedShape.prod}."]
-  let logicalStages :=
-    if operation = "rearrange" then
-      [s!"Tensor.reshape: physical input {inputShape} to \
-          elementary {elementaryInputShape} on \
-          {formatAxes inputAxes}.",
-       s!"Tensor.reindex: permute {formatAxes inputAxes} to \
-          {formatAxes outputAxes}.",
-       s!"Tensor.reshape: elementary output \
-          {elementaryOutputShape} to physical output \
-          {outputShape}."]
-    else if operation = "expand" then
-      let introducedAxes := axesNotIn outputAxes inputAxes
-      let introducedShape :=
-        (axisShape? introducedAxes lengths).getD []
-      let singletonShape :=
-        elementaryInputShape ++ List.replicate introducedAxes.length 1
-      let expandedShape := elementaryInputShape ++ introducedShape
-      [s!"Tensor.reshape: physical input {inputShape} to \
-          elementary {elementaryInputShape}.",
-       s!"Tensor.reshape: append singleton dimensions for introduced axes \
-          {formatAxes introducedAxes}, producing \
-          {singletonShape}.",
-       s!"Tensor.broadcast: expand those singleton dimensions to \
-          {expandedShape}.",
-       s!"Tensor.reindex: permute {formatAxes (inputAxes ++ introducedAxes)} \
-          to {formatAxes outputAxes}.",
-       s!"Tensor.reshape: elementary output \
-          {elementaryOutputShape} to physical output \
-          {outputShape}."]
-    else
-      let canonicalShape := elementaryOutputShape ++ reducedShape
-      let reductionStage :=
-        if nonemptyReduction then
-          s!"Tensor.reduceNonempty: aggregate each certified nonempty fiber \
-            over reduced axes {formatAxes reducedAxes}."
-        else
-          s!"Tensor.reduce: aggregate each finite fiber over reduced axes \
-            {formatAxes reducedAxes}."
-      [s!"Tensor.reshape: physical input {inputShape} to \
-          elementary {elementaryInputShape}.",
-       s!"Tensor.reindex: put retained axes {formatAxes outputAxes} first \
-          and reduced axes {formatAxes reducedAxes} last, producing \
-          {canonicalShape}.",
-       reductionStage,
-       s!"Tensor.reshape: retained elementary shape \
-          {elementaryOutputShape} to physical output \
-          {outputShape}."]
-  let inputEntries := inputShape.prod
-  let outputEntries := outputShape.prod
-  let workEstimate :=
-    if operation = "rearrange" ∨ operation = "expand" then
-      [s!"Output entries: {outputEntries}.",
-       s!"Scalar reads / writes: {outputEntries} / {outputEntries}.",
-       "Result buffers: 1.",
-       "Materialized intermediate tensors: 0."]
-    else
-      let fiberEntries := reducedShape.prod
-      let visits := outputEntries * fiberEntries
-      let reductionCalls :=
-        if foldReduction && nonemptyReduction then
-          [s!"First-value initializations: {outputEntries}.",
-           s!"Fold-step calls: {outputEntries * (fiberEntries - 1)}."]
-        else if foldReduction then
-          [s!"Fold-step calls: {visits}.",
-           s!"Finalizer calls: {outputEntries}."]
-        else
-          [s!"Aggregate calls: {outputEntries}."]
-      [s!"Input / output entries: {inputEntries} / {outputEntries}.",
-       s!"Reduction fiber entries per output: {fiberEntries}.",
-       s!"Input visits: {visits}.",
-       s!"Output writes: {outputEntries}."] ++ reductionCalls ++
-      ["Result buffers: 1.",
-       "Materialized reshape, permutation, and fiber tensors: 0."]
+  let reshapeIn :=
+    s!"Tensor.reshape: physical input {inputShape} to elementary {elementaryInputShape} on \
+      {formatAxes inputAxes}."
+  let reshapeOut :=
+    s!"Tensor.reshape: elementary {elementaryOutputShape} to physical output {outputShape}."
+  let permuteKept :=
+    s!"Tensor.permute: kept axes into the output order {formatAxes outputAxes}, left out when \
+      the orders agree."
+  let stages :=
+    match program with
+    | .rearrange =>
+        [reshapeIn,
+         s!"Tensor.permute: {formatAxes inputAxes} to {formatAxes outputAxes}, left out when \
+            the orders agree.",
+         reshapeOut]
+    | .expand =>
+        let introducedAxes := axesNotIn outputAxes inputAxes
+        [reshapeIn,
+         "Tensor.permute: the input axes into their order in the output, left out when it \
+            agrees.",
+         s!"Tensor.broadcast: to the elementary output axes {formatAxes outputAxes}, repeating \
+            along {formatAxes introducedAxes}.",
+         reshapeOut]
+    | .reduce op =>
+        [reshapeIn,
+         s!"Tensor.reduce {op}: over the removed axes {formatAxes reducedAxes} of shape \
+            {reducedShape}, in row-major order.",
+         permuteKept, reshapeOut]
+    | .mean =>
+        [reshapeIn,
+         s!"Tensor.mean: over the removed axes {formatAxes reducedAxes} of shape \
+            {reducedShape}, dividing once by {reducedShape.prod}.",
+         permuteKept, reshapeOut]
+    | .fold =>
+        [reshapeIn,
+         s!"Fold the {reducedShape.prod} entries of each fiber over {formatAxes reducedAxes} \
+            in row-major order from the seed, then apply the finalizer to the result and the \
+            fiber size."]
+    | .nonemptyFold =>
+        [reshapeIn,
+         s!"Fold the {reducedShape.prod} entries of each fiber over {formatAxes reducedAxes} \
+            in row-major order from its first entry."]
+    | .aggregate =>
+        [reshapeIn,
+         s!"Apply the aggregate to the multiset of the {reducedShape.prod} entries of each \
+            fiber over {formatAxes reducedAxes}."]
   return some <| String.intercalate "\n" <|
     [operation] ++
       typeCheckSection typeEntries ++
-    [
-     s!"  Physical shape: {inputShape} -> \
-        {outputShape}",
-     s!"  Normalized axes: {formatAxisGroups inputGroups} -> \
-        {formatAxisGroups outputGroups}",
-     s!"  Inferred lengths: \
-        {String.intercalate ", " lengthDescriptions}",
-     ] ++
+    [s!"  Physical shape: {inputShape} -> {outputShape}",
+     s!"  Normalized axes: {formatAxisGroups inputGroups} -> {formatAxisGroups outputGroups}",
+     s!"  Inferred lengths: {String.intercalate ", " lengthDescriptions}"] ++
       formatSection "Discharged obligations" obligations ++
-      ["  Verified logical stages:"] ++
-      numberedStageLines 1 logicalStages ++
-      formatSection "Generated execution strategy" [nativeExecution] ++
-      formatSection "Shape-derived work estimate" workEstimate ++
-      formatSection "Correctness"
-        [s!"Theorem: {correctnessTheorem}.",
-         s!"Proven result: the native program equals {denotation}."] ++
-      performanceFooter
+      stageSection stages ++
+      correctnessSection correctnessTheorem denotation
 
 end TorchLean.Einops.Report

@@ -12,6 +12,7 @@ open Verso.Genre.Manual.InlineLean
 
 -- The profiler lives in `TorchLean.Profiler`, the operators and their costs in `TorchLean`.
 open TorchLean
+open TorchLean.Options.Words
 
 /-! Guide page: profiling TorchLean programs, what the profiler records and what it proves. -/
 
@@ -146,7 +147,8 @@ def profiledLoop (steps : Nat) (work : Nat → IO Unit) :
       output? := some "profile/loop" }
   let ((), reports) ← Profiler.run config do
     for i in [0:steps] do
-      Profiler.scope { kind := .user, name := "iteration" }
+      Profiler.scope
+        { kind := user, name := "iteration" }
         (work i)
       Profiler.step
   return reports
@@ -294,18 +296,18 @@ the `iteration` span of `profiledLoop` above when a cycle ends inside it.
 On a CUDA session the host only queues work, so a host span around an operator measures the time
 to launch it. `Config.device`, a `Profiler.DeviceTiming`, says how spans measure the device:
 
-- `.events .phase`, the default: step, phase and region spans take a timed mark on torch's current
+- `events phase`, the default: step, phase and region spans take a timed mark on torch's current
   stream after their start reading and another before their stop reading. A mark itself waits
   for nothing; the waits the profiler does need are its own spans, as the next paragraphs say.
-- `.events .op`: operator and backward spans take marks too. Each mark is a driver call on the
-  host, which slows down the launch of small operators.
-- `.events .native`: operator and backward spans time each of their native calls instead. The
-  bridge marks every export at its first buffer read and at its end, and the span's device
-  interval is the hull of its calls, with their number in `native_calls` and the union of their
-  intervals in `native_ns`.
-- `.sync`: the device is synchronized before the stop reading of step, phase and region spans, so
+- `events Profiler.Granularity.op`: operator and backward spans take marks too. Each mark is a
+  driver call on the host, which slows down the launch of small operators.
+- `events Profiler.Granularity.native`: operator and backward spans time each of their native calls
+  instead. The bridge marks every export at its first buffer read and at its end, and the span's
+  device interval is the hull of its calls, with their number in `native_calls` and the union of
+  their intervals in `native_ns`.
+- `sync`: the device is synchronized before the stop reading of step, phase and region spans, so
   their host time is completion latency. This serializes the host and the device.
-- `.host`: host clocks only.
+- `Profiler.DeviceTiming.host`: host clocks only.
 
 A mark's time is the host clock reading of a reference event, the anchor, plus the runtime's elapsed
 time from it. The bridge takes the anchor for a device when it is marked with none of its marks
@@ -333,12 +335,12 @@ GPU.
 
 All marks are resolved when the capture stops, waiting for each device's last mark, or earlier once
 a thread holds `Config.flushAt` of them, 16,384 by default. An early resolution waits for the device
-too, so it runs in a `profiler` span named `flush`, and under `.events .native` a thread takes its
-native calls early the same way, in spans named `calls`. It counts the exports it has run since its
-last take, recorded or not, at two marks each, and takes its calls once that count reaches
-`Config.flushAt`, so they never hold more than `flushAt` marks plus those of one span. A device
-interval that starts before its span by more than that error, or leaves its parent's, is reported as
-an issue.
+too, so it runs in a `profiler` span named `flush`, and under `events Profiler.Granularity.native` a
+thread takes its native calls early the same way, in spans named `calls`. It counts the exports it
+has run since its last take, recorded or not, at two marks each, and takes its calls once that count
+reaches `Config.flushAt`, so they never hold more than `flushAt` marks plus those of one span. A
+device interval that starts before its span by more than that error, or leaves its parent's, is
+reported as an issue.
 
 We ran `profile_train --steps 5 --device cuda` on one A100 and show seven of the columns, with the
 operator tags dropped (`device=cuda, dtype=float32, backend=libtorch_cuda`). The last column is
@@ -361,22 +363,21 @@ backward leaf       300  674.82 µs  674.82 µs            -             -
 step step             3  229.95 µs  113.85 ms    262.15 µs     113.81 ms  tracks-host
 ```
 
-The four rows not shown are the example's `user iteration` span, the `finish` and `upload`
-phases, and the `profiler anchor` span, 25.93 µs, in which the thread anchored the device before
-its first mark. The device total of a step, 113.81 ms, is within a fraction of a percent of its
-host total of 113.85 ms. For a model this small the device spends most of a step waiting for the
-host to queue the next kernel, and a device interval between two marks then holds those gaps as
-well as the kernels. A row is flagged `tracks-host` when its device total time is within 10% of
-its host total time, as every phase and step row with device time is here, so that nobody reads
-it as kernel time. The flag compares totals because a phase's device self time keeps
-the device time of operators that have no device interval of their own, while its host self time
-leaves them out, and it says nothing about which side waited: a span that downloads a result
-waits for the device and gets the flag too. Under `.events .native` an operator's device time is
-the union of its own native calls, which leaves out the gaps between calls. A native call is
-timed from the first buffer its export reads, so host work of the export after its last kernel
-also counts when the stream is idle.
+The four rows not shown are the example's `user iteration` span, the `finish` and `upload` phases,
+and the `profiler anchor` span, 25.93 µs, in which the thread anchored the device before its first
+mark. The device total of a step, 113.81 ms, is within a fraction of a percent of its host total of
+113.85 ms. For a model this small the device spends most of a step waiting for the host to queue the
+next kernel, and a device interval between two marks then holds those gaps as well as the kernels. A
+row is flagged `tracks-host` when its device total time is within 10% of its host total time, as
+every phase and step row with device time is here, so that nobody reads it as kernel time. The flag
+compares totals because a phase's device self time keeps the device time of operators that have no
+device interval of their own, while its host self time leaves them out, and it says nothing about
+which side waited: a span that downloads a result waits for the device and gets the flag too. Under
+`events Profiler.Granularity.native` an operator's device time is the union of its own native calls,
+which leaves out the gaps between calls. A native call is timed from the first buffer its export
+reads, so host work of the export after its last kernel also counts when the stream is idle.
 
-We get no device time on the operator rows here, because `.events .phase` marks only step, phase
+We get no device time on the operator rows here, because `events phase` marks only step, phase
 and region spans. Replays need care too. No mark is taken inside a CUDA graph replay region or
 while a stream captures, the `region` span takes its marks outside the region, and the spans
 inside it are tagged `replay=inside`. Each step span is tagged `replay=eager`, `recording`,
@@ -388,7 +389,9 @@ Without LibTorch the device columns show `-` and the host spans work unchanged.
 
 The capture core, `TorchLean.NN.Profiler.Run` and the modules it imports, needs none of
 TorchLean's tensor or LibTorch code. Its only native code is a thread's cached id and a
-thread-local cell, in {src "csrc/cpu/profiler_thread.c"}[`csrc/cpu/profiler_thread.c`]. The device
+thread-local cell, in {src "csrc/cpu/profiler_thread.c"}[`csrc/cpu/profiler_thread.c`], and the
+loader of a device tracer, {src "csrc/cupti/loader.c"}[`csrc/cupti/loader.c`], which opens a
+library only when a capture asks for kernels (see Kernels, Copies And Waits below). The device
 a capture times is a {name}`Profiler.Device`, a structure of hooks for marks, their resolution,
 the current device, native calls and the meters, which the library that runs the device work
 installs with {name}`Profiler.Device.install`. TorchLean's LibTorch layer installs its bridge's
@@ -412,6 +415,115 @@ readings, as its self time is: the span's reading less those of the stored spans
 it. A native call inside a `forward` phase counts once, in `forward`, and the sums over rows count
 every call once. The readings of whole spans are the `total_` columns: the `total_native_calls`
 of the `step` row is the per-step figure. Peaks are not added up and keep their reading.
+
+# Kernels, Copies And Waits
+
+The device columns above time a span between two marks, gaps and all. To see the work itself, a
+capture can ask the device's tracer what ran. It records every kernel with its name and device time,
+every copy with its bytes and direction, every memset, every wait of the host for the device, and
+every graph launch, each with the host thread and the moment of the call that queued it. We give
+each record to the innermost span of that thread that was open at that moment. An operator is then
+charged with the kernels it launched, whenever the device got to them, and a phase only with what it
+queued outside its operators.
+
+On CUDA the tracer is a small library on CUPTI, {src "csrc/cupti/tracer.c"}[`csrc/cupti/tracer.c`],
+built next to `torchlean` and the test executables in CUDA builds. The profiler loads it only for a
+capture that asks for kernels, with `Config.kernels` or `TORCHLEAN_PROFILE_KERNELS=1`. The same
+switch puts the allocator's meter on every operator and backward span (`Config.nodeMemory`), and
+`profile_train --kernels` turns both on. `TORCHLEAN_PROFILE_COUNTS=1` (`Config.nodeCounters`)
+puts the native counters on every operator and backward span too, the counts the cost model reads:
+
+```terminal
+scripts/lake.sh -Kcuda=true exe torchlean profile_train --device cuda --kernels --out profile/k
+```
+
+After its table, each capture prints what the device did. Here is the first capture of a run on one
+A100. We dropped the operator tags from the row names, cut the rows table after six rows and left
+out its `d2h` column, which is empty in them:
+
+```terminal +output
+device work of profile 0, 3 steps: 4491 records from cupti 130001
+per step: 1158 kernels for 2.61 ms on the device
+per step: copies h2d 99 (4.24 kB), d2d 29 (157 B); 99.6 host waits (429.88 µs)
+host time 60.25 ms per step; the device ran kernels, copies or memsets for 2.80 ms of it
+
+rows by kernel time: the work each row's own spans queued, per step or per call:
+row               calls  self/call  kernels/call  kernel time      h2d    d2d  waits  allocated/call
+op mseLoss           25  632.26 µs            20      1.14 ms            25 B                1.02 kB
+backward mseLoss     25  400.78 µs            14    739.25 µs                                  512 B
+op linear            50  140.77 µs             2    246.19 µs                                  512 B
+backward linear      50   91.70 µs           1.5    167.80 µs                                  768 B
+phase update          1    2.21 ms            59    144.56 µs           132 B                4.09 kB
+phase gradient        1    4.89 ms            24     84.39 µs  3.84 kB            24             0 B
+
+kernel families:
+family       kernels       time   share
+elementwise      598    1.24 ms  47.69%
+copy             200  479.11 µs  18.32%
+matmul           125  316.79 µs  12.11%
+reduce            52  199.30 µs   7.62%
+generated         77  183.54 µs   7.01%
+fill             103  179.53 µs   6.86%
+index              3    9.54 µs   0.36%
+```
+
+The batch step runs its 25 samples one at a time, so a step queues 1,158 kernels. The device works
+for 2.80 ms of the 60.25 ms the host spends on it. Most of the kernels come from the loss: `mseLoss`
+queues 20 kernels per sample and its backward rule 14, against 2 for each linear layer. A row counts
+the work its own spans queued, so a phase row shows only what ran outside its operators: `gradient`
+queues 24 kernels and waits for the device 24 times per step. `allocated/call` is the allocator's
+net change over one call of the node; the allocator's peak stays on the step rows. Kernel families
+group kernel names by what they do (`matmul`, `elementwise`, `reduce`, `index` and the rest), from a
+table of name patterns in the tracer, and TorchLean's own generated kernels are `generated`. Below
+these the report lists the kernels by device time with the rows that ran them, and for replayed
+steps the work inside and outside graph launches of each replay state. Its last line counts the
+records that went to no span.
+
+The summary keeps all of it. Rows get the new counters (`kernels`, `kernel_ns`, `h2d_bytes` and the
+rest, as self readings and as `total_` ones). `kernels` holds the kernel table, `replays` the replay
+table and `outside` the records that went to no span. Summaries without them read as before. The
+trace gets a track per device stream with the kernels and copies, each naming the span it went to.
+`timeline-N.svg` draws the capture's last step: the host spans by depth, and under them the device's
+work colored by kernel family, with each mark's name and duration on hover. It's a plain SVG file.
+
+`scripts/bench/profiler_torch.py trace` loads the same library into a PyTorch program. A step ends
+at each `optimizer.step()`. It keeps spans for the phases (`forward`, `backward`, `update`), one per
+outermost torch function and one per autograd node such a call created, and gives each record to the
+innermost span around its call, as the profiler does. Without a program it traces `profile_train`'s
+model and step in PyTorch, one pass per sample as TorchLean's batch step does. `profiler_compare.py`
+then sets the two side by side:
+
+```terminal
+TRACER=$(scripts/lake.sh -Kcuda=true --torchlean-build-dir)/lib/libtorchlean_cupti.so
+python3 scripts/bench/profiler_torch.py trace --tracer $TRACER --out profile/twin
+python3 scripts/bench/profiler_compare.py profile/k/summary-0.json profile/twin/twin.json
+```
+
+The comparison has four tables: per step, per phase, per node family and per kernel family. Here are
+five rows of the first one, for the run above:
+
+```terminal +output
+| per step | TorchLean | torch |
+|---|---|---|
+| host time | 60.250 ms | 56.118 ms |
+| kernels | 1158.0 | 503.0 |
+| kernel time | 2.615 ms | 1.271 ms |
+| copies to the device | 99.0 | 2.0 |
+| host waits | 99.7 | 2.0 |
+```
+
+PyTorch queues fewer than half as many kernels for the same step. Its host waits for the device
+twice per step, where ours waits about four times per sample. Any PyTorch training script can go
+after `--`, with its own arguments.
+
+The tracer is one field of a device's hooks, `Profiler.Device.tracer`, so other devices plug in the
+same way: a ROCm or XLA tracer would be a library with the same six exports, or a `Profiler.Tracer`
+of its own. `Profiler.Tracer.host` is the tracer of a backend whose kernels run on the host. Each of
+its kernels goes through `Profiler.hostKernel`, which times it with the host clock, and the CPU
+tests run a capture with it. The report and the files are the same for every device.
+{name}`Profiler.owners_holds` proves that every record goes to a span that was open on its thread,
+or on the capture's thread, when its call started. The records themselves are the tracer's
+measurements.
 
 # Static Cost
 
@@ -587,9 +699,9 @@ step action, so measuring another model only needs its own step, and
 
 # Other Profilers
 
-The profiler sees TorchLean's own calls. It doesn't see the kernels inside one ATen call, hardware
-counters, occupancy or Python stacks. For those, NVIDIA Nsight Systems and Nsight Compute remain
-the tools, and the
+The profiler sees TorchLean's own calls and, with the tracer, the kernels and copies inside them.
+It doesn't see hardware counters, occupancy or Python stacks. For those, NVIDIA Nsight Systems and
+Nsight Compute remain the tools, and the
 {src "csrc/libtorch/README.md"}[native README] shows how to run them on a TorchLean executable.
 
 # What Is Proved And What Is Measured
@@ -599,14 +711,18 @@ the tools, and the
   shares, the summary check, the schedules, and the laws of the comparison. For every sweep and
   tape, in a state model of the profiler, {name}`Tape.Sweep.run_around`: a wrapper around the
   pullbacks that changes only its own state leaves every sweep's result unchanged. The tests check
-  that profiled and unprofiled trainings end with bit-equal parameters.
+  that profiled and unprofiled trainings end with bit-equal parameters, with the tracer on too.
+  {name}`Profiler.owners_holds`: every record of a device's tracer goes to a span that was open on
+  its thread, or on the capture's thread, when its call started.
 - A static model: `Op.work`, with every constructor covered.
 - Measured: host and device durations, the anchors' error, heartbeats, allocator figures, process
-  usage, native counters and the profiler's own overhead, the last for one workload above.
+  usage, native counters, the tracer's records and the profiler's own overhead, the last for one
+  workload above.
 - Trusted, with entries in
   {src "docs/TRUST_BOUNDARIES.md"}[`docs/TRUST_BOUNDARIES.md`]: the monotonic host clock, the
   runtime's elapsed times and the stream order of marks, a constant rate of the device clock
   against the host clock between two references, the device hooks' report of the current device
   and of the native calls run, the thread id and thread-local cell of `profiler_thread.c`, that
   the compiler keeps a pullback's work inside the thunk a backward span applies, the allocator
-  counters, the semantics of heartbeats, and the native counters.
+  counters, the semantics of heartbeats, the native counters, and the device tracer's records:
+  their times on the host clock and the thread and moment of the call that queued each one.

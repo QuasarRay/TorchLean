@@ -13,10 +13,16 @@ lean_bin="${TORCHLEAN_LEAN:-lean}"
 
 cuda=false
 rocm=false
+libtorch=false
 libtorch_home=""
 print_build_dir=false
+# The Lake command: the first argument that is neither an option nor the value of `-K`.
+command=""
 declare -a forwarded=()
 declare -a arguments=("$@")
+# Each `-K` option as `key=value`, and whether the arguments ask for `-R` themselves.
+declare -a config_options=()
+explicit_reconfigure=false
 
 set_config_flag() {
   local config="$1"
@@ -36,6 +42,12 @@ set_config_flag() {
       case "$value" in
         true|1) rocm=true ;;
         *) rocm=false ;;
+      esac
+      ;;
+    libtorch)
+      case "$value" in
+        true|1) libtorch=true ;;
+        *) libtorch=false ;;
       esac
       ;;
     libtorch_home)
@@ -74,15 +86,24 @@ while [[ $i -lt ${#arguments[@]} ]]; do
       config="${arguments[$i]}"
       forwarded+=("$config")
       set_config_flag "$config"
+      config_options+=("$config")
       ;;
     -K*)
       forwarded+=("$argument")
       config="${argument#-K}"
       config="${config#=}"
       set_config_flag "$config"
+      config_options+=("$config")
+      ;;
+    -R|--reconfigure)
+      forwarded+=("$argument")
+      explicit_reconfigure=true
       ;;
     *)
       forwarded+=("$argument")
+      if [[ -z "$command" && "$argument" != -* ]]; then
+        command="$argument"
+      fi
       ;;
   esac
   i=$((i + 1))
@@ -94,6 +115,8 @@ elif [[ "$rocm" == true ]]; then
   profile="rocm-libtorch"
 elif [[ "$cuda" == true ]]; then
   profile="cuda-libtorch"
+elif [[ "$libtorch" == true ]]; then
+  profile="cpu-libtorch"
 else
   profile="cpu"
 fi
@@ -147,7 +170,7 @@ if ! command -v "$lean_bin" >/dev/null 2>&1; then
   echo "error: Lean executable not found: $lean_bin" >&2
   exit 127
 fi
-if [[ "$cuda" == true || "$rocm" == true ]]; then
+if [[ "$cuda" == true || "$rocm" == true || "$libtorch" == true ]]; then
   # CMake owns CUDA SDK discovery. TorchLean builds only C++ sources, so the wrapper does not
   # require nvcc. The selected LibTorch package may itself require a CUDA toolkit.
   declare -a sdk_args=(--package-dir "$repo_root" --resolve-home)
@@ -159,11 +182,14 @@ if [[ "$cuda" == true || "$rocm" == true ]]; then
   export TORCHLEAN_LIBTORCH_HOME
 fi
 
-# The guide and the Python bindings are path dependencies of this checkout: they build the parent
-# package through its `.lake/build-cpu` link and share its `.lake/packages` (their `packagesDir`).
+# The guide, the Python extension, the Rust bridge and the options check's downstream library are path
+# dependencies of this checkout: they build the parent package through its `.lake/build-cpu` link and
+# share its `.lake/packages` (their `packagesDir`).
 path_dependency=false
 if [[ "$repo_root" == "$default_repo_root/home_page/blueprint" ||
-      "$repo_root" == "$default_repo_root/python/native" ]]; then
+      "$repo_root" == "$default_repo_root/languages/python" ||
+      "$repo_root" == "$default_repo_root/languages/rust" ||
+      "$repo_root" == "$default_repo_root/scripts/checks/options-downstream" ]]; then
   path_dependency=true
   checkout_root="$default_repo_root"
 else
@@ -227,7 +253,55 @@ lean_system_lib="$lean_prefix/lib"
 lean_library_lib="$lean_prefix/lib/lean"
 export LD_LIBRARY_PATH="$lean_system_lib:$lean_library_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+# Without -R, Lake reuses each package's elaborated lakefile while its text, the toolchain and the
+# platform are the same, with the -K options and `require` options it was first elaborated with,
+# and it does not see what a lakefile reads while it is elaborated (FloatLib's FLOATLIB_BUILD_DIR,
+# the directory TorchLean/Verify/ here). scripts/lake_inputs.py records
+# these inputs under .lake/ and asks for -R when one has changed.
+inputs="$repo_root/.lake/lake-inputs.json"
+declare -a input_options=()
 if [[ "$repo_root" == "$default_repo_root" ]]; then
-  exec "$lake_bin" -R "-KtorchleanBuildDir=$build_dir" "${forwarded[@]}"
+  input_options+=("torchleanBuildDir=$build_dir")
 fi
-exec "$lake_bin" -R "${forwarded[@]}"
+for config in ${config_options[@]+"${config_options[@]}"}; do
+  [[ "$config" == *=* ]] || config="$config="
+  input_options+=("$config")
+done
+reconfigure="$(python3 -B "$default_repo_root/scripts/lake_inputs.py" "$repo_root" "$inputs.next" \
+  ${input_options[@]+"${input_options[@]}"})"
+declare -a lake_flags=()
+if [[ -n "$reconfigure" ]]; then
+  echo "scripts/lake.sh: an input of the Lake configuration changed: lake -R" >&2
+  [[ "$explicit_reconfigure" == true ]] || lake_flags+=(-R)
+elif [[ "$explicit_reconfigure" == true ]]; then
+  reconfigure=-R
+fi
+
+# Run Lake on the arguments, with -R when an input changed; when nothing changed, Lake replaces the
+# wrapper. Before a run with -R the old record goes, so a
+# run that elaborates the lakefiles and then fails leaves none and the next run passes -R again.
+# The new record is kept once Lake succeeded and wrote the configuration of a lakefile in the run.
+run_lake() {
+  if [[ -z "$reconfigure" ]]; then
+    rm -f "$inputs.next"
+    exec "$lake_bin" "$@"
+  fi
+  rm -f "$inputs"
+  local status=0
+  "$lake_bin" ${lake_flags[@]+"${lake_flags[@]}"} "$@" || status=$?
+  # Lake writes the trace of each lakefile.lean it elaborates (a lakefile.toml is read on every
+  # run and cached by no trace).
+  if [[ $status -eq 0 && -n "$(find "$repo_root/.lake/config" -name lakefile.olean.trace \
+      -newer "$inputs.next" 2>/dev/null | head -1)" ]]; then
+    mv -f "$inputs.next" "$inputs"
+  else
+    rm -f "$inputs.next"
+  fi
+  return "$status"
+}
+
+if [[ "$repo_root" == "$default_repo_root" ]]; then
+  run_lake "-KtorchleanBuildDir=$build_dir" "${forwarded[@]}"
+  exit
+fi
+run_lake "${forwarded[@]}"

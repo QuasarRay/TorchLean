@@ -528,7 +528,7 @@ private def proveCase (src : FoldSource) (arith inputs reference : Lean.Expr) (n
                 Kernel.Compare.isTrueForIndices, Kernel.IndexOp.eval, Bind.bind, Pure.pure,
                 Except.instMonad, Except.bind, Except.pure]
              simp only [Kernel.Expr.eval, Kernel.Env.get_push_zero, Kernel.Env.get_push_succ,
-                Kernel.Arithmetic.ofOps,
+                Kernel.Arithmetic.ofOps, Kernel.Arithmetic.ofFunctions,
               Kernel.Compare.isTrueForIndices, Kernel.IndexOp.eval, Bind.bind, Pure.pure,
                   Except.instMonad, Except.bind,
               Except.pure, BEq.beq, instBEqOfDecidableEq, Bool.cond_decide, Bool.cond_eq_ite,
@@ -563,13 +563,20 @@ def foldOf.checked (stx : Syntax) (expectedType? : Option Lean.Expr) : TermElabM
   let scalar ← try instantiateMVars (← synthInstance (← mkAppM ``Kernel.Scalar #[α])) catch _ =>
     throwError "Fold.of: the scalar type {α} of {src.tree} has no `Scalar` instance"
   let arithmeticType ← mkAppM ``Kernel.Arithmetic #[α]
-  let arith ← elabTermEnsuringType (← `(Kernel.Arithmetic.ofOps)) (some arithmeticType)
+  -- A type with functions of one scalar computes with them (`Arithmetic.ofFunctions`).
+  let functions ← try
+      discard <| synthInstance (← mkAppM ``Kernel.ScalarFunctions #[α])
+      pure true
+    catch _ => pure false
+  let arith ← elabTermEnsuringType
+    (← if functions then `(Kernel.Arithmetic.ofFunctions) else `(Kernel.Arithmetic.ofOps))
+    (some arithmeticType)
   synthesizeSyntheticMVarsNoPostponing
   let arith ← instantiateMVars arith
   let device ← mkAppOptM ``Kernel.Scalar.arithmetic #[some α, some scalar]
   unless ← isDefEq arith device do
-    throwError "Fold.of: we could not show by `rfl` that the device arithmetic of {α} is \
-      `Arithmetic.ofOps`, so we cannot certify the fold for the GPU"
+    throwError "Fold.of: we could not show by `rfl` that the device arithmetic of {α} is the \
+      arithmetic of its operations and functions, so we cannot certify the fold for the GPU"
   let slots := src.ctors.map fun c => (c.indexSlots, c.scalarSlots)
   let n := slots.foldl (fun a s => max a s.1) 0
   let m := slots.foldl (fun a s => max a s.2) 0

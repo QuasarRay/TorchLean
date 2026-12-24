@@ -12,7 +12,9 @@ public import Mathlib.Data.Option.Basic
 public import Mathlib.Order.Prod.Lex.Basic
 public import Mathlib.Order.Fin.Basic
 public import TorchLean.Tensor.List
+public import TorchLean.Tensor.Reduce.Grid
 public import TorchLean.Tensor.Reduce.Schedule
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Reduction orders
@@ -27,7 +29,7 @@ one of two indices, is the step of a running selection such as an argmax.
 
 The ordered operations take an order as their last argument, with the left fold as the default:
 `Tensor.reduce`, `sum`, `dot`, `mean`, `contract`, `matmul`, `matmulCommonBatch`, `batchMatmul`,
-`poolSum`, `pool`, `cumsum`, `cumprod`, `cummax`, `cummin`, `Einops.Lowering.einsum` and
+`poolSum`, `pool`, `cumsum`, `cumprod`, `cummax`, `cummin`, `Einops.OpTable.Einsum.einsum` and
 `Attention.scaledMatmul`. `TorchLean/Tensor/Reduce/Order.lean` proves the facts about them that
 hold in every order.
 
@@ -39,10 +41,19 @@ The examples show the tree over the start value `s` and three or four entries.
   `((s ∘ x₀) ∘ x₁) ∘ x₂`. It is the default of every ordered operation, and each operation
   computes it with its own loop; `fold_leftFold` states that the fold is that loop. Its depth is
   `n`.
-- `pairwise` is the balanced tree over the `n + 1` leaves `s, x₀, …, xₙ₋₁`: the first
-  `⌊(n + 1) / 2⌋` leaves form the left subtree, the others the right one, and each side is split
-  by the same rule. Over three entries it is `(s ∘ x₀) ∘ (x₁ ∘ x₂)`. Its depth is at most
-  `⌈log₂ (n + 1)⌉` (`depth_pairwise_le`), against `n` for `leftFold`.
+- `pairwise` is the start value combined, at the root, with the balanced tree over the entries
+  `x₀, …, xₙ₋₁`: in that tree the first `⌊n / 2⌋` entries form the left subtree, the others the
+  right one, and each side is split by the same rule (`ReductionSchedule.pairwise`). Over three
+  entries it is `s ∘ (x₀ ∘ (x₁ ∘ x₂))`, over four `s ∘ ((x₀ ∘ x₁) ∘ (x₂ ∘ x₃))`, and over none the
+  start value alone. At every count `n` it is the tree of `split n pairwise leftFold`
+  (`tree_pairwise_eq_split`). From one entry on its depth is exactly `⌈log₂ n⌉ + 1`
+  (`depth_pairwise`), against `n` for `leftFold`: each entry goes through the `⌈log₂ n⌉` levels of
+  the balanced tree and the root, the start value through the root alone. A sum from zero rounds
+  nothing at the root, so its error has the exponent `⌈log₂ n⌉` of the balanced tree
+  (`TorchLean.IEEE754.abs_fold_pairwise_sub_sum_le`), the bound (2.5) of Blanchard, Higham and
+  Mary. A start value that is not zero pays for the root: the balanced tree over all `n + 1`
+  leaves has depth `⌈log₂ (n + 1)⌉`, which is `⌈log₂ n⌉ + 1` at a power of two `n` and one less at
+  every other count from three on.
 - `blocked w` cuts the entries into blocks of `w` consecutive entries. Each block is the chain of
   its entries from the block's first entry, and the block results are added one after another to
   the start value. With `w = 2` over four entries it is `(s ∘ (x₀ ∘ x₁)) ∘ (x₂ ∘ x₃)`. It builds
@@ -58,8 +69,7 @@ The examples show the tree over the start value `s` and three or four entries.
   value alone. If the entry leaves of the pruned tree are each entry exactly once, the pruned tree
   is the order's tree. Otherwise the order falls back to `s ∘ (((s ∘ x₀) ∘ x₁) ∘ ⋯)`, the start
   value combined with the left fold. The check concerns the entries only, so a kept tree may have
-  the start value at several leaves. The deterministic CUDA sum (`LibTorch.sumOrder`) is such a
-  tree: the start value sits at the padding leaf of every lane.
+  the start value at several leaves.
   Every order is, at each count, `ofTree` of its own tree there (`tree_ofTree`), so the two fold
   alike from a start value. They can differ as the inner order of `split` or `stride`, whose
   blocks and lanes have no start value: there the start leaf is pruned from the given tree, which
@@ -69,10 +79,8 @@ The examples show the tree over the start value `s` and three or four entries.
   possibly shorter. Each block is combined by `inner` over its own entries, without a start value
   (`schedule`), and the block results are combined by `outer` from the start value. Over four
   entries, `split 2 pairwise leftFold` is `(s ∘ (x₀ ∘ x₁)) ∘ (x₂ ∘ x₃)` and
-  `split 4 pairwise leftFold` is `s ∘ ((x₀ ∘ x₁) ∘ (x₂ ∘ x₃))`: the block is the balanced tree
-  over its own four entries, not `pairwise.tree 4` with the start leaf removed, which would be
-  `x₀ ∘ (x₁ ∘ (x₂ ∘ x₃))`. A loop over tiles that sums each tile in registers is
-  `split tile leftFold leftFold`.
+  `split 4 pairwise leftFold` is `s ∘ ((x₀ ∘ x₁) ∘ (x₂ ∘ x₃))`, the tree of `pairwise` over four
+  entries. A loop over tiles that sums each tile in registers is `split tile leftFold leftFold`.
 - `stride l inner outer` deals the entries into `l` lanes, lane `j` taking the entries
   `j, j + l, j + 2 l, …`. Each lane is combined by `inner` over its own entries, without a start
   value, and the lane results by `outer` from the start value. Over four entries,
@@ -88,6 +96,16 @@ The examples show the tree over the start value `s` and three or four entries.
 - `reverse order` is `order` with the entries numbered from the last: where `order` reads entry
   `i` of `n`, `reverse order` reads entry `n - 1 - i`. `reverse leftFold` is
   `((s ∘ x₂) ∘ x₁) ∘ x₀`, a loop with a negative increment.
+- `grid w c` is the order of a GPU reduction over a grid of blocks of lanes, with `W` lanes a
+  block, `W` the width `w` rounded up to a power of two and at least `2`, and at most `c` blocks a
+  pass (`gridEval`, `TorchLean/Tensor/Reduce/Grid.lean`). A pass over `m` values runs
+  `B = min ⌈m / W⌉ c` blocks: lane `j < W · B` starts from the start value and adds the values
+  `j, j + W · B, …` below `m` in increasing order, a lane past the values keeping the start value
+  alone; each block combines lane `i` with lane `i + W / 2`, then lane `i` with lane `i + W / 4`,
+  down to one lane. One block's result is the tree, and the results of several are the values of
+  the next pass. Over no entries it is the start value alone, and over one entry with `W = 2` it is
+  `(s ∘ x₀) ∘ s`. Every lane reads the start value, so the order covers no count from one on. The
+  deterministic CUDA sum (`LibTorch.reduceSumTree`) is `grid 256 65535`, named `cudaTree`.
 
 A width or lane count of `0` is read as `1`, so every order has a tree at every count.
 
@@ -98,9 +116,10 @@ Every order reads each entry exactly once: the entry leaves of `order.tree n` ar
 tree can hold it at several leaves or none and the fallback tree of `ofTree` holds it twice. An
 order *covers* `n` entries (`Covers`) when its tree over them also has the start value exactly once,
 so that its leaves are a permutation of `s, x₀, …, xₙ₋₁`; equivalently, when the start leaf occurs
-once (`covers_iff_count_none`). Coverage is what makes a fold a regrouping of the left fold: under
-an associative and commutative step, an order computes the left fold at every count it covers
-(`fold_eq_leftFold`).
+once (`covers_iff_count_none`). Coverage is what makes a fold a regrouping of the left fold, and
+so is a start value that is an identity of the step, read at any number of leaves (`Folds`): under
+an associative and commutative step, an order computes the left fold at every count where either
+holds (`fold_eq_leftFold`).
 
 - `leftFold`, `pairwise`, `blocked w` and `halving` cover every count.
 - `ofTree t` covers `n` entries exactly when its pruned tree has the start value and each entry
@@ -108,35 +127,44 @@ an associative and commutative step, an order computes the left fold at every co
 - `split` and `stride` cover `n` entries exactly when their outer order covers the number of
   blocks or lanes, whatever the inner order (`covers_split_iff`, `covers_stride_iff`).
 - `reverse order` covers exactly the counts `order` covers (`covers_reverse_iff`).
+- `grid w c` covers only the count `0` (`covers_grid_iff`): from one entry on, its tree has the
+  start value at two leaves or more.
 - An order that covers `k` entries covers every smaller count (`Covers.mono`).
 
 Coverage is decidable. The Boolean test `isCover` is `true` at every order built without
-`ofTree`, without building a tree, so `rfl` proves it at every count and width; at an `ofTree`
-order it decides coverage (`isCover_iff`).
+`ofTree` and `grid`, without building a tree, so `rfl` proves it at every count and width; at a
+`grid` order it tests the count against `0`, and at an `ofTree` order it counts the start leaves of
+the order's tree (`isCover_iff`).
 
 ## Depth
 
-The depth of a tree is the number of steps on its longest path from a leaf to the root, that is,
-the largest number of roundings that any one entry goes through. The error of a rounded sum along
-a tree is bounded by the factor `(1 + u)^d - 1` in its depth `d` (Higham 1993;
-`TorchLean/Verify/Floats/IEEE754/Order.lean` for the ordered operations), so a shallower tree
-gives a smaller bound. `depthBound order n` is an upper bound on the depth of `order.tree n` in
-closed form, computed from the order alone (`depth_tree_le`): `n` at `leftFold`,
-`⌈log₂ (n + 1)⌉` at `pairwise` and `halving`, and at `split` and `stride` the bound of the outer
-order plus a bound on the depth of the inner order over one block or lane (`scheduleDepth`).
+The depth of a tree is the number of steps on its longest path from a leaf to the root, that is, the
+largest number of roundings that any one entry goes through. The error of a rounded sum along a tree
+is bounded by the factor `(1 + u)^d - 1` in its depth `d` (Higham 1993;
+`TorchLean/Verify/Floats/IEEE754/Order.lean` for the ordered operations), so a shallower tree gives
+a smaller bound. `depthBound order n` is an upper bound on the depth of `order.tree n` in closed
+form, computed from the order alone (`depth_tree_le`): `n` at `leftFold`, `⌈log₂ n⌉ + 1` at
+`pairwise`, `⌈log₂ (n + 1)⌉` at `halving`, at `grid` the sum over the passes of the longest lane and
+the levels of a block (`gridDepth`, `9` a pass for the CUDA sum up to `256 · 65535` entries), and at
+`split` and `stride` the bound of the outer order plus a bound on the depth of the inner order over
+one block or lane (`scheduleDepth`). It counts the start value's leaf, which a sum from zero in
+`pairwise` adds at the root exactly, so the error of such a sum takes the exponent `⌈log₂ n⌉`
+(`TorchLean.IEEE754.abs_fold_pairwise_sub_sum_le`). The tree of an order that covers `n` entries has
+`n` nodes and depth at most `n` (`nodeCount_tree_of_covers`, `depth_tree_le_of_covers`).
 
 ## Evaluation in compiled code
 
 `fold` is defined by evaluating `tree`, but compiled code runs `foldImpl` (`fold_eq_foldImpl`).
 `foldImpl` follows the recursion of the order and builds no tree, except at `ofTree t`: there it
-prunes the given tree to the count, checks its entry leaves by sorting them (`isPermRange`), and
-evaluates it. Where `ofTree t` is the inner order of `split` or `stride`, a fold prunes and checks
-it once per block or lane length, not once per block or lane (`plan`). In compiled code `tree` and
-`schedule` check a given tree by sorting as well (`tree_eq_treeFast`, `schedule_eq_scheduleFast`),
-and `isCover` counts the start leaves (`isCover_eq_isCoverFast`). The depth of an order's tree and
-the number of its start leaves are folds (`depth_tree_eq_fold`, `count_none_tree_eq_fold`), so
-compiled code computes them by `foldImpl`, building only the pruned given trees of `ofTree` orders
-and their schedules.
+prunes the given tree to the count, checks in one pass over its entry leaves that they are each
+entry once (`isPermRange`), and evaluates it. At `grid` it runs the passes of `gridEval`, a step per
+entry and the lanes past the entries once per level of a block. Where `ofTree t` is the inner order
+of `split` or `stride`, a fold prunes and checks it once per block or lane length, not once per
+block or lane (`plan`). `tree` and `schedule` check a given tree with `isPermRange` too, and
+`isCover` counts the start leaves of its tree, so every check of a given tree is linear in its size.
+The depth of an order's tree and the number of its start leaves are folds (`depth_tree_eq_fold`,
+`count_none_tree_eq_fold`), so compiled code computes them by `foldImpl`, building only the pruned
+given trees of `ofTree` orders and their schedules.
 
 ## Reductions without a start value
 
@@ -190,7 +218,7 @@ deriving instance Hashable for ReductionTree
 inductive ReduceOrder where
   /-- The chain from the start value through the entries in index order. -/
   | leftFold
-  /-- The balanced tree over the start value and the entries. -/
+  /-- The start value combined, at the root, with the balanced tree over the entries. -/
   | pairwise
   /-- The start value followed, left to right, by one partial result per block of `width`
   consecutive entries, each partial the chain of its block's entries. A width `0` is the width
@@ -213,10 +241,20 @@ inductive ReduceOrder where
   /-- The entries of `order` from the last: where `order` reads entry `i` of `n`, this order reads
   entry `n - 1 - i`. -/
   | reverse (order : ReduceOrder)
+  /-- A grid of blocks of `width` lanes, the width rounded up to a power of two and at least `2`,
+  at most `blocks` blocks a pass: each lane adds its entries one stride apart to the start value,
+  each block halves its lanes, and the block results are the values of the next pass until one
+  remains (`gridEval`). A block count `0` is the block count `1`. -/
+  | grid (width blocks : Nat)
   deriving DecidableEq, Hashable, Repr, Inhabited
 
 
 namespace ReduceOrder
+
+/-- The order of the deterministic CUDA sum (`LibTorch.reduceSumTree`): the grid of 256 lanes a
+block and at most 65535 blocks a pass. Model sums and means take it by default, so that the host
+and the CUDA route add in one order. -/
+abbrev cudaTree : ReduceOrder := grid 256 65535
 
 /-! ## Trees -/
 
@@ -298,24 +336,62 @@ theorem prune_of_isSome {γ δ : Type*} {keep : γ → Option δ} (d : δ) {t : 
     simp only [ReductionTree.leaves, List.mem_append] at h
     simp [prune, ReductionTree.map, ha fun x hx => h x (.inl hx), hb fun x hx => h x (.inr hx)]
 
-/-- Whether a list of natural numbers is a permutation of `0, …, m - 1`, decided by sorting it.
-Compiled code checks the leaves of a given tree with it (`tree_eq_treeFast`) in place of the
+/-- Whether a list of natural numbers is a permutation of `0, …, m - 1`, decided in one pass over
+it: each element is below `m` and not marked before in an array of `m` marks, and the list has `m`
+elements. The checks of a given tree (`tree`, `schedule`, `foldImpl`) use it in place of the
 decision procedure of `List.Perm`, which searches for each element of one list in the other. -/
 def isPermRange (l : List Nat) (m : Nat) : Bool :=
-  l.mergeSort == List.range m
+  marks l (Array.replicate m false) 0
+where
+  /-- Whether each element of the list is the index of an unmarked entry of `seen`, marking each
+  one as it is read so that no element occurs twice, and whether the `read` elements before them
+  and the list's elements are as many as the entries of `seen`. -/
+  marks : List Nat → Array Bool → Nat → Bool
+    | [], seen, read => read == seen.size
+    | i :: l, seen, read =>
+      if h : i < seen.size then !seen[i] && marks l (seen.set i true h) (read + 1) else false
+
+private theorem marks_iff : ∀ (l : List Nat) (seen : Array Bool) (read : Nat),
+    isPermRange.marks l seen read = true ↔
+      l.Nodup ∧ (∀ i ∈ l, seen[i]? = some false) ∧ read + l.length = seen.size
+  | [], _, _ => by simp [isPermRange.marks]
+  | i :: l, seen, read => by
+    rw [isPermRange.marks]
+    split
+    · next h =>
+      rw [Bool.and_eq_true, marks_iff l, List.nodup_cons, Bool.not_eq_true']
+      simp only [Array.getElem?_set, Array.size_set, List.mem_cons, forall_eq_or_imp,
+        Array.getElem?_eq_getElem h, Option.some.injEq, List.length_cons]
+      constructor
+      · rintro ⟨hi, hnd, hl, hlen⟩
+        refine ⟨⟨fun hmem => ?_, hnd⟩, ⟨hi, fun j hj => ?_⟩, by omega⟩
+        · simpa using hl i hmem
+        · have := hl j hj
+          split at this
+          · simp at this
+          · exact this
+      · rintro ⟨⟨hni, hnd⟩, ⟨hi, hl⟩, hlen⟩
+        refine ⟨hi, hnd, fun j hj => ?_, by omega⟩
+        rw [ite_eq_right fun hij : i = j => hni (hij ▸ hj)]
+        exact hl j hj
+    · next h =>
+      simp only [Bool.false_eq_true, false_iff]
+      rintro ⟨-, hl, -⟩
+      have := hl i List.mem_cons_self
+      simp [Array.getElem?_eq_none (Nat.le_of_not_lt h)] at this
 
 theorem isPermRange_iff {l : List Nat} {m : Nat} :
     isPermRange l m = true ↔ l.Perm (List.range m) := by
-  rw [isPermRange, beq_iff_eq]
-  refine ⟨fun h => h ▸ (List.mergeSort_perm l _).symm, fun h => ?_⟩
-  refine List.Perm.eq_of_pairwise (le := fun a b : Nat => decide (a ≤ b) = true)
-    (fun a b _ _ hab hba => Nat.le_antisymm (of_decide_eq_true hab) (of_decide_eq_true hba))
-    (List.pairwise_mergeSort (fun a b c hab hbc => ?_) (fun a b => ?_) l)
-    (List.pairwise_lt_range.imp fun hab => decide_eq_true (Nat.le_of_lt hab))
-    ((List.mergeSort_perm l _).trans h)
-  · exact decide_eq_true (Nat.le_trans (of_decide_eq_true hab) (of_decide_eq_true hbc))
-  · simp only [Bool.or_eq_true, decide_eq_true_eq]
-    omega
+  rw [isPermRange, marks_iff]
+  simp only [Array.getElem?_replicate, Option.ite_none_right_eq_some, and_true, Nat.zero_add,
+    Array.size_replicate]
+  constructor
+  · rintro ⟨hnd, hlt, hlen⟩
+    exact (hnd.subperm fun i hi => List.mem_range.2 (hlt i hi)).perm_of_length_le
+      (by rw [List.length_range, hlen])
+  · intro h
+    exact ⟨h.nodup_iff.2 List.nodup_range, fun i hi => List.mem_range.1 (h.subset hi),
+      by rw [h.length_eq, List.length_range]⟩
 
 theorem isPermRange_map_val_iff {n : Nat} {l : List (Fin n)} :
     isPermRange (l.map Fin.val) n = true ↔ l.Perm (List.finRange n) := by
@@ -373,11 +449,11 @@ def substitute {c : Nat} (n : Nat) (t : ReductionTree (Option (Fin c)))
 - `blocked w`: the chain of the block chains;
 - `ofTree t`: the given tree with its start leaves and its leaves `some i` with `i ≥ m` pruned,
   when the remaining leaves are each position once, and the chain otherwise;
-- `split`, `stride`, `halving` and `reverse`: the construction of `tree` over the entries alone.
+- `split`, `stride`, `halving` and `reverse`: the construction of `tree` over the entries alone;
+- `grid w c`: the grid over the positions with its start leaves pruned.
 
-This is not in general `order.tree m` with its start leaf removed: over four entries
-`pairwise.schedule` gives `(x₀ ∘ x₁) ∘ (x₂ ∘ x₃)`, while `pairwise.tree 4` without its start leaf is
-`x₀ ∘ (x₁ ∘ (x₂ ∘ x₃))`. -/
+This is not in general `order.tree m` with its start leaf removed: over two entries
+`halving.schedule` gives `x₀ ∘ x₁`, while `halving.tree 2` without its start leaf is `x₁ ∘ x₀`. -/
 def schedule : ReduceOrder → ReductionSchedule
   | leftFold => ReductionSchedule.chain
   | pairwise => ReductionSchedule.pairwise
@@ -386,11 +462,49 @@ def schedule : ReduceOrder → ReductionSchedule
     let given :=
       (prune (fun x : Option Nat => x.bind fun i => if i < m then some i else none) t).getD
         (.leaf 0)
-    if given.leaves.Perm (List.range m) then given else ReductionSchedule.chain m
+    if isPermRange given.leaves m then given else ReductionSchedule.chain m
   | split w inner outer => ReductionSchedule.split w inner.schedule outer.schedule
   | stride l inner outer => ReductionSchedule.stride l inner.schedule outer.schedule
   | halving => ReductionSchedule.halving
   | reverse order => ReductionSchedule.reverse order.schedule
+  | grid w c => fun m =>
+    (prune id (gridEval w c .node (.leaf none) m fun i => .leaf (some i))).getD (.leaf 0)
+
+/-- The leaves of a list of options without its `none`s hold `x` as often as the list holds
+`some x`. -/
+private theorem count_filterMap_id {γ : Type*} [DecidableEq γ] (x : γ) :
+    ∀ l : List (Option γ), (l.filterMap id).count x = l.count (some x)
+  | [] => rfl
+  | none :: l => by
+    rw [List.filterMap_cons_none (f := id) rfl, count_filterMap_id x l, List.count_cons]
+    simp
+  | some y :: l => by
+    rw [List.filterMap_cons_some (f := id) rfl, List.count_cons, List.count_cons,
+      count_filterMap_id x l]
+    simp
+
+private theorem covers_schedule_grid (w c : Nat) : (grid w c).schedule.Covers := fun m hm => by
+  let t : ReductionTree (Option Nat) :=
+    gridEval w c ReductionTree.node (ReductionTree.leaf none) m fun i => ReductionTree.leaf (some i)
+  have hcount : ∀ x, (t.leaves.filterMap id).count x = (List.range m).count x := fun x => by
+    have hr : (List.range m).count x = if x < m then 1 else 0 := by
+      split_ifs with hx
+      · exact List.count_eq_one_of_mem List.nodup_range (List.mem_range.2 hx)
+      · exact List.count_eq_zero_of_not_mem (by simpa using hx)
+    rw [count_filterMap_id, hr, List.count, countP_leaves_gridEval w c m _ (by simp) some]
+    simp [Finset.sum_ite_eq']
+  have hl := leaves_prune id t
+  dsimp only [schedule, ReductionSchedule.CoversAt]
+  cases hp : prune id t with
+  | none =>
+    rw [hp] at hl
+    have h0 := hcount 0
+    rw [← hl] at h0
+    simp [hm] at h0
+  | some u =>
+    rw [hp] at hl
+    simp only [Option.map_some, Option.getD_some] at hl ⊢
+    exact List.perm_iff_count.2 fun x => hl ▸ hcount x
 
 /-- Over every positive count `m`, the start-free tree of every order has each position
 `0, …, m - 1` as a leaf exactly once. -/
@@ -402,7 +516,7 @@ theorem covers_schedule : ∀ order : ReduceOrder, order.schedule.Covers
   | ofTree t => fun m hm => by
     dsimp only [schedule, ReductionSchedule.CoversAt]
     split_ifs with h
-    · exact h
+    · exact isPermRange_iff.1 h
     · exact ReductionSchedule.covers_chain m hm
   | split w inner outer => fun m hm => ReductionSchedule.covers_split (covers_schedule inner)
       (covers_schedule outer _ (lt_blockCount_iff.2 (by simpa using hm)))
@@ -410,50 +524,21 @@ theorem covers_schedule : ∀ order : ReduceOrder, order.schedule.Covers
       (covers_schedule outer _ (by simp only [laneCount]; omega))
   | halving => ReductionSchedule.covers_halving
   | reverse order => fun m hm => ReductionSchedule.covers_reverse (covers_schedule order m hm)
-
-/-- `schedule` with the leaves of a given tree checked by sorting them (`isPermRange`), which
-compiled code runs (`schedule_eq_scheduleFast`). -/
-def scheduleFast : ReduceOrder → ReductionSchedule
-  | leftFold => ReductionSchedule.chain
-  | pairwise => ReductionSchedule.pairwise
-  | blocked w => ReductionSchedule.split w ReductionSchedule.chain ReductionSchedule.chain
-  | ofTree t => fun m =>
-    let given :=
-      (prune (fun x : Option Nat => x.bind fun i => if i < m then some i else none) t).getD
-        (.leaf 0)
-    if isPermRange given.leaves m then given else ReductionSchedule.chain m
-  | split w inner outer => ReductionSchedule.split w inner.scheduleFast outer.scheduleFast
-  | stride l inner outer => ReductionSchedule.stride l inner.scheduleFast outer.scheduleFast
-  | halving => ReductionSchedule.halving
-  | reverse order => ReductionSchedule.reverse order.scheduleFast
-
-@[csimp] theorem schedule_eq_scheduleFast : @schedule = @scheduleFast := by
-  funext order
-  induction order with
-  | leftFold => rfl
-  | pairwise => rfl
-  | blocked w => rfl
-  | ofTree t =>
-    funext m
-    exact if_congr isPermRange_iff.symm rfl rfl
-  | split w inner outer hi ho => rw [schedule, scheduleFast, hi, ho]
-  | stride l inner outer hi ho => rw [schedule, scheduleFast, hi, ho]
-  | halving => rfl
-  | reverse order h => rw [schedule, scheduleFast, h]
+  | grid w c => covers_schedule_grid w c
 
 /-- The tree of the order over `n` entries, with the start value at the leaf `none` and entry `i`
 at the leaf `some i`; the module documentation describes each constructor. At `ofTree t` the given
-tree, pruned to the count, is kept when its entry leaves are each entry once; otherwise the tree is
-the start value combined with the left fold, so that every order reads each entry once
-(`filterMap_leaves_tree_perm`). -/
+tree, pruned to the count, is kept when its entry leaves are each entry once (`isPermRange`);
+otherwise the tree is the start value combined with the left fold, so that every order reads each
+entry once (`filterMap_leaves_tree_perm`). -/
 def tree : ReduceOrder → (n : Nat) → ReductionTree (Option (Fin n))
   | leftFold, n => .leftChain none ((List.finRange n).map some)
-  | pairwise, n =>
-    span (fun | 0 => none | j + 1 => if h : j < n then some ⟨j, h⟩ else none) 0 n
+  | pairwise, 0 => .leaf none
+  | pairwise, n + 1 => .node (.leaf none) (span (position (n + 1)) 0 n)
   | blocked w, n => blocks w (.leaf none) ((List.finRange n).map some)
   | ofTree t, n =>
     let given := (prune (entry n) t).getD (.leaf none)
-    if (given.leaves.filterMap id).Perm (List.finRange n) then given
+    if isPermRange ((given.leaves.filterMap id).map Fin.val) n then given
     else .node (.leaf none) (.leftChain none ((List.finRange n).map some))
   | split w inner outer, n =>
     substitute n (outer.tree (blockCount w n)) (block w inner.schedule n)
@@ -461,6 +546,7 @@ def tree : ReduceOrder → (n : Nat) → ReductionTree (Option (Fin n))
     substitute n (outer.tree (laneCount l n)) (lane l inner.schedule n)
   | halving, n => (ReductionSchedule.halving (n + 1)).map (leafAt n)
   | reverse order, n => (order.tree n).map (Option.map Fin.rev)
+  | grid w c, n => gridEval w c .node (.leaf none) n fun i => .leaf (position n i)
 
 theorem tree_split (w : Nat) (inner outer : ReduceOrder) (n : Nat) :
     (split w inner outer).tree n =
@@ -476,47 +562,20 @@ theorem tree_halving (n : Nat) :
 theorem tree_reverse (order : ReduceOrder) (n : Nat) :
     (reverse order).tree n = (order.tree n).map (Option.map Fin.rev) := rfl
 
+theorem tree_grid (w c n : Nat) :
+    (grid w c).tree n = gridEval w c .node (.leaf none) n fun i => .leaf (position n i) := rfl
+
 private theorem tree_ofTree_of_perm {t : ReductionTree (Option Nat)} {n : Nat}
     (h : (((prune (entry n) t).getD (.leaf none)).leaves.filterMap id).Perm (List.finRange n)) :
     (ofTree t).tree n = (prune (entry n) t).getD (.leaf none) := by
   simp only [tree]
-  exact ite_eq_left_iff.2 fun hn => absurd h hn
+  exact ite_eq_left (isPermRange_map_val_iff.2 h)
 
 private theorem tree_ofTree_of_not_perm {t : ReductionTree (Option Nat)} {n : Nat}
     (h : ¬(((prune (entry n) t).getD (.leaf none)).leaves.filterMap id).Perm (List.finRange n)) :
     (ofTree t).tree n = .node (.leaf none) (.leftChain none ((List.finRange n).map some)) := by
   simp only [tree]
-  exact ite_eq_right_iff.2 fun hp => absurd hp h
-
-/-- `tree` with the leaves of a given tree checked by sorting them (`isPermRange`), which compiled
-code runs (`tree_eq_treeFast`). -/
-def treeFast : ReduceOrder → (n : Nat) → ReductionTree (Option (Fin n))
-  | leftFold, n => .leftChain none ((List.finRange n).map some)
-  | pairwise, n =>
-    span (fun | 0 => none | j + 1 => if h : j < n then some ⟨j, h⟩ else none) 0 n
-  | blocked w, n => blocks w (.leaf none) ((List.finRange n).map some)
-  | ofTree t, n =>
-    let given := (prune (entry n) t).getD (.leaf none)
-    if isPermRange ((given.leaves.filterMap id).map Fin.val) n then given
-    else .node (.leaf none) (.leftChain none ((List.finRange n).map some))
-  | split w inner outer, n =>
-    substitute n (outer.treeFast (blockCount w n)) (block w inner.schedule n)
-  | stride l inner outer, n =>
-    substitute n (outer.treeFast (laneCount l n)) (lane l inner.schedule n)
-  | halving, n => (ReductionSchedule.halving (n + 1)).map (leafAt n)
-  | reverse order, n => (order.treeFast n).map (Option.map Fin.rev)
-
-@[csimp] theorem tree_eq_treeFast : @tree = @treeFast := by
-  funext order n
-  induction order generalizing n with
-  | leftFold => rfl
-  | pairwise => rfl
-  | blocked w => rfl
-  | ofTree t => exact if_congr isPermRange_map_val_iff.symm rfl rfl
-  | split w inner outer _ ho => rw [tree_split, treeFast, ho]
-  | stride l inner outer _ ho => rw [tree_stride, treeFast, ho]
-  | halving => rfl
-  | reverse order h => rw [tree_reverse, treeFast, h]
+  exact ite_eq_right (mt isPermRange_map_val_iff.1 h)
 
 /-- If each entry `i < n` occurs exactly once among the leaves of `t`, the tree of `ofTree t`
 over `n` entries is `t` with its leaves `some i`, `i ≥ n`, pruned. -/
@@ -554,9 +613,14 @@ theorem tree_ofTree_of_count {t : ReductionTree (Option Nat)} {n : Nat}
     simp only [hp, Option.map_some, Option.getD_some] at hl ⊢
     rw [hl, hcount, h a.val a.isLt]
 
-/-- The pairwise tree over `n` entries has depth at most `⌈log₂ (n + 1)⌉`. -/
-theorem depth_pairwise_le (n : Nat) : (pairwise.tree n).depth ≤ Nat.clog 2 (n + 1) :=
-  depth_span_le _ 0 n _ (Nat.le_pow_clog Nat.one_lt_two _)
+/-- The pairwise tree over `n` entries has depth at most `⌈log₂ n⌉ + 1`. -/
+theorem depth_pairwise_le (n : Nat) : (pairwise.tree n).depth ≤ Nat.clog 2 n + 1 := by
+  cases n with
+  | zero => exact Nat.zero_le _
+  | succ n =>
+    have h := depth_span_le (position (n + 1)) 0 n _ (Nat.le_pow_clog Nat.one_lt_two (n + 1))
+    simp only [tree, ReductionTree.depth]
+    omega
 
 /-- Evaluates the order's tree over `n` entries with `step`, taking `start` at the leaf `none`
 and `value i` at the leaf `some i`. -/
@@ -569,6 +633,14 @@ theorem fold_leftFold {β : Type*} (n : Nat) (step : β → β → β) (start : 
     leftFold.fold n step start value =
       (List.finRange n).foldl (fun acc i => step acc (value i)) start := by
   simp [fold, tree, ReductionTree.eval_leftChain, List.foldl_map]
+
+/-- The grid folds by its passes (`gridEval`) over the entries, read at their positions. -/
+theorem fold_grid {β : Type*} (w c n : Nat) (step : β → β → β) (start : β) (value : Fin n → β) :
+    (grid w c).fold n step start value =
+      gridEval w c step start n fun i => (position n i).elim start value :=
+  map_gridEval (fun t : ReductionTree (Option (Fin n)) =>
+      t.eval step fun x : Option (Fin n) => x.elim start value)
+    (s := .node) (s' := step) (fun _ _ => rfl) w c (.leaf none) n fun i => .leaf (position n i)
 
 /-- The depth of the order's tree is its fold with the step `max a b + 1` from `0` at every leaf,
 which compiled code computes by `foldImpl` (`fold_eq_foldImpl`), building no tree but those of
@@ -626,24 +698,18 @@ private theorem perm_iff_nodup {n : Nat} {l : List (Option (Fin n))} :
     fun ⟨hn, hm⟩ => ?_⟩
   exact (List.perm_ext_iff_of_nodup hn (nodup_leaves n)).2 fun x => iff_of_true (hm x) (hmem x)
 
-/-- An order covers `n` entries exactly when its tree over them has no repeated leaf and has
-every leaf. -/
-theorem covers_iff {order : ReduceOrder} {n : Nat} :
-    order.Covers n ↔ (order.tree n).leaves.Nodup ∧ ∀ x, x ∈ (order.tree n).leaves :=
-  perm_iff_nodup
-
 theorem covers_leftFold (n : Nat) : leftFold.Covers n := by
   simp [Covers, tree, ReductionTree.leaves_leftChain]
 
 theorem covers_pairwise (n : Nat) : pairwise.Covers n := by
   unfold Covers
-  refine List.Perm.of_eq (List.ext_getElem (by simp [tree, leaves_span]) fun i h₁ h₂ => ?_)
-  simp only [tree, leaves_span, List.getElem_map, List.getElem_range']
-  cases i with
-  | zero => simp
-  | succ i =>
-    have hi : i < n := by simp at h₂; omega
-    simp [hi]
+  cases n with
+  | zero => simp [tree, ReductionTree.leaves]
+  | succ n =>
+    refine List.Perm.of_eq ?_
+    rw [tree, ReductionTree.leaves, ReductionTree.leaves, leaves_span, ← List.range_eq_range',
+      map_position_range]
+    rfl
 
 theorem covers_blocked (w n : Nat) : (blocked w).Covers n := by
   simp [Covers, tree, leaves_blocks, ReductionTree.leaves]
@@ -722,6 +788,20 @@ private theorem filterMap_of_covers {order : ReduceOrder} {n : Nat} (h : order.C
     ((order.tree n).leaves.filterMap id).Perm (List.finRange n) := by
   simpa [List.filterMap_map, Function.comp_def] using h.filterMap id
 
+private theorem filterMap_leaves_tree_grid_perm (w c n : Nat) :
+    (((grid w c).tree n).leaves.filterMap id).Perm (List.finRange n) :=
+  List.perm_iff_count.2 fun a => by
+    rw [count_filterMap_id,
+      List.count_eq_one_of_mem (List.nodup_finRange n) (List.mem_finRange a), List.count, tree_grid,
+      countP_leaves_gridEval w c n _ (by simp) (position n), Finset.sum_eq_single a.val]
+    · simp [position_of_lt a.isLt]
+    · intro i _ hi
+      have : position n i ≠ some a := by
+        unfold position
+        split_ifs <;> simp [Fin.ext_iff, hi]
+      simp [this]
+    · simp
+
 /-- Every order reads each of the `n` entries exactly once: the entry leaves of its tree are a
 permutation of `0, …, n - 1`. -/
 theorem filterMap_leaves_tree_perm (order : ReduceOrder) (n : Nat) :
@@ -747,6 +827,7 @@ theorem filterMap_leaves_tree_perm (order : ReduceOrder) (n : Nat) :
     rw [tree_reverse, ReductionTree.leaves_map, e]
     exact ((ih n).map Fin.rev).trans
       ((List.Perm.of_eq List.finRange_reverse.symm).trans (List.reverse_perm _))
+  | grid w c => exact filterMap_leaves_tree_grid_perm w c n
 
 /-- `ofTree t` covers `n` entries exactly when `t`, pruned to the count, has the start value and
 each entry as leaves exactly once. -/
@@ -800,6 +881,18 @@ theorem covers_iff_count_none {order : ReduceOrder} {n : Nat} :
     rw [h, List.replicate_one, List.singleton_append]
     exact ((filterMap_leaves_tree_perm order n).map some).cons none
 
+/-- A grid covers only the count `0`: from one entry on, every lane of its tree reads the start
+value, at two leaves or more (`two_le_gridEval`). -/
+theorem covers_grid_iff {w c n : Nat} : (grid w c).Covers n ↔ n = 0 := by
+  rw [covers_iff_count_none, count_none_tree_eq_fold, fold_grid]
+  constructor
+  · intro h
+    by_contra hn
+    have := two_le_gridEval w c hn fun i => (position n i).elim 1 fun _ => 0
+    omega
+  · rintro rfl
+    exact gridEval_zero _ _ _ _ _
+
 /-- The tree of an order over `n` entries has one node fewer than it has leaves, and its leaves
 are its start leaves and the `n` entries, each entry once (`filterMap_leaves_tree_perm`). -/
 theorem nodeCount_tree_add_one (order : ReduceOrder) (n : Nat) :
@@ -814,6 +907,24 @@ theorem nodeCount_tree_of_covers {order : ReduceOrder} {n : Nat} (h : order.Cove
   have := nodeCount_tree_add_one order n
   rw [covers_iff_count_none.1 h] at this
   omega
+
+/-- The tree of an order that covers `n` entries has depth at most `n`. -/
+theorem depth_tree_le_of_covers {order : ReduceOrder} {n : Nat} (h : order.Covers n) :
+    (order.tree n).depth ≤ n :=
+  (ReductionTree.depth_le_nodeCount _).trans (nodeCount_tree_of_covers h).le
+
+/-- Over a commutative monoid, a reading `g` of the leaves of the order's tree over `n` entries
+sums to `g` at the start leaf once for each start leaf, plus `g` at each entry once
+(`filterMap_leaves_tree_perm`). -/
+theorem sum_map_leaves_tree {M : Type*} [AddCommMonoid M] (order : ReduceOrder) (n : Nat)
+    (g : Option (Fin n) → M) :
+    ((order.tree n).leaves.map g).sum =
+      (order.tree n).leaves.count none • g none +
+        ((List.finRange n).map fun i => g (some i)).sum := by
+  rw [((perm_replicate_none _).map g).sum_eq, List.map_append, List.sum_append,
+    List.map_replicate, List.sum_replicate, List.map_map,
+    ((filterMap_leaves_tree_perm order n).map _).sum_eq]
+  rfl
 
 /-- `split w inner outer` covers `n` entries exactly when `outer` covers the number of blocks,
 whatever `inner` is. -/
@@ -901,6 +1012,7 @@ private theorem covers_mono : ∀ (order : ReduceOrder) (k m : Nat), order.Cover
   | halving, _, m, _, _ => covers_halving m
   | reverse order, _, _, h, hm =>
     covers_reverse_iff.2 (covers_mono order _ _ (covers_reverse_iff.1 h) hm)
+  | grid _ _, _, _, h, hm => covers_grid_iff.2 (by have := covers_grid_iff.1 h; omega)
 
 /-- An order that covers `k` entries covers every smaller count. -/
 theorem Covers.mono {order : ReduceOrder} {k m : Nat} (h : order.Covers k) (hm : m ≤ k) :
@@ -909,13 +1021,15 @@ theorem Covers.mono {order : ReduceOrder} {k m : Nat} (h : order.Covers k) (hm :
 
 /-- A Boolean test of coverage that builds no tree outside `ofTree`. It is `true` at `leftFold`,
 `pairwise`, `blocked` and `halving`, tests the outer order of `split` and `stride` at the number of
-blocks or lanes, tests the order of `reverse`, and decides `Covers` at `ofTree`. It agrees with
-`Covers` (`isCover_iff`). -/
+blocks or lanes, tests the order of `reverse`, tests the count against `0` at `grid`
+(`covers_grid_iff`), and at `ofTree` counts the start leaves of the order's tree
+(`covers_iff_count_none`). It agrees with `Covers` (`isCover_iff`). -/
 def isCover : ReduceOrder → Nat → Bool
-  | ofTree t, n => decide ((ofTree t).Covers n)
+  | ofTree t, n => ((ofTree t).tree n).leaves.count none == 1
   | split w _ outer, n => outer.isCover (blockCount w n)
   | stride l _ outer, n => outer.isCover (laneCount l n)
   | reverse order, n => order.isCover n
+  | grid _ _, n => n == 0
   | _, _ => true
 
 @[simp] theorem isCover_leftFold (n : Nat) : leftFold.isCover n = true := rfl
@@ -935,43 +1049,25 @@ def isCover : ReduceOrder → Nat → Bool
 @[simp] theorem isCover_reverse (order : ReduceOrder) (n : Nat) :
     order.reverse.isCover n = order.isCover n := rfl
 
+@[simp] theorem isCover_grid (w c n : Nat) : (grid w c).isCover n = (n == 0) := rfl
+
 theorem isCover_iff {order : ReduceOrder} {n : Nat} : order.isCover n = true ↔ order.Covers n :=
   match order, n with
   | leftFold, n => iff_of_true rfl (covers_leftFold n)
   | pairwise, n => iff_of_true rfl (covers_pairwise n)
   | blocked w, n => iff_of_true rfl (covers_blocked w n)
-  | ofTree _, _ => decide_eq_true_iff
+  | ofTree _, _ => beq_iff_eq.trans covers_iff_count_none.symm
   | split w _ outer, n =>
     (isCover_iff (order := outer) (n := blockCount w n)).trans covers_split_iff.symm
   | stride l _ outer, n =>
     (isCover_iff (order := outer) (n := laneCount l n)).trans covers_stride_iff.symm
   | halving, n => iff_of_true rfl (covers_halving n)
   | reverse order, n => (isCover_iff (order := order) (n := n)).trans covers_reverse_iff.symm
+  | grid _ _, _ => beq_iff_eq.trans covers_grid_iff.symm
 
 theorem covers_of_isCover {order : ReduceOrder} {n : Nat} (h : order.isCover n = true) :
     order.Covers n :=
   isCover_iff.1 h
-
-/-- `isCover` with the start leaves of a given tree counted, which compiled code runs
-(`isCover_eq_isCoverFast`): an order covers its entries exactly when its tree has the start value
-once (`covers_iff_count_none`). -/
-def isCoverFast : ReduceOrder → Nat → Bool
-  | ofTree t, n => ((ofTree t).tree n).leaves.count none == 1
-  | split w _ outer, n => outer.isCoverFast (blockCount w n)
-  | stride l _ outer, n => outer.isCoverFast (laneCount l n)
-  | reverse order, n => order.isCoverFast n
-  | _, _ => true
-
-@[csimp] theorem isCover_eq_isCoverFast : @isCover = @isCoverFast := by
-  funext order n
-  induction order generalizing n with
-  | ofTree t =>
-    exact Bool.eq_iff_iff.2
-      (decide_eq_true_iff.trans (covers_iff_count_none.trans beq_iff_eq.symm))
-  | split w _ outer _ ho => exact ho _
-  | stride l _ outer _ ho => exact ho _
-  | reverse order h => exact h n
-  | _ => rfl
 
 /-- At each count, every order folds like `ofTree` of its own tree at that count. -/
 theorem fold_ofTree_tree {β : Type*} (order : ReduceOrder) (n : Nat) (step : β → β → β)
@@ -1070,6 +1166,30 @@ theorem tree_blocked (w n : Nat) : (blocked w).tree n = (split w leftFold leftFo
     ← List.map_map, List.map_add_range']
   simp only [Nat.add_zero]
 
+/-- `pairwise` builds the tree of `split n pairwise leftFold` at every count `n`: the start value
+combined with the one block of all `n` entries, whose tree is the balanced one. -/
+theorem tree_pairwise_eq_split (n : Nat) :
+    pairwise.tree n = (split n pairwise leftFold).tree n := by
+  cases n with
+  | zero => rfl
+  | succ m =>
+    have hc : blockCount (m + 1) (m + 1) = 1 := by
+      unfold blockCount
+      rw [Nat.max_eq_left (by omega)]
+      exact Nat.div_eq_of_lt_le (by omega) (by omega)
+    have hl : blockLength (m + 1) (m + 1) 0 = m + 1 := by
+      simp [blockLength]
+    have hid : ∀ t : ReductionTree Nat, t.map (fun x => 0 * max (m + 1) 1 + x) = t := by
+      intro t
+      induction t with
+      | leaf x => simp [ReductionTree.map]
+      | node a b ha hb => simp only [ReductionTree.map, ha, hb]
+    rw [tree_split, hc, substitute, show leftFold.tree 1 = .leftChain none [some 0] from rfl,
+      bind_leftChain]
+    simp only [List.foldl_cons, List.foldl_nil, part, block, hl, Fin.val_zero, schedule,
+      ReductionSchedule.pairwise, hid, tree, span_eq_map_bisect]
+    rfl
+
 /-! ## Depth -/
 
 private theorem depth_prune_le {γ δ : Type*} (keep : γ → Option δ) :
@@ -1117,6 +1237,7 @@ def scheduleDepth : ReduceOrder → Nat → Nat
     outer.scheduleDepth (laneCount l c) + inner.scheduleDepth ((c + max l 1 - 1) / max l 1)
   | halving, c => Nat.clog 2 c
   | reverse order, c => order.scheduleDepth c
+  | grid _ _, c => c - 1
 
 private theorem blockCount_mono (w : Nat) {m c : Nat} (h : m ≤ c) :
     blockCount w m ≤ blockCount w c := by
@@ -1157,19 +1278,29 @@ theorem depth_schedule_le : ∀ (order : ReduceOrder) {m c : Nat}, m ≤ c →
   | reverse order, m, c, h => by
     rw [schedule, ReductionSchedule.depth_reverse]
     exact depth_schedule_le order h
+  | grid w c', m, c, h => by
+    rw [scheduleDepth]
+    by_cases hm : m = 0
+    · subst hm
+      simp [schedule, gridEval_zero, prune, ReductionTree.depth]
+    · have hl := (covers_schedule (grid w c') m (Nat.pos_of_ne_zero hm)).length_eq
+      rw [List.length_range, ReductionTree.length_leaves] at hl
+      have := ReductionTree.depth_le_nodeCount ((grid w c').schedule m)
+      omega
 
 /-- An upper bound on the depth of the order's tree over `n` entries (`depth_tree_le`), computed
 from the order alone:
 
-- `n` at `leftFold`, and `⌈log₂ (n + 1)⌉` at `pairwise` and `halving`;
+- `n` at `leftFold`, `⌈log₂ n⌉ + 1` at `pairwise` and `⌈log₂ (n + 1)⌉` at `halving`;
 - the number of blocks plus `w - 1` at `blocked w`;
 - the depth of the tree itself at `ofTree`;
+- the sum over the passes of the longest lane and the levels of a block at `grid` (`gridDepth`);
 - at `split` and `stride`, the bound of the outer order at the number of blocks or lanes, plus
   `scheduleDepth` of the inner order at the width or at the longest lane length;
 - at `reverse order`, the bound of `order`. -/
 def depthBound : ReduceOrder → Nat → Nat
   | leftFold, n => n
-  | pairwise, n => Nat.clog 2 (n + 1)
+  | pairwise, n => Nat.clog 2 n + 1
   | blocked w, n => blockCount w n + (max w 1 - 1)
   | ofTree t, n => ((ofTree t).tree n).depth
   | split w inner outer, n => outer.depthBound (blockCount w n) + inner.scheduleDepth (max w 1)
@@ -1177,6 +1308,7 @@ def depthBound : ReduceOrder → Nat → Nat
     outer.depthBound (laneCount l n) + inner.scheduleDepth ((n + max l 1 - 1) / max l 1)
   | halving, n => Nat.clog 2 (n + 1)
   | reverse order, n => order.depthBound n
+  | grid w c, n => gridDepth w c n
 
 private theorem depth_tree_split_le (w : Nat) (inner outer : ReduceOrder) (n : Nat) :
     ((split w inner outer).tree n).depth ≤
@@ -1207,11 +1339,26 @@ theorem depth_tree_le : ∀ (order : ReduceOrder) (n : Nat), (order.tree n).dept
   | reverse order, n => by
     rw [tree_reverse, ReductionTree.depth_map]
     exact depth_tree_le order n
+  | grid w c, n => depth_gridEval_le w c n none (position n)
+
+/-- From one entry on, the pairwise tree over `n` entries has depth exactly `⌈log₂ n⌉ + 1`: the
+bound of `depth_pairwise_le`, since no tree over the `n` entries below the root is shallower
+(`ReductionTree.clog_le_depth`). -/
+theorem depth_pairwise {n : Nat} (hn : n ≠ 0) : (pairwise.tree n).depth = Nat.clog 2 n + 1 := by
+  cases n with
+  | zero => exact absurd rfl hn
+  | succ n =>
+    refine le_antisymm (depth_pairwise_le _) ?_
+    have h := ReductionTree.clog_le_depth (span (position (n + 1)) 0 n)
+    rw [leaves_span, List.length_map, List.length_range'] at h
+    simp only [tree, ReductionTree.depth]
+    omega
 
 /-! ## Evaluation without a tree -/
 
 /-- The evaluation of `order.schedule m` by the order's own recursion (`scheduleEval_eq`). It
-builds no tree, except at `ofTree t`, which evaluates its given tree pruned to the count. -/
+builds no tree, except at `ofTree t`, which evaluates its given tree pruned to the count, and at
+`grid`, which evaluates its pruned tree over the positions. -/
 def scheduleEval {β : Type*} : ReduceOrder → Nat → (β → β → β) → (Nat → β) → β
   | leftFold, m, combine, value => ReductionSchedule.chainLoop combine value (value 0) 1 (m - 1)
   | pairwise, m, combine, value => ReductionSchedule.bisectEval combine value 0 (m - 1)
@@ -1228,6 +1375,7 @@ def scheduleEval {β : Type*} : ReduceOrder → Nat → (β → β → β) → (
       inner.scheduleEval (laneLength l m j) combine fun i => value (j + max l 1 * i)
   | halving, m, combine, value => ReductionSchedule.halvingEval combine value m
   | reverse order, m, combine, value => order.scheduleEval m combine fun i => value (m - 1 - i)
+  | grid w c, m, combine, value => ((grid w c).schedule m).eval combine value
 
 theorem scheduleEval_eq {β : Type*} : ∀ (order : ReduceOrder) (m : Nat) (combine : β → β → β)
     (value : Nat → β), order.scheduleEval m combine value = (order.schedule m).eval combine value
@@ -1247,6 +1395,7 @@ theorem scheduleEval_eq {β : Type*} : ∀ (order : ReduceOrder) (m : Nat) (comb
     simp only [scheduleEval, schedule, ReductionSchedule.reverse, ReductionTree.eval_map,
       scheduleEval_eq order]
     rfl
+  | grid _ _, _, _, _ => rfl
 
 /-- An order whose `ofTree` parts carry their start-free schedules, computed in advance at the
 counts where they will be evaluated. `foldImpl` builds a plan once per fold (`plan`), and
@@ -1300,6 +1449,7 @@ def plan : ReduceOrder → List Nat → Plan
   | pairwise, _ => .order pairwise
   | blocked w, _ => .order (blocked w)
   | halving, _ => .order halving
+  | grid w c, _ => .order (grid w c)
 
 private theorem eval_plan.eq_of_lookup_map_pair {α : Type*} {f : Nat → α} {m : Nat} {s : α} :
     ∀ {l : List Nat}, (l.map fun k => (k, f k)).lookup m = some s → s = f m
@@ -1321,6 +1471,7 @@ theorem eval_plan {β : Type*} : ∀ (order : ReduceOrder) (counts : List Nat) (
   | pairwise, _, _, _, _ => rfl
   | blocked _, _, _, _, _ => rfl
   | halving, _, _, _, _ => rfl
+  | grid _ _, _, _, _, _ => rfl
   | ofTree t, counts, m, combine, value => by
     simp only [plan, Plan.eval]
     split
@@ -1379,13 +1530,14 @@ theorem fold_reverse {β : Type*} (order : ReduceOrder) (n : Nat) (step : β →
   rcases x with _ | i <;> rfl
 
 /-- The fold of an order computed by recursion on the order. It uses loops at `leftFold` and
-inside and across the blocks of `blocked`, and the recursions of `bisect` and `halving` at
-`pairwise` and `halving`. At `split` and `stride` it folds the inner results with the outer order,
-with the inner order planned once at the lengths of the first and the last block or lane (`plan`),
-and at `reverse` it folds the order with the entries numbered from the last.
+inside and across the blocks of `blocked`, the recursion of `bisect` below the root at
+`pairwise`, that of `halving` at `halving`, and the passes of `gridEval` at `grid`. At `split` and
+`stride` it folds the inner results with the outer order, with the inner order planned once at the
+lengths of the first and the last block or lane (`plan`), and at `reverse` it folds the order with
+the entries numbered from the last.
 
 It builds no tree except at `ofTree t`. There it prunes the given tree to the count and evaluates
-it when its entry leaves are each entry once, checked by sorting (`isPermRange`), and otherwise
+it when its entry leaves are each entry once, checked in one pass (`isPermRange`), and otherwise
 evaluates the start value combined with the left fold; as the inner order of `split` or `stride`
 it builds its schedule at each planned length. The `blocked w` case is the
 `split w leftFold leftFold` case with the left-fold loops written out, since structural recursion
@@ -1393,8 +1545,10 @@ on `blocked w` cannot call itself at `split w leftFold leftFold`. Compiled code 
 `fold` (`fold_eq_foldImpl`). -/
 def foldImpl {β : Type*} : ReduceOrder → (n : Nat) → (β → β → β) → β → (Fin n → β) → β
   | leftFold, n, step, start, value => Fin.foldl n (fun acc i => step acc (value i)) start
-  | pairwise, n, step, start, value =>
-    ReductionSchedule.bisectEval step (fun j => (leafAt n j).elim start value) 0 n
+  | pairwise, 0, _, start, _ => start
+  | pairwise, n + 1, step, start, value =>
+    step start
+      (ReductionSchedule.bisectEval step (fun j => (position (n + 1) j).elim start value) 0 n)
   | blocked w, n, step, start, value =>
     Fin.foldl (blockCount w n) (fun acc k => step acc
       (leftFold.scheduleEval (blockLength w n k) step fun j =>
@@ -1417,16 +1571,19 @@ def foldImpl {β : Type*} : ReduceOrder → (n : Nat) → (β → β → β) →
   | halving, n, step, start, value =>
     ReductionSchedule.halvingEval step (fun j => (leafAt n j).elim start value) (n + 1)
   | reverse order, n, step, start, value => order.foldImpl n step start fun i => value i.rev
+  | grid w c, n, step, start, value =>
+    gridEval w c step start n fun i => (position n i).elim start value
 
 theorem foldImpl_eq {β : Type*} : ∀ (order : ReduceOrder) (n : Nat) (step : β → β → β)
     (start : β) (value : Fin n → β),
     order.foldImpl n step start value = order.fold n step start value
   | leftFold, n, step, start, value => by
     rw [foldImpl, fold_leftFold, Fin.foldl_eq_finRange_foldl]
-  | pairwise, n, step, start, value => by
-    rw [foldImpl, fold, tree, span_eq_map_bisect, ReductionTree.eval_map,
+  | pairwise, 0, _, _, _ => rfl
+  | pairwise, n + 1, step, start, value => by
+    rw [foldImpl, fold, tree, ReductionTree.eval, span_eq_map_bisect, ReductionTree.eval_map,
       ReductionSchedule.eval_bisect]
-    congr 1
+    rfl
   | blocked w, n, step, start, value => by
     have h : (blocked w).fold n step start value =
         (split w leftFold leftFold).fold n step start value := by
@@ -1455,47 +1612,104 @@ theorem foldImpl_eq {β : Type*} : ∀ (order : ReduceOrder) (n : Nat) (step : �
     rfl
   | reverse order, n, step, start, value => by
     rw [foldImpl, foldImpl_eq order, fold_reverse]
+  | grid w c, n, step, start, value => (fold_grid w c n step start value).symm
 
 @[csimp] theorem fold_eq_foldImpl : @fold = @foldImpl := by
   funext β order n step start value
   exact (foldImpl_eq order n step start value).symm
 
-/-- Trees whose leaves are permutations of each other evaluate alike under an associative and
-commutative step. -/
-theorem eval_eq_of_perm {γ β : Type*} {a b : ReductionTree γ} (h : a.leaves.Perm b.leaves)
-    {step : β → β → β} (hassoc : ∀ x y z, step (step x y) z = step x (step y z))
-    (hcomm : ∀ x y, step x y = step y x) (value : γ → β) :
-    a.eval step value = b.eval step value := by
+/-! ## Regroupings of the left fold -/
+
+/-- The fold of `n` entries by `step` from `start` regroups the left fold: the order reads the
+start value once (`Covers`), or the start value is a left identity of the step, so that the order
+may read it at any number of leaves, or none. -/
+def Folds {β : Type*} (order : ReduceOrder) (n : Nat) (step : β → β → β) (start : β) : Prop :=
+  order.Covers n ∨ ∀ x, step start x = x
+
+/-- An order that regroups the left fold of `k` entries regroups it at every smaller count. -/
+theorem Folds.mono {β : Type*} {order : ReduceOrder} {k m : Nat} {step : β → β → β} {start : β}
+    (h : order.Folds k step start) (hm : m ≤ k) : order.Folds m step start :=
+  h.imp (·.mono hm) id
+
+/-- Under an associative and commutative step, an order computes the left fold at every count at
+which it regroups it (`Folds`). Every order reads each entry once (`filterMap_leaves_tree_perm`),
+so a start value that is an identity of the step may sit at any number of leaves, or none. -/
+theorem fold_eq_leftFold {β : Type*} {order : ReduceOrder} {n : Nat} {step : β → β → β}
+    {start : β} (h : order.Folds n step start)
+    (hassoc : ∀ x y z, step (step x y) z = step x (step y z))
+    (hcomm : ∀ x y, step x y = step y x) (value : Fin n → β) :
+    order.fold n step start value = leftFold.fold n step start value := by
   have : Std.Associative step := ⟨hassoc⟩
   have : Std.Commutative step := ⟨hcomm⟩
-  have key : ∀ (t : ReductionTree γ) (init : Option β),
-      (t.leaves.map (some ∘ value)).foldl (Option.merge step) init =
-        Option.merge step init (some (t.eval step value)) := by
-    intro t
-    induction t with
-    | leaf x => intro init; rfl
-    | node l r hl hr =>
-      intro init
-      simp only [ReductionTree.leaves, ReductionTree.eval, List.map_append, List.foldl_append,
-        hl, hr]
-      rw [Std.Associative.assoc (op := Option.merge step), Option.merge_some_some]
-  have hswap : ∀ x y z : Option β, Option.merge step (Option.merge step z x) y =
-      Option.merge step (Option.merge step z y) x := by
-    intro x y z
-    rw [Std.Associative.assoc (op := Option.merge step),
-      Std.Commutative.comm (op := Option.merge step) x y,
-      ← Std.Associative.assoc (op := Option.merge step)]
-  have hfold := (h.map (some ∘ value)).foldl_eq' (fun x _ y _ z => hswap x y z) none
-  rw [key, key] at hfold
-  simpa using hfold
+  rcases h with hcov | hid
+  · exact ReductionTree.eval_eq_of_perm step (hcov.trans (covers_leftFold n).symm) _
+  · -- The step and its identity make a commutative monoid, in which a fold is the sum of the
+    -- entries whatever the number of start leaves (`sum_map_leaves_tree`).
+    let _ : AddCommMonoid β :=
+      { add := step, zero := start, nsmul := @nsmulRec β ⟨start⟩ ⟨step⟩,
+        nsmul_zero := fun _ => rfl, nsmul_succ := fun _ _ => rfl, add_assoc := hassoc,
+        add_comm := hcomm, zero_add := hid, add_zero := fun x => (hcomm x start).trans (hid x) }
+    have key : ∀ o : ReduceOrder,
+        o.fold n step start value = ((List.finRange n).map value).sum := fun o => by
+      refine (ReductionTree.eval_add_eq_sum (o.tree n) _).trans ?_
+      rw [sum_map_leaves_tree]
+      show _ • (0 : β) + _ = _
+      rw [nsmul_zero, zero_add]
+      rfl
+    rw [key, key]
 
-/-- Under an associative and commutative step, an order computes the same result as the left fold
-at every count it covers. -/
-theorem fold_eq_leftFold {β : Type*} {order : ReduceOrder} {n : Nat} (hcov : order.Covers n)
-    {step : β → β → β} (hassoc : ∀ x y z, step (step x y) z = step x (step y z))
-    (hcomm : ∀ x y, step x y = step y x) (start : β) (value : Fin n → β) :
-    order.fold n step start value = leftFold.fold n step start value :=
-  eval_eq_of_perm (List.Perm.trans hcov (List.Perm.symm (covers_leftFold n))) hassoc hcomm _
+/-! ## Sums over a list -/
+
+/-- The sum from zero of `f e` over the entries `e` of `l`, in the order `order`: in the left fold,
+the default, one pass over `l` in list order, and in another order `order.fold` over the positions
+of `l`, read from an array of the terms. -/
+def sumList {β γ : Type*} [Add γ] [Zero γ] (order : ReduceOrder) (f : β → γ) (l : List β) : γ :=
+  match order with
+  | leftFold => l.foldl (fun acc e => acc + f e) 0
+  | order =>
+    let terms := (l.map f).toArray
+    order.fold terms.size (· + ·) 0 fun i => terms[i]
+
+/-- In the left fold, `sumList` is one pass over the list. -/
+@[simp] theorem sumList_leftFold {β γ : Type*} [Add γ] [Zero γ] (f : β → γ) (l : List β) :
+    leftFold.sumList f l = l.foldl (fun acc e => acc + f e) 0 :=
+  rfl
+
+/-- An order reads `n` entries through any count equal to `n`. -/
+private theorem fold_cast {β : Type*} (order : ReduceOrder) {m n : Nat} (h : m = n)
+    (step : β → β → β) (start : β) (value : Fin n → β) :
+    order.fold m step start (value ∘ Fin.cast h) = order.fold n step start value := by
+  subst h
+  rfl
+
+/-- In every order, the left fold included, `sumList` is the fold of the order over the positions
+of the list. -/
+theorem sumList_eq_fold {β γ : Type*} [Add γ] [Zero γ] (order : ReduceOrder) (f : β → γ)
+    (l : List β) : order.sumList f l = order.fold l.length (· + ·) 0 fun i => f l[i] := by
+  have tree : (let terms := (l.map f).toArray
+      order.fold terms.size (· + ·) 0 fun i => terms[i]) =
+      order.fold l.length (· + ·) 0 fun i => f l[i] := by
+    show order.fold (l.map f).toArray.size (· + ·) 0 (fun i => (l.map f).toArray[i]) = _
+    have size : (l.map f).toArray.size = l.length := by simp
+    rw [← fold_cast order size]
+    congr 1
+    funext i
+    simp
+  cases order
+  case leftFold =>
+    have terms : (List.finRange l.length).map (fun i => f l[i]) = l.map f :=
+      List.ext_getElem (by simp) fun _ _ _ => by simp
+    rw [sumList, fold_leftFold, ← List.foldl_map (f := f) (g := fun acc t => acc + t), ← terms,
+      List.foldl_map]
+  all_goals exact tree
+
+/-- Under an associative and commutative addition with zero as a left identity, `sumList` is the
+left fold in every order. -/
+theorem sumList_eq_leftFold {β γ : Type*} [Add γ] [Zero γ] (order : ReduceOrder) (f : β → γ)
+    (l : List β) (hassoc : ∀ x y z : γ, x + y + z = x + (y + z)) (hcomm : ∀ x y : γ, x + y = y + x)
+    (hzero : ∀ x : γ, 0 + x = x) : order.sumList f l = leftFold.sumList f l := by
+  rw [sumList_eq_fold, sumList_eq_fold]
+  exact fold_eq_leftFold (.inr hzero) hassoc hcomm _
 
 /-! ## Selections -/
 
@@ -1561,3 +1775,5 @@ theorem fold_leftFold_pick {β : Type*} {m n : Nat} (move : β → β → Bool) 
 end ReduceOrder
 
 end TorchLean.Tensor
+
+plain_options TorchLean.Tensor.ReduceOrder

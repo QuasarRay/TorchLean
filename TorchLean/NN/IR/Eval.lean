@@ -37,6 +37,31 @@ lemma. `Node.eval_unary` and `Node.eval_binary` state it for one and two value i
 `runFrom_append` splits a run at any step, `runFrom_cons_of_eval` steps a run past a step with one
 output, and `runFrom_prefix`, `runFrom_step` and `runFrom_ports` read a successful run.
 `Ref.read_map` and `Ref.read_rel` read mapped outputs and outputs related row by row.
+
+A claim about a whole run is composed from claims about its steps. `runFrom_rel` relates two runs
+of one list of steps whose steps, from outputs related row by row, succeed together with related
+outputs, and `runFrom_congr` and `Graph.run_congr` two runs whose steps succeed alike position by
+position. `Graph.liftConsts` reads constant nodes as graph inputs, and `Graph.run_liftConsts` proves
+that this keeps every successful run where each such input reads as the constant does. `Graph.arity`
+is the number of data inputs of a graph, one more than the largest index an input node reads.
+`Graph.TopologicallySorted` says that every reference of an operator node names an earlier node, and
+every well-formed graph is (`Graph.WellFormed.topologicallySorted`), so every graph that passes
+`Graph.check` is (`Graph.topologicallySorted_of_check`).
+
+## Releasing values after their last use
+
+`lastUse` is the one last-use pass of a run of steps: one pass over the steps' references gives the
+last step that reads each step's outputs, after every step where an output of the graph reads them
+(`le_lastUse`, `lastUse_of_output`), and `releases` lists at each step the entries whose last use it
+is (`lastUse_of_mem_releases`). `runLive` is `runFrom` that empties those entries after each step
+(`release`), each step keeping its id. `runFrom_bind_eq_runLive` proves, for every monad that obeys
+the monad laws and every step that reads the outputs so far only through its references
+(`Node.eval_congr` for graph nodes), that the two runs continue alike into continuations that read
+only entries not released. `Graph.not_released` checks a graph's plan (`Graph.releases`): no node
+reads an entry released before it and no output reads a released entry. So `Graph.evalLive`, the
+evaluation that releases each value after its last use, returns what `Graph.eval` returns for every
+graph, payload and inputs (`Graph.eval_eq_evalLive`), and is installed as `Graph.eval`'s compiled
+form by `@[csimp]`: evaluation keeps the values still to be read, not one per node.
 -/
 
 @[expose] public section
@@ -89,13 +114,6 @@ theorem mapM_bind_eq_ok {ε β γ δ : Type} {f : β → Except ε γ}
         cases hws
         cases hr with
         | cons hwz hr => exact .cons (Except.bind_eq_ok_iff.2 ⟨w, hw, hwz⟩) (ih.2 ⟨ws', hws', hr⟩)
-
-/-- Related lists are related at every position. -/
-theorem forall₂_getElem? {β γ : Type} {rel : β → γ → Prop} :
-    ∀ {l : List β} {l' : List γ}, List.Forall₂ rel l l' → ∀ i : Nat, Option.Rel rel l[i]? l'[i]?
-  | _, _, .nil, _ => .none
-  | _, _, .cons h _, 0 => .some h
-  | _, _, .cons _ t, i + 1 => forall₂_getElem? t i
 
 /-- Every iteration of a successful loop that never stops early yields. -/
 theorem forIn_eq_ok {ε β : Type} {f : β → PUnit → Except ε (ForInStep PUnit)}
@@ -291,7 +309,7 @@ theorem Ref.read_rel {β γ : Type} {rel : β → γ → Prop} {xs : Array (List
     {ys : Array (List γ)} (h : List.Forall₂ (List.Forall₂ rel) xs.toList ys.toList) (r : Ref) :
     (∀ x, r.read xs = .ok x → ∃ y, r.read ys = .ok y ∧ rel x y) ∧
     (∀ y, r.read ys = .ok y → ∃ x, r.read xs = .ok x ∧ rel x y) := by
-  have h₁ := forall₂_getElem? h r.node
+  have h₁ := List.forall₂_getElem? h r.node
   simp only [Array.getElem?_toList] at h₁
   unfold Ref.read
   generalize xs[r.node]? = ox at h₁ ⊢
@@ -300,7 +318,7 @@ theorem Ref.read_rel {β γ : Type} {rel : β → γ → Prop} {xs : Array (List
   | none => simp [throw, throwThe, MonadExceptOf.throw]
   | some hl =>
       rename_i l l'
-      have h₂ := forall₂_getElem? hl r.out
+      have h₂ := List.forall₂_getElem? hl r.out
       simp only [bind, Option.bind]
       generalize l[r.out]? = ox at h₂ ⊢
       generalize l'[r.out]? = oy at h₂ ⊢
@@ -345,7 +363,9 @@ theorem Ref.mapM_read_rel {β γ : Type} {rel : β → γ → Prop} {xs : Array 
         exact Except.bind_eq_ok_iff.2 ⟨v, hv₁, Except.bind_eq_ok_iff.2 ⟨vs', hv₂, rfl⟩⟩
 
 /-- The output of the checked program of custom operation `name` on its value inputs `values`, one
-per input shape. -/
+per input shape. It is neither inlined nor specialized, so its caller passes the scalar's instances
+as values. -/
+@[noinline, nospecialize]
 def customOutput (program : Kernel.Program α) (name : String) (shapes : List Shape)
     (output : Shape) (values : Array (SomeTensor α)) : Except String (Tensor α output) := do
   let inputs ← TensorPack.ofErased values (shapes := shapes)
@@ -570,7 +590,168 @@ theorem runFrom_ports [Ports S] (port : β → Port)
   subst h4
   exact hstep _ _ _ _ h3
 
+/-- An array of `k` entries that agree with the first `k` of `E` is the first `k` of `E`. -/
+theorem extract_eq_of_prefix {E pre : Array (List β)} {k : Nat} (hs : pre.size = k)
+    (hk : k ≤ E.size) (h : ∀ i, i < k → pre[i]? = E[i]?) : pre = E.extract 0 k := by
+  apply Array.ext_getElem?
+  intro i
+  rw [Array.getElem?_extract]
+  by_cases hi : i < k
+  · simp only [show i < min k E.size - 0 by omega, ↓reduceIte, Nat.zero_add, h i hi]
+  · simp only [show ¬i < min k E.size - 0 by omega, ↓reduceIte]
+    exact Array.getElem?_eq_none (by omega)
+
+/-- The first `n` outputs of a successful run of `l` from no outputs are the run of its first `n`
+steps. -/
+theorem runFrom_take {l : List S} {E : Array (List β)} (h : runFrom step #[] l = .ok E) {n : Nat}
+    (hn : n ≤ l.length) : runFrom step #[] (l.take n) = .ok (E.extract 0 n) := by
+  rw [← List.take_append_drop n l, runFrom_append] at h
+  obtain ⟨e, he, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨hsz, hpre⟩ := runFrom_prefix _ e E h
+  obtain ⟨hsz', -⟩ := runFrom_prefix _ #[] e he
+  simp only [Array.size_empty, List.length_take, Nat.zero_add] at hsz'
+  have hk : e.size = n := by rw [hsz']; omega
+  rw [he, extract_eq_of_prefix hk (by rw [hsz, hk]; omega)
+    (fun i hi => (hpre i (by rw [hk]; exact hi)).symm)]
+
+/-- In a successful run of `l` from no outputs, the `m` steps after the first `n` run from the
+first `n` outputs to the first `n + m`. -/
+theorem runFrom_extract {l : List S} {E : Array (List β)} (h : runFrom step #[] l = .ok E)
+    {n m : Nat} (hnm : n + m ≤ l.length) :
+    runFrom step (E.extract 0 n) ((l.drop n).take m) = .ok (E.extract 0 (n + m)) := by
+  have h₁ := runFrom_take h (n := n + m) hnm
+  rw [List.take_add, runFrom_append, runFrom_take h (by omega)] at h₁
+  exact h₁
+
+/-- In a successful run of `l` from no outputs, step `k` runs on the first `k` outputs and returns
+output `k`. -/
+theorem runFrom_eval_extract {l : List S} {E : Array (List β)} (h : runFrom step #[] l = .ok E)
+    {k : Nat} (hk : k < l.length) :
+    ∃ ys, step (E.extract 0 k) k l[k] = .ok ys ∧ E[k]? = some ys := by
+  obtain ⟨pre, outs, h₁, h₂, h₃, h₄⟩ := runFrom_step l #[] E h k l[k] (List.getElem?_eq_getElem hk)
+  have hsz := (runFrom_prefix l #[] E h).1
+  simp only [Array.size_empty, Nat.zero_add] at h₁ h₂ h₃ h₄ hsz
+  rw [extract_eq_of_prefix h₁ (by omega) (fun i hi => h₂ i (by omega))] at h₃
+  exact ⟨outs, h₃, h₄⟩
+
 end Except
+
+/-- A reference below `n` reads the first `n` outputs as it reads all of them. -/
+theorem Ref.read_extract_of_lt {β : Type} {E : Array (List β)} {n : Nat} {r : Ref}
+    (hr : r.node < n) : r.read (E.extract 0 n) = r.read E := by
+  unfold Ref.read
+  rw [Array.getElem?_extract]
+  by_cases h : r.node < E.size
+  · simp only [show r.node < min n E.size - 0 by omega, ↓reduceIte, Nat.zero_add]
+  · simp only [show ¬r.node < min n E.size - 0 by omega, ↓reduceIte,
+      Array.getElem?_eq_none (show E.size ≤ r.node by omega)]
+
+/-- What a reference reads in the first `n` outputs, it reads in all of them. -/
+theorem Ref.read_of_extract {β : Type} {E : Array (List β)} {n : Nat} {r : Ref} {w : β}
+    (h : r.read (E.extract 0 n) = .ok w) : r.read E = .ok w := by
+  have hlt := Ref.read_lt h
+  rw [Ref.read_extract_of_lt (by simp at hlt; omega)] at h
+  exact h
+
+/-- References that read among the first `k` outputs read the same among the first `n`, for
+`k ≤ n`. -/
+theorem mapM_read_extract_mono {β : Type} {E : Array (List β)} {k n : Nat} (hkn : k ≤ n) :
+    ∀ (refs : List Ref) {vs : List β},
+      refs.mapM (·.read (E.extract 0 k)) = .ok vs → refs.mapM (·.read (E.extract 0 n)) = .ok vs
+  | [], vs, h => h
+  | r :: refs, vs, h => by
+      rw [List.mapM_cons] at h ⊢
+      obtain ⟨v, hv, h⟩ := Except.bind_eq_ok_iff.1 h
+      obtain ⟨vs', hvs, h⟩ := Except.bind_eq_ok_iff.1 h
+      have hlt := Ref.read_lt hv
+      simp only [Array.size_extract] at hlt
+      rw [Ref.read_extract_of_lt (by omega), ← Ref.read_extract_of_lt (n := k) (by omega), hv]
+      simp only [bind, Except.bind, mapM_read_extract_mono hkn refs hvs]
+      exact h
+
+section Relate
+
+variable {S S' β γ ε ε' : Type}
+
+/-- Two runs of `l` from outputs related row by row by `R` succeed together, with outputs related
+row by row, where at each step, from any outputs related row by row that hold one entry per step
+before it, the two steps succeed together with related outputs. -/
+theorem runFrom_rel (R : β → γ → Prop) {step₁ : Array (List β) → Nat → S → Except ε (List β)}
+    {step₂ : Array (List γ) → Nat → S → Except ε' (List γ)} :
+    ∀ (l : List S) (e₁ : Array (List β)) (e₂ : Array (List γ)),
+      List.Forall₂ (List.Forall₂ R) e₁.toList e₂.toList →
+      (∀ j n, l[j]? = some n → ∀ (f₁ : Array (List β)) (f₂ : Array (List γ)),
+        f₁.size = e₁.size + j → List.Forall₂ (List.Forall₂ R) f₁.toList f₂.toList →
+        (∀ x, step₁ f₁ f₁.size n = .ok x →
+          ∃ y, step₂ f₂ f₂.size n = .ok y ∧ List.Forall₂ R x y) ∧
+        (∀ y, step₂ f₂ f₂.size n = .ok y →
+          ∃ x, step₁ f₁ f₁.size n = .ok x ∧ List.Forall₂ R x y)) →
+      (∀ v₁, runFrom step₁ e₁ l = .ok v₁ → ∃ v₂, runFrom step₂ e₂ l = .ok v₂ ∧
+        List.Forall₂ (List.Forall₂ R) v₁.toList v₂.toList) ∧
+      (∀ v₂, runFrom step₂ e₂ l = .ok v₂ → ∃ v₁, runFrom step₁ e₁ l = .ok v₁ ∧
+        List.Forall₂ (List.Forall₂ R) v₁.toList v₂.toList)
+  | [], e₁, e₂, h, _ =>
+      ⟨fun v₁ hv => ⟨e₂, rfl, by cases hv; exact h⟩, fun v₂ hv => ⟨e₁, rfl, by cases hv; exact h⟩⟩
+  | n :: l, e₁, e₂, h, hs => by
+      have hsize : e₂.size = e₁.size := by simpa using h.length_eq.symm
+      obtain ⟨h₁, h₂⟩ := hs 0 n rfl e₁ e₂ rfl h
+      have ih (x : List β) (y : List γ) (hxy : List.Forall₂ R x y) :=
+        runFrom_rel R l (e₁.push x) (e₂.push y)
+          (by simpa only [Array.toList_push] using List.rel_append h (.cons hxy .nil))
+          (fun j m hm f₁ f₂ hf hr => hs (j + 1) m (by simpa using hm) f₁ f₂
+            (by simp at hf; omega) hr)
+      refine ⟨fun v₁ hv => ?_, fun v₂ hv => ?_⟩
+      · rw [runFrom_cons] at hv
+        obtain ⟨x, hx, hv⟩ := Except.bind_eq_ok_iff.1 hv
+        obtain ⟨y, hy, hxy⟩ := h₁ x hx
+        obtain ⟨v₂, hv₂, hr⟩ := (ih x y hxy).1 v₁ hv
+        exact ⟨v₂, by rw [runFrom_cons]; exact Except.bind_eq_ok_iff.2 ⟨y, hy, hv₂⟩, hr⟩
+      · rw [runFrom_cons] at hv
+        obtain ⟨y, hy, hv⟩ := Except.bind_eq_ok_iff.1 hv
+        obtain ⟨x, hx, hxy⟩ := h₂ y hy
+        obtain ⟨v₁, hv₁, hr⟩ := (ih x y hxy).2 v₂ hv
+        exact ⟨v₁, by rw [runFrom_cons]; exact Except.bind_eq_ok_iff.2 ⟨x, hx, hv₁⟩, hr⟩
+
+/-- Two runs of step lists of one length succeed alike, with the same outputs, where at every
+position the two steps succeed alike on every table of outputs with one entry per step before
+it. -/
+theorem runFrom_congr {step : Array (List β) → Nat → S → Except ε (List β)}
+    {step' : Array (List β) → Nat → S' → Except ε' (List β)} :
+    ∀ (l : List S) (l' : List S') (earlier : Array (List β)) (hlen : l.length = l'.length),
+      (∀ j (hj : j < l.length) (e : Array (List β)), e.size = earlier.size + j →
+        ∀ x, step e e.size l[j] = .ok x ↔ step' e e.size (l'[j]'(by omega)) = .ok x) →
+      ∀ W, runFrom step earlier l = .ok W ↔ runFrom step' earlier l' = .ok W
+  | [], [], _, _, _, _ => by simp [runFrom_nil, pure, Except.pure]
+  | n :: l, n' :: l', earlier, hlen, h, W => by
+      have h0 := h 0 (by simp) earlier (by simp)
+      simp only [List.getElem_cons_zero] at h0
+      have ih (x : List β) := runFrom_congr l l' (earlier.push x) (by simpa using hlen)
+        (fun j hj e he => by
+          have := h (j + 1) (by simp; omega) e (by simp at he; omega)
+          simpa [List.getElem_cons_succ] using this)
+      rw [runFrom_cons, runFrom_cons]
+      constructor
+      · intro hr
+        obtain ⟨x, hx, hr⟩ := Except.bind_eq_ok_iff.1 hr
+        exact Except.bind_eq_ok_iff.2 ⟨x, (h0 x).1 hx, (ih x W).1 hr⟩
+      · intro hr
+        obtain ⟨x, hx, hr⟩ := Except.bind_eq_ok_iff.1 hr
+        exact Except.bind_eq_ok_iff.2 ⟨x, (h0 x).2 hx, (ih x W).2 hr⟩
+
+end Relate
+
+/-- A rule-admissible operator is not a custom operation. -/
+theorem not_custom_of_isRuleAdmissible {ins outs : List Port} {op : Op ins outs}
+    (h : op.isRuleAdmissible = true) :
+    ∀ (name : String) (shapes : List Shape) (output : Shape), ins = shapes.map Port.value →
+      HEq (⟨outs, op⟩ : Σ outs, Op ins outs)
+        (⟨[Port.value output], Op.custom name shapes output⟩ :
+          Σ outs, Op (shapes.map Port.value) outs) → False := by
+  intro name shapes output hins hh
+  subst hins
+  obtain ⟨rfl, hop⟩ := Sigma.mk.inj_iff.1 (eq_of_heq hh)
+  cases hop
+  simp [Op.isRuleAdmissible] at h
 
 /-- An operator node that passes its attribute check, has a rule that does not check its input
 values, and whose references read values that decode at its input ports as `xs`, returns the
@@ -594,6 +775,20 @@ theorem evalOp_eq {ins outs : List Port} (op : Op ins outs)
     simp only [Op.invoke, Op.checkedRule_of_rule?_eq_some hc hs, hr, hx, Op.Rule.check_eq,
       Op.validate_eq_ok op hv hs xs, bind, Except.bind, pure, Except.pure,
       rule.prepare_value]
+
+/-- A node evaluates alike with two payloads that hold one constant at its id and the same custom
+programs. -/
+theorem Node.eval_payload {P Q : Payload α} {j : Nat} (hc : P.const? j = Q.const? j)
+    (hcu : P.custom? = Q.custom?) (inputs : List (ErasedValue α))
+    (earlier : Array (List (ErasedValue α))) (n : Node) :
+    n.eval P inputs earlier j = n.eval Q inputs earlier j := by
+  cases n with
+  | input k p => rfl
+  | const p => simp only [Node.eval, hc]
+  | op o refs =>
+      simp only [Node.eval]
+      unfold evalOp
+      split <;> simp [runCustom, hcu]
 
 /-- An input node whose graph input at its index is `x`, at the node's port, returns `x`. -/
 theorem Node.eval_input {payload : Payload α} {inputs : List (ErasedValue α)}
@@ -655,6 +850,563 @@ theorem Graph.run_step {g : Graph} {payload : Payload α} {inputs : List (Erased
     runFrom_step g.nodes.toList #[] values h j n (by simpa using hn)
   simp only [Array.size_empty, Nat.zero_add] at h1 h3 h4
   exact ⟨pre, outs, h1, fun k hk => h2 k (by omega), h3, h4⟩
+
+/-- Two graphs with nodes that succeed alike position by position, on every table of outputs of the
+nodes before, run alike. -/
+theorem Graph.run_congr {g g' : Graph} {P P' : Payload α} {inputs inputs' : List (ErasedValue α)}
+    (hsize : g.nodes.size = g'.nodes.size)
+    (h : ∀ j (hj : j < g.nodes.size) (e : Array (List (ErasedValue α))), e.size = j →
+      ∀ x, g.nodes[j].eval P inputs e j = .ok x ↔
+        (g'.nodes[j]'(hsize ▸ hj)).eval P' inputs' e j = .ok x) (W : Array (List (ErasedValue α))) :
+    g.run P inputs = .ok W ↔ g'.run P' inputs' = .ok W := by
+  unfold Graph.run
+  exact runFrom_congr _ _ #[] (by simpa using hsize) (fun j hj e he => by
+    have := h j (by simpa using hj) e (by simpa using he)
+    simpa [he] using this) W
+
+/-- The graph whose constant node `j` is graph input `k` wherever `index j = some k`. -/
+def Graph.liftConsts (g : Graph) (index : Nat → Option Nat) : Graph :=
+  { g with nodes := g.nodes.mapIdx fun j (n : Node) =>
+      (match n, index j with
+        | .const p, some k => .input k p
+        | n, _ => n : Node) }
+
+omit [Context α] [Op.Capabilities α] in
+/-- A node that reads an optional value at its port succeeds alike on two values that read
+alike. -/
+private theorem read_congr {p : Port} {o o' : Option (ErasedValue α)} {e e' : String}
+    (h : ∀ x, o.map p.read = some (.ok x) ↔ o'.map p.read = some (.ok x))
+    (xs : List (ErasedValue α)) :
+    (match o with
+      | some v => (do pure [(⟨p, ← p.read v⟩ : ErasedValue α)] : Except String _)
+      | none => throw e) = .ok xs ↔
+    (match o' with
+      | some v => (do pure [(⟨p, ← p.read v⟩ : ErasedValue α)] : Except String _)
+      | none => throw e') = .ok xs := by
+  have key : ∀ (o : Option (ErasedValue α)) (e : String),
+      (match o with
+        | some v => (do pure [(⟨p, ← p.read v⟩ : ErasedValue α)] : Except String _)
+        | none => throw e) = .ok xs ↔ ∃ x, o.map p.read = some (.ok x) ∧ xs = [⟨p, x⟩] := by
+    intro o e
+    cases o with
+    | none => simp [throw, throwThe, MonadExceptOf.throw]
+    | some v =>
+        cases hv : p.read v with
+        | error e => simp [hv, bind, Except.bind]
+        | ok x => simp [hv, bind, Except.bind, pure, Except.pure, eq_comm]
+  rw [key, key]
+  exact exists_congr fun x => and_congr_left fun _ => h x
+
+/-- Reading constants of the payload `P` as graph inputs (`liftConsts`), and the other constants
+from the payload `Q`, keeps every successful run, with the same outputs: where every input node
+reads below `inputs.length`, each lifted constant's input reads at the node's port as `P`'s
+constant does, each other constant of `Q` reads there as `P`'s does, and the custom programs
+agree. -/
+theorem Graph.run_liftConsts {g : Graph} {P Q : Payload α} {inputs extra : List (ErasedValue α)}
+    {index : Nat → Option Nat}
+    (hin : ∀ (j k : Nat) (p : Port), g.nodes[j]? = some (.input k p) → k < inputs.length)
+    (hlift : ∀ (j : Nat) (p : Port) (k : Nat), g.nodes[j]? = some (.const p) → index j = some k →
+      ∀ x, (inputs ++ extra)[k]?.map p.read = some (.ok x) ↔ (P.const? j).map p.read = some (.ok x))
+    (hconst : ∀ (j : Nat) (p : Port), g.nodes[j]? = some (.const p) → index j = none →
+      ∀ x, (Q.const? j).map p.read = some (.ok x) ↔ (P.const? j).map p.read = some (.ok x))
+    (hcustom : ∀ j, Q.custom? j = P.custom? j) (W : Array (List (ErasedValue α))) :
+    (g.liftConsts index).run Q (inputs ++ extra) = .ok W ↔ g.run P inputs = .ok W := by
+  refine Graph.run_congr (by simp [Graph.liftConsts]) (fun j hj e he => ?_) W
+  have hj' : j < g.nodes.size := by simpa [Graph.liftConsts] using hj
+  simp only [Graph.liftConsts, Array.getElem_mapIdx]
+  have hn : g.nodes[j]? = some g.nodes[j] := Array.getElem?_eq_getElem hj'
+  generalize g.nodes[j] = n at hn ⊢
+  intro x
+  cases n with
+  | input k p =>
+      have hk := hin j k p hn
+      simp only [Node.eval, List.getElem?_append_left hk]
+  | const p =>
+      cases hf : index j with
+      | none => exact read_congr (hconst j p hn hf) x
+      | some k => exact read_congr (hlift j p k hn hf) x
+  | op o refs =>
+      simp only [Node.eval]
+      rcases o with ⟨ins, outs, op⟩
+      have : ∀ Pa Pb : Payload α, (∀ j, Pa.custom? j = Pb.custom? j) →
+          evalOp Pa e j refs ⟨ins, outs, op⟩ = evalOp Pb e j refs ⟨ins, outs, op⟩ := by
+        intro Pa Pb hab
+        unfold evalOp
+        split
+        · simp only [runCustom, hab]
+        · rfl
+      rw [this Q P hcustom]
+
+/-- The number of data inputs of a graph: one more than the largest index an input node reads, and
+`0` without input nodes. -/
+def Graph.arity (g : Graph) : Nat :=
+  g.nodes.foldl (fun n node => match node with | .input k _ => max n (k + 1) | _ => n) 0
+
+/-- The port of the first input node that reads graph input `k`. -/
+def Graph.inputPort? (g : Graph) (k : Nat) : Option Port :=
+  g.nodes.findSome? fun | .input j p => if j = k then some p else none | _ => none
+
+/-- Every input node of a graph reads below its arity. -/
+theorem Graph.lt_arity {g : Graph} {j k : Nat} {p : Port} (h : g.nodes[j]? = some (.input k p)) :
+    k < g.arity := by
+  unfold Graph.arity
+  rw [← Array.foldl_toList]
+  have hmem : Node.input k p ∈ g.nodes.toList := Array.mem_toList_iff.2 (Array.mem_of_getElem? h)
+  have key : ∀ (l : List Node) (n : Nat), (Node.input k p ∈ l → k < l.foldl (fun n node =>
+      match node with | .input k _ => max n (k + 1) | _ => n) n) ∧ n ≤ l.foldl (fun n node =>
+      match node with | .input k _ => max n (k + 1) | _ => n) n := by
+    intro l
+    induction l with
+    | nil => simp
+    | cons a l ih =>
+        intro n
+        obtain ⟨ih₁, ih₂⟩ := ih (match a with | .input k _ => max n (k + 1) | _ => n)
+        refine ⟨fun hm => ?_, ?_⟩
+        · rcases List.mem_cons.1 hm with rfl | hm
+          · simp only [List.foldl_cons]
+            dsimp only at ih₂ ⊢
+            exact Nat.lt_of_lt_of_le (by omega) ih₂
+          · simpa using ih₁ hm
+        · simp only [List.foldl_cons]
+          refine Nat.le_trans ?_ ih₂
+          cases a <;> simp
+  exact (key _ 0).1 hmem
+
+/-! ## Releasing values after their last use -/
+
+section Live
+
+/-- Traversals by two functions that agree on every member are equal. -/
+theorem mapM_congr {m : Type → Type} [Monad m] [LawfulMonad m] {β γ : Type} {f g : β → m γ} :
+    ∀ {l : List β}, (∀ x ∈ l, f x = g x) → l.mapM f = l.mapM g
+  | [], _ => rfl
+  | x :: l, h => by
+      rw [List.mapM_cons, List.mapM_cons, h x List.mem_cons_self,
+        mapM_congr fun y hy => h y (List.mem_cons_of_mem _ hy)]
+
+/-- `last` with the entry of each reference of `refs` raised to at least `i`. -/
+def raiseReads (i : Nat) (last : Array Nat) (refs : Array Ref) : Array Nat :=
+  refs.foldl (fun last r => last.modify r.node (max i)) last
+
+/-- Raising entries keeps the size. -/
+theorem size_raiseReads (i : Nat) (last : Array Nat) (refs : Array Ref) :
+    (raiseReads i last refs).size = last.size := by
+  unfold raiseReads
+  rw [← Array.foldl_toList]
+  generalize refs.toList = l
+  induction l generalizing last with
+  | nil => rfl
+  | cons r l ih => simp [ih]
+
+/-- Raising entries lowers none. -/
+theorem le_raiseReads (i : Nat) (refs : Array Ref) :
+    ∀ (last : Array Nat) (k : Nat), last[k]?.getD 0 ≤ (raiseReads i last refs)[k]?.getD 0 := by
+  intro last k
+  unfold raiseReads
+  rw [← Array.foldl_toList]
+  generalize refs.toList = l
+  revert last k
+  induction l with
+  | nil => intro last k; exact Nat.le_refl _
+  | cons r l ih =>
+      intro last k
+      refine Nat.le_trans ?_ (ih _ k)
+      rw [Array.getElem?_modify]
+      split
+      · cases last[k]? <;> simp
+      · exact Nat.le_refl _
+
+/-- Raising the entries of `refs` to `i` makes the entry of each reference of `refs` at least
+`i`. -/
+theorem le_raiseReads_of_mem {i : Nat} {refs : Array Ref} {r : Ref} (hr : r ∈ refs) :
+    ∀ (last : Array Nat), r.node < last.size → i ≤ (raiseReads i last refs)[r.node]?.getD 0 := by
+  intro last hlt
+  unfold raiseReads
+  rw [← Array.foldl_toList]
+  have hr := Array.mem_toList_iff.2 hr
+  generalize refs.toList = l at hr
+  revert last
+  induction l with
+  | nil => simp at hr
+  | cons r' l ih =>
+      intro last hlt
+      rw [List.foldl_cons]
+      rcases List.mem_cons.1 hr with rfl | hr
+      · have key : ∀ (l : List Ref) (a : Array Nat),
+            a[r.node]?.getD 0 ≤
+              (l.foldl (fun last r => last.modify r.node (max i)) a)[r.node]?.getD 0 := by
+          intro l
+          induction l with
+          | nil => intro a; exact Nat.le_refl _
+          | cons r'' l ih' =>
+              intro a
+              refine Nat.le_trans ?_ (ih' _)
+              rw [Array.getElem?_modify]
+              split
+              · cases a[r.node]? <;> simp
+              · exact Nat.le_refl _
+        refine Nat.le_trans ?_ (key l _)
+        simp [Array.getElem?_modify, Array.getElem?_eq_getElem hlt]
+      · exact ih hr _ (by simpa using hlt)
+
+variable {S : Type}
+
+/-- The last use of each step's outputs in a run of `steps` that reads through `reads` and returns
+the outputs `outputs`: for the entry of step `k`, the last step that reads it, `k` where no later
+step does, and `steps.size` where an output reads it. -/
+def lastUse (reads : S → Array Ref) (steps : Array S) (outputs : Array Ref) : Array Nat :=
+  let last := (List.range steps.size).foldl (fun last i => match steps[i]? with
+    | some s => raiseReads i last (reads s)
+    | none => last) (Array.range steps.size)
+  outputs.foldl (fun last r => last.modify r.node fun _ => steps.size) last
+
+/-- The size of `lastUse` is the number of steps. -/
+theorem size_lastUse (reads : S → Array Ref) (steps : Array S) (outputs : Array Ref) :
+    (lastUse reads steps outputs).size = steps.size := by
+  unfold lastUse
+  dsimp only
+  rw [← Array.foldl_toList]
+  have h₁ : ∀ (l : List Nat) (a : Array Nat), (l.foldl (fun last i => match steps[i]? with
+      | some s => raiseReads i last (reads s)
+      | none => last) a).size = a.size := by
+    intro l
+    induction l with
+    | nil => intro a; rfl
+    | cons i l ih =>
+        intro a
+        rw [List.foldl_cons, ih]
+        split <;> simp [size_raiseReads]
+  have h₂ : ∀ (l : List Ref) (a : Array Nat),
+      (l.foldl (fun last r => last.modify r.node fun _ => steps.size) a).size = a.size := by
+    intro l
+    induction l with
+    | nil => intro a; rfl
+    | cons r l ih => intro a; rw [List.foldl_cons, ih]; simp
+  rw [h₂, h₁]
+  simp
+
+/-- Setting entries to `n` keeps every entry at least `x` where `x ≤ n`. -/
+private theorem le_foldl_modify_const {n x k : Nat} (hx : x ≤ n) :
+    ∀ (l : List Ref) (a : Array Nat), x ≤ a[k]?.getD 0 →
+      x ≤ (l.foldl (fun last r => last.modify r.node fun _ => n) a)[k]?.getD 0
+  | [], _, h => h
+  | r :: l, a, h => by
+      rw [List.foldl_cons]
+      refine le_foldl_modify_const hx l _ ?_
+      rw [Array.getElem?_modify]
+      split
+      · cases ha : a[k]? <;> simp_all
+      · exact h
+
+/-- **Every read is no later than the last use.** A step `i` that reads entry `r.node` of the
+run reads it no later than its last use. -/
+theorem le_lastUse {reads : S → Array Ref} {steps : Array S} {outputs : Array Ref} {i : Nat}
+    {s : S} (hs : steps[i]? = some s) {r : Ref} (hr : r ∈ reads s) (hn : r.node < steps.size) :
+    i ≤ (lastUse reads steps outputs)[r.node]?.getD 0 := by
+  have hi : i < steps.size := (Array.getElem?_eq_some_iff.1 hs).1
+  unfold lastUse
+  dsimp only
+  rw [← Array.foldl_toList]
+  refine le_foldl_modify_const (Nat.le_of_lt hi) _ _ ?_
+  -- The steps' fold: monotone, and step `i` raises the entry to `i`.
+  have hsize : ∀ (l : List Nat) (a : Array Nat), (l.foldl (fun last i => match steps[i]? with
+      | some s => raiseReads i last (reads s)
+      | none => last) a).size = a.size := by
+    intro l
+    induction l with
+    | nil => intro a; rfl
+    | cons i l ih =>
+        intro a
+        rw [List.foldl_cons, ih]
+        split <;> simp [size_raiseReads]
+  have hmono : ∀ (l : List Nat) (a : Array Nat), a[r.node]?.getD 0 ≤
+      (l.foldl (fun last i => match steps[i]? with
+        | some s => raiseReads i last (reads s)
+        | none => last) a)[r.node]?.getD 0 := by
+    intro l
+    induction l with
+    | nil => intro a; exact Nat.le_refl _
+    | cons j l ih =>
+        intro a
+        rw [List.foldl_cons]
+        refine Nat.le_trans ?_ (ih _)
+        split
+        · exact le_raiseReads _ _ _ _
+        · exact Nat.le_refl _
+  have hmem : ∀ (l : List Nat) (a : Array Nat), i ∈ l → a.size = steps.size →
+      i ≤ (l.foldl (fun last i => match steps[i]? with
+        | some s => raiseReads i last (reads s)
+        | none => last) a)[r.node]?.getD 0 := by
+    intro l
+    induction l with
+    | nil => intro a h; simp at h
+    | cons j l ih =>
+        intro a h ha
+        rw [List.foldl_cons]
+        rcases List.mem_cons.1 h with rfl | h
+        · refine Nat.le_trans ?_ (hmono l _)
+          rw [hs]
+          exact le_raiseReads_of_mem hr _ (by omega)
+        · refine ih _ h ?_
+          split <;> simp [size_raiseReads, ha]
+  exact hmem _ _ (List.mem_range.2 hi) (by simp)
+
+/-- **An output's entry is never released.** The last use of an entry that an output reads is
+`steps.size`, after every step. -/
+theorem lastUse_of_output {reads : S → Array Ref} {steps : Array S} {outputs : Array Ref} {r : Ref}
+    (hr : r ∈ outputs) (hn : r.node < steps.size) :
+    (lastUse reads steps outputs)[r.node]? = some steps.size := by
+  unfold lastUse
+  dsimp only
+  rw [← Array.foldl_toList]
+  have hr := Array.mem_toList_iff.2 hr
+  generalize ha : (List.range steps.size).foldl _ (Array.range steps.size) = a
+  have hsa : r.node < a.size := by
+    subst ha
+    have : ∀ (l : List Nat) (b : Array Nat), (l.foldl (fun last i => match steps[i]? with
+        | some s => raiseReads i last (reads s)
+        | none => last) b).size = b.size := by
+      intro l
+      induction l with
+      | nil => intro b; rfl
+      | cons i l ih =>
+          intro b
+          rw [List.foldl_cons, ih]
+          split <;> simp [size_raiseReads]
+    rw [this]; simpa using hn
+  clear ha
+  generalize outputs.toList = l at hr
+  -- Once the entry is `steps.size`, it stays so; the output's own step sets it.
+  have keep : ∀ (l : List Ref) (b : Array Nat), b[r.node]? = some steps.size →
+      (l.foldl (fun last r => last.modify r.node fun _ => steps.size) b)[r.node]? =
+        some steps.size := by
+    intro l
+    induction l with
+    | nil => intro b h; exact h
+    | cons r' l ih =>
+        intro b h
+        rw [List.foldl_cons]
+        refine ih _ ?_
+        rw [Array.getElem?_modify]
+        split <;> simp_all
+  induction l generalizing a with
+  | nil => simp at hr
+  | cons r' l ih =>
+      rw [List.foldl_cons]
+      rcases List.mem_cons.1 hr with rfl | hr
+      · exact keep l _ (by simp [Array.getElem?_modify, Array.getElem?_eq_getElem hsa])
+      · exact ih _ (by simpa using hsa) hr
+
+/-- The entries each step releases: entry `k` at the step of its last use (`last`), when that is
+a step, so an entry that an output reads is released by none. -/
+def releases (last : Array Nat) : Array (Array Nat) :=
+  (List.range last.size).foldl (fun plan k => match last[k]? with
+    | some j => if j < last.size then plan.modify j (·.push k) else plan
+    | none => plan) (Array.replicate last.size #[])
+
+/-- Step `j` releases entry `k` only where `j`, a step, is the last use of `k`. -/
+theorem lastUse_of_mem_releases {last : Array Nat} {j k : Nat}
+    (h : k ∈ (releases last)[j]?.getD #[]) : last[k]? = some j ∧ j < last.size := by
+  unfold releases at h
+  have key : ∀ (l : List Nat) (plan : Array (Array Nat)),
+      (∀ j k, k ∈ plan[j]?.getD #[] → last[k]? = some j ∧ j < last.size) →
+      ∀ j k, k ∈ (l.foldl (fun plan k => match last[k]? with
+        | some j => if j < last.size then plan.modify j (·.push k) else plan
+        | none => plan) plan)[j]?.getD #[] → last[k]? = some j ∧ j < last.size := by
+    intro l
+    induction l with
+    | nil => intro plan h; exact h
+    | cons k' l ih =>
+        intro plan hp
+        rw [List.foldl_cons]
+        refine ih _ ?_
+        intro j k hk
+        split at hk
+        · rename_i j' hj'
+          split at hk
+          · rw [Array.getElem?_modify] at hk
+            split at hk
+            · rename_i hjj
+              subst hjj
+              cases hpj : plan[j']? with
+              | none => simp [hpj] at hk
+              | some a =>
+                  simp only [hpj, Option.map_some, Option.getD_some, Array.mem_push] at hk
+                  rcases hk with hk | rfl
+                  · exact hp j' k (by simpa [hpj] using hk)
+                  · exact ⟨hj', by assumption⟩
+            · exact hp j k hk
+          · exact hp j k hk
+        · exact hp j k hk
+  refine key _ _ ?_ j k h
+  intro j k hk
+  rw [Array.getElem?_replicate] at hk
+  split at hk <;> simp at hk
+
+/-- `values` with the entries at `ids` emptied. -/
+def release {β : Type} (values : Array (List β)) (ids : Array Nat) : Array (List β) :=
+  ids.foldl (fun values k => values.set! k []) values
+
+/-- Releasing entries keeps the size. -/
+theorem size_release {β : Type} (values : Array (List β)) (ids : Array Nat) :
+    (release values ids).size = values.size := by
+  unfold release
+  rw [← Array.foldl_toList]
+  generalize ids.toList = l
+  induction l generalizing values with
+  | nil => rfl
+  | cons k l ih => rw [List.foldl_cons, ih]; simp [Array.set!]
+
+/-- Releasing keeps every entry it does not list. -/
+theorem getElem?_release {β : Type} {values : Array (List β)} {ids : Array Nat} {k : Nat}
+    (hk : k ∉ ids) : (release values ids)[k]? = values[k]? := by
+  unfold release
+  rw [← Array.foldl_toList]
+  have hk : k ∉ ids.toList := fun h => hk (Array.mem_toList_iff.1 h)
+  generalize ids.toList = l at hk
+  induction l generalizing values with
+  | nil => rfl
+  | cons k' l ih =>
+      rw [List.foldl_cons, ih (fun h => hk (List.mem_cons_of_mem _ h))]
+      have : k' ≠ k := fun h => hk (h ▸ List.mem_cons_self)
+      simp [Array.set!, this]
+
+/-- The run of `steps` after `earlier` that releases, after step `j`, the entries `plan` lists at
+`j`: each step runs by `step` on the outputs so far at its id, its outputs are appended, and the
+released entries are emptied, so the id of a step is still the number of entries before it. -/
+def runLive {S : Type} {m : Type → Type} [Monad m] {β : Type}
+    (step : Array (List β) → Nat → S → m (List β)) (plan : Array (Array Nat))
+    (earlier : Array (List β)) (steps : List S) : m (Array (List β)) :=
+  steps.foldlM (fun earlier n => do
+    let outs ← step earlier earlier.size n
+    pure (release (earlier.push outs) (plan[earlier.size]?.getD #[]))) earlier
+
+/-- Entry `k` has been released by a step before `j`. -/
+def Released (plan : Array (Array Nat)) (j k : Nat) : Prop :=
+  ∃ i, i < j ∧ k ∈ plan[i]?.getD #[]
+
+/-- **Releasing keeps a run.** Where each step reads the outputs so far only through the
+references `reads` gives it, and no step reads an entry released before it, the run that releases
+entries and the run that keeps them, from tables that agree on every entry not released, continue
+alike into continuations that agree on tables that agree on every entry not released after the
+last step. -/
+theorem runFrom_bind_eq_runLive {S : Type} {m : Type → Type} [Monad m] [LawfulMonad m] {β γ : Type}
+    {step : Array (List β) → Nat → S → m (List β)} {plan : Array (Array Nat)}
+    {reads : S → Array Ref}
+    (hstep : ∀ (e e' : Array (List β)) (id : Nat) (s : S), e.size = e'.size →
+      (∀ r ∈ reads s, r.read e = r.read e') → step e id s = step e' id s) :
+    ∀ (steps : List S) (e e' : Array (List β)), e.size = e'.size →
+      (∀ k, ¬ Released plan e.size k → e[k]? = e'[k]?) →
+      (∀ t s, steps[t]? = some s → ∀ r ∈ reads s, ¬ Released plan (e.size + t) r.node) →
+      ∀ (F F' : Array (List β) → m γ), (∀ v v', v.size = v'.size →
+        (∀ k, ¬ Released plan (e.size + steps.length) k → v[k]? = v'[k]?) → F v = F' v') →
+      (runFrom step e steps >>= F) = (runLive step plan e' steps >>= F')
+  | [], e, e', hsize, hagree, _, F, F', hF => by
+      simp only [runFrom_nil, runLive, List.foldlM_nil, pure_bind]
+      exact hF e e' hsize (by simpa using hagree)
+  | s :: rest, e, e', hsize, hagree, hsafe, F, F', hF => by
+      rw [runFrom_cons]
+      simp only [runLive, List.foldlM_cons, bind_assoc]
+      have hread : ∀ r ∈ reads s, r.read e = r.read e' := by
+        intro r hr
+        have := hagree r.node (by simpa using hsafe 0 s rfl r hr)
+        simp only [Ref.read, this]
+      rw [← hsize, ← hstep e e' e.size s hsize hread]
+      refine congrArg _ (funext fun x => ?_)
+      simp only [pure_bind]
+      have h := runFrom_bind_eq_runLive hstep rest (e.push x)
+        (release (e'.push x) (plan[e.size]?.getD #[])) (by simp [size_release, hsize])
+        (fun k hk => by
+          have hk₁ : ¬ Released plan e.size k := fun ⟨i, hi, hm⟩ => hk ⟨i, by simp; omega, hm⟩
+          have hk₂ : k ∉ plan[e.size]?.getD #[] := fun hm => hk ⟨e.size, by simp, hm⟩
+          rw [getElem?_release hk₂, Array.getElem?_push, Array.getElem?_push, ← hsize,
+            hagree k hk₁])
+        (fun t s' hs' r hr => by
+          have := hsafe (t + 1) s' (by simpa using hs') r hr
+          simpa [Nat.add_assoc, Nat.add_comm 1 t] using this)
+        F F' (fun v v' hv hvv => hF v v' hv fun k hk => hvv k (by
+          simpa [Nat.add_assoc, Nat.add_comm 1 rest.length] using hk))
+      simpa [runLive] using h
+
+end Live
+
+/-- The references a node reads: an operator node's, and none for an input or a constant. -/
+def Node.reads : Node → Array Ref
+  | .op _ refs => refs
+  | _ => #[]
+
+/-- The entries each step of a graph's run releases: after its last use (`lastUse`), and none
+that an output reads. -/
+def Graph.releases (g : Graph) : Array (Array Nat) :=
+  IR.releases (lastUse Node.reads g.nodes g.outputs)
+
+/-- No step of a graph's run reads an entry released before it, and no output reads a released
+entry. -/
+theorem Graph.not_released (g : Graph) :
+    (∀ (t : Nat) (n : Node), g.nodes[t]? = some n → ∀ r ∈ n.reads,
+      ¬ Released g.releases t r.node) ∧
+    ∀ r ∈ g.outputs, ∀ j, ¬ Released g.releases j r.node := by
+  have hsize := size_lastUse Node.reads g.nodes g.outputs
+  constructor
+  · rintro t n hn r hr ⟨i, hi, hm⟩
+    obtain ⟨hl, -⟩ := lastUse_of_mem_releases hm
+    have hk : r.node < g.nodes.size := by
+      have := (Array.getElem?_eq_some_iff.1 hl).1
+      omega
+    have := le_lastUse (outputs := g.outputs) hn hr hk
+    rw [hl] at this
+    simp at this
+    omega
+  · rintro r hr j ⟨i, -, hm⟩
+    obtain ⟨hl, hi⟩ := lastUse_of_mem_releases hm
+    have hk : r.node < g.nodes.size := by
+      have := (Array.getElem?_eq_some_iff.1 hl).1
+      omega
+    rw [lastUse_of_output (reads := Node.reads) hr hk] at hl
+    cases hl
+    omega
+
+/-- A node's outputs depend on the outputs of earlier nodes only through the values its references
+read. -/
+theorem Node.eval_congr {payload : Payload α} {inputs : List (ErasedValue α)}
+    {e e' : Array (List (ErasedValue α))} {id : Nat} {n : Node}
+    (h : ∀ r ∈ n.reads, r.read e = r.read e') :
+    n.eval payload inputs e id = n.eval payload inputs e' id := by
+  cases n with
+  | input => rfl
+  | const => rfl
+  | op o refs =>
+      have hl : ∀ r ∈ refs.toList, r.read e = r.read e' := fun r hr =>
+        h r (Array.mem_toList_iff.1 hr)
+      simp only [Node.eval, evalOp, runCustom]
+      split
+      · rw [Array.mapM_eq_mapM_toList, Array.mapM_eq_mapM_toList,
+          mapM_congr (l := refs.toList)
+            (g := fun r => do ErasedValue.toSomeTensor (← r.read e'))
+            (fun r hr => by rw [hl r hr])]
+      · rw [mapM_congr (g := fun r => r.read e') hl]
+
+/-- `Graph.eval` by a run that releases each node's outputs after their last use
+(`Graph.releases`), the compiled form of `Graph.eval` (`Graph.eval_eq_evalLive`). -/
+def Graph.evalLive (g : Graph) (payload : Payload α) (inputs : List (ErasedValue α)) :
+    Except String (List (ErasedValue α)) := do
+  let values ← runLive (Node.eval payload inputs) g.releases #[] g.nodes.toList
+  g.outputs.toList.mapM (·.read values)
+
+/-- **Evaluating with releases is evaluating.** For every graph, payload and inputs,
+`Graph.evalLive` returns what `Graph.eval` returns, so it is `Graph.eval`'s compiled form: memory
+follows the values still to be read, not the depth of the graph. -/
+@[csimp] theorem Graph.eval_eq_evalLive :
+    @Graph.eval = @Graph.evalLive := by
+  funext α _ _ _ g payload inputs
+  obtain ⟨hsteps, houts⟩ := g.not_released
+  refine runFrom_bind_eq_runLive (step := Node.eval payload inputs) (reads := Node.reads)
+    (fun e e' id s _ h => Node.eval_congr (payload := payload) (inputs := inputs) (n := s) h)
+    g.nodes.toList #[] #[] rfl (fun _ _ => rfl)
+    (fun t s hs r hr => by simpa using hsteps t s (by simpa using hs) r hr) _ _ ?_
+  intro v v' _ hv
+  exact mapM_congr fun r hr => by
+    simp only [Ref.read, hv r.node (houts r (Array.mem_toList_iff.1 hr) _)]
 
 end TorchLean.IR
 
@@ -790,6 +1542,11 @@ def Graph.WellFormed (g : Graph) : Prop :=
   (∀ i (h : i < g.nodes.size), g.nodes[i].WellFormed (g.OutputBefore i)) ∧
     ∀ r ∈ g.outputs, ∃ q, g.OutputBefore g.nodes.size r q
 
+/-- Every reference of an operator node names an earlier node. -/
+def Graph.TopologicallySorted (G : Graph) : Prop :=
+  ∀ id, id < G.nodes.size → ∀ (o : Operator) (refs : Array Ref),
+    G.nodes[id]? = some (.op o refs) → ∀ r ∈ refs, r.node < id
+
 /-- A node passes `Node.check` exactly when it is well formed with respect to the outputs that
 `portBefore` assigns a port. -/
 theorem Node.check_ok_iff {portBefore : Ref → Option Port} {noun : String} {i : Nat} {n : Node} :
@@ -834,5 +1591,24 @@ theorem Graph.check_ok_iff {g : Graph} : g.check = .ok () ↔ g.WellFormed := by
     exact propext portBefore_eq_some_iff
   unfold check WellFormed
   simp only [checkWith_ok_iff, Node.check_ok_iff, hrel]
+
+/-- A well-formed graph is topologically sorted: every reference of an operator node names an
+earlier node. -/
+theorem Graph.WellFormed.topologicallySorted {g : Graph} (h : g.WellFormed) :
+    g.TopologicallySorted := by
+  intro id hid o refs hn r hr
+  have hw := h.1 id hid
+  rw [Array.getElem?_eq_getElem hid, Option.some.injEq] at hn
+  rw [hn] at hw
+  rcases o with ⟨ins, outs, o⟩
+  obtain ⟨hall, -⟩ := hw
+  obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem (Array.mem_toList_iff.2 hr)
+  obtain ⟨q, ⟨hlt, -⟩, -⟩ := hall.get (by simpa using hi) (by simpa [hall.length_eq.symm] using hi)
+  simpa using hlt
+
+/-- A graph that passes `Graph.check` is topologically sorted. -/
+theorem Graph.topologicallySorted_of_check {g : Graph} (h : g.check = .ok ()) :
+    g.TopologicallySorted :=
+  (check_ok_iff.1 h).topologicallySorted
 
 end TorchLean.IR

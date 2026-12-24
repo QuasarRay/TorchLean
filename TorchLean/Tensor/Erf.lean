@@ -105,7 +105,7 @@ theorem continuous_erf : Continuous erf :=
   differentiable_erf.continuous
 
 /-- The error function is strictly increasing. -/
-theorem strictMono_erf : StrictMono erf :=
+theorem erf_strictMono : StrictMono erf :=
   strictMono_of_deriv_pos fun x => by
     rw [deriv_erf]
     positivity
@@ -130,8 +130,8 @@ theorem tendsto_erf_atBot : Tendsto erf atBot (𝓝 (-1)) := by
 
 /-- The error function stays below `1`. -/
 theorem erf_lt_one (x : ℝ) : erf x < 1 :=
-  (strictMono_erf (lt_add_one x)).trans_le
-    (strictMono_erf.monotone.ge_of_tendsto tendsto_erf_atTop (x + 1))
+  (erf_strictMono (lt_add_one x)).trans_le
+    (erf_strictMono.monotone.ge_of_tendsto tendsto_erf_atTop (x + 1))
 
 /-- The error function stays above `-1`. -/
 theorem neg_one_lt_erf (x : ℝ) : -1 < erf x := by
@@ -199,7 +199,7 @@ theorem erf_erfinv {y : ℝ} (hy : y ∈ Ioo (-1 : ℝ) 1) : erf (erfinv y) = y 
 
 /-- `erfinv` is a left inverse of `erf` everywhere. -/
 theorem erfinv_erf (x : ℝ) : erfinv (erf x) = x :=
-  Function.leftInverse_invFun strictMono_erf.injective x
+  Function.leftInverse_invFun erf_strictMono.injective x
 
 /-- `erfinv` is smooth on `(-1, 1)`. Near `erf a` it agrees with the local inverse that Mathlib's
 inverse function theorem gives for `erf` at `a`, where the slope `2 / √π exp (-a²)` is positive,

@@ -44,6 +44,18 @@ open TorchLean.Shape (size)
 namespace TorchLean
 namespace LibTorch
 
+/-- What the entries of a buffer of the CUDA tape stand for. Every buffer holds a floating-point
+format; a Boolean or index port reads only a buffer of its own contents, and a value port only
+values. -/
+inductive Contents where
+  /-- Scalars of the tape. -/
+  | value
+  /-- Booleans, `1` where one holds and `0` elsewhere, as a comparison's output is. -/
+  | bool
+  /-- Indices below one bound, whole numbers in binary64, as a sort's index output is. -/
+  | index
+  deriving DecidableEq, Repr
+
 /--
 Runtime, shape-erased CUDA buffer.
 
@@ -56,10 +68,9 @@ structure SomeBuffer where
   /-- Device buffer. Its length is expected to be `Shape.size shape` and its dtype is retained
   natively. -/
   buffer : Buffer
-  /-- Whether the buffer is Boolean data: `1` where it holds and `0` elsewhere, in a floating-point
-  dtype, as a comparison's output is. A Boolean port reads only such a buffer
-  (`Tape.requireBool`). -/
-  bool : Bool := false
+  /-- What its entries stand for. A Boolean port reads only Booleans (`Tape.requireBool`) and an
+  index port only indices (`SomeBuffer.readIndices`). -/
+  contents : Contents := .value
 
 namespace SomeBuffer
 
@@ -119,6 +130,30 @@ def add (a b : SomeBuffer) : Result SomeBuffer := do
   let b ← validate b
   pure { shape := a.shape, buffer := Buffer.add a.buffer b.buffer }
 
+/-- The indices of shape `s` below `bounds` that `stored` holds, read back to the host. A buffer of
+other contents or another shape, a tuple of indices (`bounds` of another length than one), which no
+entry keeps on the device, and an entry that is not a whole number below its bound are errors. -/
+def readIndices (stored : SomeBuffer) : (bounds : List Nat) → (s : Shape) →
+    ExceptT String IO (Tensor (Port.IndexTuple bounds) s)
+  | [n], s => do
+    unless stored.contents = .index do
+      throw "autograd: cuda: a node of other data where indices are expected"
+    unless stored.shape = s do
+      throw s!"autograd: cuda: indices of shape {stored.shape} where {s} is expected"
+    let words ← ExceptT.mk do
+      try pure (.ok (← Buffer.toFloatArrayIO stored.buffer)) catch e => pure (.error (toString e))
+    let mut indices : Array (Port.IndexTuple [n]) := Array.mkEmpty words.size
+    for w in words do
+      let p := w.toUInt64
+      if h : p.toNat < n then
+        if p.toFloat == w then
+          indices := indices.push ⟨p.toNat, h⟩
+          continue
+      throw s!"autograd: cuda: {w} is not an index below {n}"
+    if h : indices.size = Shape.size s then pure (Tensor.ofArray indices h)
+    else throw s!"autograd: cuda: {indices.size} indices where {Shape.size s} are expected"
+  | _, _ => throw "autograd: cuda: index tuples have no device form"
+
 end SomeBuffer
 
 /-- A device workspace buffer kept on a node, shaped by its length. -/
@@ -137,12 +172,13 @@ instance : GradValue SomeBuffer where
     discard <| SomeBuffer.validate { shape := v.shape, buffer := g.buffer }
   add := SomeBuffer.add
 
-/-- The CUDA zero gradient of a value: zeros of its shape in its buffer's format, also for a node
+/-- The CUDA zero gradient of a value: zeros of its shape in its buffer's format, of its contents
+(the zero of a Boolean or index node, which no gradient reaches, is no value), also for a node
 whose buffer is an empty stand-in for a value it does not keep (`scoresNode` in
 `TorchLean.NN.LibTorch.Kernel`). -/
 instance : GradZero SomeBuffer where
   zerosLike v :=
-    { shape := v.shape, buffer := Buffer.zerosLike v.buffer (Shape.size v.shape).toUInt32 }
+    { v with buffer := Buffer.zerosLike v.buffer (Shape.size v.shape).toUInt32 }
 
 namespace Tape
 
@@ -322,15 +358,15 @@ def addSparseGrad (t : Tape SomeBuffer) (gradsRef : IO.Ref SparseGradMap)
       | .error msg =>
           Buffer.release g.buffer
           throw <| IO.userError msg
-    let grads ← gradsRef.get
-    match grads.get? id with
+    -- `modify` takes the map out of the reference, so an insertion updates it in place.
+    match (← gradsRef.get).get? id with
     | none =>
         -- The map keeps a copy and the contribution is retired, so the map is the only owner of
         -- what it keeps.
         let owned : SomeBuffer := {
           shape := contribution.shape
           buffer := Buffer.copy contribution.buffer }
-        gradsRef.set (grads.insert id owned)
+        gradsRef.modify (·.insert id owned)
         Buffer.release contribution.buffer
     | some old =>
         if _hOld : old.shape = node.value.shape then
@@ -341,7 +377,7 @@ def addSparseGrad (t : Tape SomeBuffer) (gradsRef : IO.Ref SparseGradMap)
                 Buffer.release contribution.buffer
                 throw <| IO.userError msg
           Buffer.release old'.buffer
-          gradsRef.set (grads.insert id summed)
+          gradsRef.modify (·.insert id summed)
           Buffer.release contribution.buffer
         else
           Buffer.release contribution.buffer
@@ -390,12 +426,11 @@ def sparseSweep (t : Tape SomeBuffer) (gradsRef : IO.Ref SparseGradMap) (retain 
         throw <| IO.userError msg
   retire _ id := do
     if !retain id then
-      let current ← gradsRef.get
-      match current.get? id with
+      match (← gradsRef.get).get? id with
       | none => pure ()
       | some stale =>
           Buffer.release stale.buffer
-          gradsRef.set (current.erase id)
+          gradsRef.modify (·.erase id)
   accumulate _ contributions := do
     try
       for (parentId, contribution) in contributions do

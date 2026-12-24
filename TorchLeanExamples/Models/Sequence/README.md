@@ -75,9 +75,9 @@ one-hot vectors are allocated or multiplied. `GPT2.samplesFromCorpus` tokenizes 
 cuts each window's input and shifted target when a batch asks for it. The generating commands share the sampling loop of `TorchLean.NN.Text.Generation`.
 
 `GPT2BlockBound.lean` is a theorem file, not a command. `sqrt_sum_sq_block_sub_le` evaluates the
-Transformer block rounding bound of `TorchLean/Verify/RuntimeApprox/TransformerBlock.lean` at the
+Transformer block rounding bound of `TorchLean/Verify/Roundoff/TransformerBlock.lean` at the
 sizes of GPT-2 small, under the nearest rounding of
-`TorchLean/Verify/RuntimeApprox/TransformerBlock/Nearest.lean` in `binary32` and `binary64`. By
+`TorchLean/Verify/Roundoff/TransformerBlock/Nearest.lean` in `binary32` and `binary64`. By
 `nearest_block_eq_forward` it covers the op-table block run at `Rounded format`.
 
 The text training commands, `text_gpt2` and `gpt_adder` write a `TrainLog` JSON with

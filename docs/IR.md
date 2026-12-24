@@ -64,7 +64,7 @@ TorchLean has these producers of IR:
 
 - TorchLean model code lowers supported fragments into the IR for execution, inspection and
   verification (`IR.lowerForward`).
-- The PyTorch `torch.export` capture (`python/torchlean/_artifact.py`) records the positional
+- The PyTorch `torch.export` capture (`languages/python/torchlean/_artifact.py`) records the positional
   tensor arguments of its graph signature, unused ones included, and writes each as an input step
   at its argument position; its other nodes become typed steps. It lowers `torch.cond`,
   `while_loop`, `map` and sizes read from data to the IR's flows after dropping the nodes that give
@@ -74,7 +74,7 @@ TorchLean has these producers of IR:
   one, is an operand after the node's input, with the weight in PyTorch's layout: output channels
   and then each group's input channels for a convolution, output and then input features for a
   linear map. Lean decodes and checks the artifact.
-- The ONNX importer (`python/torchlean/onnx.py`, [docs/ONNX.md](ONNX.md)) translates each ONNX
+- The ONNX importer (`languages/python/torchlean/onnx.py`, [docs/ONNX.md](ONNX.md)) translates each ONNX
   operator into `jax.lax` calls from its schema, as the StableHLO importer does, and lowers the
   trace with the Jaxpr capture, so it shares that capture's table of operators. Shape computations
   fold at import for the given input shapes. The graph inputs are input steps in the graph's order,
@@ -82,7 +82,8 @@ TorchLean has these producers of IR:
   with an initializer default is refused unless `--bind-defaults` binds it to its default.
   Pooling and matrix products are the IR's `pool` and `matmul` (`torchlean.jaxpr.ir_operator`).
   `TorchLean.IR.Imported` loads such a document as a model whose state is the listed inputs.
-- The Jaxpr capture (`python/torchlean/jaxpr.py`) lowers static tensor computations to a typed
+  A session runs that model at one scalar, and the program's constants are rounded to it.
+- The Jaxpr capture (`languages/python/torchlean/jaxpr.py`) lowers static tensor computations to a typed
   artifact in a capture document. Its tensor arguments are input steps in order, each with its own
   shape and dtype. It lowers `cond`, `scan` and `while` by partial evaluation, and a `cond` or
   `while` that the capture does not decide to the IR's flows, again after dropping the nodes that
@@ -90,12 +91,12 @@ TorchLean has these producers of IR:
   flow of programs under the reference runtime (`TorchLean.JAX.load_ok`), which runs FloatLib
   arithmetic at each declared binary precision and Booleans and integer words natively (see the
   [JAX example](../home_page/examples/jaxpr/index.md)).
-- The StableHLO importer (`python/torchlean/stablehlo.py`) reads a module, as MLIR text or
+- The StableHLO importer (`languages/python/torchlean/stablehlo.py`) reads a module, as MLIR text or
   bytecode, from JAX, TensorFlow or torch_xla. It runs each operation as the `jax.lax` calls of the
   specification's semantics and lowers the trace with the Jaxpr capture, so the two share one table
   of operators, and its document has the frontend `stablehlo`. `torchlean.verify` checks and runs
   it, while `TorchLean.JAX.load` reads only Jaxpr documents.
-  [python/README.md](../python/README.md#stablehlo) lists the operations of the specification that
+  [languages/python/README.md](../languages/python/README.md#stablehlo) lists the operations of the specification that
   it maps and those it refuses.
 - Verification examples can build small graphs with `Graph.Builder` when the graph itself is the
   artifact under study.
@@ -117,7 +118,8 @@ graph input at its argument position, a constant, a registered operator given by
 (`Op.encode`) with one reference per input port, a conversion, a call, a platform step, a pullback
 step or an assertion. Each step (`Artifact.Step`) carries its element type or none and, at a
 constant step, its words. The JSON stores these in three columns of one length, `nodes`, `scalars`
-and `constants`. The module docstring of `TorchLean/NN/IR/Artifact.lean` gives the JSON of the
+and `constants`. An artifact may also have `"names"`, the names of its steps ([Names](#names)). The
+module docstring of `TorchLean/NN/IR/Artifact.lean` gives the JSON of the
 input, constant, operator, conversion, call and platform steps, and the JSON of pullback steps and
 assertions is given [below](#calls-conversions-platform-steps-pullbacks-and-assertions).
 
@@ -157,9 +159,31 @@ by element type, shape and complete interchange words, and the name of the captu
 Its `"declared_types"` give, for each value the capture lowered, the step output that holds it and
 the element type and shape that the framework's own metadata records for it.
 
+The captures write documents of version 2 (`TorchLean.IR.documentVersion`): the JSON keeps the
+structure, names and types, and the tensors are in a safetensors file beside it. The document's
+`"version"` is 2 and its `"tensors"` names the file, and each tensor (a constant of the artifact,
+an argument, a reference output, a step output a run kept) is the name of an entry of the file in
+place of the array of its words. An entry's bytes are the words, each little-endian in the bytes of
+one element of the entry's dtype. The captures write a tensor at its own dtype where safetensors
+has one (`F32`, `BF16`, `I64`, `BOOL`, ...) and at the unsigned dtype of its width otherwise, so
+other tools read the file as the tensors it holds, and two equal tensors are one entry.
+`TorchLean.IR.Tensors` reads the file with the proven safetensors reader
+(`Checkpoint.Safetensors.decode`). A name is read at the type the document declares for the tensor:
+the entry must have that element type's dtype, or the unsigned dtype of its width, and the declared
+shape or a flat one (`IR.holds`), and any other entry is refused. `Tensors.words_entry` proves that
+an entry reads as the words its bytes were written from, which are the words of the array form
+(`Tensors.words_toJson`). Every loader below takes the tensors, none by default.
+`TorchLean.IR.readDocument` reads a document and the file beside it, and the Python extension takes
+the same bytes from memory. A document without `"version"` is of version 1, every tensor an array of
+words, and still loads. Every loader refuses a version it does not know (`IR.checkVersion`), so a
+document of a later format is an error and not a misreading. Lean writes version 1,
+and so do the `.lean` exports, whose proofs reduce the embedded JSON, `torchlean.verify`'s `.json`
+exports and run records, and `torchlean.export`'s and the Hugging Face bridge's graphs; `torchlean.write_document` writes
+version 2.
+
 `TorchLean.IR.load` loads the artifact under the reference runtime with no registered custom
 operation or call, and `TorchLean.IR.load_ok` proves that the program it returns passes
-`Program.check .reference` and its payload `Payload.check`. `load` then requires the program to give
+`Program.check` at the reference runtime (`IR.Program.Machine.reference`) and its payload `Payload.check`. `load` then requires the program to give
 every declared value its declared element type and shape (`TorchLean.IR.checkDeclared`), and
 `TorchLean.IR.load_declared` proves that a loaded program does. A lowering that changes a declared
 value's type therefore fails to load, with a message `IR types: ...` that names the value, the type
@@ -175,32 +199,329 @@ that the frontend is `jaxpr` and then runs `loadFlow`, and `TorchLean.JAX.load_o
 what `loadFlow_ok` proves for every block's program and payload.
 
 The checker (`TorchLean.Capture.check`) and the error budgets of `TorchLean.Verify.Capture.Error`
-load documents with `loadFlow` and run a flow by `Flow.eval` in `Flow.programs .reference`; the
+load documents with `loadFlow` and run a flow by `Flow.eval` in `Flow.programs Program.Machine.reference`; the
 checker loads for the device of the document's `reference_platform`. The checker's `types` finding
 also checks that a flow's blocks compose (`TorchLean.IR.Flow.types`): each block must be given the
 values its arguments read, in every typing that some path through the flow's branches and loop
 iterations gives them, whether or not a run takes that path. Values that come straight from the
-flow's arguments are left to execution. `TorchLean.IR.loadArguments` reads the arguments under a
-runtime, and `TorchLean.IR.Program.Value.words` gives back the element type, shape and words of a
-value.
+flow's arguments are left to execution. A `types` request without `execute` or `compare` loads with
+`TorchLean.IR.loadPrograms`, which checks each constant's word count and bounds at its type, each
+tensor's bound computed once, without decoding the words (`Program.PortType.checkWords`, which
+`PortType.decode_of_checkWords` shows the decoder then reads), and `loadPrograms_ok` proves for its
+programs what `loadFlow_ok` proves. `TorchLean.IR.loadArguments` and `TorchLean.IR.loadOutputs`
+read the arguments and the reference outputs under a runtime, `TorchLean.IR.loadDevice` the device
+of the `reference_platform`, and `TorchLean.IR.Program.Value.words` gives back the element type,
+shape and words of a value. A document may also carry a `"witness"` and the `"settings"` of its run
+([Witnesses and certificates](#witnesses-and-certificates)); loading reads neither.
+
+### Names
+
+The frontends know more about a step than its position: the module it ran in, the function it was
+computed in, the `let` that bound it. An artifact keeps that in an optional sidecar,
+`"names"` (`TorchLean.IR.Names`), one entry per step by position:
+
+```json
+"names": {"version": 1, "paths": [[], [["layers", "0", "mlp"]]], "calls": [[], []],
+          "let": [[], []], "phase": [null, "forward"], "role": [null, null]}
+```
+
+An entry has the step's layer paths, one list of segments per name (a module reachable by two
+paths has both), the functions it was computed in and the `let` names of its values (innermost
+first), its phase (`forward`, `backward`) and, for a constant, its role (`params`, `buffers`,
+`constants`). A name the frontend does not give stays empty. Inputs, outputs and activations are
+what the program says they are, so they are not recorded.
+
+Where the names come from:
+
+| frontend | paths | calls | other |
+|---|---|---|---|
+| PyTorch | `nn_module_stack`, the dotted path of `named_modules()` (Hugging Face's names), plus every alias of a shared module | | parameters, buffers and lifted constants get their own path and role |
+| JAX | the name stack (`jax.named_scope`, `jax.named_call`) | the functions of the `jax.jit` calls | `backward` under `transpose(…)`, `forward` under `jvp(…)`; pytree arguments get their key paths |
+| StableHLO | the operation's `loc("…")` name, read as a name stack | the `func.call` stack and `jit(f)` in the location | |
+| ONNX | the node's name, split at `/` and `.` | | initializers get their name as path and the role of their state entry |
+| Lean | the layer index of an `nn.Sequential` (`IR.lowerSequential`) | the definitions the recorder unfolds, and the function itself | the `let` names (`record_named_function%`) |
+
+A Lean model's paths are the indices of its top-level layers: the steps inside a layer that runs
+models of its own, such as a residual block, have that layer's index.
+
+A spec, written in SpecLib's [`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean), reads
+these names in its scopes: `for lap:` selects the steps computed for the `let` value `lap`,
+`for calls to laplacian:` those computed in a call of `laplacian`, and `for layers "1":` those of
+layer `1`.
+
+Nothing that checks, loads, runs or differentiates a program reads the names, so a program runs the
+same with or without them. An artifact without names is written without the member, exactly as
+before, and `Names.ofJson_toJson` and `Artifact.ofJson_toJson` prove the round trip of every sidecar
+and every artifact. Decoding checks the version and that the five columns have one length, and
+checks nothing against the steps: a step past the last entry has no names.
+
+The transformations keep the names. `Program.graph?` gives one node per step at the step's
+position (`Program.step_graph?`), the setters such as `Graph.withLeftFold` change nodes in place, a
+capture read as a model keeps them (`Imported.bundle`) and so does its lifted form
+(`LoweredGraph.lift`: `Graph.liftConsts` keeps every node in place). `IR.lowerForward` names the
+nodes recorded inside named regions. A Lean program opens a region with `Ops.scoped`; only the
+recorder honors it, every other interpreter runs the computation unchanged (`Ops.scoped_of_none`),
+and `nn.Sequential.forwardStateNamed_eq` says the named forward of a model is its forward there.
+
+### Witnesses and certificates
+
+A capture says what ran, in the program's own orders. A spec may allow more: another order for a
+sum, another schedule for an attention, outputs a few steps of their format away. The `certify`
+request checks a run against that freedom.
+
+The freedom comes resolved step by step, as `IR.Choices` (`TorchLean/NN/IR/Choices.lean`): a
+default entry and one entry, or `null` for the default, per step id. An entry has an order rule
+(`pinned` keeps the program's orders, `covering` admits every order that reads each entry and the
+start value once, `anyStart` also the orders that read an identity start any number of times), the
+only orders a listed order site may run in, the schedules a listed schedule site may run beside its
+own, how many steps of its format each output entry may lie from the computed one, whether a dot
+product may fuse a product into the addition that takes it, and the formats its partial sums may be
+kept in (`"own"`, the result's; `"any"`, every format that holds the result's exactly; or a list):
+
+```json
+{"version": 1, "default": {"rule": "pinned", "orders": [], "schedules": [], "steps": 0,
+                           "fma": false, "accumulate": "own"},
+ "entries": [null, {"rule": "covering", "orders": [["order", ["pairwise", "leftFold"]]],
+                    "schedules": [], "steps": 1, "fma": true, "accumulate": ["float32"]}]}
+```
+
+What the implementation did goes into the document's optional `"witness"`: by step id, strictly
+increasing, the order of each order site (a site it leaves out ran in the program's own order, or in
+one it doesn't know), the schedule of each schedule site, the tree of the dot products of a `matmul` or `contract` step with its fused products, the
+format of their partial sums, and the outputs of an operator or pullback step where they may differ
+from the computed ones:
+
+```json
+{"version": 1, "steps": [[1, {"orders": {"order": "pairwise"}}],
+                         [2, {"dot": [[[null, {"fma": 0}], {"fma": 1}], 2], "accumulate": "float32"}],
+                         [3, {"values": [V]}]]}
+```
+
+In a dot tree `null` is the zero, an index a term whose product is rounded, `{"fma": i}` a term
+fused into the addition that takes it, and `[left, right]` a node; the tree gives the order of the
+step, so it comes without `orders`.
+
+`Witness.checkDocument` (`TorchLean/Verify/Witness/Check.lean`) runs the program once on the
+reference runtime: each operator step at its witnessed choice, where its entry admits that choice,
+keeping its witnessed outputs where they lie within the entry's steps of the computed ones, and
+then it compares the program's outputs with the reference outputs. Each step runs once, so the
+check is linear in the run and the witness. `Witness.checkDocument_sound`
+(`TorchLean/Verify/Witness.lean`) says what a pass means: the document loads, and its reference
+outputs match, under the NaN policy, outputs the program allows under the choices
+(`Witness.Certified`), whoever produced the run and the witness. Under the empty choices those are
+the evaluator's outputs (`Witness.certified_empty`), the ones `compare` checks against. The check
+isn't vacuous: the evaluator's own outputs pass with no witness under every choices that keep each
+operator as it is (`Witness.check_eval`). `Witness.ofOrders` writes the witness of a kernel whose
+orders `TorchLean.Reveal` recovered, and an artifact with control flow is not certified.
+
+The steps of an entry count from the output computed at the choice, in the output's format
+(FloatLib's `Arithmetic.within?`), not from the correctly rounded value. Without a dot tree or an
+accumulator, partial sums are kept in the format of the result and every product is rounded, as
+`Op.invokeAt` computes; with them, every entry is computed along the tree (`Op.invokeDot`), in the
+accumulator format with the operands converted to nearest and the result converted back once, as
+FloatLib's `Model.reduceAlong` evaluates a reduction. `Op.dotSpec` is that reading of fused products
+and accumulator formats, and each dot product keeps all its partial sums in one format.
+
+A run may also record the settings in force, under the frameworks' own names, what it asked for and
+what it read back (`"settings"`, `Capture.Settings` in `TorchLean/Verify/Capture/Settings.lean`):
+
+```json
+{"version": 1, "requested": [["torch.get_float32_matmul_precision", "highest"]],
+ "read_back": [["torch.backends.cuda.matmul.allow_tf32", false]]}
+```
+
+Nothing in the checker reads them, and its outputs per step are the `values` of its witness.
+Checkers that don't know these members ignore them.
+
+Written by hand, these choices are JSON. In Lean they come from settings, below.
+
+### Runs under settings
+
+`TorchLean.IR.Settings` says what a run of a typed program may do: at each step, the settings in
+force there and at its parts, each a `Code` with the line it came from. `choicesOf S p` resolves
+them on the program `p` into the choices above, and refuses a setting that a step can't honor,
+naming the line and the step. `traces_of_choicesOf` proves that under those choices every trace of
+the program is one the settings allow (`TorchLean/Verify/Run/Settings.lean`). A whole example, a sum
+of four numbers in the pairwise order:
+
+```lean
+import TorchLean.Verify.Run.Explain
+
+open TorchLean TorchLean.IR
+
+/-- The sum of four binary32 entries. -/
+def p : TypedProgram :=
+  opProgram (.binary .binary32)
+    (Op.reduce (s := [4]) .sum (List.finRange _) false (fun h => nomatch h))
+
+/-- Every sum in the pairwise order, and every function correctly rounded. -/
+def S : Settings := .every
+  [⟨"sum_order = pairwise", .orders (· == .pairwise) (some [.pairwise]) (by simp)⟩,
+   ⟨"ulps = 0", .steps 0⟩]
+
+/-- The input `1, 2, 3, 4`, by its binary32 words. -/
+def x : Array (IR.Program.Value .reference) :=
+  match loadValue .reference (tensorToJson (.binary .binary32) [4]
+      #[0x3F800000, 0x40000000, 0x40400000, 0x40800000]) with
+  | .ok v => #[v]
+  | .error _ => #[]
+
+#explain p under S on lean        -- which kernel takes each step, and why
+#eval run p under S on lean x     -- plan, run, record
+```
+
+`#explain` evaluates `p` and `S` as compiled code, so a file that starts with `module` has to
+`meta import` the modules that define them.
+
+The empty settings `{}` are TorchLean's defaults. They admit any order of a sum that reads each entry
+once and the start value any number of times, each function within the op table's bound, fused
+products, partial sums in the result's format or in a binary format that holds all its values, and,
+of the shortcut words (`Shortcut.words`), only `excess_precision`: a step computed in a wider binary
+format and stored in its own.
+
+`run p under S on B x` works out the whole plan before anything runs, on one of three backends:
+
+- `lean`, TorchLean's evaluator and the kernels registered with `@[kernel op]`;
+- `cuda`, LibTorch on the GPU, at binary32 or binary64;
+- `xla`, the module TorchLean writes, on XLA. `TORCHLEAN_XLA` names a Python with JAX 0.12.1 or
+  later, and `TORCHLEAN_XLA_PLATFORM` is `cpu` (the default), `cuda` or `tpu`. Without
+  `TORCHLEAN_XLA`, `run` refuses and `#explain` still works.
+
+At each step the plan takes a kernel whose choices the settings admit, one proved before one proved
+for a Lean model of it, and that before one with no proof. On `lean` the registered kernels come
+first, whatever backs them, and the evaluator runs the steps none of them serves. On `cuda`, where the
+settings leave an order free, a kernel that runs in an order we know (the pairwise one) comes before
+one in an order of LibTorch's own, because then the check can recompute the step. The plan also says
+at which choice the backend's own entry is called, where that isn't the one the kernel runs at, and
+every setting of the backend it sets, with its value. Then `run` sets those, runs, and records a
+capture document. A program that a capture document can't hold (index tuples as an input or an
+output, a custom operation, a call) is refused first.
+
+A plan that takes a kernel with no proof has its run checked against `S` before you get it. A kernel
+proved for a Lean model of it isn't checked that way: that the native code agrees with the model is
+tested on fixtures. `checkRecord S text` checks a recorded run on its own, and `checkRecord_allowed`
+says what an accepted one means.
+
+Some orders stay unknown: most of XLA's, and those of LibTorch's convolutions and attention, for
+example. Where the record doesn't give the order, the check first tries the program's own. If that
+doesn't agree at a `reduce` sum, a `linear`, a matrix product or a contraction, it falls back to the
+bound that holds in every order, and the verdict is `withinBound`. That bound speaks only of finite
+outputs. Every other operator with an order to choose, such as a mean, a convolution, an attention or a
+normalization, has no such bound, and neither has a sum with an infinite or NaN entry: its finite
+entries are still checked within it, and the others have to be those of the program's own order. The check then keeps that step's recorded outputs, checks every
+other step against them, and answers `undecided` with the steps in question, and with those it could
+check only within their bound: it hasn't found anything wrong, and it doesn't say that the settings
+allow the run. `#explain` names the steps whose operator has no such bound. A run records every order its plan
+knows, the operator's own too, so a wrong kernel at a known order is an error, and so is a wrong
+maximum or minimum at any order, but for NaN words. An operator that adds terms without an order to
+choose, such as `rfft`, is computed in its rule's order, so a backend that adds them in another is
+refused where the bits differ.
+
+A NaN is the other thing the check can't settle. Which sign and payload a sum, a maximum or a function
+such as `log` gives it is up to the order and the processor: on x86, `inf - inf` is a NaN with the
+sign set, where TorchLean's has it clear. If the recorded outputs of an operator with an order to
+choose, or of a function with an accuracy bound, are the recomputed ones except that some NaNs have
+other words, the check keeps them too, and the verdict is `undecided` with that step. Such a NaN has
+to be a quiet one or within the steps the settings allow, unless the operator only selects an entry,
+as a maximum does. At every other operator a recorded NaN has to have the recomputed word, since a
+negation or a bitcast fixes it. The program's own outputs match with any NaN for a NaN, so a run can
+be `allowed` as it is and `undecided` or refused with `{ full := true }`, which records every step's
+words.
+
+The capture document holds the program, the arguments and the outputs, and beside them:
+
+- `"witness"`, the choices each step ran at, with the outputs of the steps whose kernel doesn't run at
+  one known choice exactly (all of them under `{ full := true }`);
+- `"settings"`, what the run set and read back, under the framework's names;
+- `"node_hashes"`, one hash per step that has words: 64-bit FNV-1a over each output's rank and
+  extents, as eight little-endian bytes each, and its words, as eight little-endian bytes for each 64
+  bits of the element type (`outputsHash`). A refused check names the first step whose hash the
+  recomputed run doesn't give;
+- `"fingerprint"`, the hashes of the resolved choices and of the program, the backend, Lean's version
+  and the platform (`Fingerprint`), for whoever compares two captures. No check reads it.
+
+`@[kernel op]` registers a kernel of your own (`OpKernel`) with the `lean` backend, and only there. It
+goes on the proof that the kernel honors the choice it claims at every binary format and size it is
+given for (`OpKernel.Honors`), or, as `@[kernel op, checked]`, on a definition without a proof, and
+then every run that uses it is checked. The proof is about the program of the kernel's one operator,
+so inside a larger program the plan lists the kernel as trusted. It also lists the code that the proof
+isn't about: what the kernel runs in place of a Lean definition (`@[extern]`, `@[implemented_by]`), and
+the definitions whose bodies your module can't see. A kernel whose choice
+fuses products can be registered, but it serves no step, since a record couldn't name its tree.
+`#explain` lists what is registered for each step next to the kernel it picks.
+
+A kernel that runs on a device needs a backend of its own: an instance of `Runs` for its programs and
+a name, with a kernel table (`Backend.KernelTable`) whose rows say what each kernel honors and what
+backs it. What all this trusts is in [TRUST_BOUNDARIES.md](TRUST_BOUNDARIES.md#runs-under-settings).
+
+SpecLib's [`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean) lets you
+write `S` in words. Its `run`, `#explain` and `check` turn the spec into the `Settings` above and hand
+those to TorchLean, so nothing runs differently because a spec asked for it.
 
 ### The op table
 
-The PyTorch capture in `python/torchlean/` and the Jaxpr capture (`python/torchlean/jaxpr.py`) lower
-their graphs to these steps (`_artifact.lower` in `python/torchlean/_artifact.py`). The StableHLO
-importer (`python/torchlean/stablehlo.py`) and the ONNX importer (`python/torchlean/onnx.py`) lower
+The PyTorch capture in `languages/python/torchlean/` and the Jaxpr capture (`languages/python/torchlean/jaxpr.py`) lower
+their graphs to these steps (`_artifact.lower` in `languages/python/torchlean/_artifact.py`). The StableHLO
+importer (`languages/python/torchlean/stablehlo.py`) and the ONNX importer (`languages/python/torchlean/onnx.py`) lower
 through the Jaxpr capture. All four read the facts they need from
-Lean's op table, `TorchLean.IR.opTable` in `TorchLean.NN.IR.Table`, which `verify ir --op-table` and
-the Python binding `op_table` return. The table holds the format name, the wire version, the flow
-version, the JSON of each element type, the codec's codes and the typed forms of the pointwise
-operators (`Pointwise.Entry.form?`). A form's steps are written as templates (`Pointwise.Template`)
-whose operand shape, `{"operand_shape": null}`, a capture sets to the node's shape, and
-`Pointwise.Entry.form?_records` proves that this gives the form's records at every shape. Lean
-checks every step when it loads the artifact.
+Lean's op table, `TorchLean.IR.opTable` in `TorchLean.NN.IR.Table`, which `torchlean_check --op-table`
+(or `verify ir --op-table`) and the Python extension's `op_table` return. The table holds the format
+name, the wire version, the flow version, the JSON of each element type, the codec's codes and the
+typed forms of the pointwise operators (`Pointwise.Entry.form?`). A form's steps are written as
+templates (`Pointwise.Template`) whose operand shape, `{"operand_shape": null}`, a capture sets to
+the node's shape, and `Pointwise.Entry.form?_records` proves that this gives the form's records at
+every shape. Lean checks every step when it loads the artifact.
+
+The table also carries the columns that specs name operators by (`Op.Columns.rows` in
+`TorchLean/Tensor/Op/Columns.lean`, all read off the declaration of `TorchLean.Op`). `kinds` lists
+the op kinds, and `columns` gives each tag the kinds and spec names its operators may take (`reduce`
+is `sum`, `prod`, `amax` or `amin`; `conv{r}d` stands for every rank), the names of its ports, its
+stages with what each is (attention's `scores` and `weights`, a norm's `statistics`, a scan's
+`state`, and flash's `row_max` and the rest under the online schedule), the names of its
+attributes (`dim`, `keepdim`, `stride`, `ceil_mode`) and axes (attention's `keys`, a reduction's
+`reduced`), and its accuracy entry: the function's range, order and exact points, each backend's
+bound at each precision with its source, proved, documented or measured, and the default `ulps` at
+each precision. In Lean, `Op.kind`, `Op.specName`, `Op.parts`, `Op.stages`, `Op.axes` and
+`Op.ulpsEntry` give the same columns at an operator, and `torchlean._table.columns`, `tags_named`
+and `default_ulps` read them in Python.
 
 Dimensions are natural numbers in a record, and `Op.decode` checks each against its operand's rank.
 The PyTorch capture adds the rank to a negative dimension once and refuses one outside `[-rank,
 rank)`.
+
+### Operator records
+
+A step's operator is a record `{"version": 21, "tag": ..., "fields": [...]}`, which `Op.encode`
+writes and `Op.decode` reads. Both are generated from the declaration of `TorchLean.Op`
+(`TorchLean/Tensor/Op/Schema.lean`). The record holds one field for each binder of the constructor
+that is not a proof, in binder order, written by the codec of the binder's type (`Op.Wire.Codec` in
+`TorchLean/Tensor/Op/Wire.lean`), and a structure binder such as a pooling window as its fields. The
+decoder reads the binders back in the same order, checks each field with its codec (an axis below
+the rank, a bijection, a key below `2^64`) and decides each proof binder. `Op.Layout.overrides`
+lists where version 21 departs from this: `topk` and `special` write two fields in another order,
+`layerNorm` and `conv` leave out the shapes their equations give, and `attentionFromScores` leaves
+out its weighting at the default `.weighted`. A binder added to an operator later goes in that list
+as optional, with a default, so that older records keep their bytes and decode to the default.
+`Op.decode_encode` proves the round trip from the codecs' laws, with one tactic for every
+constructor.
+
+`Op.schema` holds the same layout for every tag: the fields in record order with their binder, kind,
+default and whether they are optional, the propositions the decoder decides, the binders it computes
+from an equation, and the ports. A producer in another language can build its records from it.
+`torchlean_check --op-schema <schema.json>` writes it as JSON (`IR.opSchema`), each kind by its
+word, which is the key of every field of that kind (`Json.ofOpField_kind`). The Python package's
+records come from it: `languages/python/torchlean/_ops.py` has one function per tag that takes the
+binders by name and writes the record `Op.encode` writes, with an optional binder left out at its
+default. `python3 scripts/checks/op_schema.py` writes that module from the built checker's schema,
+and `--check`, which the test suite runs, fails when the module is stale.
+
+`torchlean_check` is the checker on its own. `scripts/lake.sh exe torchlean_check -- [--bitwise]
+[--choices <choices.json>] <document.json> [types|execute|compare|certify]...` checks a capture
+document, `certify` under the resolved choices of the file (the empty choices without it),
+`--op-table <table.json> <dtype>...` writes the op table, `--op-schema <schema.json>` the op schema, and `--kit
+<directory> [part]...` the conformance kit ([VERIFY.md](VERIFY.md#the-conformance-kit)). `verify ir`
+runs the same command line (`TorchLean.Check.run`), so the two print the same reports, and
+`torchlean_check` links the checker's modules only.
 
 ## Steps of a typed program
 
@@ -285,8 +606,8 @@ the constructor's type does not enforce, such as a pooling window or distinct re
 | `reduce`, `mean` | Checked reduction axes and `TorchLean.Shape.reduce`; extrema require nonempty fibers |
 | `contract` | `Shape.ContractValid` and `TorchLean.Shape.contract` |
 | `matmul`, `scaledMatmul` | Checked vector promotion and batch broadcasting; bound passes read the layout as `IR.MatmulDims`, and the Python captures read the record off the operand and result shapes, which follow `IR.inferMatmulOutShape` (`TorchLeanTest.IR.Matmul`) |
-| `maxPool`, `avgPool` | Checked window geometry; the model recorder uses `IR.planPool` |
-| `conv` | Checked layouts and geometry; the model recorder uses `IR.inferConvOutShape` |
+| `pool` | Checked window geometry (`Shape.Window`); the model recorder records every pool as itself |
+| `conv` | Checked dimension numbers and geometry; the model recorder records every convolution as itself |
 | `topk` | A valid axis and `k` no larger than its extent |
 | `layerNorm` | The input shape is `lead ++ normalized`, both with entries; scale and bias have shape `normalized` |
 | dimensions of `softmax`, `logSoftmax`, `batchNorm`, `topkMask`, `cumsum`, `cumprod`, `cummax`, `cummin`, `sort`, `flip`, `broadcastedIota` | Checked `Fin rank` axes |
@@ -314,29 +635,106 @@ forward of an operator is its tensor function at that order (`Tensor.reduce`, `T
 fold it folds from the left in index order. So does the tangent of a sum, a mean, a contraction, a
 matrix product and a cumulative sum. The pullbacks are the left fold's.
 
+The layers, the attention operators and the losses take an order at each of their reduction sites,
+named by its binder, the left fold where it is left out:
+
+- the denominator of `softmax`, `logSoftmax` and `maskedSoftmax` (`denominator`);
+- the products of `linear`, `conv` and `convTranspose` (`order`);
+- the mean and the variance of `layerNorm` and `batchNorm` (`mean`, `variance`);
+- the denominator and the weighted values of `attentionFromScores` (`denominator`, `values`), with
+  the scores in `scaledDotProductAttention` (`scores`) and the projections in `multiheadAttention`
+  (`projections`) as well;
+- the terms of `mseLoss`, `l1Loss`, `huberLoss`, `hingeLoss`, `poissonNLLLoss`, `logCoshLoss`,
+  `binaryCrossEntropy` and `cosineLoss` (`order`), and the denominator and the terms of
+  `crossEntropy` and `distillLoss` (`denominator`, `order`).
+
+The forward folds each site in its order, and in the left fold it is the computation it was before
+these sites took an order. The pullbacks, and the tangents of the operators that are not linear,
+are the left fold's in every order; the tangents of `linear`, `conv` and `convTranspose` take the
+order. A rule that shares its forward output with its pullback (`logSoftmax`, and
+`attentionFromScores` with weights) shares it in the left fold only. `Op.check` asks each site to
+cover the count it reduces, and over the reals each of these operators gives its left fold's value
+in every order that covers (`Op.rule?_real`, from the `_eq_leftFold_real` theorems of
+`TorchLean/Tensor/Layers/Order.lean`), so each derivative certificate (`op_cert`) holds in every
+such order, from the left fold's. The reference contract of an operator names the orders of
+its sites (`Backend.Reference.reduction`): the one order when every site holds it, and each site
+with its order otherwise. The LibTorch table, the IBP and CROWN rule tables and the numerical
+certificates take these operators in the left fold only.
+
+A pattern on one of these operators writes its orders, as every field with a default: Lean fills
+a field that a pattern leaves out with its default, so `| .linear => ...` would match the left fold
+only and send every other order to a later alternative without a word. `linter.patternDefaults`
+(`TorchLean/Tensor/Patterns.lean`) makes such a pattern an error, whether written by hand, by a
+macro or by an elaborator, in every module that imports the operator table, downstream code
+included. An implementation table offers a kernel only at the
+order the kernel implements: the lint's dispatch check (`TorchLean/Verify/Dispatch.lean`) fails on a
+match alternative of a table that binds an order and never reads it.
+
 `Op.check` rejects an order that does not cover the count it reduces (`Tensor.ReduceOrder.Covers`),
 and over the reals every order that covers gives the left fold's value
-(`Tensor.reduce_sum_eq_leftFold_real` and the other `_eq_leftFold` theorems), and running maxima and
-minima the left fold's indices too (`Tensor.cummax_eq_leftFold_real`,
+(`Tensor.reduce_sum_eq_leftFold_real` and the other `_eq_leftFold` theorems, which for sums,
+products, maxima, minima, means, pools and cumulative sums and products need no coverage), and
+running maxima and minima the left fold's indices too (`Tensor.cummax_eq_leftFold_real`,
 `Tensor.cummin_eq_leftFold_real`). At a configured binary format running maxima and minima in every
 covering order are the left fold's, bit for bit (`ConfiguredBinary.cummax_eq_leftFold`,
 `ConfiguredBinary.cummin_eq_leftFold`).
 
 The wire record ends with the order (wire version 21), in JSON `{"order": o}` with `o` one of
 `"leftFold"`, `"pairwise"`, `"halving"`, `{"blocked": 4}`, `{"tree": t}`, `["split", 4, inner,
-outer]`, `["stride", 4, inner, outer]` and `["reverse", order]` (`Json.reduceOrder`), the orders
+outer]`, `["stride", 4, inner, outer]`, `["reverse", order]` and `["grid", 256, 65535]`
+(`Json.reduceOrder`), the orders
 inside written the same way and `t` `null` (the start value), an entry's index or a pair `[left,
 right]`. PyTorch, JAX, StableHLO and ONNX fix no order for these operations, so their captures write
-the left fold.
+the left fold. The orders of the layers, the attention operators and the losses are optional
+trailing fields, left out at the left fold, so a record of version 21 reads and is written back as
+before; `Op.Layout.requiredOrderSites` lists the ten operators whose records always write their
+order.
 
-The deterministic CUDA sum is the order `LibTorch.sumOrder` (`LibTorch.reduceSumTree_eq_fold`).
-Because every lane starts from `+0`, it does not satisfy `ReduceOrder.Covers` for a positive input
-count. `TorchLean/NN/IR/Order.lean` sets every order of a graph to the left fold
-(`IR.Graph.withLeftFold`). Over the reals, a graph that evaluates produces the same outputs in the
-left fold (`IR.Graph.eval_withLeftFold_real`), since a node that passes `Op.check` has an order that
-covers its count.
+The deterministic CUDA sum is the grid order `ReduceOrder.cudaTree`, `["grid", 256, 65535]`
+(`LibTorch.reduceSumTree`), the default order of model sums and means. Because every lane starts
+from `+0`, it does not satisfy `ReduceOrder.Covers` for a positive input count; `Op.check` accepts
+it at every operator whose reductions start from an identity (`Op.padsStart`).
+
+A capture is the spec of what ran, and it writes the left fold; which other orders an
+implementation may run are the choices a check is given
+([Witnesses and certificates](#witnesses-and-certificates)). `Op.allowed C`
+(`TorchLean/Tensor/Op/Semantics.lean`) is what an operator may return under a set of choices `C`,
+and `IR.Graph.spec` and `IR.Program.spec` (`TorchLean/NN/IR/Spec.lean`,
+`TorchLean/NN/IR/Program/Spec.lean`) compose these relations along a graph and a typed program.
+Under the table's own semantics they are the evaluators (`IR.Graph.spec_invokeSpec`,
+`IR.Program.spec_table`), and an operator that allows more gives a graph that allows more
+(`IR.Graph.spec_mono`). TorchLean's model of the deterministic CUDA sum is one of the outputs
+`Op.allowed` allows for the sum under the orders `anyStart` admits
+(`LibTorch.reduceSumTree_mem_allowed`), and a custom node running an elementwise kernel returns
+only what the operator it computes returns (`Kernel.Elementwise.refines`).
+`TorchLean/NN/IR/Order.lean` sets every order of a graph to the left fold
+(`IR.Graph.withLeftFold`). Over the reals the order freedom collapses: under any choices between
+the covering orders and the orders `anyStart` admits, each setting only orders
+(`Op.OrderRule.orderChoices`), a graph allows exactly what its left fold evaluates to
+(`IR.Graph.spec_real`). So a graph that evaluates produces the same outputs in the left fold
+(`IR.Graph.eval_withLeftFold_real`).
+
+### Relational runs and runs at a choice
+
+`IR.Graph.traces S g payload inputs values` says that `values` is the table of one run of `g`, node
+by node, where node `i` returns outputs that its semantics `S i` allows. `IR.Graph.specAt S` reads
+the graph's outputs off such a table, and `IR.Graph.spec S` is `specAt` with `S` at every node.
+`IR.Program.traces` and `IR.Program.specAt` are the same for a typed program. More freedom at every
+node allows more (`IR.Graph.traces_mono`, `IR.Program.traces_mono`), and every table has one entry
+per node (`IR.Graph.traces_size`).
+
+`IR.Graph.runAt config` runs every node at the choice `config i` (`IR.Node.evalAt`, which runs an
+operator with `Op.invokeAt`). A run at choices that `C` admits is a table of the graph under
+`Op.allowed` at `C` (`IR.Graph.traces_of_runAt`), and `IR.Program.stepAt` with
+`IR.Program.traces_of_run_stepAt` is the same for a typed program.
 
 ## How core ATen and JAX operators enter the IR
+
+![How many operators of each source TorchLean imports: 186 of PyTorch's 193 core ATen operators, 209 of JAX's 303 primitives, 102 of 120 StableHLO operations and 126 of 209 ONNX operators. Of the JAX primitives that it doesn't import, 37 communicate between devices, and of the StableHLO operations 10 do.](../home_page/assets/media/figures/importers.svg)
+
+`scripts/docs/import_coverage.py` counts these from the importers' own tables, against the list of
+operators that each framework ships. The others are refused by name when a program uses them. The
+PyTorch importer also takes many overloads outside core ATen.
 
 ### The pointwise family
 
@@ -353,7 +751,7 @@ elementwise operators of core ATen and `jax.lax` are `sign`, `square`, the integ
 `log1p`, `tan`, the inverse trigonometric and hyperbolic functions, `sinh`, `cosh`, `isnan`, `isinf`
 and `isfinite`. The family also has the comparisons, the logical operators, `maximum`, `minimum`,
 `fmax`, `fmin`, `copysign`, `hypot`, `atan2`, `where`, `clamp` with tensor bounds, `lerp`,
-`addcmul`, `addcdiv` and `nan_to_num`. IEEE's square root is `Op.sqrt .unclamped`, and the captures
+`addcmul`, `addcdiv` and `nan_to_num`. IEEE's square root is `Op.sqrt unclamped`, and the captures
 write `torch.sqrt`, `lax.sqrt` and ONNX `Sqrt` as `Op.sqrt` at `.unclamped`.
 
 The operands and the result of a pointwise operator share one shape, and broadcasting is a step of
@@ -388,7 +786,7 @@ Operators whose operands or results are indices, integers or Booleans next to a 
 `Program.check` also requires such a step to declare a scalar exactly when it has value ports
 (`Program.checkScalar`).
 
-The lowering (`python/torchlean/_artifact.py`) writes `Op.decodeIndex` before an index operand and
+The lowering (`languages/python/torchlean/_artifact.py`) writes `Op.decodeIndex` before an index operand and
 `Op.encodeIndex` after an index result, and Boolean and integer ports carry their elements natively
 (`BitVec width` at an integer type). An operator with several results is one step whichever of them
 the program reads: the capture's `result` node names the step and a port, and the lowering writes it
@@ -411,14 +809,14 @@ a reference tensor fails, since a tensor holds no index tuples.
 Adding a registered operator of `TorchLean.Op` takes three things:
 
 - its shape contract in `OpContracts.lean`, where its shape rule is nontrivial, and its lowering in
-  the Python captures (`python/torchlean/_artifact.py`)
-- its registered operator of `TorchLean.Op` with its rule and its codec record (`Op.encode`,
-  `Op.decode`)
+  the Python captures (`languages/python/torchlean/_artifact.py`)
+- its registered operator of `TorchLean.Op` with its rule, whose record follows from the declaration
+  (`Op.encode`, `Op.decode`), given a codec for each new attribute type
 - the runtime, proof and checker coverage that makes the operator usable in the intended workflow
 
 An operator tag without these pieces gives a graph that prints but supports no verified claim. The
 [contributing guide](CONTRIBUTING.md#adding-an-operator) lists the steps of adding a registered
-operator of `TorchLean.Op`, with its rule, codec and runtime entries.
+operator of `TorchLean.Op`, with its rule and runtime entries.
 
 An operator of the pointwise family needs only these pieces:
 
@@ -431,8 +829,8 @@ An operator of the pointwise family needs only these pieces:
   scalar (`Op.Capability`: `Rounding`, `InverseTrig`, `Erf`, `Cbrt`, `NextAfter`).
 - Integer meaning, where PyTorch keeps integer results: `TorchLean.Word` in
   `TorchLean/Tensor/Word.lean`, the rule of the registered operator at an integer element.
-- PyTorch and JAX capture rules: the PyTorch capture in `python/torchlean/` and
-  `python/torchlean/jaxpr.py`.
+- PyTorch and JAX capture rules: the PyTorch capture in `languages/python/torchlean/` and
+  `languages/python/torchlean/jaxpr.py`.
 - PyTorch function for the exporter, by operator (`torch.<name>` or a formula of its own):
   `TorchLean.NN.PyTorch.Export.IR`.
 
@@ -514,7 +912,7 @@ divisor"), while eager PyTorch 2.13 and `jnp.remainder` return the dividend's si
 FloatLib binary's inverse trigonometric functions are those of
 `TorchLean.Tensor.ConfiguredBinary.InverseTrigonometric`: FloatLib's exact comparisons of the real
 function with rational boundaries decide its nearest-even rounding.
-`TorchLean.Verify.RuntimeApprox.InverseTrigonometric` proves the results finite and correctly
+`TorchLean.Verify.Roundoff.InverseTrigonometric` proves the results finite and correctly
 rounded at finite inputs in the domain, for every IEEE descriptor, with their special values.
 Binary16 and bfloat16 captures compute in binary32 and round once to the result format. A framework
 uses its own binary32 approximation, so its final word need not match the IR's.
@@ -617,8 +1015,7 @@ declared binary32, and the jitted function that reads them converts them to the 
 is `1 + 2^-7`. A Python complex number that `jnp.where` or `jnp.pad` puts in a complex64 array is
 declared complex64, each part rounded once to binary32. A literal that overflows its type, or an
 infinity that becomes a NaN in a float8 format without infinities, is refused. A NumPy scalar
-literal must equal its declared type's value exactly. The complete computation still needs supported
-primitives: a median trace that requests unstable sorting is rejected.
+literal must equal its declared type's value exactly.
 
 ### PyTorch arithmetic and activations
 
@@ -790,7 +1187,9 @@ PyTorch does, so a negative or NaN sum gives NaN in its row, group or channel. W
 inference batch norm, PyTorch's `alpha` is infinite and its output is NaN unless `x * alpha` and
 `-mean * alpha` are infinities of one sign, while the IR's quotient is the infinity of the sign of
 `x - mean` (NaN at `x = mean`). A mean over an empty fiber with a nonempty result is refused
-(PyTorch returns NaN, the IR mean divides by one). The variance there is `0 / 0`, NaN.
+(PyTorch returns NaN, the IR mean divides by one). The variance there is `0 / 0`, NaN. `torch.var`
+takes the two-pass moments too, in binary32 at the 16-bit formats, where PyTorch's recurrence runs
+in binary64, so its words also agree within a tolerance.
 
 `scaled_dot_product_attention` of the default graph is its docstring's equivalent code, `softmax(q @
 k^T * scale + bias, dim=-1) @ v`. The bias is zeros with `-inf` where a Boolean mask or the causal
@@ -806,7 +1205,8 @@ binary32 and round once, and `dropout_p > 0` is refused.
 The JAX importer lowers the comparisons of floating or integer operands, `is_finite` of floating
 operands and the logical operators of Boolean operands to Boolean nodes. Boolean operands, false
 below true as in NumPy, are compared at 0 and 1 in binary64. It lowers `select_n(p, a, b)` with a
-Boolean predicate to `where(p, b, a)`, and `lax.clamp(lo, x, hi)` to `clamp(x, lo, hi)` with `ties =
+Boolean predicate to `where(p, b, a)`, one with an integer `p` to the comparisons of `p` that JAX
+lowers it to, each half of the cases a `where`, and `lax.clamp(lo, x, hi)` to `clamp(x, lo, hi)` with `ties =
 interior`, or to `Op.minimum (Op.maximum x lo) hi` for integers. That is the formula of StableHLO's
 `clamp` and of XLA, a refinement of the cases in `lax.clamp`'s docstring, which differ at a NaN
 bound, at `x = -0` and where `lo > hi`: `lax.clamp(nan, 1.0, 2.0)` is NaN here and `1.0` by the
@@ -846,13 +1246,25 @@ and FloatLib's binary32 power differs from it. The IR's binary `erf` is FloatLib
 (correctly rounded where an enclosure certifies it, within `u |erf x| + 2 η` everywhere else), and
 XLA's is its own approximation, so the two can differ in the last places.
 
+`fmuladd`, `polynomial` (`jnp.polyval`, and JAX's `sinc`, `expi` and other special functions),
+`one_minus_square` (the gradients of `tanh`, `arcsin` and `arctanh`), the functions of half turns
+(`sinpi`, `cospi`, `tanpi`, `asinpi`, `acospi`, `atanpi`, `atan2pi`), `exp2m1` and `log2p1` have no
+IR operator of their own. JAX lowers each to a function of its other primitives, and the import is
+that function's (`torchlean._jax_composed`), so each of its steps is an IR operation: `polynomial`
+is Horner's rule with one `fma` a step, `one_minus_square x` is `(1 + x) * (1 - x)`, and binary16 and
+bfloat16 operands of the others are computed in binary32 and rounded once. JAX documents that
+whether `fmuladd` rounds its product is the implementation's choice, and the import's `fma` is the
+one JAX makes on a CPU.
+
 `integer_pow` becomes the products XLA computes, square-and-multiply in JAX's order with a final
 division for a negative exponent. On 4096 samples, XLA's `integer_pow` for the exponents 3, 5, 7 and
 -3 equals that schedule rounded at each step in bfloat16, binary16 and binary32.
 
 `expm1`, `log1p`, `exp2`, `log2`, `tan`, the hyperbolic functions and their inverses, `asin`,
 `acos`, `atan` and `atan2` of binary16 and bfloat16 are computed in binary32 and rounded once, and
-an `accuracy` request is refused. The binary `log2` is `RN(RN(ln x) / RN(ln 2))`, not a correctly
+an `accuracy` request selects one of a backend's functions: the IR has one, which is the default and
+the most accurate one alike (`AccuracyMode`), and a `Tolerance` is refused, as the import proves no
+error bound. The binary `log2` is `RN(RN(ln x) / RN(ln 2))`, not a correctly
 rounded `log2`. XLA's bfloat16 `log2` is within one ulp of the IR's on the samples compared, but it
 is not XLA's binary32 `log2` rounded once. `floor`, `ceil`, `round` with `TO_NEAREST_EVEN` and
 `rem`, the IR's `fmod`, are exact in the format, and so is `round` with `AWAY_FROM_ZERO`,
@@ -885,7 +1297,7 @@ quiet NaN (IEEE 754-2019 6.2.3), and e5m2's signaling `0x7d` and `0xfd` give `0x
 XLA's CPU code reduces the operand converted to binary16 instead and converts the result back, and
 its words differ at 20 of the 96 settings of `e` from 1 to 6 and `m` from 1 to 4 in the four
 formats: at `e = 4`, where binary16's range step flushes the e4m3 formats' values below `2^-6` and
-takes e4m3fn's from 256 to its NaN, and at `m` below the fraction width, where it rounds some
+takes e4m3's from 256 to its NaN, and at `m` below the fraction width, where it rounds some
 subnormals at binary16's spacing.
 
 ### JAX reductions and linear algebra
@@ -981,13 +1393,13 @@ pivot (in exact arithmetic, at a singular matrix, for which JAX documents no res
 
 The PyTorch capture imports `torch.linalg.householder_product`, its alias `torch.orgqr` and
 `torch.ormqr` (`aten.linalg_householder_product`, `aten.orgqr` and `aten.ormqr`, through
-torch.export and FX) by the same arithmetic, `LinalgImport` of `python/torchlean/_linalg.py`. The
+torch.export and FX) by the same arithmetic, `LinalgImport` of `languages/python/torchlean/_linalg.py`. The
 special functions are imported as `Op.special` (above).
 
 The ten factorization primitives `qr`, `geqrf`, `geqp3`, `lu`, `svd`, `eigh`, `schur`, `hessenberg`,
 `tridiagonal` and `eig` of binary32 and binary64 matrices, with batch axes, import as the algorithm
 of the LAPACK routine that JAX calls for each, or JAX's own lowering. Each is written with
-`jax.numpy` and `lax` in `python/torchlean/_jax_linalg.py` and traced and inlined in the primitive's
+`jax.numpy` and `lax` in `languages/python/torchlean/_jax_linalg.py` and traced and inlined in the primitive's
 place, so its loops are IR loops and each step an IR operation with that operation's rounding: no IR
 operator is new.
 
@@ -1059,7 +1471,7 @@ are `reduce_sum` and `cumsum`, the IR's sum of each part, as XLA's CPU code sums
 Mathlib states them (`Complex.mul_re`, `Complex.mul_im`, `Complex.div_re`, `Complex.div_im`): of
 `a + ib` and `c + id`, the product's parts are `a c - b d` and `a d + b c`, and the quotient's `(a
 c + b d) / (c^2 + d^2)` and `(b c - a d) / (c^2 + d^2)`. The parts are converted exactly to a binary
-format chosen for their format (`_wide` in `python/torchlean/_jax_complex.py`): 581 significand bits
+format chosen for their format (`_wide` in `languages/python/torchlean/_jax_complex.py`): 581 significand bits
 and 11 exponent bits for binary32 parts, 4252 and 14 for binary64 parts. There the products of two
 parts and their sums are exact, and a quotient is rounded once at a precision, `2 (emax - emin) + 3
 p + 3` for parts of precision `p` and exponents `emin` to `emax`, at which it never reaches or
@@ -1106,7 +1518,7 @@ sampled and gave 0 for the least subnormal pair. `sign` is the phase `z / |z|` t
 written by hand from that definition: `a / sqrt(a^2 + b^2)` and `b / sqrt(a^2 + b^2)` of `z = a +
 ib`, and `z` itself where both parts are zero, as `sign` keeps a real zero. They are computed in a
 binary format of 734 significand bits for binary32 parts and 5330 for binary64 parts (`phase` in
-`python/torchlean/_jax_complex.py`, which derives the precision), where `a^2 + b^2` is exact and the
+`languages/python/torchlean/_jax_complex.py`, which derives the precision), where `a^2 + b^2` is exact and the
 square root and the quotient are each rounded once, and rounding again to the parts' format gives
 each part of finite operands the exact part rounded once; an infinite part beside a finite one gives
 a NaN part and a zero, as the formula does (`inf + 1i` gives `NaN + 0i`). XLA's CPU code returned
@@ -1270,7 +1682,10 @@ by the first `num_keys` operands, the first primary, and gives every operand tha
 composes the orders from `Op.sort`'s index output and gathers every operand at the result, its words
 unchanged. The comparator compares an integer or Boolean key as it is, and so does `Op.sort` at the
 key's element: integer words by their values, signed or unsigned, and `false` below `true`. An
-unstable sort is refused.
+unstable sort leaves the order of equal keys open. With one real operand, as from `jnp.median`, it is
+the stable sort, one of the orders it allows, which differs from another one only in the order of
+`-0` and `+0`, or of NaNs of different words. With several operands, as from the median's gradient,
+which of their entries go with equal keys is open, and it is refused.
 
 `eq_to`, `lt_to` and `le_to`, which JAX's sort and search comparators use (so `jnp.searchsorted`,
 `jnp.digitize` and `jnp.histogram` reach them), are StableHLO's `compare` in TOTALORDER for floating
@@ -1334,7 +1749,7 @@ the body of a `while` that the capture does not decide draws the same entries in
 
 `rng_bit_generator` and the primitives of `jax.random`'s keys are imported as the integer arithmetic
 that JAX and XLA lower them to, so their bits are JAX's word for word
-(`python/torchlean/_jax_random.py`). A key array (`jax.random.key`, of element type `key<impl>`) is
+(`languages/python/torchlean/_jax_random.py`). A key array (`jax.random.key`, of element type `key<impl>`) is
 held as its words, the unsigned array of `jax.random.key_data` along appended axes, as JAX lowers
 it, and a key argument or result is these words. `random_seed`, `random_split`, `random_fold_in` and
 `random_bits` are the seed, split, fold-in and bits functions of the key's implementation
@@ -1369,7 +1784,7 @@ stays in the straight-line artifact format.
 
 A value is known at capture when it is a literal, a closed-over array, or an integer or Boolean
 value that shape operations, comparisons, selections and integer `add`, `sub`, `mul`, `neg`, `max`
-and `min` compute from known values alone (`known_value` in `python/torchlean/_jax_reference.py`),
+and `min` compute from known values alone (`known_value` in `languages/python/torchlean/_jax_reference.py`),
 which JAX folds at capture: `bound[1] - bound[0]` for a closed-over `bound`, the counter of an
 iteration of a `scan` or of a `while` that the capture decides, or `platform_index` (below). A value
 computed from an input, or converted from a floating value, is not known, and neither is a floating
@@ -1380,7 +1795,7 @@ The lowering's contract is two rules. Partial evaluation comes first: what the c
 lowered as straight-line steps. Dead-code elimination comes second, in a computation with a flow:
 every node and every `cond` or `while` that gives no value the computation returns, directly or
 through what reads it, is dropped before the flow is written (`prune` in
-`python/torchlean/_flow.py`), as JAX's `pe.dce_jaxpr` drops an equation without effects none of
+`languages/python/torchlean/_flow.py`), as JAX's `pe.dce_jaxpr` drops an equation without effects none of
 whose outputs is used. A flow that stays keeps all of its results, so every block has an output, and
 a computation none of whose flows gives a returned value, such as a `cond` whose branches return
 nothing, has the artifact of its other nodes that give one, without a flow. A dropped `while` does
@@ -1428,7 +1843,7 @@ does not decide is a flow in each iteration.
 
 Where no iteration would decide at capture how a value it reads is lowered, and the body holds a
 flow, every iteration would be imported alike, and the scan is one `Flow.scan` of `length`
-iterations of one region of its body (`looped` and `trial` in `python/torchlean/jaxpr.py`): it
+iterations of one region of its body (`looped` and `trial` in `languages/python/torchlean/jaxpr.py`): it
 carries a counter `i` from 0 where there are scanned operands or stacked outputs, reads entry `i` of
 each scanned operand by `Op.gather` and writes its outputs there, into stacked outputs that start at
 zeros, by `Op.scatter`, as PyTorch's `map` does (below, `_flow.entry`), so that its document is the
@@ -1458,7 +1873,7 @@ is built and that the flow's writing (`_flow.lower`) then refuses is not retried
 such region is known.
 
 The flow of a region runs its parts in a `seq` of the flows of its first and second halves
-(`_sequence` in `python/torchlean/_flow.py`), which `Flow.eval` runs in order in any bracketing, so
+(`_sequence` in `languages/python/torchlean/_flow.py`), which `Flow.eval` runs in order in any bracketing, so
 the 1,000 iterations of an unrolled scan with a flow in each nest a few levels, not 1,000, and
 Python's `json` and `copy.deepcopy`, which recurse, take the document. A scan of length zero runs no
 iteration: its outputs are the carry and stacked outputs of zeros, without entries.
@@ -1512,7 +1927,7 @@ refuses it, while `TorchLean.IR.loadFlow` loads it.
 
 torch.export records `torch.cond`, `while_loop` and `map` (`torch._higher_order_ops`) as
 higher-order operators whose functions are graphs of their own, and the PyTorch capture lowers them
-to the same flows (`python/torchlean/_hop.py`). Each graph's placeholders read its node's operands,
+to the same flows (`languages/python/torchlean/_hop.py`). Each graph's placeholders read its node's operands,
 lifted parameters, buffers and constants among them, and a graph is lowered afresh each time a node
 reads it.
 
@@ -1547,7 +1962,7 @@ Each lowering of a graph draws under keys of its own, its dropout masks too.
 A size that a torch.export graph reads from data, the count of `nonzero`, `masked_select` or an
 index by a Boolean mask, or an integer that `.item()` reads and a shape uses, is an unbacked symbol
 with a range, and the capture makes it the index of a `Flow.cond` over the values of that range
-(`python/torchlean/_dynamic.py`): branch `j` is the rest of the graph at the range's `j`-th value, a
+(`languages/python/torchlean/_dynamic.py`): branch `j` is the rest of the graph at the range's `j`-th value, a
 fixed-shape program, and torch.export's runtime assertions on the size are assertion steps. Its
 `cond` gives all of the graph's results, since a block after a `cond` cannot read a value whose
 shape depends on the branch (`Flow.types`), so two independent sizes nest. A number that `.item()`
@@ -1601,9 +2016,9 @@ bfloat16 value is refused.
 
 ### Float8 arithmetic
 
-The float8 formats of FloatLib's catalog, `float8_e5m2` (IEEE specials), `float8_e4m3fn` (one NaN of
-each sign, no infinity), `float8_e4m3fnuz` and `float8_e5m2fnuz` (one NaN, no infinity, no `-0`),
-import as the IR's binary descriptors, through `convert_element_type`, as `scaled_dot` operands and
+The float8 formats of FloatLib's catalog, `e5m2` (IEEE specials), `e4m3` (one NaN of each sign, no
+infinity), `e4m3fnuz` and `e5m2fnuz` (one NaN, no infinity, no `-0`), which StableHLO names
+`f8E5M2`, `f8E4M3FN`, `f8E4M3FNUZ` and `f8E5M2FNUZ`, import as the IR's binary descriptors, through `convert_element_type`, as `scaled_dot` operands and
 scales, whose rounding to bfloat16 is exact, as operands of a `dot_general`, `ragged_dot_general` or
 `conv_general_dilated` with a `preferred_element_type` that holds them or with a float8 result
 (below), and in movement (`reshape`, `squeeze`, `split`, `unstack`, `stack`, `transpose`,
@@ -1633,7 +2048,7 @@ exact one does (`_Builder.binary32`), and a `-0` of a format without one, which 
 `asinh`, `acosh`, `atanh`, `asin`, `acos`, `atan`, `rsqrt` and `cbrt` are binary32's function of the
 converted operand, rounded once to the format. At each of the 256 words of each format the exact
 value is a value of the format, more than a relative 2^-17 from every midpoint, or a midpoint that
-binary32 holds (`exp2(-10)` in e4m3fn, `exp2(-11)` in e4m3fnuz), so a binary32 result within a
+binary32 holds (`exp2(-10)` in e4m3, `exp2(-11)` in e4m3fnuz), so a binary32 result within a
 relative 2^-17 rounds as the exact value does, and the IR's words are the exact value rounded once
 at every word (`_Builder.binary32`); FloatLib's binary32 `sin`, `cos`, `sinh`, `cosh`, `tanh` and
 `logistic` carry no accuracy theorem, and the words are what is checked. XLA's CPU code computes
@@ -1686,7 +2101,7 @@ NaN, and not `+0`.
 `reduce_precision` rounds the binary32 values at the format's exponents (above), where XLA's CPU
 code rounds binary16's. Any other primitive on a float8 value, among them `erf`, is refused. A
 conversion to one rounds once to nearest, ties to even, as XLA's CPU conversions do word for word:
-above 464 e4m3fn gives its NaN, and e5m2 from 61440 up an infinity. A NaN's sign and payload are
+above 464 e4m3 gives its NaN, and e5m2 from 61440 up an infinity. A NaN's sign and payload are
 left open, and XLA and the IR choose differently. From binary64, ml_dtypes, NumPy's float8, rounds
 through binary32 and so differs near a midpoint.
 
@@ -1769,7 +2184,7 @@ JAX compiles each primitive and nested control-flow or `jax.jit` call as a compu
   flushing is not applied uniformly to every operation or format.
 - Reductions can regroup their entries rather than use the IR's row-major left fold. Binary16,
   bfloat16 and float8 sums can round partial sums in their own format.
-- Float8 contractions can round through binary16 before their final format. In e4m3fn,
+- Float8 contractions can round through binary16 before their final format. In e4m3,
   `[1, 1/16, 1/64] · [1, 1, 1/64] = 4353/4096` rounds once to `1.125`, but rounds through binary16
   to the midpoint `1.0625` and then to `1.0`. The IR contracts these operands in binary32 and
   rounds once to float8.
@@ -1801,7 +2216,8 @@ rounded to binary16. The flushing above applies to the operations listed.
 
 XLA's `rsqrt` and power function are not emulable. A value that one of them computes in binary32 or
 binary64 counts as reproduced within 2 ulps of that format for `rsqrt` and 1 ulp for the power, the
-largest distances measured between XLA's functions and the IR's. The window's ends are carried to
+largest distances measured between XLA's functions and the IR's, which the op table's accuracy
+column records as XLA's bounds (`Op.Ulps.table`). The window's ends are carried to
 the result through layout operations, negation and conversions. A bfloat16 or binary16 result, which
 XLA and the IR compute in binary32 and round once, is therefore reproduced only where the binary32
 window holds a rounding boundary of the reduced format. A window never crosses zero or reaches an
@@ -1830,6 +2246,63 @@ reference, such as `(x / z) / y` for `(x / y) / z` and `z / (y / x)` for `x / (y
 a primitive-by-primitive reference these are listed too. The checker trusts the document's record of
 how the reference was computed, so a forged record can at most add this advice to a failure.
 
+## StableHLO emission
+
+`TorchLean.IR.StableHLO.emitJson` (`TorchLean/NN/IR/StableHLO/Emit.lean`) writes an artifact, with
+or without control flow, as a StableHLO module in MLIR's generic form: one function `@main` of the
+program's inputs in argument order, which returns its outputs. XLA compiles such a module for its
+CPU, GPU and TPU backends. `torchlean_check --stablehlo [--platform cpu|cuda|tpu] [--choices FILE]
+DOCUMENT MODULE` writes the module of a capture document or an artifact.
+
+How each operator is written is one column of the op table, `Op.stablehlo`, defined once over every
+constructor. [Operator entries](TRUST_BOUNDARIES.md#operator-entries), which the lint generates from
+it, gives the form of each constructor; in short:
+
+- one operation of the specification, for the operators that the StableHLO importer reads back as
+  themselves: the elementwise arithmetic, the comparisons, the logical and bitwise operators and
+  shifts, `select`, the functions with an operation of their own (`exp`, `tanh`, `sigmoid` as
+  `logistic`, `sqrt`, ...), `broadcast`, `reshape`, `permute`, `slice`, `cat`, `pad`, `flip`,
+  `bitcast`, a sum, product, maximum or minimum over axes that drops them in the left fold, and
+  `contract` in the left fold;
+- a `stablehlo.composite` named `torchlean.<tag>`, which holds the step's artifact JSON and scalar in
+  its attributes `step` and `scalar` and decomposes into operations of the specification, which XLA
+  runs: gathers, scatters, sorts, `topk`, convolutions, `linear`, `matmul`, `embedding`, `mean`,
+  `relu`, `copysign`, the integer divisions, and the reductions and contractions in another order
+  or keeping their axes, among others;
+- a refusal with its reason, which names the step and the operator: the softmaxes, the norms and
+  attention, whose results come from algorithms of TorchLean's own, the losses and the activations
+  with formulas of their own, the random draws of TorchLean's keyed generator, custom nodes,
+  calls, pullback steps, assertions, and an element type that StableHLO has none for.
+
+Nothing is dropped. Index tuples are integer tensors in the IR's layout (`Port.irShape`): a
+`decodeIndex` step writes nothing, as its tuples are the words it reads, and an operator writes an
+index output at the integer type of the `encodeIndex` steps that read it, as the captures write
+them. A `cond` is a `stablehlo.case` on a 32-bit index, a `whileLoop` a `stablehlo.while` without
+its fuel, and a `scan` a `stablehlo.while` with a counter. A platform step is a composite whose
+decomposition is the index its choices select on the platform the module is written for. Each
+operation carries its step's first layer path (`IR.Names`) as its location.
+
+The module computes the program on every input where the program returns a result. Where the
+program fails, at an index outside its bound, an integer division by zero or a while loop out of
+fuel, the module's results are not specified, as StableHLO has no failure. The specification leaves
+some choices to the backend, and the module leaves them to XLA: the order of every reduction and
+contraction, whatever order the step names, the accuracy of a function such as `exp`, and the order
+in which a scatter writes the updates of one entry. Every `dot_general` and `convolution` is at
+precision `HIGHEST`, products and sums in the operands' format on every backend, a TPU included,
+unless the resolved choices pin one format for the partial sums of a step's products, which is then
+the `accumulation_type` of its `algorithm`.
+
+The importer reads a `torchlean.<tag>` composite as its step: an operator as its record
+(`torchlean.jaxpr.ir_operators`), a platform step as JAX's `platform_index`. Nothing compares the
+record with the decomposition. So emitting an artifact and importing the module gives the same
+graph: the same steps that the outputs read, with the same records, ports, scalars and words, in
+an order where independent steps may trade places, with constants compared by value and a
+conversion of a constant compared as the constant it computes, which JAX folds when it traces.
+`scripts/checks/stablehlo/roundtrip.py` checks this on the recorded modules of
+`scripts/checks/stablehlo/` and the JAX capture documents of `TorchLeanTest/IR`, runs each module on
+XLA's CPU backend at the recorded arguments, and finds XLA's outputs to be TorchLean's, bit for bit
+(`compare`). It refuses `reductions.json`, which computes in a binary format of 580 fraction bits.
+
 ## Proofs about graphs and programs
 
 The IR is the object shared by proofs and runtime code, and proof coverage is stated fragment by
@@ -1842,18 +2315,71 @@ lists what a new operator needs before such claims cover it.
 
 ### The recorded typed graph
 
-`IR.OpGraph K σ ps` is indexed by `ps : SnocList Port`, the ports of its values from the input on
-(`TorchLean/Tensor/SnocList.lean`). A step appends its outputs with `SnocList.append` and a
-constant appends one port with `SnocList.snoc`, so the index of a graph of `k` values is `k` cells
-and no step copies the ports before it. The recorder's state (`IR.RecordState`) keeps the same
-ports in an array, `portArray`, with a proof that both list the same ports, and reads an operand's
-port there by position. On one core, recording a chain of 32,000 `tanh` operators on a vector of
-16 entries takes 0.02 s and the process peaks at 95 MiB; with the list index, which every step
-copied, it took 26.6 s and 15,756 MiB (the two measured back to back on one machine). Values,
-arguments and outputs read the index as the list `ps.toList`, so
-`OpGraph.eval_toLoweredGraph`, `OpGraph.run_toLoweredGraph_ok` and `IR.lowerForward_eq_ok` say
-what they said with `ps.toList` in place of `ps`. Code that read `st.ports` as a list reads
-`st.ports.toList`, or `st.portArray` for positions.
+`IR.OpGraph K σ gs` is the snoc graph (`TorchLean.SnocGraph`, `TorchLean/Tensor/SnocGraph.lean`)
+of `OpGraph.Node`s over the one input, the carrier of the typed graphs of `autograd` too: its
+values (`OpGraph.eval`) and its build into an `IR.Graph` (`OpGraph.builder`) are the snoc graph's
+forward traversal. A node is a step, a registered operator with every output of the operator, or a
+constant at one port. The index `gs : SnocList (List Port)` lists the output ports of each node,
+one list per node, so the index of a graph of `k` nodes is `k` cells and no node copies the index
+before it. The ports of the values, the input first, are `OpGraph.ports σ gs`. The recorder's state
+(`IR.RecordState`) keeps them in an array, `portArray`, with a proof that it lists them
+(`RecordState.ports`), and reads an operand's port there by position. On one core, recording a
+chain of 32,000 `tanh` operators on a vector of 16 entries took 0.02 s and the process peaked at
+95 MiB with a snoc index; with a list index, which every step copied, it took 26.6 s and 15,756 MiB
+(the two measured back to back on one machine). `OpGraph.eval_toLoweredGraph`,
+`OpGraph.run_toLoweredGraph_ok` and `IR.lowerForward_eq_ok` read the values, arguments and
+outputs at `OpGraph.ports σ gs`.
+
+### Memory of evaluation
+
+`IR.lastUse` is one pass over the references of a graph's nodes: for each node's outputs, the last
+node that reads them, past the last node where an output of the graph does (`le_lastUse`,
+`lastUse_of_output`). `IR.releases` lists at each node the outputs whose last use it is, and
+`IR.runLive` runs the nodes, emptying those entries after each node. `IR.runFrom_bind_eq_runLive`
+proves, for every lawful monad and every step that reads earlier outputs only through its
+references, that the two runs continue alike into every continuation that reads only entries not
+released; `Graph.eval_eq_evalLive` instantiates it for every graph, payload and inputs, and makes
+`Graph.evalLive` the compiled form of `Graph.eval` (`@[csimp]`), so evaluation keeps the values
+still to be read instead of one per node. `Replay.runLive` and `Imported.evalLive` do the same for
+replays (`Replay.run_bind_eq_runLive`, `Imported.eval_eq_evalLive`). `Graph.recompute g k j`
+computes node `k` again at position `j` for every later reader instead of keeping it, and
+`Graph.eval_recompute` proves that it evaluates to the same values (`TorchLean/NN/IR/Recompute.lean`).
+
+With this, memory follows the values that are still needed and not the length of the graph. A CNN of
+16 blocks evaluates in 103.6 MB and one of 64 blocks in 103.1 MB. A Transformer of 32 layers (1,601
+nodes) evaluates in 246.5 MB, which is what lowering the model takes on its own.
+
+Builders keep constants by node id in an array (`Payload.setConst`), read through
+`Payload.withConsts`, so a lookup takes constant time however many constants a graph has, and
+`LoweredGraph.lift` reads each node's graph input from `LoweredGraph.liftTable`, tables built in one
+pass and proved to give `liftIndex` at every node (`getElem?_liftTable`).
+
+### Fused regions
+
+`Graph.fuse` (`TorchLean/NN/IR/Fuse/Region.lean`) rewrites a graph so that a chain of operators runs
+as one kernel, and the graph's value doesn't change, not even by one bit.
+
+![Six operators, add, multiply, subtract, divide, negate and reshape, become one kernel that computes -(((a + b) * c - a) / b) per entry. Graph.eval_fuse proves that the fused graph evaluates to the same values.](../home_page/assets/media/figures/fusion.svg)
+
+`Op.entry? op` gives the entry of an operator's output at an index as one expression
+of the kernel language. It covers entrywise arithmetic, `reshape`, `broadcast`, `permute`, `slice`,
+and sums and means in the left fold and in the grid order where a fiber is one block. Every other
+operator gives `none`, and a region ends there. The region of a node is its entry with each
+producer that only this node reads computed in place, up to 16 levels deep by default. A producer
+whose entry folds, or reads an input twice, stays a node of its own, and so does a sum of more than
+256 entries a fiber, which is faster in its operator's own kernel. `Graph.prune` then drops the
+nodes that nothing reads.
+
+`Graph.eval_fuse` proves that wherever the graph evaluates to `ys`, the planned graph evaluates to
+`ys` too, at a scalar whose kernel arithmetic computes its own operations (`Fuse.Agrees`), as
+`Float32`'s and `Float`'s do (`agrees_float32`, `agrees_float`). The proof uses no algebraic law, so
+no product is contracted into a sum and no operation is reordered. It is proved once per operator
+(`Op.Entry.sound`), not once per fused pattern, and the plan itself is not trusted.
+
+`Graph.runFused` plans the regions of a graph and runs them on the device, each as one custom node.
+[TRUST_BOUNDARIES.md](TRUST_BOUNDARIES.md) says what is trusted of a generated kernel. `Graph.entry?`
+writes a whole graph with one value output as one expression (`Graph.entry?_sound`), which the
+CUDA tape uses for layer normalization's input gradient (`TorchLean.LibTorch.Region.family`).
 
 ### Proving properties across a program
 
@@ -1892,7 +2418,12 @@ escaped components. `DType.isValid_of_ofJson` proves that a successfully decoded
 its parameter checks.
 
 `Reference.read_write` proves lossless element-word decoding for every supported format and integer
-width. Boolean words are zero or one. Integers use Lean's `BitVec n`, with the signedness in the
+width. A word of `w` bits is told apart by a shift (`word >>> w = 0`) and read without a reduction
+modulo `2 ^ w`. The reference runtime builds the storage, arithmetic and capabilities of a step's
+scalar once and passes them as values, and it runs binary32 and binary64 with FloatLib's
+fixed-format kernels and every other binary format with its configured arithmetic
+(`Reference.arithmetic_eq_arithmeticFast`).
+Boolean words are zero or one. Integers use Lean's `BitVec n`, with the signedness in the
 descriptor and no conversion to a host float. The reference runtime runs their layout operations,
 PyTorch's integer pointwise operators, `Op.add`, `Op.sub` and `Op.mul` modulo `2 ^ width`, and
 `Op.maximum`, `Op.minimum` and the comparisons in the type's order. It also runs conversions to

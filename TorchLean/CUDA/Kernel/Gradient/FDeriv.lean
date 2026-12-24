@@ -382,19 +382,6 @@ theorem eval_fold_eq_sum {Γ : List Ty} (read : Reader ℝ) (env : Env ℝ Γ)
     c.toNat hstep
   exact except_bind_eq_ok.mpr ⟨c, hc, except_bind_eq_ok.mpr ⟨0, rfl, h⟩⟩
 
-/-- Over the reals, the evaluation at output `i` of a fold from `0` whose step adds to the
-accumulator the value `g r` of `body` at step `r`, whatever the accumulator, is the sum of `g`
-over the `c` steps of its count. -/
-theorem evalAt_fold_eq_sum (read : Reader ℝ) (i : UInt64) {count : Expr ℝ [.index] .index}
-    {c : UInt64} (hc : count.eval Arithmetic.ofOps read (Env.output i) = .ok c)
-    {body : Expr ℝ [.scalar, .index, .index] .scalar} {g : Nat → ℝ}
-    (hb : ∀ r < c.toNat, ∀ acc : ℝ, body.eval Arithmetic.ofOps read
-      (Env.push (t := .scalar) acc (Env.push (t := .index) r.toUInt64 (Env.output i))) =
-        .ok (g r)) :
-    Expr.evalAt Arithmetic.ofOps (.fold count (.scalar 0) (.binary .add (.var .zero) body)) read i =
-      .ok (∑ r ∈ Finset.range c.toNat, g r) :=
-  eval_fold_eq_sum read (Env.output i) hc hb
-
 end Expr
 
 end TorchLean.Kernel

@@ -15,22 +15,24 @@ public import TorchLean.NN.Data.NPY
 /-!
 # Running and training an imported model
 
-`torchlean imported --document DOC.json [--state STATE.bin] --images X.npy ...` loads a capture
-document as a model (`IR.Imported.ofDocument`, then `IR.Imported.layer`): one data input, a value
-of shape `σ = B :: rest`, and one output, a value of shape `τ`. The images file holds rows of shape
-`rest`; batch `k` is rows `k * B` to `(k + 1) * B`, taken cyclically.
+`torchlean imported --document DOC.json --images X.npy ...` loads a capture document, with the
+tensors file it names beside it (`IR.readDocument`), as a model (`IR.Imported.ofDocument`, then
+`IR.Imported.layer`): one data input, a value of shape `σ = B :: rest`, and one output, a value of
+shape `τ`. The images file holds rows of shape `rest`; batch `k` is rows `k * B` to `(k + 1) * B`,
+taken cyclically.
 
-* With `--out Y.bin` it writes the evaluation-mode output on the first batch as binary64 words,
-  little-endian.
+* With `--out Y.bin` it writes the evaluation-mode outputs on the first `--batches N` batches
+  (default 1) as binary64 words, little-endian.
 * With `--inputs A.npy,B.npy,...`, one file per data input of any value, integer or Boolean port
   (token ids, say), it runs the program on those inputs instead, and writes every output to
   `--out`, in order: on the CPU at binary64 under the checked pure interpreter
-  (`IR.Imported.eval`), and with `--device cuda` through a CUDA session at `--precision` binary32
-  or binary64 (`IR.Imported.run`), value inputs uploaded and the others passed as data, every output
-  a value.
+  (`IR.Imported.eval`), and with `--device cuda` or `--device libtorch` through a session there at
+  `--precision` (`IR.Imported.run`), value inputs uploaded and the others passed as data, every
+  output a value.
 * With `--labels L.npy` (class indices, one per row) and an output `[B, classes]`, it runs
   `--steps N` SGD updates (`--lr`, `--momentum`) with `Trainer.create` against cross-entropy over
-  the class axis, on consecutive batches, and prints the training loss of each update.
+  the class axis, on consecutive batches, and prints the training loss of each update. With
+  `--save PATH` it then writes the trained state with `Session.save`.
 
 The runtime flags of `Trainer.RunConfig.parse` (`--device`, `--precision`, `--arithmetic`) choose
 where and in which format the model runs; the defaults are binary32 on the CPU. The model is the
@@ -41,6 +43,10 @@ document's program at that one format (`IR.Imported`), whatever the element type
 
 namespace TorchLeanExamples.Interop.Imported
 open TorchLean
+open FloatLib.Floats.Native (Half BFloat16)
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "imported"
@@ -54,11 +60,12 @@ def usage : String :=
     , "  scripts/lake.sh exe torchlean imported --document DOC.json --images X.npy [options]"
     , ""
     , "Options:"
-    , "  --state PATH       the document's state file (torchlean.onnx --state-file)"
-    , "  --out PATH         write the output on the first batch as binary64 words"
+    , "  --out PATH         write the outputs on the first batches as binary64 words"
+    , "  --batches N        batches that --out covers (default 1)"
     , "  --inputs A,B,...   NPY files of the data inputs: run on them (CPU: binary64)"
     , "  --labels PATH      class indices: train on consecutive batches"
     , "  --steps N          SGD updates (default 100)"
+    , "  --save PATH        write the state after the last update"
     , "  --lr X             learning rate (default 0.01)"
     , "  --momentum X       momentum (default 0, plain SGD)"
     , s!"  --device auto|{Backend.Device.choices}"
@@ -131,7 +138,7 @@ def onSession (α : Type) [Storage α] [Context α] [TensorTransfer α] [caps : 
     (device : Backend.Device)
     (imported : IR.Imported) (inputs : List (ErasedValue Float)) (encode : Float → α)
     (back : α → Float) : IO (List (Array Float)) := do
-  let session ← Session.create (α := α) { backend := .maintained device } (gradEnabled := false)
+  let session ← Session.create (α := α) { backend := device } (gradEnabled := false)
   let value (s : Shape) (x : Tensor Float s) : IO (IR.Replay.Value (SessionM α) α) := do
     pure ⟨⟨.value, s⟩, ← session.input (Tensor.map encode x)⟩
   let xs ← inputs.mapM fun
@@ -147,35 +154,38 @@ def onSession (α : Type) [Storage α] [Context α] [TensorTransfer α] [caps : 
     | ⟨⟨.value, _⟩, y⟩ => do pure ((Tensor.toArray (← session.getValue y)).map back)
     | _ => throw (IO.userError s!"{exeName}: an output that is not a value")
 
-/-- The outputs of `imported` on `values` as `main` describes for `--inputs`: through a CUDA
-session at the run's precision on CUDA, under the checked pure interpreter at binary64 on the
-CPU. -/
+/-- The outputs of `imported` on `values` as `main` describes for `--inputs`: through a
+session on the run's device at its precision under CUDA and LibTorch, and under the checked pure
+interpreter at binary64 on the CPU tape. -/
 def evaluate (run : Trainer.RunConfig) (imported : IR.Imported)
     (values : List (ErasedValue Float)) : IO (List (Array Float)) :=
-  if run.toConfig.isCUDA then
+  let device := run.toConfig.device
+  if run.toConfig.usesLibTorch then
     match run.precision with
-    | .binary32 => onSession Float32 .cuda imported values Float.toFloat32 Float32.toFloat
-    | .binary64 => onSession Float .cuda imported values id id
-    | _ => throw (IO.userError s!"{exeName}: --inputs on CUDA runs binary32 or binary64")
+    | .binary32 => onSession Float32 device imported values Float.toFloat32 Float32.toFloat
+    | .binary64 => onSession Float device imported values id id
+    | .binary16 => onSession Half device imported values Half.ofFloat Half.toFloat
+    | .bfloat16 => onSession BFloat16 device imported values BFloat16.ofFloat BFloat16.toFloat
   else do
     let ys ← IO.ofExcept (imported.eval values (imported.state.map fun e => ⟨e.shape, e.value⟩))
     pure (ys.map floatsOf)
 
-/-- Write the output on the first batch to `out?` and train for `steps` updates on `labels?`, as
-`main` describes. -/
+/-- Write the outputs on the first `batches` batches to `out?`, train for `steps` updates on
+`labels?` and write the trained state to `save?`, as `main` describes. -/
 def train {σ τ : Shape} (model : nn.Sequential σ τ) (run : Trainer.RunConfig)
-    (imagesPath : System.FilePath) (labels? out? : Option System.FilePath) (steps : Nat) :
-    IO Unit := do
+    (imagesPath : System.FilePath) (labels? out? save? : Option System.FilePath)
+    (steps batches : Nat) : IO Unit := do
   let images ← IO.ofExcept (← Data.NPY.read imagesPath)
   let n := σ.head?.getD 1
   let width := Shape.size σ / n
-  let input0 ← IO.ofExcept (batch images.values width n 0 σ)
   if let some outPath := out? then
     let trainer := Trainer.create model { run with }
     let session ← trainer.open
-    let y ← session.predict input0
-    IO.FS.writeBinFile outPath (bytes y.toArray)
-    IO.println s!"{exeName}: wrote the output of shape {τ} to {outPath}"
+    IO.FS.withFile outPath .write fun handle => do
+      for k in [0:batches] do
+        let y ← session.predict (← IO.ofExcept (batch images.values width n k σ))
+        handle.write (bytes y.toArray)
+    IO.println s!"{exeName}: wrote {batches} outputs of shape {τ} to {outPath}"
   let some labelsPath := labels? | return
   let labels ← IO.ofExcept (← Data.NPY.read labelsPath)
   unless labels.values.size == images.values.size / width do
@@ -186,9 +196,9 @@ def train {σ τ : Shape} (model : nn.Sequential σ τ) (run : Trainer.RunConfig
   if h : τ = [b, classes] then
     unless b == n do throw (IO.userError s!"{exeName}: the output's batch is not the input's")
     let logits : nn.Sequential σ [b, classes] := h ▸ model
-    let trainer : TorchLean.Trainer σ [b, classes] (.labels [b] [] classes) :=
-      Trainer.create logits { run with target := .labels [b] [] classes,
-                                       objective := .crossEntropy 1 }
+    let trainer : TorchLean.Trainer σ [b, classes] (Target.labels [b] [] classes) :=
+      Trainer.create logits { run with target := Target.labels [b] [] classes,
+                                       objective := crossEntropy 1 }
     let session ← trainer.open
     for k in [0:steps] do
       let input ← IO.ofExcept (batch images.values width n k σ)
@@ -206,6 +216,7 @@ def train {σ τ : Shape} (model : nn.Sequential σ τ) (run : Trainer.RunConfig
       let loss ← session.step ({ input, target } : Sample.Supervised Float σ [b] (Fin classes))
         (loss := true)
       IO.println s!"step {k} loss {loss} ms {(← IO.monoMsNow) - begin}"
+    if let some path := save? then session.save path
   else throw (IO.userError s!"{exeName}: training needs logits of shape [batch, classes]")
 
 /-- Entry point. -/
@@ -215,10 +226,11 @@ def main (args : List String) : IO Unit := do
     IO.println usage
     return
   let (document?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "document"
-  let (state?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "state"
   let (images?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "images"
   let (labels?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "labels"
   let (out?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "out"
+  let (save?, args) ← CLI.orThrow exeName <| CLI.takePathFlag? args "save"
+  let (batches, args) ← CLI.orThrow exeName <| CLI.takeNatFlag args "batches" (default := 1)
   let (inputs?, args) ← CLI.orThrow exeName <| CLI.takeFlagValue? args "inputs"
   let (steps, args) ← CLI.orThrow exeName <| CLI.takeNatFlag args "steps" (default := 100)
   let (lr, args) ← CLI.orThrow exeName <| CLI.takePositiveFloatFlag args exeName "lr" 0.01
@@ -228,11 +240,8 @@ def main (args : List String) : IO Unit := do
   let optimizer := optim.sgd { lr, momentum := if momentum == 0.0 then none else some momentum }
   let run ← Trainer.RunConfig.parseCommandLine exeName args { optimizer }
   let started ← IO.monoMsNow
-  let document ← TorchLean.Json.readFile documentPath
-  let stateWords ← match state? with
-    | some path => some <$> IO.FS.readBinFile path
-    | none => pure none
-  let imported ← IO.ofExcept (IR.Imported.ofDocument document stateWords)
+  let (document, tensors) ← IR.readDocument documentPath
+  let imported ← IO.ofExcept (IR.Imported.ofDocument document tensors)
   IO.println s!"{exeName}: {imported.graph.nodes.size} nodes, {imported.state.length} state \
     tensors, loaded in {(← IO.monoMsNow) - started} ms"
   if let some paths := inputs? then
@@ -257,6 +266,7 @@ def main (args : List String) : IO Unit := do
     | throw (IO.userError s!"{exeName}: the model's output is not a value")
   match imported.layer σ τ with
   | .error e => throw (IO.userError s!"{exeName}: {e}")
-  | .ok layer => train (nn.Sequential.fromLayer layer) run imagesPath labels? out? steps
+  | .ok layer =>
+      train (nn.Sequential.fromLayer layer) run imagesPath labels? out? save? steps batches
 
 end TorchLeanExamples.Interop.Imported

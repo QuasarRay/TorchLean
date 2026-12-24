@@ -1,20 +1,20 @@
 import VersoManual
 import FloatLib.Floats.Formats.IEEE754
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -22,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -53,6 +53,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.BugZoo
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 open FloatLib.Numerics (MathFunctions)
@@ -341,8 +342,9 @@ the author intended.
 {src "TorchLeanExamples/BugZoo/StableLoss.lean"}[StableLoss.lean] covers losses that are harmless
 over the reals and fail in floating point. The standard example is `softmax` followed by `log`: if
 a probability rounds to zero, the logarithm returns $`-\infty` and later arithmetic can produce
-NaN. TorchLean's cross-entropy names the kind of input it receives: `crossEntropy .logits` keeps
-the original logits and evaluates log-softmax, and `crossEntropy (.probabilities epsilon)` clips
+NaN. TorchLean's cross-entropy names the kind of input it receives:
+`crossEntropy Loss.CrossEntropy.InputKind.logits` keeps the original logits and evaluates
+log-softmax, and `crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon)` clips
 probability inputs. The entry is motivated by
 [TensorFuzz](https://proceedings.mlr.press/v97/odena19a.html), which targeted rare numerical
 failures, and by [empirical studies of numerical bugs](https://doi.org/10.1145/3551349.3559561)
@@ -391,7 +393,8 @@ log-probabilities use the usual multiplication:
 def bzExtremeLogits : Tensor Float32 [3] :=
   [3e38, 3e38, -3e38]
 
-#eval (Tensor.crossEntropy .logits bzExtremeLogits
+#eval (Tensor.crossEntropy
+  Loss.CrossEntropy.InputKind.logits bzExtremeLogits
   (Tensor.from (#[1, 0, 0] : Array Float32))
   ⟨0, by decide⟩).toFloat
 ```
@@ -425,12 +428,12 @@ zero the term is $`-\log(1-p)`, and a small enough positive $`p` makes `1 - p` r
 term. The upper clamp has the same problem in the other term. A certain prediction is clamped to
 `1 - epsilon`, whose loss $`-\log(1-\epsilon)` is about epsilon, and rounding `1 - epsilon` first
 loses it: in bfloat16 at the default epsilon, and in binary32 at `epsilon = 1e-8`, the loss comes
-out zero. Both `Loss.BinaryCrossEntropy.term` and `crossEntropy (.probabilities epsilon)` evaluate
-that logarithm as `log1p (-epsilon)`, and the binary loss keeps epsilon as the complementary
-probability. The clipping thresholds, the real loss and the selected gradients are unchanged, but
-epsilon must still be positive and suitable for the chosen format.
-`TorchLeanExamples.DeepDives.Floats.RoundingBugs.Clamp` checks the standard and the stable losses
-in bfloat16, binary32 and binary64 with the kernel.
+out zero. Both `Loss.BinaryCrossEntropy.term` and
+`crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon)` evaluate that logarithm as
+`log1p (-epsilon)`, and the binary loss keeps epsilon as the complementary probability. The clipping
+thresholds, the real loss and the selected gradients are unchanged, but epsilon must still be
+positive and suitable for the chosen format. `TorchLeanExamples.DeepDives.Floats.RoundingBugs.Clamp`
+checks the standard and the stable losses in bfloat16, binary32 and binary64 with the kernel.
 
 ### Normalizers and derivatives
 
@@ -506,10 +509,10 @@ formulas with the kernel (the second at `epsilon = 0`).
 ```lean (name := bzCosine)
 def bzLargeVector : Tensor Float32 [2] := [3e20, 4e20]
 
-#eval (Tensor.cosineLoss bzLargeVector
+#eval ((Tensor.cosineLoss bzLargeVector
   (Tensor.from (#[1, 0] : Array Float32))
   [⟨0, by decide⟩] false
-  Algebraic.defaultEpsilon ()).toFloat
+  Algebraic.defaultEpsilon) ()).toFloat
 ```
 ```leanOutput bzCosine (whitespace := lax)
 0.400000
@@ -666,7 +669,11 @@ casting its numerator and denominator separately to binary16 gives infinity divi
 and that NaN can turn a valid dropout keep decision into a dropped entry. `Random.sampleUnit` forms
 the exact rational fraction first and uses the scalar context's cast. It keeps the same integer
 generator, seed and counter, while the chosen precision rounds the resulting fraction, which can
-still round up to $`1` at the top of the grid.
+still round up to $`1` at the top of the grid. A keep decision never reads that rounded fraction:
+`Random.keepBit`, the mask of `Op.bernoulli` and of dropout, compares the 32-bit draw with the keep
+probability as exact numbers, so at $`1/2` it keeps exactly the draws below $`2^{31}` in every
+format, where comparing the binary32 fraction would drop the 64 draws just below $`2^{31}`, which
+round to $`1/2`.
 
 Parameter initialization has a related range boundary. Two finite uniform bounds can have an
 infinite difference; the interval from minus the largest binary64 value to that value is one

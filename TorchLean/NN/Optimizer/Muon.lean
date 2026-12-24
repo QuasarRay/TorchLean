@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Optimizer.Update
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 public import TorchLean.Tensor.Contract
 
 /-!

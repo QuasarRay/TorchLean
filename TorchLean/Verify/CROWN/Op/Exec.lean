@@ -115,7 +115,8 @@ def outputBox (G : IR.Graph) (boxes : Array (Option (FlatBox α))) (i : Nat := 0
   | some r =>
       match box? boxes r with
       | some B => pure B
-      | none => throw s!"output box missing at node {r.node} output {r.out}"
+      | none => throw s!"CROWN: no interval box at node {r.node} output {r.out}: a node it reads \
+          has no interval rule, or reads parameters that are not constants"
   | none => throw s!"graph output {i} is out of bounds for {G.outputs.size} outputs"
 
 end TorchLean.CROWN.BoundRun
@@ -192,7 +193,7 @@ inductive EndpointOp : {s t : Shape} → Op [.value s] [.value t] → Prop
   | flip {s : Shape} (dims : List (Fin s.rank)) : EndpointOp (.flip dims)
   | broadcast {s t : Shape} (dims : Fin s.rank → Fin t.rank) (h : Shape.BroadcastDims s t dims) :
       EndpointOp (.broadcast dims h)
-  | indexAt {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) :
+  | index_at {s : Shape} (dim : Fin s.rank) (index : Fin (s.extent dim)) :
       EndpointOp (.indexAt dim index)
   | reduce {s : Shape} {op : Tensor.ReduceOp} (hop : op = .max ∨ op = .min)
       (dims : List (Fin s.rank)) (keepdim : Bool)
@@ -725,9 +726,9 @@ def elementwiseBox? (boxes : Array (Option (FlatBox α))) :
       let B₁ ← box? boxes r₁
       let B₂ ← box? boxes r₂
       FlatBox.zip? Box.minimum B₁ B₂
-  | _, _, .div .none, [r₁, r₂] => do
+  | _, _, .div .none .scalar, [r₁, r₂] => do
       Op.binaryBox? NonlinearBoundOps.divBounds (← box? boxes r₁) (← box? boxes r₂)
-  | _, _, .div .trunc, [r₁, r₂] => do
+  | _, _, .div .trunc .scalar, [r₁, r₂] => do
       FlatBox.mapEnclosure? Op.withinOneBounds
         (← Op.binaryBox? NonlinearBoundOps.divBounds (← box? boxes r₁) (← box? boxes r₂))
   | _, _, .atan2, [r₁, r₂] => do
@@ -739,12 +740,12 @@ def elementwiseBox? (boxes : Array (Option (FlatBox α))) :
   | _, _, .mulDivTangent, [r₁, r₂, r₃, r₄, r₅, r₆] => do
       Op.mulDivTangentBox? (← box? boxes r₁) (← box? boxes r₂) (← box? boxes r₃)
         (← box? boxes r₄) (← box? boxes r₅) (← box? boxes r₆)
-  | _, _, .contract _ _ h, [rx, ry] => do
+  | _, _, .contract _ _ h .leftFold, [rx, ry] => do
       Op.contractBox? h (← box? boxes rx) (← box? boxes ry)
   | _, _, .fmod, [r₁, r₂] => do
       Op.binaryBox? (Op.nonzeroDivisor? fun a _ => Op.zeroHullBounds a)
         (← box? boxes r₁) (← box? boxes r₂)
-  | _, _, .remainder, [r₁, r₂] => do
+  | _, _, .remainder .scalar, [r₁, r₂] => do
       Op.binaryBox? (Op.nonzeroDivisor? fun a b => Op.symBounds
           (Context.maximum (Interval.absUpper a.lo a.hi) (Interval.absUpper b.lo b.hi)))
         (← box? boxes r₁) (← box? boxes r₂)
@@ -782,14 +783,15 @@ def scalarParamBox? (G : IR.Graph) (P : IR.Payload α)
   | _, _, .gelu _, [r] => box? boxes r >>= FlatBox.mapEnclosure? Op.zeroHullBounds
   | _, _, .sinh, [r] => box? boxes r >>= FlatBox.mapEnclosure? Op.sinhBounds
   | _, _, .cosh, [r] => box? boxes r >>= FlatBox.mapEnclosure? Op.coshBounds
-  | _, _, .logSoftmax (s := s) dim, [r] =>
+  | _, _, .logSoftmax (s := s) dim .leftFold, [r] =>
       box? boxes r >>= Op.coordwiseBox? (s := s) (t := s) (Op.logSoftmaxEntry dim)
-  | _, _, .cumsum (s := s) dim, [r] =>
+  | _, _, .cumsum (s := s) dim .leftFold, [r] =>
       box? boxes r >>= Op.coordwiseBox? (s := s) (t := s) (Op.cumsumBounds dim)
-  | _, _, .select, [_, rx, ry] => do ((← box? boxes rx).combine .hull (← box? boxes ry)).toOption
-  | _, _, .pad (s := s) low high interior, [rx, rv] => do
+  | _, _, .select .scalar, [_, rx, ry] =>
+      do ((← box? boxes rx).combine .hull (← box? boxes ry)).toOption
+  | _, _, .pad (s := s) low high interior .scalar, [rx, rv] => do
       Op.padBox? (s := s) low high interior (← box? boxes rx) (← box? boxes rv)
-  | _, _, .gather _ _ h, [rx, _] => box? boxes rx >>= Op.gatherBox? h
+  | _, _, .gather _ _ h .scalar, [rx, _] => box? boxes rx >>= Op.gatherBox? h
   | _, _, .embedding (num := num) (dim := dim) (t := t), [rx, _] =>
       box? boxes rx >>= Op.gatherBox? (s := [num, dim]) (t := t)
         (dims := Shape.selectDims [num, dim] ⟨0, Nat.zero_lt_two⟩)
@@ -816,13 +818,13 @@ def directed? (G : IR.Graph) (P : IR.Payload α) (boxes : Array (Option (FlatBox
   | ⟨_, _, .sqrt _⟩, [r] => box? boxes r >>= CROWN.FlatBox.sqrt?
   | ⟨_, _, .reciprocal⟩, [r] => box? boxes r >>= CROWN.FlatBox.reciprocal?
   | ⟨_, _, .abs⟩, [r] => (box? boxes r).map FlatBox.abs
-  | ⟨_, _, .neg⟩, [r] => (box? boxes r).map FlatBox.neg
+  | ⟨_, _, .neg .scalar⟩, [r] => (box? boxes r).map FlatBox.neg
   | ⟨_, _, .square⟩, [r] => (box? boxes r).map FlatBox.square
-  | ⟨_, _, .maximum⟩, [r₁, r₂] => do
+  | ⟨_, _, .maximum .scalar⟩, [r₁, r₂] => do
       let B₁ ← box? boxes r₁
       let B₂ ← box? boxes r₂
       FlatBox.zip? Box.maximum B₁ B₂
-  | ⟨_, _, .minimum⟩, [r₁, r₂] => do
+  | ⟨_, _, .minimum .scalar⟩, [r₁, r₂] => do
       let B₁ ← box? boxes r₁
       let B₂ ← box? boxes r₂
       FlatBox.zip? Box.minimum B₁ B₂
@@ -839,39 +841,40 @@ def directed? (G : IR.Graph) (P : IR.Payload α) (boxes : Array (Option (FlatBox
       let B₂ ← box? boxes r₂
       let B₃ ← box? boxes r₃
       FlatBox.zip? Box.maximum B₁ B₂ >>= (FlatBox.zip? Box.minimum · B₃)
-  | ⟨_, _, .reshape _⟩, [r] => box? boxes r
-  | ⟨_, _, .permute perm out hout⟩, [r] => box? boxes r >>= endpointsBox? (.permute perm out hout)
-  | ⟨_, _, .slice dims starts stops steps h⟩, [r] =>
+  | ⟨_, _, .reshape _ .scalar⟩, [r] => box? boxes r
+  | ⟨_, _, .permute perm out hout .scalar⟩, [r] =>
+      box? boxes r >>= endpointsBox? (.permute perm out hout)
+  | ⟨_, _, .slice dims starts stops steps h .scalar⟩, [r] =>
       box? boxes r >>= endpointsBox? (.slice dims starts stops steps h)
-  | ⟨_, _, .flip dims⟩, [r] => box? boxes r >>= endpointsBox? (.flip dims)
-  | ⟨_, _, .broadcast dims h⟩, [r] => box? boxes r >>= endpointsBox? (.broadcast dims h)
-  | ⟨_, _, .indexAt dim index⟩, [r] => box? boxes r >>= endpointsBox? (.indexAt dim index)
-  | ⟨_, _, .pool op window ceilMode⟩, [r] =>
+  | ⟨_, _, .flip dims .scalar⟩, [r] => box? boxes r >>= endpointsBox? (.flip dims)
+  | ⟨_, _, .broadcast dims h .scalar⟩, [r] => box? boxes r >>= endpointsBox? (.broadcast dims h)
+  | ⟨_, _, .indexAt dim index⟩, [r] => box? boxes r >>= endpointsBox? (.index_at dim index)
+  | ⟨_, _, .pool op window ceilMode .leftFold⟩, [r] =>
       box? boxes r >>= poolBox? op window ceilMode
-  | ⟨_, _, .reduce .max dims keepdim h⟩, [r] =>
+  | ⟨_, _, .reduce .max dims keepdim h .leftFold⟩, [r] =>
       box? boxes r >>= endpointsBox? (.reduce (.inl rfl) dims keepdim h)
-  | ⟨_, _, .reduce .min dims keepdim h⟩, [r] =>
+  | ⟨_, _, .reduce .min dims keepdim h .leftFold⟩, [r] =>
       box? boxes r >>= endpointsBox? (.reduce (.inr rfl) dims keepdim h)
-  | ⟨_, _, .reduce (s := s) .sum dims keepdim _⟩, [r] =>
+  | ⟨_, _, .reduce (s := s) .sum dims keepdim _ .leftFold⟩, [r] =>
       box? boxes r >>= coordwiseBox? (s := s) (t := s.reduce dims keepdim)
         fun lo hi o => some (reduceSumBounds lo hi o)
-  | ⟨_, _, .mean (s := s) dims keepdim⟩, [r] =>
+  | ⟨_, _, .mean (s := s) dims keepdim .leftFold⟩, [r] =>
       box? boxes r >>= coordwiseBox? (s := s) (t := s.reduce dims keepdim) fun lo hi o => do
         let sum ← Interval.ofFiniteEndpoints? (reduceSumBounds lo hi o)
         let count ← Interval.ofFiniteEndpoints?
             (Interval.ofNat (Tensor.meanDenominator (s.selectAxes dims)))
         NonlinearBoundOps.divBounds sum count >>= Interval.ofFiniteEndpoints?
-  | ⟨_, _, .softmax (s := s) dim⟩, [r] => do
+  | ⟨_, _, .softmax (s := s) dim .leftFold⟩, [r] => do
       let B ← box? boxes r
       finiteBox? B
       if B.dim = s.size then some (FlatBox.softmax s dim none) else none
-  | ⟨_, _, .maskedSoftmax (s := s) dim⟩, [r, rm] => do
+  | ⟨_, _, .maskedSoftmax (s := s) dim .leftFold⟩, [r, rm] => do
       let B ← box? boxes r
       let allowed ← constAt? G P rm (.bool s)
       finiteBox? B
       if B.dim = s.size then some (FlatBox.softmax s dim (some allowed)) else none
-  | ⟨_, _, .layerNorm (seqLen := rows) (embedDim := w) (normalized := normalized) _ hnormalized _⟩,
-      [rx, rg, rb, re] => do
+  | ⟨_, _, .layerNorm (seqLen := rows) (embedDim := w) (normalized := normalized) _ hnormalized _
+      .leftFold .leftFold⟩, [rx, rg, rb, re] => do
       let gamma ← constAt? G P rg (.value normalized)
       let beta ← constAt? G P rb (.value normalized)
       let epsilon ← constAt? G P re (.frozen [])
@@ -892,7 +895,7 @@ def directed? (G : IR.Graph) (P : IR.Payload α) (boxes : Array (Option (FlatBox
         let k := Shape.Coord.get c dim
         batchNormBounds (mean.getScalar k) (gamma.getScalar k) (beta.getScalar k) (d k)
           ⟨lo c, hi c⟩) B
-  | ⟨_, _, .mseLoss reduction⟩, [r₁, r₂] => do
+  | ⟨_, _, .mseLoss reduction .leftFold⟩, [r₁, r₂] => do
       let y ← box? boxes r₁
       let t ← box? boxes r₂
       let d ← FlatBox.zip? Box.sub y t

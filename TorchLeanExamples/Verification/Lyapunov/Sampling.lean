@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import FloatLib.Floats.Formats.BinaryInterchange
+public import FloatLib.Floats.Formats.BinaryInterchange.Configured
 public import TorchLeanExamples.Verification.Lyapunov
 public import TorchLean.Tensor.ConfiguredBinary
 

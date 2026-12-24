@@ -31,7 +31,7 @@ def pairs : Kernel Float :=
   Kernel.ofFn
     { implementation := "pairwise", library := "lean", version := Lean.versionString,
       device := "cpu", dtype := "binary64" }
-    (float .binary64) fun n x => ReduceOrder.pairwise.fold n (· + ·) 0 x
+    (float Params.binary64) fun n x => ReduceOrder.pairwise.fold n (· + ·) 0 x
 
 -- The header, then one record per count.
 #eval pairs.print [1, 2, 3, 4, 8]
@@ -69,16 +69,16 @@ last, after which the program exits.
 
 ## Revealing the tree of your own kernel
 
-For a function in Lean, `Kernel.ofFn info (float .binary64) fun n x => ...` after
-`open TorchLean.Reveal`, as in the example, and then `#reveal_order` (`TorchLean.Reveal.Command`) or
-`Kernel.report`. For a kernel in a library that Lean calls, write `Kernel.ofCalls` with the call.
-For a kernel in another language, write a program that follows the protocol and pass its command
-line to `Kernel.withProcess`. A kernel of several inputs takes the probe in the input it adds over:
-for a dot product the probe as `x` and ones as `y`, for a matrix product the probe as the first row
-of the left factor, zeros in its other rows, and ones as the right factor. The result that adds the
-probe is then the first entry of the product. Read every probe at the same entry of a call of the
-same shape: a kernel may add the entries of different results, or of calls of different shapes, in
-different orders.
+For a function in Lean, `Kernel.ofFn info (float Params.binary64) fun n x => ...` after
+`open TorchLean.Reveal`, as in the example, and then `#reveal_order`
+(`TorchLean.Verify.Reveal.Command`) or `Kernel.report`. For a kernel in a library that Lean calls,
+write `Kernel.ofCalls` with the call. For a kernel in another language, write a program that follows
+the protocol and pass its command line to `Kernel.withProcess`. A kernel of several inputs takes the
+probe in the input it adds over: for a dot product the probe as `x` and ones as `y`, for a matrix
+product the probe as the first row of the left factor, zeros in its other rows, and ones as the
+right factor. The result that adds the probe is then the first entry of the product. Read every
+probe at the same entry of a call of the same shape: a kernel may add the entries of different
+results, or of calls of different shapes, in different orders.
 
 ## Trust
 
@@ -248,9 +248,6 @@ def Info.ofHeader (line : String) : Info :=
     device := get "device", dtype := get "dtype"
     settings := fields.filter fun (k, _) => k ∉ known }
 
-/-- `b` with the eight little-endian bytes of `x` appended (`Bytes.pushWordLE`). -/
-private def pushWord (b : ByteArray) (x : UInt64) : ByteArray := Bytes.pushWordLE b 8 x.toNat
-
 /-- Reads `k` bytes, failing if the stream ends first. -/
 private partial def Kernel.withProcess.readBytes (h : IO.FS.Handle) (k : Nat)
     (acc : ByteArray := .empty) : IO ByteArray := do
@@ -263,11 +260,12 @@ private partial def Kernel.withProcess.readBytes (h : IO.FS.Handle) (k : Nat)
 /-- One request: the vectors `xs` over `n` entries. -/
 private def Kernel.withProcess.request {n : Nat} (xs : List (Fin n → Float)) :
     ByteArray := Id.run do
-  let mut b := pushWord (pushWord (ByteArray.emptyWithCapacity (16 + 8 * n * xs.length))
-    xs.length.toUInt64) n.toUInt64
+  let mut b := ByteArray.emptyWithCapacity (16 + 8 * n * xs.length)
+  b := Bytes.pushUInt64LE b xs.length.toUInt64
+  b := Bytes.pushUInt64LE b n.toUInt64
   for x in xs do
     for i in List.finRange n do
-      b := pushWord b (x i).toBits
+      b := Bytes.pushUInt64LE b (x i).toBits
   return b
 
 /-- The entries of one request, at most. A batch of probes is sent in requests of this size. -/
@@ -293,7 +291,7 @@ def Kernel.withProcess {β : Type} (cmd : String) (args : Array String) (f : Ker
   -- and is waited for as after a failure.
   let finish : IO Unit := do
     try
-      stdin.write (pushWord (pushWord .empty 0) 0)
+      stdin.write (Bytes.pushUInt64LE (Bytes.pushUInt64LE .empty 0) 0)
       stdin.flush
     catch e => fail e
     let code ← child.wait

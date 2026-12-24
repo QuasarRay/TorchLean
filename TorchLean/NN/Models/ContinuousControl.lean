@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Builder
 public import TorchLean.NN.Builder.MoE
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Continuous-Control Actor and Critic Models
@@ -16,9 +17,10 @@ public import TorchLean.NN.Builder.MoE
 SAC from one `ContinuousControl.Config`, for observations of `observationWidth` features and
 actions in `[-1, 1]^actionWidth`.
 
-- `actor config .deterministic` is the deterministic policy `μ(s) = tanh(f(s))` of DDPG and TD3.
-- `actor config .squashedGaussian` returns the mean and the log standard deviation of the Gaussian
-  that SAC squashes through `tanh`, side by side in a row of `2 * actionWidth` entries.
+- `actor config deterministic` is the deterministic policy `μ(s) = tanh(f(s))` of DDPG and TD3.
+- `actor config nn.ContinuousControl.Policy.squashedGaussian` returns the mean and the log standard
+  deviation of the Gaussian that SAC squashes through `tanh`, side by side in a row of
+  `2 * actionWidth` entries.
 - `critics config batch count` holds `count + 1` critics `Q_i(s, a)`, each an MLP on the
   observation and the action concatenated, with their values stacked along a leading axis by
   `nn.stackBranches`: one critic for DDPG, the twin critics of TD3 and SAC.
@@ -121,3 +123,5 @@ def critics (config : Config) (batch count : Nat) :
 end ContinuousControl
 end nn
 end TorchLean
+
+plain_options TorchLean.nn.ContinuousControl.Policy

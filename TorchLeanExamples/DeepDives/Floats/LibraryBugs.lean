@@ -6,15 +6,15 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
+public import TorchLean.Verify.Roundoff.Analysis.Rules.Autograd -- shake: keep
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Layers.Activation
-import TorchLean.NN.Gradients.Activation
+import TorchLean.NN.FDeriv.Activation
 public import FloatLib.Tactic.Numerics.Attribute
 public import TorchLean.Tensor.Literal
 public import TorchLean.Tensor.Tactic.Init
-public import TorchLean.Verify.RuntimeApprox.Roundoff
+public import TorchLean.Verify.Roundoff.Analysis
 public import FloatLib.Numerics.ErrorBound.Loop
 
 /-!

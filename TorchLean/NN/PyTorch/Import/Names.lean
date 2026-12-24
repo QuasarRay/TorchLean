@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.PyTorch.Import.Safetensors
 public import TorchLean.Tensor.Stride
 public import TorchLean.Tensor.Reduce.ReduceOrder
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Name maps: weights of other frameworks in a TorchLean model's state
@@ -1048,3 +1049,5 @@ theorem NameMap.read_file_pytorch {α : Type} [Storage α] [Checkpoint.Encoding 
     exact hread
 
 end TorchLean.Checkpoint.Safetensors
+
+plain_options TorchLean.Checkpoint.Safetensors.Step

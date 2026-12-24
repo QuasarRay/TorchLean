@@ -15,15 +15,16 @@ public import TorchLean.Tensor.Einops.Check.NormalForm
 or `reduce` pattern from its shape equations (`NormalForm.shapeEquations`): each input group
 multiplies to its input dimension and, when an expected output shape is given, each output group
 to its output dimension. Supplied lengths and anonymous numeric axes seed the solution. Passes over
-the equations in order infer the one unknown axis of an equation by exact division until none waits,
-so an axis an output dimension determines can resolve an input group with two unknown factors. The
-elaborator solves the same equations over `Nat` expressions at symbolic shapes.
+the equations in order infer the one unknown axis of an equation by exact division until none waits
+(`ShapeSolver.solve`), so an axis an output dimension determines can resolve an input group with two
+unknown factors. The elaborator runs the same solver over the `Nat` expressions of a symbolic shape,
+with its own arithmetic. The checker then checks the literal lengths and the input shape of the plan
+it builds, which gives the proofs of `TransformPlan.Valid`.
 
 `TransformPlan` stores the mathematical data that semantics and lowering
 consume: a normalized pattern, a total axis-length function and the physical
-output shape. Supplied lengths and partial assignments belong to the concrete
-checking algorithm and stay out of the plan, which lets elaborators build plans
-from symbolic `Nat` expressions without imitating the concrete inference.
+output shape. Supplied lengths and partial assignments belong to the checking algorithm and stay out
+of the plan, so elaborators build plans from symbolic `Nat` expressions too.
 
 When the known factors of a group multiply to zero and its dimension is zero, the equation holds at
 every length of its unknown factor. It waits for another equation to give that length, as an output
@@ -73,15 +74,6 @@ namespace PartialAxisLengths
   fun candidate => if candidate = axis then some length else lengths candidate
 
 end PartialAxisLengths
-
-/-- Multiply the resolved lengths of a list of elementary axes. -/
-def PartialAxisLengths.resolvedProduct (lengths : PartialAxisLengths) :
-    List AxisId → Option Nat
-  | [] => some 1
-  | axis :: axes => do
-      let head ← lengths axis
-      let tail ← resolvedProduct lengths axes
-      pure (head * tail)
 
 /--
 The semantic data of a checked transformation.
@@ -192,139 +184,6 @@ private def supplementaryUsed (normalized : NormalForm)
     | _ => none
   supplementary.all fun item => names.contains item.1
 
-namespace PartialAxisLengths
-
-/-- `resolved` keeps every length that `lengths` assigns. -/
-def Extends (lengths resolved : PartialAxisLengths) : Prop :=
-  ∀ axis length, lengths axis = some length → resolved axis = some length
-
-theorem Extends.trans {lengths middle resolved : PartialAxisLengths}
-    (first : Extends lengths middle) (second : Extends middle resolved) :
-    Extends lengths resolved :=
-  fun axis length h => second axis length (first axis length h)
-
-/-- Setting an unassigned axis keeps every assigned length. -/
-theorem extends_set {lengths : PartialAxisLengths} {axis : AxisId} (length : Nat)
-    (hNone : lengths axis = none) : Extends lengths (lengths.set axis length) := by
-  intro candidate value h
-  unfold set
-  split
-  · subst candidate; simp [hNone] at h
-  · exact h
-
-/-- A product resolved under `lengths` is resolved, to the same value, under an extension. -/
-theorem resolvedProduct_of_extends {lengths resolved : PartialAxisLengths}
-    (hExtends : Extends lengths resolved) :
-    {group : List AxisId} → {product : Nat} → resolvedProduct lengths group = some product →
-      resolvedProduct resolved group = some product
-  | [], _, h => h
-  | axis :: group, product, h => by
-      simp only [resolvedProduct, Option.bind_eq_bind, Option.pure_def,
-        Option.bind_eq_some_iff, Option.some.injEq] at h ⊢
-      obtain ⟨head, hHead, tail, hTail, rfl⟩ := h
-      exact ⟨head, hExtends _ _ hHead, tail, resolvedProduct_of_extends hExtends hTail, rfl⟩
-
-/-- A resolved product is the product of the lengths, read with default zero. -/
-theorem prod_of_resolvedProduct {lengths : PartialAxisLengths} :
-    {group : List AxisId} → {product : Nat} → resolvedProduct lengths group = some product →
-      (group.map fun axis => (lengths axis).getD 0).prod = product
-  | [], _, h => by simpa [resolvedProduct] using h
-  | axis :: group, product, h => by
-      simp only [resolvedProduct, Option.bind_eq_bind, Option.pure_def,
-        Option.bind_eq_some_iff, Option.some.injEq] at h
-      obtain ⟨head, hHead, tail, hTail, rfl⟩ := h
-      simp [hHead, prod_of_resolvedProduct hTail]
-
-/-- A group whose axes are all assigned has a resolved product. -/
-theorem resolvedProduct_of_isSome {lengths : PartialAxisLengths} :
-    {group : List AxisId} → (∀ axis ∈ group, (lengths axis).isSome) →
-      resolvedProduct lengths group = some (group.map fun axis => (lengths axis).getD 0).prod
-  | [], _ => rfl
-  | axis :: group, h => by
-      obtain ⟨head, hHead⟩ := Option.isSome_iff_exists.mp (h axis List.mem_cons_self)
-      simp [resolvedProduct, hHead,
-        resolvedProduct_of_isSome fun other hOther => h other (List.mem_cons_of_mem _ hOther)]
-
-/-- The one unassigned axis of a group is unassigned. -/
-theorem none_of_filter_isNone_eq {lengths : PartialAxisLengths} {group : List AxisId}
-    {unknown : AxisId} (hUnknown : group.filter (fun axis => (lengths axis).isNone) = [unknown]) :
-    lengths unknown = none := by
-  have := (List.mem_filter.mp (hUnknown ▸ List.mem_singleton_self unknown)).2
-  simpa using this
-
-/--
-Setting the one unassigned axis of a group to `dimension / knownProduct`, where `knownProduct`
-is the resolved product of the other axes and divides `dimension`, resolves the group to
-`dimension`.
--/
-theorem resolvedProduct_set_of_unknown {lengths : PartialAxisLengths} {group : List AxisId}
-    {unknown : AxisId} {knownProduct dimension : Nat}
-    (hUnknown : group.filter (fun axis => (lengths axis).isNone) = [unknown])
-    (hKnown :
-      resolvedProduct lengths (group.filter fun axis => axis != unknown) = some knownProduct)
-    (hDivides : knownProduct ∣ dimension) :
-    resolvedProduct (lengths.set unknown (dimension / knownProduct)) group = some dimension := by
-  have hUnknownNone := none_of_filter_isNone_eq hUnknown
-  have hCount : group.count unknown = 1 := by
-    rw [← List.count_filter (p := fun axis => (lengths axis).isNone) (by simp [hUnknownNone]),
-      hUnknown, List.count_singleton_self]
-  have hOthers : ∀ axis ∈ group, axis ≠ unknown → (lengths axis).isSome := by
-    intro axis hAxis hNe
-    by_contra hNone
-    have : axis ∈ [unknown] := hUnknown ▸ List.mem_filter.mpr ⟨hAxis, by simpa using hNone⟩
-    exact hNe (List.mem_singleton.mp this)
-  rw [resolvedProduct_of_isSome (fun axis hAxis => by
-    unfold set; split
-    · rfl
-    · exact hOthers axis hAxis ‹_›)]
-  congr 1
-  have hSplit : ∀ (axes : List AxisId) (length : AxisId → Nat),
-      (axes.map length).prod =
-        length unknown ^ axes.count unknown *
-          ((axes.filter fun axis => axis != unknown).map length).prod := by
-    intro axes length
-    induction axes with
-    | nil => simp
-    | cons axis axes ih =>
-        by_cases hAxis : axis = unknown
-        · subst hAxis
-          simp [ih, Nat.pow_succ, Nat.mul_comm]
-          rw [Nat.mul_assoc]
-        · simp [hAxis, ih, Nat.mul_left_comm]
-  rw [hSplit, hCount, pow_one]
-  have hFiltered : ∀ axis ∈ group.filter (fun axis => axis != unknown),
-      ((lengths.set unknown (dimension / knownProduct)) axis).getD 0 = (lengths axis).getD 0 := by
-    intro axis hAxis
-    have hNe : axis ≠ unknown := by simpa using (List.mem_filter.mp hAxis).2
-    simp [set, hNe]
-  rw [List.map_congr_left hFiltered, prod_of_resolvedProduct hKnown]
-  simp [set, Nat.div_mul_cancel hDivides]
-
-/-- Groups that resolve to their dimensions reconstruct the shape from the resolved lengths. -/
-theorem groupedShape_of_resolvedProduct {resolved : PartialAxisLengths} :
-    {groups : List (List AxisId)} → {dimensions : Shape} →
-      List.Forall₂ (fun group dimension => resolvedProduct resolved group = some dimension)
-        groups dimensions →
-      AxisTuple.groupedShape (fun axis => (resolved axis).getD 0) groups = dimensions
-  | _, _, .nil => rfl
-  | _, _, .cons hGroup hGroups =>
-      congrArg₂ List.cons (prod_of_resolvedProduct hGroup) (groupedShape_of_resolvedProduct hGroups)
-
-end PartialAxisLengths
-
-/-- An extension of the seeded lengths keeps the length of every anonymous numeric axis. -/
-theorem TransformPlan.isLiteralAxisAssignmentValid_of_extends {supplementary : SupplementaryLengths}
-    {resolved : PartialAxisLengths}
-    (hExtends : (PartialAxisLengths.seed supplementary).Extends resolved)
-    (plan : TransformPlan) (hLength : plan.axisLength = fun axis => (resolved axis).getD 0) :
-    plan.isLiteralAxisAssignmentValid = true := by
-  simp only [isLiteralAxisAssignmentValid, List.all_eq_true]
-  intro axis _
-  cases axis with
-  | anonymous value span => simp [hLength, hExtends (.anonymous value span) value rfl]
-  | named _ => rfl
-  | ellipsis _ => rfl
-
 /--
 One equation of the shapes of a transformation, over dimensions of type `δ`: the lengths of the
 axes of `group` multiply to `dimension`, a dimension of the input or of the expected output.
@@ -347,142 +206,115 @@ them over `Nat`, and the elaborator over `Nat` expressions of a symbolic shape.
   (normalized.inputGroups.zip inputDimensions).map (fun pair => ⟨pair.1, pair.2, true⟩) ++
     (normalized.outputGroups.zip outputDimensions).map fun pair => ⟨pair.1, pair.2, false⟩
 
-/-- Lengths that satisfy the shape equations resolve each input group to its dimension. -/
-theorem NormalForm.forall₂_of_shapeEquations {normalized : NormalForm}
-    {inputDimensions outputDimensions : Shape} {resolved : PartialAxisLengths}
-    (hLength : normalized.inputGroups.length = inputDimensions.length)
-    (hSolved : ∀ equation ∈ normalized.shapeEquations inputDimensions outputDimensions,
-      PartialAxisLengths.resolvedProduct resolved equation.group = some equation.dimension) :
-    List.Forall₂ (fun group dimension =>
-        PartialAxisLengths.resolvedProduct resolved group = some dimension)
-      normalized.inputGroups inputDimensions := by
-  refine List.forall₂_iff_zip.mpr ⟨hLength, fun hMember => ?_⟩
-  exact hSolved ⟨_, _, true⟩ (List.mem_append_left _ (List.mem_map.mpr ⟨_, hMember, rfl⟩))
+/--
+The arithmetic through which the shape solver reads a dimension type `δ`, in a monad `m`: `check`
+reads an equation whose axes all have lengths, and `infer` gives the length of the one unknown axis
+of an equation from the lengths of its other axes, or `none` when the equation waits for another
+one. The checker solves over `Nat` (`natShapeSolver`), and the elaborator over the `Nat`
+expressions of a symbolic shape, so both routes run one solver (`ShapeSolver.solve`).
+-/
+structure ShapeSolver (m : Type → Type) (δ : Type) where
+  /-- Read an equation from the lengths of all its axes. -/
+  check : ShapeEquation δ → List δ → m Unit
+  /-- The length of the one unknown axis of an equation from the lengths of its other axes, or
+  `none` when the equation waits. -/
+  infer : ShapeEquation δ → List δ → m (Option δ)
+
+namespace ShapeSolver
+
+variable {m : Type → Type} [Monad m] {δ : Type} (solver : ShapeSolver m δ)
+
+/-- Give `axis` the length `length`. -/
+@[expose] def assign (lengths : AxisId → Option δ) (axis : AxisId) (length : δ) :
+    AxisId → Option δ :=
+  fun candidate => if candidate = axis then some length else lengths candidate
 
 /--
-One pass over shape equations in order. An equation whose axes all have lengths is checked, one with
-a single axis of unknown length gives it the quotient of the dimension by the product of the
-others, and one with more unknown axes waits. So does one whose single unknown axis stands beside a
-zero product of the others in a zero dimension, which every length of that axis satisfies; a
-nonzero dimension there is a mismatch. Success gives an extension of `lengths` and the waiting
-equations, and the extension satisfies every other equation.
+One pass over shape equations in order. An equation whose axes all have lengths is checked, one
+with a single axis of unknown length gives it the length that `infer` reads from the others unless
+`infer` makes it wait, and one with more unknown axes waits. The result is the extended lengths
+and the waiting equations.
 -/
-private def solvePass (left right : Span) :
-    (equations : List (ShapeEquation Nat)) → (lengths : PartialAxisLengths) →
-      CheckResult {result : PartialAxisLengths × List (ShapeEquation Nat) //
-        lengths.Extends result.1 ∧ ∀ equation ∈ equations, equation ∈ result.2 ∨
-          PartialAxisLengths.resolvedProduct result.1 equation.group = some equation.dimension}
-  | [], lengths => .ok ⟨(lengths, []), fun _ _ h => h, by simp⟩
+def pass : List (ShapeEquation δ) → (AxisId → Option δ) →
+    m ((AxisId → Option δ) × List (ShapeEquation δ))
+  | [], lengths => pure (lengths, [])
   | equation :: equations, lengths => do
-      let span := if equation.input then left else right
-      let side := if equation.input then "input" else "output"
-      let dimension := equation.dimension
-      match hUnknown : equation.group.filter (fun axis => (lengths axis).isNone) with
+      match equation.group.filter (fun axis => (lengths axis).isNone) with
       | [] =>
-          match hResolved : PartialAxisLengths.resolvedProduct lengths equation.group with
-          | none =>
-              .error
-                { code := .invariantFailed
-                  message := s!"a resolved {side} group contains an unresolved axis"
-                  span }
-          | some product =>
-              if hProduct : product = dimension then
-                let ⟨result, hExtends, hRest⟩ ← solvePass left right equations lengths
-                pure ⟨result, hExtends, fun other hOther => by
-                  rcases List.mem_cons.mp hOther with rfl | hOther
-                  · exact .inr (PartialAxisLengths.resolvedProduct_of_extends hExtends
-                      (hResolved.trans (congrArg some hProduct)))
-                  · exact hRest other hOther⟩
-              else
-                .error
-                  { code := .dimensionMismatch
-                    message :=
-                      s!"{side} dimension {dimension} does not equal expected product {product}"
-                    span }
+          solver.check equation (equation.group.filterMap lengths)
+          pass equations lengths
       | [unknown] =>
-          let knownAxes := equation.group.filter fun axis => axis != unknown
-          match hKnown : PartialAxisLengths.resolvedProduct lengths knownAxes with
+          let known := (equation.group.filter fun axis => axis != unknown).filterMap lengths
+          match ← solver.infer equation known with
+          | some length => pass equations (assign lengths unknown length)
           | none =>
-              .error
-                { code := .invariantFailed
-                  message := "known factors contain an unresolved axis"
-                  span }
-          | some knownProduct =>
-              if knownProduct = 0 then
-                if dimension = 0 then
-                  let ⟨result, hExtends, hRest⟩ ← solvePass left right equations lengths
-                  pure ⟨(result.1, equation :: result.2), hExtends, fun other hOther => by
-                    rcases List.mem_cons.mp hOther with rfl | hOther
-                    · exact .inl List.mem_cons_self
-                    · exact (hRest other hOther).imp_left (List.mem_cons_of_mem _)⟩
-                else
-                  .error
-                    { code := .dimensionMismatch
-                      message := s!"nonzero {side} dimension {dimension} has a zero known product"
-                      span }
-              else if hDivisible : dimension % knownProduct = 0 then
-                let inferred := dimension / knownProduct
-                let ⟨result, hExtends, hRest⟩ ←
-                  solvePass left right equations (lengths.set unknown inferred)
-                pure ⟨result,
-                  (PartialAxisLengths.extends_set inferred
-                    (PartialAxisLengths.none_of_filter_isNone_eq hUnknown)).trans hExtends,
-                  fun other hOther => by
-                    rcases List.mem_cons.mp hOther with rfl | hOther
-                    · exact .inr (PartialAxisLengths.resolvedProduct_of_extends hExtends
-                        (PartialAxisLengths.resolvedProduct_set_of_unknown hUnknown hKnown
-                          (Nat.dvd_of_mod_eq_zero hDivisible)))
-                    · exact hRest other hOther⟩
-              else
-                .error
-                  { code := .dimensionMismatch
-                    message :=
-                      s!"{side} dimension {dimension} is not divisible by known product " ++
-                        s!"{knownProduct}"
-                    span }
+              let (result, waiting) ← pass equations lengths
+              pure (result, equation :: waiting)
       | _ =>
-          let ⟨result, hExtends, hRest⟩ ← solvePass left right equations lengths
-          pure ⟨(result.1, equation :: result.2), hExtends, fun other hOther => by
-            rcases List.mem_cons.mp hOther with rfl | hOther
-            · exact .inl List.mem_cons_self
-            · exact (hRest other hOther).imp_left (List.mem_cons_of_mem _)⟩
+          let (result, waiting) ← pass equations lengths
+          pure (result, equation :: waiting)
 
 /--
 Solve shape equations in passes until none waits. Another pass runs only when fewer equations wait
-than were solved, so `fuel`, the number of equations, bounds the passes. When none fewer wait, the
-first waiting equation is reported: it has more than one unknown factor, or one beside a zero
-product of the others. Success gives an extension of `lengths` that satisfies every equation.
+than were solved, so `fuel`, the number of equations, bounds the passes. The result is the
+extended lengths and the equations that still wait, none when the system is solved.
 -/
-private def solveEquations (left right : Span) :
-    (fuel : Nat) → (equations : List (ShapeEquation Nat)) → (lengths : PartialAxisLengths) →
-      CheckResult {resolved : PartialAxisLengths // lengths.Extends resolved ∧
-        ∀ equation ∈ equations,
-          PartialAxisLengths.resolvedProduct resolved equation.group = some equation.dimension}
+def solve : (fuel : Nat) → List (ShapeEquation δ) → (AxisId → Option δ) →
+    m ((AxisId → Option δ) × List (ShapeEquation δ))
   | fuel, equations, lengths => do
-      let ⟨result, hExtends, hSolved⟩ ← solvePass left right equations lengths
-      let unknownFactors (equation : ShapeEquation Nat) : Diagnostic CheckError :=
-        { code := .cannotInferAxis
-          message :=
-            if (equation.group.filter fun axis => (result.1 axis).isNone).length = 1 then
-              "a missing factor cannot be inferred from a zero product"
-            else
-              s!"a composite {if equation.input then "input" else "output"} axis has more " ++
-                "than one unknown factor"
-          span := if equation.input then left else right }
-      match hWaiting : result.2, fuel with
-      | [], _ =>
-          pure ⟨result.1, hExtends, fun equation hEquation =>
-            (hSolved equation hEquation).resolve_left (by simp [hWaiting])⟩
-      | first :: waiting, fuel + 1 =>
-          if (first :: waiting).length < equations.length then
-            let ⟨resolved, hRestExtends, hRest⟩ ←
-              solveEquations left right fuel (first :: waiting) result.1
-            pure ⟨resolved, hExtends.trans hRestExtends, fun equation hEquation =>
-              (hSolved equation hEquation).elim (fun h => hRest equation (hWaiting ▸ h))
-                (PartialAxisLengths.resolvedProduct_of_extends hRestExtends)⟩
+      let (result, waiting) ← solver.pass equations lengths
+      match waiting, fuel with
+      | [], _ => pure (result, [])
+      | first :: rest, fuel + 1 =>
+          if (first :: rest).length < equations.length then
+            solve fuel (first :: rest) result
           else
-            .error (unknownFactors first)
-      | first :: _, 0 => .error (unknownFactors first)
+            pure (result, first :: rest)
+      | first :: rest, 0 => pure (result, first :: rest)
+
+end ShapeSolver
+
+/--
+The shape solver of the checker over `Nat`, reporting a mismatch at the span of its side: `left`
+for an input equation and `right` for an expected output one. An equation whose axes all have
+lengths needs their product to be its dimension. The one unknown axis of an equation gets the
+quotient of the dimension by the product of the others when it divides the dimension. Beside a zero
+product of the others in a zero dimension it waits, since every length satisfies its equation, and
+a nonzero dimension there is a mismatch.
+-/
+def natShapeSolver (left right : Span) : ShapeSolver CheckResult Nat where
+  check equation lengths :=
+    let side := if equation.input then "input" else "output"
+    if lengths.prod = equation.dimension then
+      pure ()
+    else
+      .error
+        { code := .dimensionMismatch
+          message :=
+            s!"{side} dimension {equation.dimension} does not equal expected product " ++
+              s!"{lengths.prod}"
+          span := if equation.input then left else right }
+  infer equation known :=
+    let side := if equation.input then "input" else "output"
+    let span := if equation.input then left else right
+    let dimension := equation.dimension
+    let knownProduct := known.prod
+    if knownProduct = 0 then
+      if dimension = 0 then
+        pure none
+      else
+        .error
+          { code := .dimensionMismatch
+            message := s!"nonzero {side} dimension {dimension} has a zero known product"
+            span }
+    else if dimension % knownProduct = 0 then
+      pure (some (dimension / knownProduct))
+    else
+      .error
+        { code := .dimensionMismatch
+          message :=
+            s!"{side} dimension {dimension} is not divisible by known product {knownProduct}"
+          span }
 
 /-- Explain why a normalized axis has no resolved length. -/
 private def missingAxisMessage : AxisId → String
@@ -519,9 +351,19 @@ def TransformPattern.check (kind : TransformKind) (pattern : TransformPattern)
                       s!"output rank {normalized.outputGroups.length}"
                   span := pattern.right.span }
       let equations := normalized.shapeEquations normalized.inputShape outputDimensions
-      let ⟨resolved, hExtends, hSolved⟩ ←
-        solveEquations pattern.left.span pattern.right.span equations.length equations
+      let (resolved, waiting) ←
+        (natShapeSolver pattern.left.span pattern.right.span).solve equations.length equations
           (PartialAxisLengths.seed supplementary)
+      if let first :: _ := waiting then
+        .error
+          { code := .cannotInferAxis
+            message :=
+              if (first.group.filter fun axis => (resolved axis).isNone).length = 1 then
+                "a missing factor cannot be inferred from a zero product"
+              else
+                s!"a composite {if first.input then "input" else "output"} axis has more " ++
+                  "than one unknown factor"
+            span := if first.input then pattern.left.span else pattern.right.span }
       match normalized.outputAxes.find? (fun axis => (resolved axis).isNone) with
       | some axis =>
           .error
@@ -535,15 +377,22 @@ def TransformPattern.check (kind : TransformKind) (pattern : TransformPattern)
             { normalization
               axisLength
               outputShape := output }
-          .ok
-            ⟨plan,
-              { isLiteralAxisAssignmentValid_eq_true :=
-                  TransformPlan.isLiteralAxisAssignmentValid_of_extends hExtends plan rfl
-                inferredInput_eq := PartialAxisLengths.groupedShape_of_resolvedProduct
-                  (NormalForm.forall₂_of_shapeEquations
-                    normalization.valid.inputGroups_length hSolved)
-                outputShape_eq := rfl },
-              hKind⟩
+          -- The solver keeps every seeded length and solves every equation, so these checks pass.
+          if hLiteral : plan.isLiteralAxisAssignmentValid = true then
+            if hInput : plan.inferredInput = plan.normalized.inputShape then
+              .ok ⟨plan, { isLiteralAxisAssignmentValid_eq_true := hLiteral
+                           inferredInput_eq := hInput
+                           outputShape_eq := rfl }, hKind⟩
+            else
+              .error
+                { code := .invariantFailed
+                  message := "the resolved axis lengths do not reconstruct the input shape"
+                  span := pattern.left.span }
+          else
+            .error
+              { code := .invariantFailed
+                message := "an anonymous axis does not keep its literal length"
+                span := pattern.span }
     else
       .error
         { code := .unusedAxisLength

@@ -3,7 +3,7 @@ import VersoManual
 import VersoBlueprint
 import TorchLean.NN.Tape.AdjointOp
 import TorchLean.NN.Tape.Graph
-import TorchLean.NN.Tape.LawfulNode
+import TorchLean.NN.Tape.RealNode.Arm
 import TorchLean.NN.Tape.RealGraph.FDeriv
 import TorchLean.NN.Tape.Lowering.BackwardGraph
 import TorchLean.NN.Tape.Lowering.FDeriv
@@ -12,7 +12,7 @@ import TorchLean.NN.Op.Certificates
 import TorchLean.NN.Op.Softmax
 import TorchLean.NN.Softmax.Correctness
 import TorchLean.NN.Attention.HardMask
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax.FDeriv
+import TorchLean.Verify.Roundoff.OnlineSoftmax.FDeriv
 import TorchLean.NN.Norm.LayerNorm
 import TorchLean.NN.Norm.LayerNorm.Adjoint
 import TorchLean.NN.Norm.BatchNorm.FDeriv
@@ -84,10 +84,12 @@ intermediate added to the graph.
 relating that JVP to the operation's VJP.
 :::
 
-:::definition "autograd_operation_node_adapter" (parent := "autograd_correctness") (lean := "TorchLean.Tape.LawfulNode.ofAdjointOp")
-The unary-operation adapter places an {uses "autograd_operation_adjoint_contract"}[`Tape.AdjointOp`]
-value at a typed input index and produces {uses "autograd_local_adjoint_contract"}[a proof-carrying
-graph node].
+:::definition "autograd_operation_node_adapter" (parent := "autograd_correctness") (lean := "TorchLean.Tape.LawfulNode.ofArm")
+`Tape.LawfulNode.ofArm` makes the arm of a registered operator with one value output, its rule over
+the reals on the arguments as the typed graph resolves them, into
+{uses "autograd_local_adjoint_contract"}[a proof-carrying graph node], with any JVP that a proof
+shows adjoint to the arm's pullback, the identity that
+{uses "autograd_operation_adjoint_contract"}[`Tape.AdjointOp`] packages for a unary operation.
 :::
 
 :::theorem "autograd_algebra_adjoint" (parent := "autograd_correctness") (lean := "TorchLean.Tape.Graph.jvpCtx_backpropCtx_adjoint")

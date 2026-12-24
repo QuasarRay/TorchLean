@@ -51,7 +51,8 @@ initial parameters; `--batch-order` is not accepted, both phases being full batc
 
 namespace TorchLeanExamples.Bench.BurgersPINN
 open TorchLean
-open Activation.Kind (tanh)
+open TorchLean.Options.Words
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 
 /-- The command's name. -/
 def exeName : String := "bench_pinn"
@@ -62,7 +63,7 @@ abbrev nu : Nat := 100
 abbrev ng : Nat := 25600
 
 /-- The network configuration of Raissi et al.: eight hidden layers of 20 tanh units. -/
-def mlpConfig : nn.MLP.Config := { hiddenWidths := List.replicate 8 20, activation := tanh }
+def mlpConfig : nn.MLP.Config := { hiddenWidths := List.replicate 8 20, activation := Op.tanh }
 
 /-- The network on a batch of `n` points. Its structure does not depend on the seed: the seed only
 draws the initial state (`initialState`). -/
@@ -107,18 +108,18 @@ def objective : ObjectiveDef Unit stateShapes [[nf, 2], [nu, 2], [nu, 1]] where
     let viscosity ← Ops.const (m := m) (α := α)
       -- `0.01 / π` rounded to binary64, written as the exact rational of that word.
       (Tensor.full [nf, 1] (((1834931564551251 : ℚ) / 576460752303423488 : ℚ) : α))
-    let utScaled ← Ops.apply (m := m) (α := α) (.mul (s := [nf, 1])) (ut, tScale, ())
-    let advection ← Ops.apply (m := m) (α := α) (.mul (s := [nf, 1])) (u, ux, ())
-    let diffusion ← Ops.apply (m := m) (α := α) (.mul (s := [nf, 1])) (viscosity, uxx, ())
-    let transport ← Ops.apply (m := m) (α := α) (.add (s := [nf, 1])) (utScaled, advection, ())
-    let residual ← Ops.apply (m := m) (α := α) (.sub (s := [nf, 1])) (transport, diffusion, ())
+    let utScaled ← Ops.apply (m := m) (α := α) (Op.mul (s := [nf, 1])) (ut, tScale, ())
+    let advection ← Ops.apply (m := m) (α := α) (Op.mul (s := [nf, 1])) (u, ux, ())
+    let diffusion ← Ops.apply (m := m) (α := α) (Op.mul (s := [nf, 1])) (viscosity, uxx, ())
+    let transport ← Ops.apply (m := m) (α := α) (Op.add (s := [nf, 1])) (utScaled, advection, ())
+    let residual ← Ops.apply (m := m) (α := α) (Op.sub (s := [nf, 1])) (transport, diffusion, ())
     let residualMean ← nn.functional.mean (m := m) (α := α)
       (← nn.functional.square (m := m) (α := α) residual)
-    let predicted ← nn.Sequential.forwardState (field nu) .eval su xu
-    let misfit ← Ops.apply (m := m) (α := α) (.sub (s := [nu, 1])) (predicted, yu, ())
+    let predicted ← nn.Sequential.forwardState (field nu) eval su xu
+    let misfit ← Ops.apply (m := m) (α := α) (Op.sub (s := [nu, 1])) (predicted, yu, ())
     let dataMean ← nn.functional.mean (m := m) (α := α)
       (← nn.functional.square (m := m) (α := α) misfit)
-    Ops.apply (m := m) (α := α) (.add (s := [])) (dataMean, residualMean, ())
+    Ops.apply (m := m) (α := α) (Op.add (s := [])) (dataMean, residualMean, ())
 
 /-- The squared error on the grid, `Σ (u - u*)²`, as an objective, to read the relative error. -/
 def gridError : ObjectiveDef Unit stateShapes [[ng, 2], [ng, 1]] where
@@ -134,8 +135,8 @@ def gridError : ObjectiveDef Unit stateShapes [[ng, 2], [ng, 1]] where
       | do
           Ops.fail (m := m) (α := α) "bench_pinn: the field's state shapes depend on the batch"
           Ops.const (m := m) (α := α) (Tensor.zeros [])
-    let predicted ← nn.Sequential.forwardState (field ng) .eval sg x
-    let misfit ← Ops.apply (m := m) (α := α) (.sub (s := [ng, 1])) (predicted, y, ())
+    let predicted ← nn.Sequential.forwardState (field ng) eval sg x
+    let misfit ← Ops.apply (m := m) (α := α) (Op.sub (s := [ng, 1])) (predicted, y, ())
     nn.functional.sum (m := m) (α := α) (← nn.functional.square (m := m) (α := α) misfit)
 
 /-- A binary64 NPY array of `n` entries, row-major. -/
@@ -173,7 +174,7 @@ def parse (args : List String) : Except String (Flags × List String) := do
       (default := 2.220446049250313e-16)
   let lbfgs : optim.LBFGS.Config :=
     { lr := 1, maxIter, maxEval? := some maxEval, toleranceGrad, toleranceChange, historySize
-      lineSearch? := some .torch }
+      lineSearch? := some torch }
   let (protocol, args) ← CLI.Training.ReplayOptions.parse args (batchOrder := false)
   pure ({ points, lr, evalEvery, lbfgs, protocol }, args)
 
@@ -241,6 +242,6 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
 def main (args : List String) : IO UInt32 :=
   CLI.Training.runWithParser exeName args parse
     (fun runtime => s!"{exeName} (device={runtime.device.cliName}, binary64)") run pure
-    (precision := .binary64)
+    (precision := binary64)
 
 end TorchLeanExamples.Bench.BurgersPINN

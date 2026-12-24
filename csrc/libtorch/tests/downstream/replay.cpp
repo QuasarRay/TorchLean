@@ -75,7 +75,7 @@ template <typename F>
 lean_object* upload(F f) {
   Object values(lean_alloc_sarray(sizeof(double), n, n));
   for (size_t i = 0; i < n; ++i) lean_float_array_cptr(values)[i] = f(static_cast<double>(i));
-  return take(torchlean_cuda_buffer_of_float_array_io(values, 0), "upload");
+  return take(torchlean_cuda_buffer_of_float_array_io(values, 0, 0), "upload");
 }
 
 // The words of a buffer's values.
@@ -175,7 +175,7 @@ void unmarked(b_lean_obj_arg weight) {
 // The kernels the closures of `generator` have generated.
 int generated = 0;
 
-// A `TorchLean.Kernel.Matmul.Launch` of the text `text`, one thread and no inputs, counted.
+// A `TorchLean.Kernel.CUDA.Direct` of the text `text`, one thread and no inputs, counted.
 lean_obj_res generate(lean_obj_arg text, lean_obj_arg) {
   ++generated;
   lean_object* launch = lean_alloc_ctor(0, 2, 3 * sizeof(uint64_t));
@@ -186,7 +186,7 @@ lean_obj_res generate(lean_obj_arg text, lean_obj_arg) {
   return launch;
 }
 
-// A Lean `Unit → TorchLean.Kernel.Matmul.Launch` that generates `text`.
+// A Lean `Unit → TorchLean.Kernel.CUDA.Direct` that generates `text`.
 lean_object* generator(const std::string& text) {
   lean_object* closure = lean_alloc_closure(reinterpret_cast<void*>(generate), 2, 1);
   lean_closure_set(closure, 0, lean_mk_string_from_bytes(text.data(), text.size()));
@@ -208,15 +208,15 @@ void sources() {
     return torchlean::string_of(value);
   };
   const auto first = text(torchlean_downstream_source(name, own));
-  const auto theirs = *torchlean::matmul_source("torchlean", key, bridge).kernel.text;
+  const auto theirs = *torchlean::direct_source("torchlean", key, bridge).kernel.text;
   // Kept: neither generator runs again, so the other's would show.
   const auto again = text(torchlean_downstream_source(name, bridge));
-  const auto theirs_again = *torchlean::matmul_source("torchlean", key, own).kernel.text;
+  const auto theirs_again = *torchlean::direct_source("torchlean", key, own).kernel.text;
   const bool apart = first == "downstream kernel" && again == first &&
                      theirs == "bridge kernel" && theirs_again == theirs && generated == before + 2;
   const Object x(generator("x")), y(generator("y"));
-  const auto split = *torchlean::matmul_source("a b", "c", x).kernel.text;
-  const auto other = *torchlean::matmul_source("a", "b c", y).kernel.text;
+  const auto split = *torchlean::direct_source("a b", "c", x).kernel.text;
+  const auto other = *torchlean::direct_source("a", "b c", y).kernel.text;
   const bool split_apart = split == "x" && other == "y" && generated == before + 4;
   const std::string zero_key("batched tiled\0a", 15), zero_other("batched tiled\0b", 15);
   const std::string zero_text("first\0kernel", 12);

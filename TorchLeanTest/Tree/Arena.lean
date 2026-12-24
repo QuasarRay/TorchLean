@@ -5,7 +5,7 @@ Authors: TorchLean Team
 -/
 module
 
-public import FloatLib.Floats
+public import FloatLib.Floats.Formats.BinaryInterchange.Configured
 public import TorchLean.CUDA.Tree.Device
 public import TorchLeanExamples.Tree.Types
 public import TorchLeanTest.Harness
@@ -121,16 +121,14 @@ the runtime and through `Tree.DeviceArena.download`, and an arena that decodes t
   let words ← d.handle.words p.tag p.descriptor width.toUInt64
   let scalars ← d.handle.scalars p.tag p.descriptor width.toUInt64
   expect s!"{label}: the runtime returned another words block" (words.data == c.words.data)
-  expect s!"{label}: the runtime returned another scalar block"
-    (scalars.data == (c.scalars width).data)
+  expect s!"{label}: the runtime returned another scalar block" (scalars.data == c.scalars.data)
   expect s!"{label}: the handle keeps other level sizes than the arena's"
     ((← d.handle.sizes).map (·.toNat) == c.sizes)
   let back ← d.download
   let c' := back.columns σ
   expect s!"{label}: level sizes changed on the device" (c'.sizes == c.sizes)
   expect s!"{label}: the words block changed on the device" (c'.words.data == c.words.data)
-  expect s!"{label}: the scalar block changed on the device"
-    ((c'.scalars width).data == (c.scalars width).data)
+  expect s!"{label}: the scalar block changed on the device" (c'.scalars.data == c.scalars.data)
   expect s!"{label}: the downloaded arena does not decode" (decode back == expected)
 
 /-- The device checks for scalars of one type: pseudorandom and special encodings in binary and

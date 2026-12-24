@@ -70,21 +70,23 @@ and its outputs are compared with the reference's.
 * Sums and products at binary64, binary16 and bfloat16, BatchNorm's default epsilon at binary64,
   special values at binary32 and bfloat16, a binary64 initializer returned beside a binary32
   result, uint8 and int64 arithmetic, opset 6 broadcasting, Concat's default axis at opset 3, and a
-  sum and a mean over two axes match bit for bit. IEEE maximum and minimum match up to NaN payloads.
+  sum and a mean over two axes match bit for bit, as do a mean of 65536 entries at binary16, whose
+  count that format does not hold, and the mean of 257 operands at bfloat16. IEEE maximum and
+  minimum match up to NaN payloads.
 
 The importer refuses an operator of a custom domain, an operator without a rule (`Hardmax`), an `If`
 whose condition is a graph input, a shape that depends on a graph input, an empty mean, shapes that
 opset 6 does not broadcast, BatchNorm with `is_test=0` at opset 6, a Gather index outside the axis
-known at import, a Split at opset 13 whose outputs do not divide the extent, a Split at opset 18
-whose last part would be negative (7 into 5), a Dropout below opset 7 without `is_test` (training
-mode, the schema's default), a ConvTranspose output padding of at least `max(stride, dilation)`,
-strides or dilations of Conv, ConvTranspose, MaxPool or AveragePool below 1 or not one per spatial
-axis (eleven cases, by name, as onnxruntime refuses them at load),
-a Resize whose output declares an extent that none of the three rules gives (64 rows for 15 at 4.2),
-and a graph input with an initializer default unless asked to bind it to its default
-(`input_default_bound`). A Gather
-index outside the axis that only the run knows fails the run (`gather_at_run`). It accepts a square
-root of any operand and BatchNorm with a negative variance.
+known at import, an exponent of `Pow` that the base's type does not hold, or that only the run knows
+in an integer type with such values (`pow_exponent_*`), a Split at opset 13 whose outputs do not
+divide the extent, a Split at opset 18 whose last part would be negative (7 into 5), a Dropout below
+opset 7 without `is_test` (training mode, the schema's default), a ConvTranspose output padding of
+at least `max(stride, dilation)`, strides or dilations of Conv, ConvTranspose, MaxPool or
+AveragePool below 1 or not one per spatial axis (eleven cases, by name, as onnxruntime refuses them
+at load), a Resize whose output declares an extent that none of the three rules gives (64 rows for
+15 at 4.2), and a graph input with an initializer default unless asked to bind it to its default
+(`input_default_bound`). A Gather index outside the axis that only the run knows fails the run
+(`gather_at_run`). It accepts a square root of any operand and BatchNorm with a negative variance.
 
 A floating initializer read as data is a parameter, never a value known at import: a Clip bound
 that a Mul also reads follows a new value of the parameter in the importer's function
@@ -130,6 +132,7 @@ from onnx import TensorProto, helper, numpy_helper
 from onnx.reference import ReferenceEvaluator
 import torchlean.onnx as bridge
 from torchlean import _onnx_resize as geometry
+from torchlean._artifact import dumps
 from torchlean.jaxpr import Unsupported
 work = Path(sys.argv[1])
 manifest = []
@@ -189,7 +192,7 @@ def model(label, nodes, inputs, outputs, initializers, opset=17, compare=1e-5, r
                       if i.name in parameters]}))
     if write:
         document = bridge.lower(onnx_model)
-        (work / (label + '.json')).write_text(json.dumps(document, allow_nan=False))
+        (work / (label + '.json')).write_text(dumps(document))
     manifest.append({'label': label, 'compare': compare})
 x = ((np.arange(18, dtype=np.float32) * 0.37) % 2.3 - 1.1).reshape(1, 2, 3, 3)
 model('model', [node('Conv', ['x', 'weight', 'conv_bias'], 'conv'),
@@ -754,6 +757,25 @@ model('folded', [node('ReduceSum', ['x', 'axes'], 'y', keepdims=0),
     node('ReduceMean', ['x'], 'm', axes=[0, 1], keepdims=0)],
       {'x': np.array([[2.0 ** 25, 1.0], [-2.0 ** 25, 1.0]], dtype=np.float32)},
       {'y': ([], F32), 'm': ([], F32)}, [constant('axes', [0, 1], np.int64)], compare='words')
+# A mean divides by its count, not by the count rounded to the tensor's type: 65536 is infinite in
+# binary16, and 257 is 256 in bfloat16, where 256 is also the left fold of 257 ones.
+wide = np.zeros((1, 65536), np.float16)
+wide[0, 0] = 1000
+model('mean_count', [node('ReduceMean', ['x'], 'y', axes=[1], keepdims=0)], {'x': wide},
+      {'y': ([1], TensorProto.FLOAT16)}, [], compare='words',
+      reference=lambda x: [np.array([1000 / 65536], np.float16)])
+import ml_dtypes
+model('mean_negative_zero', [node('Mean', ['x', 'x'], 'y')],
+      {'x': np.array([-0.0], np.float32)}, {'y': ([1], F32)}, [], compare='words',
+      reference=lambda x: [x])
+# A dilated window can hold padding only, whose maximum is the least value of the type.
+model('max_pool_padding', [node('MaxPool', ['x'], 'y', kernel_shape=[2], pads=[1, 1],
+                                dilations=[3])], {'x': np.array([[[1, 2]]], np.float32)},
+      {'y': ([1, 1, 1], F32)}, [], opset=19, compare='words',
+      reference=lambda x: [np.array([[[-np.inf]]], np.float32)])
+model('mean_operands', [node('Mean', ['x'] * 257, 'y')], {'x': np.ones(1, ml_dtypes.bfloat16)},
+      {'y': ([1], TensorProto.BFLOAT16)}, [], compare='words',
+      reference=lambda x: [np.array([256 / 257], ml_dtypes.bfloat16)])
 # Concat's default axis is 1 before opset 4.
 model('concat_v1', [node('Concat', ['x', 'x'], 'y')], {'x': np.array([[5.0]], dtype=np.float32)},
       {'y': ([1, 2], F32)}, [], opset=3, compare='words',
@@ -778,13 +800,34 @@ def check_case(label, nodes, *, dtype=TensorProto.FLOAT, shape=(1,), out_shape=N
         assert error and error in str(exc), (label, str(exc))
     else:
         assert error is None, label + ': unsupported semantics were accepted'
-        (work / (label + '.json')).write_text(json.dumps(document, allow_nan=False))
+        (work / (label + '.json')).write_text(dumps(document))
         manifest.append({'label': label, 'compare': None})
         return document
 check_case('raw_sqrt', [helper.make_node('Sqrt', ['x'], ['y'])])
 check_case('gather_out_of_range', [helper.make_node('Gather', ['x', 'i'], ['y'])], shape=(5,),
            out_shape=(1,), initializers=[constant('i', [7], np.int64)],
            error='index 7 is outside [-5, 5)')
+# An exponent of another type is imported where the base's type holds it: 2, but not the least odd
+# number that the base's type rounds to an even one, nor one that only the run knows, except in an
+# integer type each of whose values the base's type holds.
+for name, base, bits, exponents, held in [
+        ('half', TensorProto.FLOAT16, 11, [TensorProto.INT16, TensorProto.UINT16],
+         TensorProto.INT8),
+        ('float', F32, 24, [TensorProto.INT32, TensorProto.UINT64], TensorProto.INT16),
+        ('double', TensorProto.DOUBLE, 53, [TensorProto.INT64, TensorProto.UINT64],
+         TensorProto.UINT32)]:
+    pow_node = [helper.make_node('Pow', ['x', 'p'], ['y'])]
+    check_case(f'pow_exponent_{name}', pow_node, dtype=base,
+               initializers=[constant('p', [2], np.int64)])
+    for wide in (np.int64, np.uint64):
+        check_case(f'pow_exponent_odd_{name}_{wide.__name__}', pow_node, dtype=base,
+                   initializers=[constant('p', [2**bits + 1], wide)], error='may lose value')
+    for at_run in exponents:
+        check_case(f'pow_exponent_at_run_{name}_{at_run}', pow_node, dtype=base,
+                   extra_inputs=[helper.make_tensor_value_info('p', at_run, [1])],
+                   error='may lose value')
+    check_case(f'pow_exponent_at_run_{name}', pow_node, dtype=base,
+               extra_inputs=[helper.make_tensor_value_info('p', held, [1])])
 # Dropout below opset 7 without is_test is in training mode (the schema's default is_test = 0),
 # which draws a random mask.
 check_case('dropout_v6_default', [helper.make_node('Dropout', ['x'], ['y'])], shape=(3,),
@@ -1051,7 +1094,7 @@ cnn = build('cnn', [node('Conv', ['x', 'kernel', 'conv_bias'], 'c', pads=[1, 1, 
     node('Flatten', ['g'], 'f'), node('Gemm', ['f', 'weight', 'bias'], 'y', transB=1)],
     {'x': np.zeros((4, 1, 4, 4), np.float32)}, {'y': ([4, 3], F32)},
     [constant(name, value) for name, value in cnn_inits.items()])
-(work / 'cnn.json').write_text(json.dumps(bridge.lower(cnn), allow_nan=False))
+(work / 'cnn.json').write_text(dumps(bridge.lower(cnn)))
 images = rng.normal(0, 1, (3, 4, 1, 4, 4)).astype(np.float32)
 labels = rng.integers(0, 3, (3, 4))
 torch.set_default_dtype(torch.float64)
@@ -1104,12 +1147,12 @@ private def Compare.isMatch (compare : Compare) (a b : Nat) : Bool :=
 
 /-- The element type of an ONNX type code (`TensorProto.DataType`) the test uses. -/
 private def elemType? : Nat → Option DType
-  | 1 => some .float32
+  | 1 => some (.binary .binary32)
   | 2 => some (.integer false (some 8))
   | 7 => some (.integer true (some 64))
-  | 10 => some .float16
-  | 11 => some .float64
-  | 16 => some .bfloat16
+  | 10 => some (.binary .binary16)
+  | 11 => some (.binary .binary64)
+  | 16 => some (.binary .bfloat16)
   | _ => none
 
 /-- The comparison of a manifest entry, `none` for a document that is only loaded. -/
@@ -1123,8 +1166,9 @@ private def Compare.ofJson? : Json → Option (Option Compare)
 
 /-- Validate the document `label`.
 
-Every document: decoding its artifact's JSON and encoding it again gives the same JSON, `IR.load`
-accepts it, and its `"sources"` have one entry per step.
+Every document: decoding its artifact's JSON and encoding it again gives the same JSON where the
+document holds its tensors' words, `IR.load` accepts it, and its `"sources"` have one entry per
+step.
 
 With a comparison, also:
 - each floating initializer that the graph reads as data has a `"state"` entry with its element
@@ -1133,12 +1177,12 @@ With a comparison, also:
   element types and shapes, whose entries match the reference under `compare`. -/
 private def check (label : String) (compare : Option Compare) : IO Unit := do
   let fail := fun (message : String) => IO.userError s!"ONNX import, {label}: {message}"
-  let document ← Json.readFile (workDir / (label ++ ".json"))
+  let (document, tensors) ← readDocument (workDir / (label ++ ".json"))
   let json ← IO.ofExcept (document.getObjVal? "artifact")
-  let artifact ← IO.ofExcept (Artifact.ofJson json)
-  unless artifact.toJson.compress == json.compress do
+  let artifact ← IO.ofExcept (Artifact.ofJson json tensors)
+  unless !tensors.entries.isEmpty || artifact.toJson.compress == json.compress do
     throw (fail "the JSON is not the JSON of its decoding")
-  let (p, P) ← IO.ofExcept (IR.load document)
+  let (p, P) ← IO.ofExcept (IR.load document (tensors := tensors))
   let sources ← IO.ofExcept ((← IO.ofExcept (document.getObjVal? "sources")).getArr?)
   unless sources.size == p.nodes.size do throw (fail "the sources do not name every step")
   let some compare := compare | return
@@ -1158,7 +1202,7 @@ private def check (label : String) (compare : Option Compare) : IO Unit := do
     let type ← IO.ofExcept (c.getObjValAs? Nat "type")
     let some entry := state.find? (·.getObjValAs? String "name" == .ok name)
       | throw (fail s!"no state entry holds the initializer {name}")
-    let v ← IO.ofExcept (loadValue .reference (← IO.ofExcept (entry.getObjVal? "value")))
+    let v ← IO.ofExcept (loadValue .reference (← IO.ofExcept (entry.getObjVal? "value")) tensors)
     unless v.type.scalar == elemType? type && v.type.port.shape == shape &&
         (Program.Value.words v).toOption.map (·.2.2) == some words do
       throw (fail s!"the state of {name} has another element type, shape or words")
@@ -1170,7 +1214,7 @@ private def check (label : String) (compare : Option Compare) : IO Unit := do
     let t : Program.PortType := ⟨port, p.scalar i⟩
     pure (⟨t, ← IO.ofExcept (t.decode .reference words)⟩ : Program.Value .reference)
   let stateArgs ← state.mapM fun entry => do
-    IO.ofExcept (loadValue .reference (← IO.ofExcept (entry.getObjVal? "value")))
+    IO.ofExcept (loadValue .reference (← IO.ofExcept (entry.getObjVal? "value")) tensors)
   if let .fails := compare then
     match p.eval .reference P (args.toArray ++ stateArgs) with
     | .error _ => return
@@ -1184,7 +1228,7 @@ private def check (label : String) (compare : Option Compare) : IO Unit := do
       | throw (fail "an output has no words")
     unless some dtype == elemType? type do throw (fail "an output has another element type")
     unless y.type.port.shape == shape do throw (fail "an output shape differs")
-    let isMatch := if dtype == .float32 then compare.isMatch else (· == ·)
+    let isMatch := if dtype == .binary .binary32 then compare.isMatch else (· == ·)
     unless words.size == expected.length &&
         (words.toList.zip expected).all fun (a, b) => isMatch a b do
       throw (fail "an output differs from the reference")
@@ -1270,24 +1314,14 @@ private def castsAsModel : IO Unit := do
   unless (Tensor.toArray (y : Tensor Float [1, 4])) == #[0.5, -0.0, 2.0, 3.25] do
     throw (fail s!"the imported model computes {Tensor.toArray (y : Tensor Float [1, 4])}")
 
-/-- A state file's words are read only within its bytes (`Imported.floatsOfBytes`): a scalar's one
-word in no bytes, or the second word of two in eight bytes, is an error; one word in eight bytes is
-read. -/
-private def truncatedState : IO Unit := do
-  let eight := ByteArray.mk (Array.replicate 8 0)
-  unless (Imported.floatsOfBytes .float64 [] ByteArray.empty 0 1).toOption.isNone &&
-      (Imported.floatsOfBytes .float32 [2] eight 0 2).toOption.isNone &&
-      (Imported.floatsOfBytes .float64 [] eight 0 1).toOption.isSome do
-    throw (IO.userError "ONNX import: a state read past the end of its bytes was accepted")
-
-/-- Check the state reader's bounds, build the ONNX models, run the importer's command line, then
+/-- Build the ONNX models, run the importer's command line, then
 validate each document listed in the manifest, run the model with a conversion step and train the
 imported CNN. -/
 def run : IO Unit := do
-  truncatedState
-  let available ← Subprocess.pythonCanImport #["onnx", "numpy", "jax", "torch"]
-  unless ← Harness.checkInteropDependency "onnx, numpy, jax, torch" available do
-    IO.println "ONNX import: skipped (onnx, numpy, jax or torch is unavailable)"
+  let missing := ", ".intercalate (← #["onnx", "numpy", "jax", "torch"].filterM fun m => do
+    return !(← Subprocess.pythonCanImport #[m])).toList
+  unless ← Harness.checkInteropDependency missing missing.isEmpty do
+    IO.println s!"ONNX import: skipped (python3 cannot import {missing})"
     return
   IO.FS.createDirAll workDir
   let table := workDir / "op_table.json"
@@ -1296,6 +1330,9 @@ def run : IO Unit := do
   IO.FS.writeFile fixture modelScript
   discard <| IR.Capture.runPython "ONNX fixture"
     #[fixture.toString, workDir.toString] table
+  -- The command line writes the document and its tensors file, and replaces neither.
+  for name in ["model.json", "model.safetensors"] do
+    if ← (workDir / name).pathExists then IO.FS.removeFile (workDir / name)
   discard <| IR.Capture.runPython "ONNX importer"
     #["-m", "torchlean.onnx", (workDir / "model.onnx").toString, (workDir / "model.json").toString]
     table

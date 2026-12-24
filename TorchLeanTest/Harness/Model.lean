@@ -10,8 +10,11 @@ public import Batteries.Data.Float.Rat
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLean.NN.Trainer.Train
+public import TorchLean.NN.ScalarTrainer.EagerOps
+public import TorchLean.NN.ScalarTrainer.GraphOps
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLeanTest.Harness.Gradient
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Training runs and exact values for model tests
@@ -30,6 +33,11 @@ after the last.
 `Exact` reads a binary64 or binary128 value back as its rational, failing on an infinity or a NaN,
 and `cast` rounds a rational once into a format: the reference runs of `Harness.Sequence` move
 values between the formats this way.
+
+`sessionVJP` records a program (`TorchLean.Program`) on a session and reads its value and the
+gradient of every argument, and `objectiveParity` is the check of a model's objective on CUDA:
+its value and gradients on a CUDA session against a CPU session, and the CPU session against the
+typed graph of the program (`Program.lowerToTypedGraph`, `vjpChecked`).
 -/
 
 @[expose] public section
@@ -245,5 +253,37 @@ def expectLower (name : String) (device : Backend.Device) (threshold before afte
     throw <| IO.userError
       s!"{name} ({device.cliName}): loss {before} -> {after}{taken}, expected below {threshold}"
   IO.println s!"  {name} ({device.cliName}): loss {before} -> {after}"
+
+/-! ## Programs on sessions -/
+
+/-- The value of the program `f` at `args` and the gradient of every argument at the cotangent
+`seed`, recorded on `session` after resetting its tape, each argument a leaf that requires a
+gradient. -/
+def sessionVJP {ss : List Shape} {τ : Shape} (session : Session Float) (f : Program Float ss τ)
+    (args : TensorPack Float ss) (seed : Tensor Float τ) :
+    IO (Tensor Float τ × TensorPack Float ss) := do
+  session.resetTape
+  let refs ← Pack.mapM (fun x => session.input x (requiresGrad := true)) args
+  let out ← (CurriedRef.uncurry (f (m := SessionM Float)) refs).run session
+  let grads ← session.backwardDenseAll out seed
+  pure (← session.getValue out, ← Pack.mapM (fun r => Session.grad grads r) refs)
+
+/-- The objective `f` of a model at `args` (its parameters `ps`, then its inputs `xs`): its value
+and the gradient of every argument at `seed` on a CUDA session agree with a CPU session within
+`tol`, entry by entry, and the CPU session agrees with the typed graph of `f` within `tol`. -/
+def objectiveParity (label : String) {ps xs : List Shape} {τ : Shape}
+    (f : Program Float (ps ++ xs) τ) (args : TensorPack Float (ps ++ xs)) (seed : Tensor Float τ)
+    (tol : Float := 1e-12) : IO Unit := do
+  let cuda ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
+  let cpu ← Session.create (α := Float) { backend := .maintained .cpu }
+  let (value, gradients) ← sessionVJP cuda f args seed
+  let (value', gradients') ← sessionVJP cpu f args seed
+  Gradient.assertTensorApprox s!"{label} value on CUDA" value value' tol
+  Gradient.assertPackApprox s!"{label} gradient on CUDA" tol gradients gradients' 0
+  let graph ← Program.lowerToTypedGraph (α := Float) (paramShapes := ps) (inputShapes := xs) f
+  let (graphGradients, graphValue) ← IO.ofExcept (graph.vjpChecked args () seed)
+  Gradient.assertTensorApprox s!"{label} value, CPU session vs graph" value' graphValue tol
+  Gradient.assertPackApprox s!"{label} gradient, CPU session vs graph" tol gradients'
+    graphGradients 0
 
 end TorchLeanTest.Harness.Model

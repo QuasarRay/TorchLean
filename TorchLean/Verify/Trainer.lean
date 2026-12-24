@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.IR.Order
 public import TorchLean.Verify.Report
 public import TorchLean.NN.Trainer.Results
 public import TorchLean.NN.Sequential.Execution -- shake: keep
@@ -18,9 +19,8 @@ The public `trained.verify` operation, `Trainer.TrainedModel.verify`, and the co
 result's lowered model goes to `Verification.forLowered`, which checks the center and radius,
 encloses the requested ball in a box of the model's scalar type, runs the chosen algorithm, reads
 the output box into binary64 with its lower endpoints rounded down and its upper endpoints up
-(`EndpointRead`), and returns it as a validated `Verification.Report`. A request for `alphaCROWN`
-is rejected with an error, because its forward pass needs an exact context. Directed CROWN's
-backward sweep relaxes ReLU and the products linearly (`CROWN.Op.outputBoxCROWN?`), and it
+(`EndpointRead`), and returns it as a validated `Verification.Report`. Directed CROWN's backward
+sweep relaxes ReLU and the products linearly (`CROWN.Op.outputBoxCROWN?`), and it
 discharges the coefficient at a sigmoid or tanh against the activation's interval box.
 
 At host `Float` and binary32, which have no `LawfulBoundOps` instance, no theorem says the bounds
@@ -99,12 +99,12 @@ Bound the lowering `lowered` of a trained model over the L∞ ball of radius `ra
 `center`, and check the requested property on those bounds.
 
 The bounds are computed on the lowered model's graph of registered operators
-(`IR.LoweredGraph`, `CROWN.Op`), so applying them to the source model needs a
-separate correspondence argument. Every input node of the graph must have the shape of `center`: a
+(`IR.LoweredGraph`, `CROWN.Op`) in the left fold (`IR.Graph.withLeftFold`), which runs over `ℝ` as
+the graph does in its own orders (`IR.Graph.run_withLeftFold_real`), so a model that sums in the
+tree order of the CUDA route keeps its bounds; applying them to the source model needs a separate
+correspondence argument. Every input node of the graph must have the shape of `center`: a
 center of another shape is rejected even when it has as many entries, so reading it flat needs an
-explicit reshape. A request for `alphaCROWN` throws a user error: alpha-CROWN reassociates scalar
-arithmetic, which needs the exact algebra `LawfulContext α` this generic entry point does not ask
-for, and running another algorithm in its place would change the request silently.
+explicit reshape.
 -/
 def forLowered {σ : Shape} {α : Type}
     [TorchLean.Storage α] [Context α]
@@ -122,25 +122,20 @@ def forLowered {σ : Shape} {α : Type}
     IO.ofExcept (validateCenter centerFloat)
 
     let imported ← IO.ofExcept lowered.get
+    let graph := imported.graph.withLeftFold
     let inputBox := inputBoxFromFloat (α := α) centerFloat radius
-    unless imported.graph.nodes.all (fun | .input _ p => p.shape == σ | _ => true) &&
-        CROWN.BoundRun.isValidInputList imported.graph [inputBox] do
+    unless graph.nodes.all (fun | .input _ p => p.shape == σ | _ => true) &&
+        CROWN.BoundRun.isValidInputList graph [inputBox] do
       throw <| IO.userError
         s!"verification center of shape {σ} does not fit the graph inputs"
     let outputBox ←
     match algorithm with
       | .ibp =>
-          IO.ofExcept (CROWN.BoundRun.outputBox imported.graph
-            (CROWN.Op.IntervalTable.ibp imported.graph imported.payload inputBox).boxes)
+          IO.ofExcept (CROWN.BoundRun.outputBox graph
+            (CROWN.Op.IntervalTable.ibp graph imported.payload inputBox).boxes)
       | .crown =>
-          IO.ofExcept (CROWN.Op.outputBoxCROWN? imported.graph imported.payload inputBox)
-      | .alphaCROWN =>
-          throw <| IO.userError <|
-            "alpha-CROWN needs an exact context (`LawfulContext α`), which `trained.verify` " ++
-            "does not have: use `(algorithm := .crown)`, or call " ++
-            "`CROWN.Op.outputBoxAlphaCROWN?` at an exact scalar"
-
-    IO.ofExcept <| Report.fromBounds radius (readBounds outputBox)
+          IO.ofExcept (CROWN.Op.outputBoxCROWN? graph imported.payload inputBox)
+    IO.ofExcept <| Report.fromBounds centerFloat radius (readBounds outputBox)
       (property := property)
       (algorithm := algorithm)
 
@@ -152,9 +147,9 @@ requested property on those bounds.
 
 `property` and `algorithm` have defaults, so checking output bounds needs only `center` and
 `radius`. It throws a user error when the result carries no lowered model, as results of
-`.cpu α` sessions do.
+sessions in a scalar type `α` do.
 -/
-opaque Trainer.TrainedModel.verify {α : Type} [Storage α] {σ τ : Shape}
+def Trainer.TrainedModel.verify {α : Type} [Storage α] {σ τ : Shape}
     (result : Trainer.TrainedModel σ τ α)
     (center : Tensor Float σ)
     (radius : Float)

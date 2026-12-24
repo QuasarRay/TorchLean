@@ -32,16 +32,4 @@ theorem mod_encode (remainder digit radix : Nat) (h : remainder < radix) :
     (remainder + radix * digit) % radix = remainder := by
   rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt h]
 
-/--
-After removing one lower radix, quotient and remainder at the next radix
-reconstruct the remaining mixed-radix index.
--/
-theorem div_eq_mod_add_mul_div
-    (value lowerRadix upperRadix : Nat) :
-    (value / lowerRadix) % upperRadix +
-        upperRadix * (value / (lowerRadix * upperRadix)) =
-      value / lowerRadix := by
-  rw [← Nat.div_div_eq_div_mul]
-  exact Nat.mod_add_div (value / lowerRadix) upperRadix
-
 end TorchLean.Einops.MixedRadix

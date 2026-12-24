@@ -20,7 +20,8 @@ small models, an MLP, a CNN and a Transformer encoder block, each written once i
 as an ordinary `nn` model with the same layers.
 
 The Python script beside each fixture trains the PyTorch module and saves its `state_dict()` with
-`python/torchlean/state.py`, after converting the module to float64 (which holds float32 values
+`languages/python/torchlean/state.py`, after converting the module to float64
+(which holds float32 values
 exactly). On the Lean side, `TorchLean.PyTorch.loadStateDict` takes the model's parameter shapes
 and a list of PyTorch parameter names in the model's order, such as `fc1.weight`, and reads the
 matching entries into a `TensorPack Float`. It fails if a name is missing or extra, or if a dtype
@@ -37,9 +38,9 @@ Choose `mlp`, `cnn`, or `transformer` for `--model`.
 
 namespace TorchLeanExamples.Interop.PyTorch.Roundtrip
 open TorchLean
+open TorchLean.Options.Words
 
 open Lean
-open Activation.Kind
 
 /-! ## CLI model selection -/
 
@@ -88,7 +89,7 @@ private def mlpOutputWidth : Nat := 1
 private def mlpModel :=
   nn.build 0 <| nn.Sequential![
     nn.linear mlpInputWidth mlpHiddenWidth,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear mlpHiddenWidth mlpOutputWidth
   ]
 
@@ -138,12 +139,12 @@ private def cnnModel := by
   letI : NeZero cnnOutputChannels := ⟨by decide⟩
   exact nn.build 0 <| nn.Sequential![
     nn.conv cnnInputSpatial cnnConvolution (inChannels := cnnInputChannels),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.maxPool cnnAfterFirstConv cnnPooling (channels := cnnOutputChannels),
     nn.conv cnnAfterFirstPooling cnnConvolution (inChannels := cnnOutputChannels),
-    nn.op .relu,
+    nn.op Op.relu,
     nn.maxPool cnnAfterSecondConv cnnPooling (channels := cnnOutputChannels),
-    nn.op (.reshape (Shape.size_vector _).symm),
+    nn.op (Op.reshape (Shape.size_vector _).symm),
     nn.linear cnnFlattenedWidth cnnOutputChannels
   ]
 
@@ -166,7 +167,7 @@ private def transformerModel := by
     { headCount := transformerHeadCount
       headWidth := transformerModelWidth / transformerHeadCount
       feedForwardWidth := transformerFFNWidth
-      activation := relu }
+      activation := Op.relu }
 
 /-- The `TinyTransformerEncoder.state_dict()` names of the parameters of `transformerModel`, in the
 model's order: the query, key, value and output projections, the first norm, the two feed-forward
@@ -192,7 +193,7 @@ public def mlpOutput : IO (Tensor Float [1]) := do
   let state ← loadState .mlp (nn.Sequential.stateShapes mlpModel) mlpNames
   let module ← nn.Module.instantiate mlpModel (α := Float) (initialState? := some state)
   let input : Tensor Float [mlpInputWidth] := [0.5, 0.8]
-  module.forward (mode := some .eval) input
+  module.forward (mode := some eval) input
 
 private def importMLP : IO Unit := do
   let y ← mlpOutput
@@ -210,7 +211,7 @@ public def cnnOutput : IO (Tensor Float [2]) := do
   let input : Tensor Float [cnnInputChannels, cnnInputHeight, cnnInputWidth] :=
     Tensor.ofCoordFn fun (_, i, j, _) => Float.ofNat (i.val * cnnInputWidth + j.val + 1)
   let module ← nn.Module.instantiate cnnModel (α := Float) (initialState? := some state)
-  module.forward (mode := some .eval) input
+  module.forward (mode := some eval) input
 
 private def importCNN : IO Unit := do
   let y ← cnnOutput
@@ -226,7 +227,7 @@ public def transformerOutput : IO (Tensor Float [1, 2]) := do
   let state ← loadState .transformer (nn.Sequential.stateShapes transformerModel) transformerNames
   let input : Tensor Float [transformerSeqLength, transformerModelWidth] := [[1.5, 1.5]]
   let module ← nn.Module.instantiate transformerModel (α := Float) (initialState? := some state)
-  module.forward (mode := some .eval) input
+  module.forward (mode := some eval) input
 
 private def importTransformer : IO Unit := do
   let y ← transformerOutput

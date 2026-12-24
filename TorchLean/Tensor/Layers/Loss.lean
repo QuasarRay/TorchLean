@@ -13,9 +13,9 @@ public import TorchLean.Tensor.Rescale
 /-!
 # Loss functions (spec layer)
 
-Common training losses, each taking tensors of any shape `s` to a scalar, and their gradients.
-Most follow PyTorch's split into an elementwise loss and a reduction (`Loss.Reduction`): the
-elementwise terms are added in row-major order, the sum being the loss at `reduction := .sum`, and
+Common training losses, each taking tensors of any shape `s` to a scalar, and their gradients. Most
+follow PyTorch's split into an elementwise loss and a reduction (`Loss.Reduction`): the elementwise
+terms are added in row-major order, the sum being the loss at `reduction := Loss.Reduction.sum`, and
 at `.mean`, the default, that sum is divided once by the entry count `meanDenominator s`, which is
 one for a shape with no entries. `Loss.Reduction.reduce` reduces the terms, and
 `Loss.Reduction.spread` divides the elementwise gradients by the same count at `.mean`, for
@@ -23,9 +23,9 @@ one for a shape with no entries. `Loss.Reduction.reduce` reduces the terms, and
 `mseLoss` (in `TorchLean.Tensor.Reduce`) adds a branch for an overflowing sum. The pullbacks of
 `poissonNLLLoss`, `binaryCrossEntropy` and cross-entropy at a cotangent per entry are the gradient
 times the cotangent; where that product is not finite, each entry is computed at the cotangent
-before the division (`Tensor.seededPullback`). The losses with a class axis
-(`crossEntropy`, `distillLoss`) divide by the number of slices orthogonal to it
-(`axisMeanDenominator`) at `.mean` and return the plain sum at `.sum`.
+before the division (`Tensor.seededPullback`). The losses with a class axis (`crossEntropy`,
+`distillLoss`) divide by the number of slices orthogonal to it (`axisMeanDenominator`) at `.mean`
+and return the plain sum at `.sum`.
 
 We wrote the losses by hand. Five follow the PyTorch 2.8 docs of their modules at the default
 `reduction='mean'`: `torch.nn.MSELoss`, `torch.nn.L1Loss`, `torch.nn.HuberLoss`,
@@ -101,12 +101,14 @@ theorem Tensor.axisMeanDenominator_pos (s : Shape) (dim : Fin s.rank) :
 def Tensor.meanOverAxisSlices {α : Type} [Context α] {s : Shape} (dim : Fin s.rank) (x : α) : α :=
   Algebraic.divNat x (axisMeanDenominator s dim)
 
-/-- The loss of the elementwise terms `terms` under `reduction`: their row-major sum `Tensor.sum`
-at `.sum`, and that sum divided once by `meanDenominator s` at `.mean`. -/
-def Loss.Reduction.reduce (reduction : Loss.Reduction) {s : Shape} (terms : Tensor α s) : α :=
+/-- The loss of the elementwise terms `terms` under `reduction`: their sum `Tensor.sum` from zero
+in the order `order`, in row-major order in the left fold, the default, at `.sum`, and that sum
+divided once by `meanDenominator s` at `.mean`. -/
+def Loss.Reduction.reduce (reduction : Loss.Reduction) {s : Shape} (terms : Tensor α s)
+    (order : ReduceOrder := .leftFold) : α :=
   match reduction with
-  | .mean => Algebraic.divNat (Tensor.sum terms) (meanDenominator s)
-  | .sum => Tensor.sum terms
+  | .mean => Algebraic.divNat (Tensor.sum terms order) (meanDenominator s)
+  | .sum => Tensor.sum terms order
 
 /-- The gradient of `reduction.reduce` composed with elementwise terms whose derivatives are
 `grads`: `grads` at `.sum`, and each of them divided once by `meanDenominator s` at `.mean`. -/
@@ -153,11 +155,12 @@ def Tensor.mseLossBackward {α : Type} [Storage α] [Context α]
           quotient + quotient) (predicted - target)
   | .sum => Tensor.map (fun d => d + d) (predicted - target)
 
-/-- Absolute error: `|predicted - target|` at every entry, averaged at `reduction := .mean`, the
-default, and summed at `.sum` (PyTorch's `L1Loss` with its `reduction`). -/
+/-- Absolute error: `|predicted - target|` at every entry, averaged at
+`reduction := Loss.Reduction.mean`, the default, and summed at `.sum` (PyTorch's `L1Loss` with its
+`reduction`), the sum in the order `order`. -/
 def Tensor.l1Loss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (reduction : Loss.Reduction := .mean) : α :=
-  reduction.reduce (Tensor.abs (predicted - target))
+    (reduction : Loss.Reduction := .mean) (order : ReduceOrder := .leftFold) : α :=
+  reduction.reduce (Tensor.abs (predicted - target)) order
 
 /-- The derivative of `l1Loss predicted target reduction` with respect to `predicted`: the sign of
 each difference, `+0` at a zero or a NaN, divided by the number of entries at `.mean`. A NaN
@@ -199,13 +202,14 @@ $d=\mathtt{pred}-\mathtt{target}$:
 - if $\lvert d\rvert<\delta$: $\tfrac12d^2$
 - otherwise: $\delta(\lvert d\rvert-\tfrac12\delta)$
 
-The entries are averaged at `reduction := .mean`, the default, and summed at `reduction := .sum`.
-The Huber interpretation requires `delta > 0`. Nonfinite inputs, and losses or sums too large to
-represent, give nonfinite results.
+The entries are averaged at `reduction := Loss.Reduction.mean`, the default, and summed at
+`reduction := Loss.Reduction.sum`, the sum in the order `order`. The Huber interpretation requires
+`delta > 0`. Nonfinite inputs, and losses or sums too large to represent, give nonfinite results.
 -/
 def Tensor.huberLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (delta : α := (1 : α)) (reduction : Loss.Reduction := .mean) : α :=
-  reduction.reduce (zipWith (fun p t => Loss.Huber.term p t delta) predicted target)
+    (delta : α := (1 : α)) (reduction : Loss.Reduction := .mean)
+    (order : ReduceOrder := .leftFold) : α :=
+  reduction.reduce (zipWith (fun p t => Loss.Huber.term p t delta) predicted target) order
 
 /-- The derivative of `huberLoss predicted target delta reduction` with respect to `predicted` at
 each difference `d`: `d` where `|d| < delta`, else `delta` or `-delta` by the sign of `d`, and `+0`
@@ -231,18 +235,19 @@ def Tensor.huberLossBackward {s : Shape} (predicted : Tensor α s) (target : Ten
 namespace Loss.CrossEntropy
 
 /-- Target-weighted log-probabilities of one class vector, from the log-probabilities
-`normalizer.vec logits`, by default those of `LogSoftmax.twoLevelVec`. Where an unweighted
-log-probability is not finite, as where the gap between the largest logit and this one overflows,
-the weighted term is rebuilt from the logits: the negated sum of the weight times the shifted
-normalizer, minus the log-probability at the pivot, and the weighted gap between the largest logit
-and this one (`weightedDifference`), which weights both logits before subtracting where their
+`normalizer.vec logits order`, by default those of `LogSoftmax.twoLevelVec` in the left fold. Where
+an unweighted log-probability is not finite, as where the gap between the largest logit and this one
+overflows, the weighted term is rebuilt from the logits: the negated sum of the weight times the
+shifted normalizer, minus the log-probability at the pivot, and the weighted gap between the largest
+logit and this one (`weightedDifference`), which weights both logits before subtracting where their
 difference overflows. -/
 def vectorTerms {n : Nat} (logits target : Tensor α [n])
-    (normalizer : LogSoftmax.Normalizer := .twoLevel) : Tensor α [n] :=
+    (normalizer : LogSoftmax.Normalizer := .twoLevel) (order : ReduceOrder := .leftFold) :
+    Tensor α [n] :=
   match n with
   | 0 => logits
   | n + 1 =>
-      let logp := normalizer.vec logits
+      let logp := normalizer.vec logits order
       let pivot : Fin (n + 1) := Softmax.pivot logits
       let largest := logits.getScalar pivot
       let normalizer := -logp.getScalar pivot
@@ -253,27 +258,32 @@ def vectorTerms {n : Nat} (logits target : Tensor α [n])
         else -(weight * normalizer + weightedDifference weight largest (logits.getScalar i))
 
 /-- Apply the weighted-log-probability calculation `vectorTerms` with `normalizer` independently
-to each final-axis vector. -/
+to each final-axis vector, the normalizer's sums in the order `order`. -/
 def innermostTerms : {s : Shape} → Tensor α s → Tensor α s →
-    (normalizer : LogSoftmax.Normalizer := .twoLevel) → Tensor α s
-  | .scalar, _, _, _ => Tensor.scalar 0
-  | .dim _ .scalar, logits, target, normalizer => vectorTerms logits target normalizer
-  | .dim _ inner, logits, target, normalizer => Tensor.stackLeading fun i =>
+    (normalizer : LogSoftmax.Normalizer := .twoLevel) → (order : ReduceOrder := .leftFold) →
+      Tensor α s
+  | .scalar, _, _, _, _ => Tensor.scalar 0
+  | .dim _ .scalar, logits, target, normalizer, order => vectorTerms logits target normalizer order
+  | .dim _ inner, logits, target, normalizer, order => Tensor.stackLeading fun i =>
       innermostTerms (s := inner) (Tensor.unstack logits i) (Tensor.unstack target i) normalizer
+        order
 
 /-- Weighted log-probabilities with the classes along `dim`, in the layout of the input:
 `innermostTerms` on every pair of fibers along `dim`, computed by moving `dim` last, applying the
-last-axis kernel and moving it back. -/
-def terms {s : Shape} (dim : Fin s.rank) (logits target : Tensor α s) : Tensor α s :=
-  Tensor.alongAxis₂ dim (fun x y => innermostTerms x y) logits target
+last-axis kernel and moving it back, the normalizer's sums in the order `order`. -/
+def terms {s : Shape} (dim : Fin s.rank) (logits target : Tensor α s)
+    (order : ReduceOrder := .leftFold) : Tensor α s :=
+  Tensor.alongAxis₂ dim (fun x y => innermostTerms x y .twoLevel order) logits target
 
-/-- Entry `c` of `terms dim logits target` is the entry of `vectorTerms` on the fibers of `logits`
-and `target` through `c`, at the position of `c` along `dim`. -/
-theorem terms_apply {s : Shape} (dim : Fin s.rank) (logits target : Tensor α s) (c : s.Coord) :
-    terms dim logits target c =
-      (vectorTerms (logits.fiber dim c) (target.fiber dim c)).getScalar
+/-- Entry `c` of `terms dim logits target order` is the entry of `vectorTerms` on the fibers of
+`logits` and `target` through `c`, at the position of `c` along `dim`, in every order. -/
+theorem terms_apply {s : Shape} (dim : Fin s.rank) (logits target : Tensor α s) (c : s.Coord)
+    (order : ReduceOrder := .leftFold) :
+    terms dim logits target order c =
+      (vectorTerms (logits.fiber dim c) (target.fiber dim c) .twoLevel order).getScalar
         (Coord.axisEquiv dim (shape := s) c).1 :=
-  Tensor.alongAxis₂_apply (fun x y => innermostTerms x y) (fun _ _ => rfl) dim logits target c
+  Tensor.alongAxis₂_apply (fun x y => innermostTerms x y .twoLevel order) (fun _ _ => rfl) dim
+    logits target c
 
 end Loss.CrossEntropy
 
@@ -288,17 +298,20 @@ another overflows, the term is that of cross-entropy against the teacher's softm
 one-level normalizer (`Loss.CrossEntropy.vectorTerms`), which weights the two logits before taking
 their gap, if that is finite (`Tensor.orFinite`). In binary64 the student `[H, -H]` at
 `H = 2 ^ 1023` against a uniform teacher gives `H` at `.sum` and `.mean`. The teacher is held
-fixed during differentiation.
+fixed during differentiation. The two softmaxes add their exponentials in the order
+`denominatorOrder` and the terms are added in the order `order`, both the left fold by default.
 -/
 def Tensor.distillLoss {s : Shape} (dim : Fin s.rank) (student teacher : Tensor α s)
-    (reduction : Loss.Reduction := .mean) : α :=
-  let p := Tensor.softmax teacher dim
-  let logq := Tensor.logSoftmax student dim
+    (reduction : Loss.Reduction := .mean)
+    (denominatorOrder order : ReduceOrder := .leftFold) : α :=
+  let p := Tensor.softmax teacher dim none .twoPass denominatorOrder
+  let logq := Tensor.logSoftmax student dim .oneLevel denominatorOrder
   let terms := Tensor.orFinite (zipWith Loss.weightedLog p logq) fun _ =>
-    Tensor.alongAxis₂ dim (fun x w => Loss.CrossEntropy.innermostTerms x w .oneLevel) student p
+    Tensor.alongAxis₂ dim
+      (fun x w => Loss.CrossEntropy.innermostTerms x w .oneLevel denominatorOrder) student p
   match reduction with
-  | .mean => meanOverAxisSlices dim (-Tensor.sum terms)
-  | .sum => -Tensor.sum terms
+  | .mean => meanOverAxisSlices dim (-Tensor.sum terms order)
+  | .sum => -Tensor.sum terms order
 
 /-- Student gradient of `distillLoss dim student teacher reduction`, `q - p` for the student and
 teacher softmaxes `q` and `p`, divided by `n = Tensor.axisMeanDenominator s dim` at `.mean`,
@@ -335,7 +348,7 @@ def Tensor.distillLossBackward {s : Shape} (dim : Fin s.rank) (student teacher :
 
 /--
 Hinge loss (binary margin loss), `max(0, 1 - y x)` at every entry, averaged at
-`reduction := .mean`, the default, and summed at `.sum`; the mean is
+`reduction := Loss.Reduction.mean`, the default, and summed at `.sum`; the mean is
 
 $\operatorname{hinge}(x,y)=\operatorname{mean}_i\max(0,1-y_i x_i)$.
 
@@ -344,15 +357,16 @@ Each term is IEEE 754-2019 `maximum (1 - x y, 0)` (`Context.maximum`), a NaN whe
 numbers get the tangent zero there, the subgradient that `hingeLossBackward` takes.
 
 It is the usual SVM hinge loss. PyTorch's margin losses such as `HingeEmbeddingLoss` and
-`MultiMarginLoss` behave similarly with different signatures.
+`MultiMarginLoss` behave similarly with different signatures. The terms are added in the order
+`order`.
 -/
 def Tensor.hingeLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (reduction : Loss.Reduction := .mean) : α :=
+    (reduction : Loss.Reduction := .mean) (order : ReduceOrder := .leftFold) : α :=
   let margin := predicted * target
   reduction.reduce (Tensor.map (fun m =>
     let v := (1 : α) - m
     if v == 0 then 0 else Context.maximum v 0
-  ) margin)
+  ) margin) order
 
 /-- Subgradient of `hingeLoss predicted target reduction` with respect to `predicted`: `-y` times
 the indicator of `1 - x y > 0`, divided once by `meanDenominator s` at `.mean`. The indicator is
@@ -410,18 +424,19 @@ def Loss.poissonSlopeSeeded {α : Type} [Context α] (p t seed : α) : α :=
 
 /--
 Poisson negative log-likelihood in log-input form, averaged over the entries at
-`reduction := .mean`, the default, and summed at `.sum`. When `predicted` holds `log(rate)` and
-`target` a nonnegative count, the loss of each entry, up to an additive constant that does not
-affect gradients, is
+`reduction := Loss.Reduction.mean`, the default, and summed at `.sum`. When `predicted` holds
+`log(rate)` and `target` a nonnegative count, the loss of each entry, up to an additive constant
+that does not affect gradients, is
 
 $\operatorname{loss}_i=\exp(\mathtt{pred}_i)-\mathtt{target}_i\mathtt{pred}_i$.
 
 Mathematically it is PyTorch's `PoissonNLLLoss(log_input=True, full=False)`. Each term is
-`Loss.poissonTerm`, which keeps a representable term whose two parts overflow.
+`Loss.poissonTerm`, which keeps a representable term whose two parts overflow. The terms are added
+in the order `order`.
 -/
 def Tensor.poissonNLLLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (reduction : Loss.Reduction := .mean) : α :=
-  reduction.reduce (Tensor.zipWith Loss.poissonTerm predicted target)
+    (reduction : Loss.Reduction := .mean) (order : ReduceOrder := .leftFold) : α :=
+  reduction.reduce (Tensor.zipWith Loss.poissonTerm predicted target) order
 
 /-- Derivative of `poissonNLLLoss predicted target reduction` w.r.t. `predicted`: `exp p - t` at
 each log-rate `p` and count `t` (`Loss.poissonSlope`), divided once by `meanDenominator s` at
@@ -451,11 +466,13 @@ its largest magnitude before squaring. An all-zero tensor has the scale `epsilon
 epsilon, where its norm is the floor, and the scale zero otherwise, where in a binary format the
 factors are `(0, NaN)` and the cosine is NaN: without a floor the cosine of a zero vector has no
 value, as in PyTorch at `eps = 0`. For positive epsilon over the reals both factors are positive
-and their product is the clipped L2 norm. Numerical callers divide by them separately. -/
-def normFactors {s : Shape} (x : Tensor α s) (epsilon : α) : α × α :=
+and their product is the clipped L2 norm. Numerical callers divide by them separately. The squares
+are added in the order `order`. -/
+def normFactors {s : Shape} (x : Tensor α s) (epsilon : α) (order : ReduceOrder := .leftFold) :
+    α × α :=
   let scale := Context.detach (max (Tensor.maxAbs x) epsilon)
   let squared := Tensor.map (fun value => let scaled := value / scale; scaled * scaled) x
-  let norm := MathFunctions.sqrt (Tensor.sum squared)
+  let norm := MathFunctions.sqrt (Tensor.sum squared order)
   let cutoff := epsilon / scale
   (scale, if norm > cutoff then norm else cutoff)
 
@@ -474,19 +491,20 @@ aligned vectors, whose loss is about `θ² / 2` at an angle `θ` while the round
 product is about the unit roundoff. At a zero norm or a norm at its floor the loss is
 `1 - p̂ · t̂`, and over the reals the two branches agree
 (`TorchLean.Loss.Cosine.fiberLoss_eq_one_sub_dot`). Nonfinite inputs and an overflowing scaled
-reduction can produce nonfinite results. -/
+reduction can produce nonfinite results. Every sum, of the squares and of the products, adds in the
+order `order`. -/
 def fiberLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (epsilon : α := Algebraic.defaultEpsilon) : α :=
-  let (predScale, predNorm) := normFactors predicted epsilon
-  let (targetScale, targetNorm) := normFactors target epsilon
+    (epsilon : α := Algebraic.defaultEpsilon) (order : ReduceOrder := .leftFold) : α :=
+  let (predScale, predNorm) := normFactors predicted epsilon order
+  let (targetScale, targetNorm) := normFactors target epsilon order
   let normalizedPred := Tensor.map (fun value => (value / predScale) / predNorm) predicted
   let normalizedTarget := Tensor.map (fun value => (value / targetScale) / targetNorm) target
   if predNorm > 0 ∧ predNorm > epsilon / predScale ∧ targetNorm > 0 ∧
       targetNorm > epsilon / targetScale then
     let difference := normalizedPred - normalizedTarget
-    Tensor.sum (difference * difference) / 2
+    Tensor.sum (difference * difference) order / 2
   else
-    (1 : α) - Tensor.sum (normalizedPred * normalizedTarget)
+    (1 : α) - Tensor.sum (normalizedPred * normalizedTarget) order
 
 /--
 Derivative of `fiberLoss` with respect to `predicted`.
@@ -530,9 +548,10 @@ def fiberLossDeriv {s : Shape}
 end Loss.Cosine
 
 /-- Log-cosh loss: `log(cosh(predicted - target))` at every entry, averaged at
-`reduction := .mean`, the default, and summed at `.sum`. -/
+`reduction := Loss.Reduction.mean`, the default, and summed at `.sum`, the sum in the order
+`order`. -/
 def Tensor.logCoshLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (reduction : Loss.Reduction := .mean) : α :=
+    (reduction : Loss.Reduction := .mean) (order : ReduceOrder := .leftFold) : α :=
   let diff := predicted - target
   reduction.reduce (Tensor.map (fun d =>
     let a := Algebraic.abs d
@@ -545,7 +564,7 @@ def Tensor.logCoshLoss {s : Shape} (predicted : Tensor α s) (target : Tensor α
         -- Factoring out exp(a) avoids overflowing cosh(a) in the tails.
         a + Context.log1p (MathFunctions.exp (-(2 * a))) - MathFunctions.log 2
     else
-      MathFunctions.log (MathFunctions.cosh d)) diff)
+      MathFunctions.log (MathFunctions.cosh d)) diff) order
 
 /-- Derivative of `logCoshLoss predicted target reduction` w.r.t. `predicted`: `tanh` of each
 difference, divided once by `meanDenominator s` at `.mean`. -/
@@ -624,10 +643,13 @@ def Loss.BinaryCrossEntropy.termBackwardSeeded (predicted target seed : α)
     0
 
 /-- Binary cross-entropy of probabilities against targets, `Loss.BinaryCrossEntropy.term` at
-every entry, averaged at `reduction := .mean`, the default, and summed at `.sum`. -/
+every entry, averaged at `reduction := Loss.Reduction.mean`, the default, and summed at `.sum`, the
+sum in the order `order`. -/
 def Tensor.binaryCrossEntropy {s : Shape} (predicted : Tensor α s) (target : Tensor α s)
-    (epsilon : α := Algebraic.defaultEpsilon) (reduction : Loss.Reduction := .mean) : α :=
+    (epsilon : α := Algebraic.defaultEpsilon) (reduction : Loss.Reduction := .mean)
+    (order : ReduceOrder := .leftFold) : α :=
   reduction.reduce (zipWith (fun p y => Loss.BinaryCrossEntropy.term p y epsilon) predicted target)
+    order
 
 /-- Derivative of `binaryCrossEntropy predicted target epsilon reduction` w.r.t. `predicted`:
 `Loss.BinaryCrossEntropy.termBackward` at every entry, divided once by `meanDenominator s` at

@@ -10,6 +10,7 @@ public import TorchLean.NN.ScalarTrainer
 public import TorchLean.NN.ScalarTrainer.Recording
 public import TorchLean.CUDA.LibTorch.Replay
 public import TorchLean.NN.Profiler.LibTorch
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # The CUDA batch step
@@ -48,7 +49,7 @@ not come out as recorded (Effects, below), so their host effects must be ones th
 
 ## Replay
 
-With `Session.Config.replay`, off by default, the native calls of steps 1 and 2 run in a replay
+With `Session.Config.replay`, on by default, the native calls of steps 1 and 2 run in a replay
 region (`LibTorch.Replay`): after the first step of a batch size they run as CUDA graphs.
 
 * Effects. A replayed region whose guards did not come out as recorded is discarded and the samples
@@ -67,11 +68,11 @@ region (`LibTorch.Replay`): after the first step of a batch size they run as CUD
 * Resources. A replay holds its graphs and the device memory of their values, about the memory of
   one step, until it is dropped (`Replay.Stats.deviceBytes`). The trainer keeps the replays of the
   `Replays.capacity` keys used last, a key being a batch size, whether the losses are read and
-  which samples' value inputs come in binary64 (`ScalarTrainer.Inputs`), and drops them all once a
-  forward has updated buffers. With `Session.Config.replayBytes?` it also drops, after each step,
-  the replays used longest ago while those it keeps hold more device memory than that, but never
-  the replay of the step just run. `Replays.stats` returns the counts and bytes
-  of those it keeps.
+  the form of each sample's value inputs (`ScalarTrainer.Inputs.form`), and drops them all once a
+  forward has updated buffers. With `Session.Config.replayBytes?`, 1 GiB by default, it also
+  drops, after each step, the replays used longest ago while those it keeps hold more device
+  memory than that, but never the replay of the step just run. `Replays.stats` returns the counts
+  and bytes of those it keeps.
 
 ## Profiling
 
@@ -246,13 +247,13 @@ def uploadParameters : {ss : List Shape} → ParamList α ss → IO Unit
     uploadParameters rest
 
 /-- The replays of a trainer's steps (`LibTorch.Replay`), by batch size, whether the samples
-read their losses and which samples' value inputs come in binary64 (`ScalarTrainer.Inputs`), since
+read their losses and the form of each sample's value inputs (`ScalarTrainer.Inputs.form`), since
 the native calls of a step depend on all three (a binary64 input is uploaded by another native
-call); the key used last comes last. At most `Replays.capacity` are kept, and with a bound on their
-device memory, after each step only as many as it allows. -/
+call, a kept one by none); the key used last comes last. At most `Replays.capacity` are kept, and
+with a bound on their device memory, after each step only as many as it allows. -/
 structure Replays where
   private mk ::
-  private cells : IO.Ref (Array ((ℕ × Bool × Array Bool) × LibTorch.Replay))
+  private cells : IO.Ref (Array ((ℕ × Bool × Array ℕ) × LibTorch.Replay))
   private bytes? : Option ℕ
 
 /-- The number of replays a trainer keeps: enough for the full and the last batch size of an
@@ -266,11 +267,11 @@ def Replays.create (bytes? : Option ℕ := none) : IO Replays :=
   return ⟨← IO.mkRef #[], bytes?⟩
 
 /-- The replay of a step on `n` samples that read their losses when `readLoss` and whose value
-inputs come in binary64 where `binary64` is set, sample by sample, made on first use and moved to
-the end of the list; the first of the list is dropped to make room. -/
-private def Replays.get (replays : Replays) (n : ℕ) (readLoss : Bool) (binary64 : Array Bool) :
+inputs come in the forms `forms`, sample by sample (`ScalarTrainer.Inputs.form`), made on first use
+and moved to the end of the list; the first of the list is dropped to make room. -/
+private def Replays.get (replays : Replays) (n : ℕ) (readLoss : Bool) (forms : Array ℕ) :
     IO LibTorch.Replay := do
-  let key := (n, readLoss, binary64)
+  let key := (n, readLoss, forms)
   let kept ← replays.cells.get
   let replay ← match kept.find? (·.1 == key) with
     | some (_, replay) => pure replay
@@ -307,11 +308,12 @@ structure StepContext (α δ : Type) [TorchLean.Storage α] [TorchLean.Storage �
   /-- The trainer's parameters. -/
   parameters : ParamList α paramShapes
   /-- Record one sample's loss on a fresh tape of the given session, with the given parameters as
-  its first leaves and the sample's value inputs, in `α` or in binary64 (`ScalarTrainer.Inputs`),
-  after them: the trainer's loss program. The trainer itself records with `session` and
-  `parameters`; a step may record on a session of its own with parameters of the same shapes. When
-  the step fails, the trainer puts back the buffers of the parameters, and the random counter of
-  the session and whether a forward has updated its buffers, as they were before this recording. -/
+  its first leaves and the sample's value inputs, in `α`, in binary64 or kept on the device
+  (`ScalarTrainer.Inputs`), after them: the trainer's loss program. The trainer itself records with
+  `session` and `parameters`; a step may record on a session of its own with parameters of the same
+  shapes. When the step fails, the trainer puts back the buffers of the parameters, and the random
+  counter of the session and whether a forward has updated its buffers, as they were before this
+  recording. -/
   record : Session α → ParamList α paramShapes → ScalarTrainer.Inputs α inputShapes →
     TorchLean.TensorPack δ dataInputShapes → IO (TensorRef α [])
   /-- Fail if the update of this step would mix optimizer histories kept on the host and on the
@@ -406,8 +408,8 @@ def step (context : StepContext α δ paramShapes inputShapes dataInputShapes)
         | some replays =>
           if ← session.bufferUpdated.get then pure none
           else
-            let binary64 := batch.map fun (inputs, _) => inputs matches .binary64 _
-            some <$> replays.get batch.size wantLoss binary64
+            let forms := batch.map fun (inputs, _) => inputs.form
+            some <$> replays.get batch.size wantLoss forms
       let mean ← Profiler.stage .phase "gradient" true <| match replay? with
         | none => do
           if replays?.isSome then Profiler.annotate .step [(.replay, "eager")]
@@ -520,3 +522,5 @@ def BatchStep.stateless
 def BatchStep.standard : BatchStep := .stateless step
 
 end TorchLean.ScalarTrainer
+
+plain_options TorchLean.ScalarTrainer.BatchStep

@@ -237,7 +237,7 @@ def step {α β : Type} [Storage α] [Storage β]
               -- The generic optimizer below reads host tensors. Synchronize any device-resident
               -- parameter updates before it does so.
               let _ ← m.getState
-              Profiler.stage .phase "update" m.runtime.isCUDA <|
+              m.runtime.stage .phase "update" <|
                 opt.step st (ScalarTrainer.state m) grads)
             fun error => do restore; throw error
   | true =>
@@ -257,7 +257,7 @@ def step {α β : Type} [Storage α] [Storage β]
                   (inputShapes := inputShapes) m xs dataInputs (value := true)
               -- See the no-loss fallback above: generic updates operate on current host values.
               let _ ← m.getState
-              let st' ← Profiler.stage .phase "update" m.runtime.isCUDA <|
+              let st' ← m.runtime.stage .phase "update" <|
                 opt.step st (ScalarTrainer.state m) grads
               pure (st', lossValue))
             fun error => do restore; throw error

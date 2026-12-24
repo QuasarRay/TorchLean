@@ -51,7 +51,7 @@ Build a value from a deterministic initialization seed.
 Example:
 ```lean
 def model : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
+  nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 1]
 
 -- A fixed seed gives the same weights on every run. The default Xavier-uniform initialization uses
 -- only correctly rounded binary64 operations, so they also agree across machines.
@@ -136,7 +136,7 @@ Build the parameter-free layer `Layer.op o` of one registered operator without c
 Example:
 ```lean
 def model : nn.Builder (nn.Sequential [2] [3]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 3, nn.op (.softmax ⟨0, by decide⟩)]
+  nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 3, nn.op (Op.softmax ⟨0, by decide⟩)]
 ```
 -/
 def op {σ τ : Shape} {rest : List Port} (o : Op [.value σ] (.value τ :: rest))
@@ -145,15 +145,16 @@ def op {σ τ : Shape} {rest : List Port} (o : Op [.value σ] (.value τ :: rest
 
 /-- Build the parameter-free layer of the activation `k` (`Layer.activation`) without consuming a
 seed. PyTorch analogues: `torch.nn.ReLU()`, `nn.ReLU6()`, `nn.Hardtanh(-1, 1)`, `nn.LeakyReLU(0.2)`
-and `nn.ELU()`, written `activation .relu`, `activation (.hardtanh 0 6)`,
-`activation (.hardtanh (-1) 1)`, `activation (.leakyReLU (1 / 5))` and `activation (.elu 1)`. -/
+and `nn.ELU()`, written `activation Op.relu`, `activation (hardtanh 0 6)`,
+`activation (hardtanh (-1) 1)`, `activation (Activation.Kind.leakyReLU (1 / 5))` and
+`activation (Activation.Kind.elu 1)`. -/
 def activation {s : Shape} (k : Activation.Kind) : Builder (Sequential s s) :=
   pure (Sequential.fromLayer (Layer.activation k))
 
 /-- Build a reduction that sums the axes `dims`, every axis when `dims` is `none`, to a scalar at
 the defaults (`Sequential.sum`; PyTorch: `torch.sum`). -/
 def sum {shape : Shape} (dims : Option (List (Fin shape.rank)) := none) (keepdim : Bool := false)
-    (order : Tensor.ReduceOrder := .leftFold) :
+    (order : Tensor.ReduceOrder := .cudaTree) :
     Builder (Sequential shape (functional.reductionShape shape dims keepdim)) :=
   pure (nn.Sequential.sum (s := shape) dims keepdim order)
 
@@ -272,7 +273,7 @@ Example:
 def model : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -954,7 +955,7 @@ Example:
 ```lean
 -- `16 -> 32 -> 32 -> 1`, ReLU between hidden layers, dropout after each one.
 def model : nn.Builder (nn.Sequential [16] [1]) :=
-  nn.mlp 16 1 { hiddenWidths := [32, 32], activation := relu, dropout? := some 0.1 }
+  nn.mlp 16 1 { hiddenWidths := [32, 32], activation := Op.relu, dropout? := some 0.1 }
 ```
 -/
 def mlp (inputWidth outputWidth : Nat) (config : MLP.Config := {})

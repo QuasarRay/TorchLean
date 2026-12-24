@@ -45,16 +45,21 @@ namespace TensorPack
 
 variable {α : Type} [TorchLean.Storage α]
 
-/-- Stack a family of packs, giving every parameter tensor the same leading axes. -/
-def stackLeading (leading : Shape) :
+/-- The entries of `stackLeading`, indexed by the shapes they stack. -/
+def stackedEntries (leading : Shape) :
     {shapes : List Shape} → (Fin leading.size → TensorPack α shapes) →
-      TensorPack α (shapes.map (leading ++ ·))
+      Pack (fun shape => Tensor α (leading ++ shape)) shapes
   | [], _ => .nil
-  | shape :: shapes, rows =>
+  | shape :: _, rows =>
       let first : Tensor α (Shape.dim leading.size shape) :=
         Tensor.stackLeading fun index => (rows index).head
       .cons (Tensor.reshape first (leading ++ shape) (Shape.size_append leading shape).symm)
-        (stackLeading leading (shapes := shapes) fun index => (rows index).tail)
+        (stackedEntries leading fun index => (rows index).tail)
+
+/-- Stack a family of packs, giving every parameter tensor the same leading axes. -/
+def stackLeading (leading : Shape) {shapes : List Shape}
+    (rows : Fin leading.size → TensorPack α shapes) : TensorPack α (shapes.map (leading ++ ·)) :=
+  (stackedEntries leading rows).reindex (leading ++ ·)
 
 /-- Evaluate a family of packs in row-major order and stack every parameter tensor. -/
 def stackLeadingM {m : Type → Type} [Monad m] (leading : Shape) {shapes : List Shape}

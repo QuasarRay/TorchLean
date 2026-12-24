@@ -124,9 +124,10 @@ The test checks:
 * The int32 `select_and_scatter` gives `[1, 19, 1, 17, 1]`: `-5` is selected by three windows,
   which scatter in row-major order, `((1 * 2 + 1) * 2 + 2) * 2 + 3 = 19`.
 * The repeated target of `torch.scatter` takes the update it has last in row-major order.
-* The program of `platform.json` loaded for the CPU selects `x * 2` and the default `x * 4`, and
-  loaded for a CUDA device `x + 1` and `x - 1`. For a reference recorded on a TPU its types check
-  and it does not run, as Lean has no TPU device to select `-x`.
+* The program of `platform.json` loaded for the CPU, on TorchLean's loops or LibTorch's kernels,
+  selects `x * 2` and the default `x * 4`, and loaded for a CUDA device `x + 1` and `x - 1`. For a
+  reference recorded on a TPU its types check and it does not run, as Lean has no TPU device to
+  select `-x`.
 * The backward operators of `backward.json` are pullback steps, the layer norm's means are
   `[0, 1]` and its reciprocal standard deviations `[1, 0.5]`, and the derivatives of `sigmoid` and
   `tanh` at zero along `[1, -2, 0.5]` are `[0.25, -0.5, 0.125]` and `[1, -2, 0.5]`.
@@ -260,13 +261,15 @@ def run : IO Unit := do
   let (document, onCpu) ← check platformPath
   unless #[onCpu[0]?, onCpu[1]?] == #[onCpu[2]?, onCpu[4]?] do
     throw <| IO.userError s!"{platformPath}: the CPU selects {onCpu.extract 0 2}"
-  let (flow, fuel) ← IO.ofExcept (IR.loadFlow document .cuda)
-  let arguments ← IO.ofExcept (IR.loadArguments .reference document)
-  let (outputs, _) ← IO.ofExcept
-    ((flow.eval (IR.Flow.programs .reference) fuel arguments.toList).run {})
-  let onCuda ← IO.ofExcept (outputs.toArray.mapM fun v => (·.2.2) <$> IR.Program.Value.words v)
-  unless #[onCuda[0]?, onCuda[1]?] == #[onCpu[3]?, onCpu[5]?] do
-    throw <| IO.userError s!"{platformPath}: a CUDA device selects {onCuda.extract 0 2}"
+  for (device, name, first, second) in
+      [(Backend.Device.cuda, "a CUDA device", 3, 5), (.libTorch, "LibTorch on the CPU", 2, 4)] do
+    let (flow, fuel) ← IO.ofExcept (IR.loadFlow document device)
+    let arguments ← IO.ofExcept (IR.loadArguments .reference document)
+    let (outputs, _) ← IO.ofExcept
+      ((flow.eval (IR.Flow.programs .reference) fuel arguments.toList).run {})
+    let selected ← IO.ofExcept (outputs.toArray.mapM fun v => (·.2.2) <$> IR.Program.Value.words v)
+    unless #[selected[0]?, selected[1]?] == #[onCpu[first]?, onCpu[second]?] do
+      throw <| IO.userError s!"{platformPath}: {name} selects {selected.extract 0 2}"
   let onTpu := Capture.check (document.setObjVal! "reference_platform" "tpu") #["types", "execute"]
   let statuses := ((onTpu.getObjValD "checks").getArr?.toOption.getD #[]).map
     (·.getObjValAs? String "status" |>.toOption)

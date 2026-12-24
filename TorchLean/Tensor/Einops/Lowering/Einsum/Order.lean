@@ -6,22 +6,22 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Einops.Lowering.Einsum
+public import TorchLean.Tensor.Einops.Semantics.Einsum
+public import TorchLean.Tensor.Reduce.ReduceOrder
 
 /-!
 # Einsum in a reduction order
 
-`einsum checked inputTensors order` adds the contracted products of each output entry in the order
-`order`, through `einsum.contraction order`: with no contracted axis an output entry is its product;
-otherwise it is `ReduceOrder.fold` from zero over the contracted coordinates in row-major flat
-order. The products keep the operand order of `einsumInputProduct`.
+`einsum.contraction order shape values` adds the values over the coordinates of `shape` in the
+reduction order `order`: with no axis it is the one value; otherwise it is `ReduceOrder.fold` from
+zero over the coordinates in row-major flat order. The einsum on the operator table
+(`TorchLean.Einops.OpTable.Einsum.einsum`) adds the contracted products of each output entry with it
+(`OpTable.Einsum.einsum_apply`).
 
 - `einsum.contraction_leftFold`: in `leftFold` the contraction is `Semantics.contraction`, by
-  `Shape.Coord.foldl_eq_foldl_finRange`, so `einsum_eq_fold` gives `einsum` in every order, the left
-  fold included, through `einsum.contraction`.
-- `einsum.contraction_eq_contraction`, `einsum_eq_leftFold`: with an associative and commutative
-  addition every order that covers the contracted coordinates gives the left fold, over `ℝ` among
-  others.
+  `Shape.Coord.foldl_eq_foldl_finRange`.
+- `einsum.contraction_eq_contraction`: with an associative and commutative addition every order
+  that covers the coordinates gives the left fold, over `ℝ` among others.
 -/
 
 @[expose] public section
@@ -44,6 +44,16 @@ namespace TorchLean.Einops.Lowering
 open Shape (Coord)
 open Tensor (ReduceOrder)
 
+universe u
+
+/-- Add the values over the coordinates of a shape in the order `order`: with no axis the one
+value, and otherwise `ReduceOrder.fold` from zero over the coordinates in row-major flat order. -/
+def einsum.contraction {R : Type u} [Add R] [OfNat R 0] (order : ReduceOrder) :
+    (shape : Shape) → (Coord shape → R) → R
+  | [], values => values PUnit.unit
+  | length :: shape, values =>
+    order.fold (Shape.size (length :: shape)) (· + ·) 0 fun i => values (Coord.unlinearize i)
+
 /-- In the left fold, `einsum.contraction` is `Semantics.contraction`. -/
 theorem einsum.contraction_leftFold {R : Type} [Add R] [OfNat R 0] :
     (shape : Shape) → (values : Coord shape → R) →
@@ -62,31 +72,6 @@ theorem einsum.contraction_eq_contraction {R : Type} [AddCommSemigroup R] [OfNat
   | [], _, _ => rfl
   | length :: shape, hcov, values => by
     rw [← einsum.contraction_leftFold]
-    exact ReduceOrder.fold_eq_leftFold (β := R) hcov add_assoc add_comm _ _
-
-/-- In every order, `einsum` adds the contracted products of each output entry with
-`einsum.contraction` in that order. -/
-theorem einsum_eq_fold {R : Type} [Storage R] [Add R] [Mul R] [OfNat R 0] [OfNat R 1]
-    (checked : Einsum) (inputTensors : checked.InputTensors R) (order : ReduceOrder) :
-    einsum checked inputTensors order = Tensor.ofFlatFn fun o =>
-      einsum.contraction order _
-        (einsumInputProduct checked inputTensors (Coord.unlinearize o)) := by
-  cases order
-  · simp only [einsum]
-    congr 1
-    funext o
-    exact (einsum.contraction_leftFold _ _).symm
-  all_goals rfl
-
-/-- With an associative and commutative addition, `einsum` in an order that covers the contracted
-coordinates is the left fold. -/
-theorem einsum_eq_leftFold {R : Type} [Storage R] [AddCommSemigroup R] [Mul R] [OfNat R 0]
-    [OfNat R 1] {order : ReduceOrder} (checked : Einsum) (inputTensors : checked.InputTensors R)
-    (hcov : order.Covers (Shape.size (checked.contractedAxes.map checked.axisLength))) :
-    einsum checked inputTensors order = einsum checked inputTensors := by
-  rw [einsum_eq_fold _ _ order, einsum_eq_fold _ _ .leftFold]
-  congr 1
-  funext o
-  rw [einsum.contraction_eq_contraction _ hcov, einsum.contraction_leftFold]
+    exact ReduceOrder.fold_eq_leftFold (β := R) (.inl hcov) add_assoc add_comm _
 
 end TorchLean.Einops.Lowering

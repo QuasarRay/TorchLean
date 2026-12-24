@@ -2,7 +2,8 @@
 
 We call ATen from C++ through the LibTorch Stable ABI introduced in torch 2.13. This lets us use
 the same build with torch 2.13 and later releases (see [Torch versions](#torch-versions)). It
-builds for CUDA with `-Kcuda=true`, or for a ROCm torch on AMD GPUs with `-Krocm=true`. Lean
+builds for CUDA with `-Kcuda=true`, for a ROCm torch on AMD GPUs with `-Krocm=true`, or for the CPU
+alone with `-Klibtorch=true`, and in every build it also runs on the CPU (`--device libtorch`). Lean
 checks shapes and dispatches through the extern symbols. Native memory safety, torch's behavior
 and floating-point execution lie outside Lean's kernel.
 
@@ -14,7 +15,7 @@ From the repository root, with the LibTorch SDK selected as the
 ```bash
 scripts/lake.sh -Kcuda=true build gpu_checks
 scripts/lake.sh -Kcuda=true exe gpu_checks runtime
-scripts/lake.sh -Kcuda=true exe gpu_checks Numerics.run
+scripts/lake.sh -Kcuda=true exe gpu_checks Parity.run
 ```
 
 ```text
@@ -53,12 +54,15 @@ The backend builds into one shared library, `libtorchlean_libtorch.so`, from the
 | `torchlean.cpp` | The ATen adapters of the elementwise operations and the tensor operators, with their backward calls, and the host optimizer steps (`torchlean_host_axpy`, `torchlean_host_adam_step`), the code of the CUDA steps on host tensors. |
 | `matmul.cpp` | The reproducible matrix product over batches, ATen's batched product, and the scaled batched product. |
 | `exact.cpp`, `exact.h` | Exact recovery on the device of the entries a guarded operation flags (the scaled batched product, attention's values pullback, `mul_div`, the tangent of `mul_div` and its pullback to the divisor): each flagged entry's exact value rounded once to its format, by kernels of the runtime compiler, selected on the device, so no flag is read on the host; and batch normalization's fallback steps for rows and entries that are not finite, decided on the device the same way. |
+| `scan.cpp` | Exact prefix sums on the device in the left fold and the orders `blocked w` (`exact::scan`): the parts of a long fiber folded at once from candidate starting values, and joined where the value a part ends with is a candidate of the next. |
 | `losses.cpp` | Softmax cross-entropy and distillation over a class axis, with their pullbacks. |
 | `conv_pool.cpp` | Grouped and transposed convolutions and the pools, with their backward calls. |
 | `tree.cpp` | Tree arenas in device memory, and the launches of the row kernels of folds, expansions and unfolds, level by level. |
-| `kernels.cpp` | Generated kernels: their compilation by the runtime compiler of `compiler.h` for the device's architecture, their module caches, and the one launcher of generated kernels, which goes through the GPU runtime of `gpu.h`. Also the runtime's name and release, the device count, compute capability, memory and synchronization that the bridge reports. |
+| `kernels.cpp` | Generated kernels: their compilation by the runtime compiler of `compiler.h` for the device's architecture, their module caches, and the one launcher of generated kernels, which goes through the GPU runtime of `gpu.h`; the launches of the pointwise kernels (`run_pointwise`, and `run_pointwise_parts` over a table of parts). Also the runtime's name and release, the device count, compute capability, memory and synchronization that the bridge reports. |
+| `pointwise_kernels.h` | The kernels of the pointwise formulas of `TorchLean.LibTorch.Pointwise` in binary32 and binary64, with the table of every formula by its name that `Buffer.pointwise` reads, emitted by Lean and written by `scripts/generate/pointwise.lean`; never edited by hand. |
 | `compiler.h`, `nvrtc.cpp`, `hiprtc.cpp` | The runtime compiler of generated kernels, NVRTC for CUDA and hipRTC for ROCm, of which CMake builds the one of the bridge's runtime. Either compiles for the device's own architecture with no contraction of a product and a sum, with subnormals kept and with correctly rounded division. |
 | `gpu.h` | The GPU runtime under the bridge's own device calls, those of the generated kernels and the replay: the CUDA driver API, or the HIP runtime in a ROCm build (`TORCHLEAN_ROCM`). |
+| `host.h`, `host.cpp` | The CPU as a device of generated kernels: the device language as a C++ header, the compilation of a kernel's text by the C++ compiler that built the bridge, and its launch on torch's intra-op threads. |
 | `replay.cpp` | Recording regions of native calls, and the interface replayable exports call (`TorchLean.CUDA.LibTorch.Replay`). |
 | `replay_capture.cpp` | Capturing a recorded region as CUDA or HIP graphs, and the lifetimes of its values' memory. |
 | `replay_launch.cpp` | Replaying a region, launching its graphs, checking the first replay, and the Lean controls of a replay. |
@@ -113,9 +117,9 @@ redistributable archives of the same release, `cuda_nvcc` and for 12.6.3 `cuda_c
 build compiles with that release's `nvcc`, headers and NVRTC and runs with the CUDA runtime that
 torch 2.15.0+cu134 installs, 13.4.49 of CUDA 13.4.1.
 
-Only the CUDA 13.0 build with torch 2.13.0 matches a recorded run of `Backend.Admission.runs`; the
-other builds print once that theirs has no checked run. The CUDA suite compares its training
-digests with the pinned ones only with torch 2.13.0 on compute capability 8.0
+Only the CUDA 13.0 build with torch 2.13.0 matches a recorded run of `Backend.Admission.runs` on a
+GPU; the other builds print once that theirs has no checked run. The CUDA suite compares its
+training digests with the pinned ones only with torch 2.13.0 on compute capability 8.0
 (`recordedDigestsOn`), and prints them uncompared with 2.14.1 and 2.15.0. Torch 2.13, the oldest
 release the bridge builds against, has CUDA 12 builds: download.pytorch.org lists 2.13.0 for CUDA
 12.6, 12.9, 13.0 and 13.2, 2.14.0 and 2.14.1 for 12.6, 13.0 and 13.2, and 2.15.0 for 13.2 and 13.4,
@@ -123,17 +127,25 @@ with no CUDA 12 build (December 2026). With CUDA 12 headers `gpu.h` calls
 `cuStreamGetCaptureInfo_v3`, which `cuda.h` declares from CUDA 12.3 on.
 
 On AMD GPUs, `-Krocm=true` builds the same backend against a ROCm build of torch, with the HIP
-runtime and hipRTC that the wheel bundles in place of the CUDA driver and NVRTC. We ran 37 of the
-checks of `gpu_checks list` with `torch==2.13.0+rocm7.2` on an AMD Instinct MI355X (gfx950,
-ROCm 7.2.4), after `scripts/amd/device_check.py` had found kernels compiled by hipRTC with the
-bridge's options to match the CPU bit for bit, and 36 of them passed. The one that did not is the
-`numerics` check: ROCm's ATen cross-entropy returns zero for a loss that TorchLean's semantics
-compute as the least subnormal number. `Backend.Admission.runs` records that run as HIP 7.2 with
-torch 2.13.0 and refuses nothing for it: cross-entropy is too basic a loss to refuse over its
-subnormal tail, so ATen's kernel runs it on AMD GPUs, and its result there can differ from
-TorchLean's semantics in that tail. [`scripts/amd/README.md`](../../scripts/amd/README.md)
-shows how we run the checks on an AMD machine, and the
-[build instructions](../../scripts/README.md#libtorch-cuda-build) list what a ROCm build needs.
+runtime and hipRTC that the wheel bundles in place of the CUDA driver and NVRTC. We ran the
+37 GPU checks of our full test suite, of which `gpu_checks list` here has 18, with
+`torch==2.13.0+rocm7.2` on an AMD Instinct MI355X (gfx950, ROCm 7.2.4), after
+`scripts/amd/device_check.py` had found kernels compiled by hipRTC with the bridge's options to
+match the CPU bit for bit, and 36 of them passed. The one that did not is the `numerics` check:
+ROCm's ATen cross-entropy returns zero for a loss that TorchLean's semantics compute as the least
+subnormal number. `Backend.Admission.runs` records that run as HIP 7.2 with torch 2.13.0 and refuses
+nothing for it: cross-entropy is too basic a loss to refuse over its subnormal tail, so ATen's
+kernel runs it on AMD GPUs, and its result there can differ from TorchLean's semantics in that tail.
+[`scripts/amd/README.md`](../../scripts/amd/README.md) shows how we run the checks on an AMD
+machine, and the [build instructions](../../scripts/README.md#libtorch-cuda-build) list what a ROCm
+build needs.
+
+`-Klibtorch=true` builds the backend for the CPU alone, from a CPU or a CUDA build of torch. The
+GPU runtime of `gpu.h` and the runtime compiler of `compiler.h` are then stubs that fail, and the
+one device is the CPU, which `backend := libTorch` selects in every build. Generated kernels
+compile there at their first launch with the C++ compiler that built the bridge, which must still
+be installed, and stay in the disk cache of the GPUs' kernels. The test suite of this build runs
+the CUDA checks on the CPU.
 
 The [LibTorch build instructions](../../scripts/README.md#libtorch-cuda-build) cover SDK
 selection, prerequisites, compiler controls, cache directories, and the build and test commands.
@@ -210,11 +222,12 @@ ATen attention selectors or paired attention kernels: `Op.scaledDotProductAttent
 scaled scores, which read the stored key transposed, and the attention-from-scores kernel.
 
 Three rounding contracts rest on TorchLean's generated kernels rather than on ATen. `Buffer.axpy`
-rounds once because its kernel calls `fma`. The ordered sums behind column sums, scan gradients and
-row scatters fold each column of a segment in order from its initial value, in one thread. The
-deterministic flat sum `Buffer.reduceSum` adds in the tree of `LibTorch.reduceSumTree`, one launch a
-pass. `TorchLeanTest/CUDA/Numerics.lean` runs the first two on binary32 and binary64 cases whose
-results change when the product rounds first or the fold runs in another order, and
+rounds once because its kernel, the one of its formula in `pointwise_kernels.h`, calls `fma`. The
+ordered sums behind column sums and scan gradients fold each column of a segment in order from its
+initial value, in one thread, and so does a scatter the updates of a position. The deterministic
+flat sum `Buffer.reduceSum` adds in the tree of `LibTorch.reduceSumTree`, all its passes as one
+tree. `TorchLeanTest.CUDA.Numerics` runs the first two on binary32 and binary64 cases whose results
+change when the product rounds first or the fold runs in another order, and
 `TorchLeanTest/CUDA/ReduceTree.lean` checks the third against `reduceSumTree`.
 
 An operator's error, like a failure to box its arguments, carries torch's message without its
@@ -299,13 +312,32 @@ that text, launched since), which the launched text then replaces; a launch that
 misses (the text's first launch on the context, or one after the cache has evicted its entry, also
 while a `rows_kernel` or a replay keeps the evicted module loaded) copies and hashes the text with
 the device's architecture, to find its machine code or compile it (`torchlean::KernelText`). The
-cache is `torchlean::matmul_source`, declared in `torchlean_libtorch.h` and exported by the library
+cache is `torchlean::direct_source`, declared in `torchlean_libtorch.h` and exported by the library
 with `torchlean::run_kernel`, so another native library that launches a generated product kernel
 uses the same cache, under an owner of its own (the bridge's products are under `torchlean`), and
 its keys never meet the bridge's.
+The kernel families of the LibTorch runtime (`TorchLean.LibTorch.Families`: broadcasts read in
+place, max pooling, the log-softmax and cross-entropy rows) launch the same way, through
+`torchlean_cuda_buffer_generated`, under the owner `families`: Lean generates the kernel of a
+family at a shape when the cache keeps none for its key, its reads certified by the bound analysis
+of `TorchLean.Kernel.Expr.fits_of_readsWithin`, and the bridge checks the inputs' extents and the
+planes, launches the kernel into one uninitialized output and returns its planes as parts of it
+(`part_of`). A family that compares an index with a number reads the device's index tables
+(`torchlean::index_tables`), entry `i` of the two being `i / 2^16` and `i % 2^16`, made once per
+device and dtype for each length they grow to and never freed.
 Compilation errors include the compiler's log. An operation with an
 empty output is compiled but not launched, except the reproducible product, which returns an empty
 output without compiling its kernel.
+
+Machine code is also kept on disk, so a later process loads a kernel instead of compiling it again
+(`disk` in `kernels.cpp`). A file holds its whole key, the compiler's name, version and options with
+the text of the bundled header (`compiler::identity`), the device architecture and the source, and
+is used only where that key is the lookup's, byte for byte; its name is a hash of the key. The
+directory is `TORCHLEAN_KERNEL_CACHE` (`off` turns the cache off), else `kernels` under
+`TORCHLEAN_BUILD_ROOT`, else `torchlean/kernels` under `XDG_CACHE_HOME` or `~/.cache`. A file is
+written under a name of its own and renamed into place, past 4096 files or 1 GiB a write removes
+the least recently used of its own files, and machine code the driver refuses is compiled again. A
+disk hit counts as a cache hit, not a compile, in the profiler's counters.
 
 Custom tensor computations move complete scalar words through ATen as bytes and keep those words for
 saved values and gradients on the same tape. Native binary32 and binary64 keep the hardware
@@ -341,18 +373,20 @@ device it was made on. Every export runs on the device of the buffers it reads
 export, so the tensors the export makes and the kernels it launches are there, and a buffer on
 another device fails the export. An export that reads no buffer, such as an upload, runs on the
 selected device: the one selected for the calling thread (`LibTorch.withDevice`), else the
-process's (`LibTorch.setDevice`). Threads on different devices may run exports at once, and the
-bridge's own state that they share takes no lock that one thread holds while another's call waits
-for work it does not need: the generated kernels' caches (above), the device constant cache of
-`Buffer.ofConstantIO` and `Buffer.ofMask`, whose table of up to 512 entries and 256 MiB each thread
-reads through a front of its own without a lock, the table's lock taken only to look an entry up
-and to insert one, never while an array is hashed or compared or a tensor uploaded (two threads
-that miss the same values at once may each insert an entry of them), the profiler's per-device mark
-pools and per-thread call records (below), and a replay region's handles, which the region's own
-lock guards (the lock of all regions is taken when one opens or closes and when a handle is
-released on another thread than its region's). PyTorch's CUDA build loads its linear-algebra
-kernels (`geqrf` and `linalg_householder_product`, which `householder_q` calls) on the process's
-first call of one of them, and two threads making that call at once fail; so the first
+process's (`LibTorch.setDevice`). A session selects a device of its backend for each of its calls,
+the CPU under `libTorch` (`LibTorch.withRuntime`). Threads on different devices may run exports at
+once, and the bridge's own state that they share takes no lock that one thread holds while another's
+call waits for work it does not need: the generated kernels' caches (above), the device cache of
+constants, masks and resident uploads (`Buffer.ofConstantIO`, `Buffer.ofMask`,
+`Buffer.ofFloatArrayIO` with `resident`), whose table of up to 512 entries within its byte budget
+each thread reads through a front of its own without a lock, the table's lock taken only to look an
+entry up and to insert one, never while an array is hashed or compared or a tensor uploaded (two
+threads that miss the same array at once may each upload it, and the first insertion wins), the
+profiler's per-device mark pools and per-thread call records (below), and a replay region's handles,
+which the region's own lock guards (the lock of all regions is taken when one opens or closes and
+when a handle is released on another thread than its region's). PyTorch's CUDA build loads its
+linear-algebra kernels (`geqrf` and `linalg_householder_product`, which `householder_q` calls) on
+the process's first call of one of them, and two threads making that call at once fail; so the first
 `householder_q` call of a process factors a `1 × 1` matrix while every other caller waits
 (`load_linear_algebra` in `torchlean.cpp`), and a program needs no factorization of its own before
 its threads start. A replay
@@ -420,8 +454,8 @@ accumulation and optimizer updates. Allocation and transfer take a dtype, binary
 names none, and operation outputs inherit it. The resident graph runner (`IR.Graph.runBuffers`) and
 its custom programs run at their payload's scalar. Host coefficients are rounded once to the buffer
 dtype, and binary64 uploads to the 16-bit dtypes round once too, through a round-to-odd binary32
-step, where ATen alone would round twice. The fused multiply-add of `Buffer.axpy`, which the Adam
-step also uses, rounds once in binary32 and binary64; for binary16 and bfloat16 ATen rounds the
+step, where ATen alone would round twice. The fused multiply-adds of `Buffer.axpy` and of the Adam
+step round once in binary32 and binary64; for binary16 and bfloat16 ATen rounds the
 fused result to binary32 and then to the dtype, which can differ from one rounding in the last
 place. The reproducible matrix product and the Householder QR used by SOAP reject the 16-bit
 dtypes. With mixed precision (`Config.computeDType?`) the tape computes in a narrower dtype than
@@ -451,9 +485,10 @@ Memory policy of the eager CUDA tape:
 Releasing buffers at these points means they seldom wait for Lean's external object finalizers.
 `LibTorch.resetPeakMemoryStats` restarts the allocator's peak counters on every device, so that
 the peaks of `LibTorch.MemoryStats` measure one phase of a program.
-Execution is eager. With `Config.replay`, off by default, a training step after the first of its
-batch size replays its native calls as CUDA graphs (`replay.cpp`, `replay_capture.cpp`,
-`replay_launch.cpp`, `TorchLean.CUDA.LibTorch.Replay`); other calls run eagerly. A replay's
+Execution is eager. With `Config.replay`, on by default (`replay := false` turns it off), a
+training step after the first of its batch size replays its native calls as CUDA graphs
+(`replay.cpp`, `replay_capture.cpp`, `replay_launch.cpp`, `TorchLean.CUDA.LibTorch.Replay`); other
+calls run eagerly. A replay's
 `Replay.Stats` count the device and pinned host memory it holds, and `Config.replayBytes?` bounds
 the device memory of the replays a trainer keeps.
 
@@ -491,59 +526,62 @@ guide describes both.
 
 ## CUDA tests
 
-The CUDA regression suite is in `TorchLeanTest/CUDA`. Most of its tests compare the Lean CPU
-eager tape with the CUDA eager tape on small examples; the others compare with host
+The CUDA regression suite is in `TorchLeanTest/CUDA`, and the tests the table below names by their
+module alone are in TorchLean's private test suite, under those names. Most of its tests compare
+the Lean CPU eager tape with the CUDA eager tape on small examples; the others compare with host
 specifications or the same calls run eagerly. The default CPU build runs the host checks in
 `KernelGradient.lean`. On NVIDIA, `TORCHLEAN_REQUIRE_CUDA=1 scripts/lake.sh -Kcuda=true test` runs
 the suite, and `scripts/lake.sh -Kcuda=true exe tree_tests` the tree kernel tests. On AMD, a
-`-Krocm=true` build runs a subset of them through `gpu_checks` (`TorchLeanTest/GPU/Main.lean`), one
-check per process: the parts of `CUDA.Suite.run`, the derivative kernels, the mixtures of experts,
-the scheduler, the bound on a session's kept selections, the tree kernels and the GPT-2-small block
-against its rounding bound. The CUDA trainings of the models and the CUDA steps of the example
+`-Krocm=true` build runs a subset of them through `gpu_checks` (`TorchLeanTest/GPU/Checks.lean`),
+one check per process: the parts of `CUDA.Suite.run`, the derivative kernels, the mixtures of
+experts and the tree kernels. The CUDA trainings of the models and the CUDA steps of the example
 families run only in `nn_tests_suite`.
 [`scripts/amd/README.md`](../../scripts/amd/README.md) shows how we run the checks on an AMD node.
 
-Coverage by test module:
+Coverage by test module (a module written with dots is in our private test suite, see
+[`TorchLeanTest/README.md`](../../TorchLeanTest/README.md)):
 
 | Test module | Main coverage |
 | --- | --- |
-| `TorchLeanTest/CUDA/Numerics.lean` | Fused `Buffer.axpy`, ordered sums, and cross-entropy retaining a representable combined tail when individual exponentials underflow, in binary32 and binary64; row maxima, extrema along an axis and ordered column sums, with their launch counts, in the four native dtypes. |
-| `TorchLeanTest/CUDA/Softmax.lean` | `softmax` and `log_softmax`, forward and backward. |
-| `TorchLeanTest/CUDA/Elementwise.lean` | Scalar elementwise ops, activations, safe logs, products, `sum`, `dropout` against its binary32 specification, and the Huber terms and slopes (`huberTerms`, `huberSlope`) against the CPU rules. |
-| `TorchLeanTest/CUDA/Attention.lean` | Attention values and gradients against the CPU reference, including batches; over two heads, one replayed on the host and one not, each head's results are those of the head alone. |
-| `TorchLeanTest/CUDA/SelectiveScan.lean` | Diagonal selective-scan buffer primitives used by the Mamba/SSM runtime path. |
+| `TorchLeanTest/CUDA/Parity.lean` | Every registered operator with a CUDA capsule, each LibTorch and generated capsule in turn, against the CPU session in binary64 and binary32: the cases of the op schema with every attribute form `TorchLean.Roundoff.attributeChoices` gives and every element, on edge and ordinary values, values and gradients within the words of the accuracy column, within a budget where ATen orders a sum (counted at the largest magnitude, on finite inputs) or calls vendor math, or bit for bit, and the regressions of the old operator checks on their own inputs, the layers, concatenations and broadcasts on small integers by value; the selection of each capsule and of none. |
+| `TorchLeanTest.CUDA.Numerics` | Fused `Buffer.axpy`, ordered sums, and cross-entropy retaining a representable combined tail when individual exponentials underflow, in binary32 and binary64; row maxima, extrema along an axis and ordered column sums, with their launch counts, in the four native dtypes. |
+| `TorchLeanTest.CUDA.Softmax` | The buffers of `softmax` and `log_softmax` on the CUDA tape (no allocation on a rejected input, the live buffers of a pass, empty inputs) and the distillation loss's exact values. |
+| `TorchLeanTest.CUDA.Elementwise` | Activation and pullback buffers against their specifications, `fmax`, `fmin`, powers and comparisons at every pair of special values, the Huber terms and slopes (`huberTerms`, `huberSlope`) against the CPU rules, 16-bit buffers, custom computations, `square` in binary128, `mulDiv` and the fused AdamW step. |
+| `TorchLeanTest.CUDA.Attention` | Attention values and gradients against the CPU reference, including batches; over two heads, one replayed on the host and one not, each head's results are those of the head alone. |
+| `TorchLeanTest.CUDA.SelectiveScan` | Diagonal selective-scan buffer primitives used by the Mamba/SSM runtime path, against hand-computed values. |
 | `TorchLeanTest/CUDA/Graph.lean` | Graph evaluation through the CUDA entries: slices, products, pooling, layer and batch normalization, grouped dilated convolution with its tape pullbacks, and `detach`. |
 | `TorchLeanTest/CUDA/FFT.lean` | Packed real FFT, inverse FFT, spectral convolution, and finite-difference gradient checks. |
-| `TorchLeanTest/CUDA/Stress.lean` | RNG determinism, explicit release, duplicate-parent gradient accumulation, large buffers, reductions, the division by a count (`divCount`), the mean squared error and its slope (`mseMean`, `mseSlope`), and rectangular matmul. |
+| `TorchLeanTest.CUDA.Stress` | RNG determinism, explicit release, duplicate-parent gradient accumulation, large buffers, reductions, the division by a count (`divCount`), the mean squared error and its slope (`mseMean`, `mseSlope`), and rectangular matmul. |
 | `TorchLeanTest/CUDA/Trainer.lean` | Training state, frozen parameters, optimizer history, finite batch means at FP32/FP64 range limits, failure without state mutation, and DQN Huber loss on the CUDA eager tape. |
-| `TorchLeanTest/CUDA/Indexing.lean` | `gather`, `indexAt`, `embedding`, `flip` and `scatter (.reduce .sum)` against the CPU tape in `Float32`, values and gradients bit for bit, with deterministic reductions. |
-| `TorchLeanTest/CUDA/ReduceTree.lean` | The deterministic flat sum `Buffer.reduceSum` against its tree specification `LibTorch.reduceSumTree`, bit for bit (a NaN result as a NaN), on fixtures: empty and one-element inputs, cancellation, block boundaries, signed zeros, overflow, subnormals and NaN; an input longer than a pass's 65535 blocks against the schedule in binary32, and one launch a pass. |
+| `TorchLeanTest.CUDA.Order` | The scan, the grid sum, the stable sort and its pullback, the gather and the ordered scatters against their CPU rules in the four native dtypes, bit for bit. |
+| `TorchLeanTest.CUDA.Indexing` | The positions gathers and scatters send to the device: the uploads of a gather along a non-leading axis, and outer positions past `2 ^ 63`. |
+| `TorchLeanTest/CUDA/ReduceTree.lean` | The deterministic flat sum `Buffer.reduceSum` against its tree specification `LibTorch.reduceSumTree`, bit for bit (a NaN result as a NaN), on fixtures: empty and one-element inputs, cancellation, block boundaries, signed zeros, overflow, subnormals and NaN; an input longer than a pass's 65535 blocks against the schedule in binary32, and the number of kernels a sum launches. |
 | `TorchLeanTest/CUDA/ParameterAliases.lean` | Parameter snapshots in recordings, tied AdamW parameters, rejection of a retied layout, and the AdamW checkpoint round trip. |
 | `TorchLeanTest/CUDA/MoE.lean` | `nn.moe` gating and mixing on ties, signed zeros and NaNs, values and both gradients against the CPU tape. |
-| `TorchLeanTest/CUDA/Scheduler.lean` | Learning-rate schedules through `optim.Optimizer.setLr` for SGD and Adam. |
+| `TorchLeanTest.CUDA.Scheduler` | Learning-rate schedules through `optim.Optimizer.setLr` for SGD and Adam. |
 | `TorchLeanTest/CUDA/SessionRefIdentity.lean` | Backward entry points refuse foreign, unowned and stale output references on a CUDA session. |
 | `TorchLeanTest/CUDA/KernelGradient.lean` | The tangent and gradient kernels of four custom operations in binary32 and binary64, against their analytic derivatives on the CPU and against the CPU bits on the GPU. |
-| `TorchLeanTest/CUDA/Selections.lean` | A session's kept selections on the CPU and on CUDA: `rand` selected and sampled through `applyRandom` at more fresh keys than `Session.Selection.capacity`, each after a tape reset, every capsule of its operator's wire record and the session's device and never more selections kept than the capacity. |
+| `TorchLeanTest.CUDA.Selections` | A session's kept selections on the CPU and on CUDA: `rand` selected and sampled through `applyRandom` at more fresh keys than `Session.Selection.capacity`, each after a tape reset, every capsule of its operator's wire record and the session's device and never more selections kept than the capacity. |
 | `TorchLeanTest/CUDA/Batch.lean` | Batched linear, convolution, transpose convolution and pooling layers, each one fused tape node on CUDA, trained against the per-sample CPU reference to binary32 round-off; global average pooling and the ViT class token against their per-sample definitions. |
-| `TorchLeanTest/CUDA/Initialization.lean` | The same initial parameter bits on CPU and CUDA through every seeded scheme, API and native format; binary32 uploads of binary64 entries word for word; saving an objective before its first step. |
+| `TorchLeanTest.CUDA.Initialization` | The same initial parameter bits on CPU and CUDA through every seeded scheme, API and native format; binary32 uploads of binary64 entries word for word; saving an objective before its first step. |
 | `TorchLeanTest/CUDA/Matmul.lean` | The generated reproducible matrix product, scalar, tiled and staged, word for word against its host specification, and training with it against pinned bits. |
-| `TorchLeanTest/CUDA/ConvWindows.lean` | Convolutions as matrix products of their windows (`reproducibleConv`): the windows, the value and the kernel and input cotangents word for word against the host specification, cuDNN's results within rounding, the tape checks and a trained model. |
-| `TorchLeanTest/CUDA/StepState.lean` | A layer whose forward reads the buffer its last training forward wrote, on CUDA with replays off and on, against the host; the parameters, buffers, optimizer state and counters of a step that fails after its update, against a run without the failure; the state Muon and SOAP leave when a step fails at its second parameter; the kernel Muon's state selects; a trainer's matrix-product kernel while another trainer runs. |
+| `TorchLeanTest.CUDA.ConvWindows` | Convolutions as matrix products of their windows (`reproducibleConv`): the windows, the value and the kernel and input cotangents word for word against the host specification, cuDNN's results within rounding, the tape checks and a trained model. |
+| `TorchLeanTest.CUDA.StepState` | A layer whose forward reads the buffer its last training forward wrote, on CUDA with replays off and on, against the host; the parameters, buffers, optimizer state and counters of a step that fails after its update, against a run without the failure; the state Muon and SOAP leave when a step fails at its second parameter; the kernel Muon's state selects; a trainer's matrix-product kernel while another trainer runs. |
 | `TorchLeanTest/CUDA/Steps.lean` | Training steps in binary64, binary16 and bfloat16 and with mixed precision; Muon's and SOAP's device kernels against their host specifications; dropout streams and BatchNorm statistics against the host; run checkpoints of every optimizer, on CUDA, with mixed precision and on the CPU, against a run that never stopped, and the bytes of checkpoint blocks; the optimizer-state readback. |
-| `TorchLeanTest/CUDA/Replay.lean` | Regions replayed as CUDA graphs against the same calls run one by one, and training with replays against training without them, also with dropout, over more batch sizes than a trainer keeps replays for, and of convolutional networks. |
-| `TorchLeanTest/CUDA/Devices.lean` | With two devices visible: the device selected for a thread and for the process while buffers are alive, copies between devices byte for byte in four dtypes, the order of a copy between devices with the work of both, operations, the generated product, a two-stage pipeline and training on the second device against the first, two threads on two devices at once, a reverse sweep and SOAP on a parameter of the second device, and the refusal of an operation on buffers of two devices. On every visible device: the allocator's peak after a reset. |
-| `TorchLeanTest/CUDA/DeviceOptimizers.lean` | With two devices visible: three steps of every `optim.Algorithm` with the parameters in each placement over two devices, every parameter and state tensor on its parameter's device and bit for bit the steps with all parameters on the first device |
-| `TorchLeanTest/CUDA/LinalgLoad.lean` | With two devices visible: SOAP's steps on four threads at once, two on each device, starting with the first QR factorization of the process when `gpu_checks LinalgLoad.run` runs it alone, against the same steps on the first device alone, bit for bit. |
-| `TorchLeanTest/CUDA/BatchStep.lean` | Batch steps written from the public parts of the trainer's step, one sample by sample and one with half its samples on a second session kept in the step's state, against the trainer's own step, bit for bit; a step's settings in run checkpoints, a step that refuses checkpoints, the one reset of a step's state when the trainer opens, and a step whose reset fails. |
-| `TorchLeanTest/CUDA/BufferRead.lean` | A buffer update reads a parameter's master value under bfloat16 mixed precision, whether or not the parameters are read back between steps, and an update handed to a sink reads no parameter while its forward is recorded. |
-| `TorchLeanTest/CUDA/HostOptimizer.lean` | The host steps `Buffer.axpyHost` and `Buffer.adamStepHost` against `Buffer.axpy` and `Buffer.adamStep` on a device, word for word apart from NaN encodings, in binary32, binary64, bfloat16 and binary16, with the Adam step's range repairs and the errors of malformed operands. |
-| `TorchLeanTest/CUDA/BufferSink.lean` | BatchNorm's buffer updates handed to a sink and run after the last sample of a step, against updates run during the forward, bit for bit. |
-| `TorchLeanTest/CUDA/Operators.lean` | A session whose owner records one operator itself, by a node of its own and by another operator, against the built-in operator: values and gradients bit for bit. |
-| `TorchLeanTest/CUDA/Generated.lean` | The generated entries of `LibTorch.OpKernel.generated` with LibTorch's capsule refused, against the CPU tape in binary64 and binary32 on signed zeros, subnormals, infinities and a NaN: values and gradients bit for bit (ELU, with the vendor exponential, within a relative tolerance); the refusal messages; `Backend.Admission`'s runs; and the pointwise operators without a CUDA entry. |
-| `TorchLeanTest/CUDA/Providers.lean` | Parameters that read their value from a provider; a batch step that keeps every matrix parameter as two row blocks and updates the blocks with the trainer's Adam on a session of its own, against the trainer's own step, bit for bit. |
-| `TorchLeanTest/CUDA/Sweep.lean` | A visitor of the reverse sweep: every node once, in decreasing order, before its pullback; the gradient bits of a sweep without one; a failing visitor stops the sweep. |
-| `TorchLeanTest/CUDA/LinearRegression.lean`, `LogisticRegression.lean`, `SVM.lean`, `PCA.lean`, `GMM.lean` | The classical models of `TorchLeanTest/Models` recorded on a CUDA session in binary64: objectives and gradients against a CPU session within `1e-12`, and, for all but the Gaussian mixtures, the models' trainings with the CUDA gradients against the CPU runs. |
-| `TorchLeanTest/CUDA/Classifier.lean` | The classifier of `TorchLeanTest/Models/Classifier.lean` trained on CUDA in binary64: 100 SGD steps against the CPU run's losses within `1e-12` and its trained state within `1e-10`. |
+| `TorchLeanTest.CUDA.Replay` | Regions replayed as CUDA graphs against the same calls run one by one, and training with replays against training without them, also with dropout, over more batch sizes than a trainer keeps replays for, and of convolutional networks. |
+| `TorchLeanTest.CUDA.Devices` | With two devices visible: the device selected for a thread and for the process while buffers are alive, copies between devices byte for byte in four dtypes, the order of a copy between devices with the work of both, operations, the generated product, a two-stage pipeline and training on the second device against the first, two threads on two devices at once, a reverse sweep and SOAP on a parameter of the second device, and the refusal of an operation on buffers of two devices. On every visible device: the allocator's peak after a reset. |
+| `TorchLeanTest.CUDA.DeviceOptimizers` | With two devices visible: three steps of every `optim.Algorithm` with the parameters in each placement over two devices, every parameter and state tensor on its parameter's device and bit for bit the steps with all parameters on the first device |
+| `TorchLeanTest.CUDA.LinalgLoad` | With two devices visible: SOAP's steps on four threads at once, two on each device, starting with the first QR factorization of the process when it runs alone, against the same steps on the first device alone, bit for bit. |
+| `TorchLeanTest.CUDA.BatchStep` | Batch steps written from the public parts of the trainer's step, one sample by sample and one with half its samples on a second session kept in the step's state, against the trainer's own step, bit for bit; a step's settings in run checkpoints, a step that refuses checkpoints, the one reset of a step's state when the trainer opens, and a step whose reset fails. |
+| `TorchLeanTest.CUDA.BufferRead` | A buffer update reads a parameter's master value under bfloat16 mixed precision, whether or not the parameters are read back between steps, and an update handed to a sink reads no parameter while its forward is recorded. |
+| `TorchLeanTest.CUDA.HostOptimizer` | The host steps `Buffer.axpyHost` and `Buffer.adamStepHost` against `Buffer.axpy` and `Buffer.adamStep` on a device, word for word apart from NaN encodings, in binary32, binary64, bfloat16 and binary16, with the Adam step's range repairs and the errors of malformed operands. |
+| `TorchLeanTest.CUDA.BufferSink` | BatchNorm's buffer updates handed to a sink and run after the last sample of a step, against updates run during the forward, bit for bit. |
+| `TorchLeanTest.CUDA.Operators` | A session whose owner records one operator itself, by a node of its own and by another operator, against the built-in operator: values and gradients bit for bit. |
+| `TorchLeanTest/CUDA/Generated.lean` | `Backend.Admission`'s runs, a launch count past `2 ^ 64`, and the pointwise operators without a CUDA entry. |
+| `TorchLeanTest.CUDA.Providers` | Parameters that read their value from a provider; a batch step that keeps every matrix parameter as two row blocks and updates the blocks with the trainer's Adam on a session of its own, against the trainer's own step, bit for bit. |
+| `TorchLeanTest.CUDA.Sweep` | A visitor of the reverse sweep: every node once, in decreasing order, before its pullback; the gradient bits of a sweep without one; a failing visitor stops the sweep. |
+| `TorchLeanTest.CUDA.Models` | The classical models of the tests `TorchLeanTest.Models` on a CUDA session in binary64: each objective's value and gradients against a CPU session and the typed graph within `1e-12` (`Harness.Model.objectiveParity`), the trainings with the CUDA gradients against the CPU runs, and the classifier's 100 SGD steps against the CPU run's losses within `1e-12` and its trained state within `1e-10`. |
+| `TorchLeanTest.CUDA.Resident` | Resident uploads against plain ones word for word, binary32 and binary64, NaN payloads, signed zeros, infinities and subnormals included; the budget and the entries of arrays that are gone; a replay region of a resident upload; a dataset bound on the device against steps with a budget of zero and against direct steps, its predictions and `Samples.accuracy`. |
 | `TorchLeanTest/CUDA/Suite.lean` | The unified entrypoint the repository suite imports. |
 
 Elementwise arithmetic, activations and whole-buffer reductions share the operation list in
@@ -595,11 +633,14 @@ within `1e-5` in `TorchLeanTest/CUDA/Trainer.lean` and `TorchLeanTest/CUDA/Steps
 - The deterministic controls request the SDK's supported deterministic algorithms. Repeatable
   results on the tested SDK and device do not imply bitwise agreement across releases, devices or
   algorithms.
+- The functions of the math library (`exp`, `log`, `tanh` and the others of `math_function` in
+  `torchlean_libtorch.h`) are a kernel of the bridge that calls the device's own C function at every
+  entry, on the CPU the C library's scalar one, and not ATen's operators.
 - The sigmoid and SiLU values and pullbacks and the tanh and GELU pullbacks call the device `exp`,
   and the tanh and GELU values the device `tanh`. The CUDA Math API documents `expf` within 2 ulps
   and `exp` within 1 ulp, so these words can differ from those of the Lean rules, which call the
   host functions. The bitwise sigmoid and tanh pullback rows of `checkPointwiseVJPBits`
-  (`TorchLeanTest/CUDA/Elementwise.lean`) sit at `x = ±0`, where the device `exp` returns
+  (`TorchLeanTest.CUDA.Elementwise`) sit at `x = ±0`, where the device `exp` returns
   `1` exactly, and for sigmoid in binary32 at `x = -200`, where the weighted slope rounds to zero.
 - `Op.maximum` and `Op.minimum` are the IEEE 754-2019 maximum and minimum (`ieee_maximum` and
   `ieee_minimum` in `torchlean.cpp`): `aten::maximum` and `aten::minimum` propagate a NaN, and at a
@@ -629,7 +670,8 @@ within `1e-5` in `TorchLeanTest/CUDA/Trainer.lean` and `TorchLeanTest/CUDA/Steps
   The pullbacks of `Op.matmul` and `Op.scaledMatmul` sum each cotangent as the pullback of a
   broadcast does, which gives such a `-0` the CPU tape's `+0`, but those of `Op.linear` do not, so
   its weight cotangent at one row holds a `-0` where the CPU tape's holds `+0`;
-  `TorchLeanTest/CUDA/Graph.lean` compares these products with the CPU tape by value.
+  `TorchLeanTest/CUDA/Parity.lean` compares these products with the CPU session by value, a zero
+  of either sign for a zero.
   The generated product is checked word for word against its host specification, signed zeros
   included (`TorchLeanTest/CUDA/Matmul.lean`). The per-sample trainer's running mean
   (`mean_update` in `torchlean.cpp`) computes `mean + (sample - mean) * weight` where the sign bits

@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Layer.Recurrent
-public import TorchLean.NN.Ops.Tensor
+public import TorchLean.NN.Program.Ops.Tensor
 
 /-!
 # Recurrent models with explicit state
@@ -19,7 +19,7 @@ sequence and returns every hidden vector and the final state. The models (`seque
 `classifier`, `generator`, `bidirectional`, `languageModel`, `encoderDecoder`, `decode`,
 `residual`) are one definition each over any cell and any head. A head, embedding or projection is
 a function on references, for example the linear map
-`fun x => Ops.apply (.linear (lead := [])) (weight, bias, x, ())`. `encoderDecoder` and `decode`
+`fun x => Ops.apply (Op.linear (lead := [])) (weight, bias, x, ())`. `encoderDecoder` and `decode`
 take an optional self-attention over the decoder inputs, and `decode` feeds each output back
 through `next`, for example `greedyNext`.
 
@@ -237,7 +237,7 @@ def languageModel {length tokenWidth width outputWidth : Nat}
 on the embedded `target` from the encoder's final state: the outputs, the encoder's final state, and
 the decoder's final state. With `selfAttention` the decoder reads the embedded target after that
 attention, for example causal multi-head self-attention
-`fun x => Ops.apply (.multiheadAttention (batch := []) h .masked)
+`fun x => Ops.apply (multiheadAttention (batch := []) h .masked)
 (queryWeight, keyWeight, valueWeight, outputWeight, x, Ops.dataConst (Attention.causalMask
 targetLength), ())`, under which step `t` reads target rows `0, ..., t` only. Without it the target
 part is `generator`. -/

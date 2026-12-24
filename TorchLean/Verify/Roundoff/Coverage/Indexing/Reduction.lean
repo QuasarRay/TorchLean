@@ -1,0 +1,42 @@
+/-
+Copyright (c) 2026 TorchLean
+Released under MIT license as described in the file LICENSE.
+Authors: TorchLean Team
+-/
+
+module
+
+public import TorchLean.Verify.Roundoff.Analysis.Coverage
+public import TorchLean.Tensor.Op.Table.Rule
+
+/-!
+# Roundoff coverage of the reductions and the contraction of the operator table
+
+`#roundoff_coverage` reads the routes of each registered operator from its arm of
+`TorchLean.Op.rule?`. Each theorem is named `TorchLean.Roundoff.<declaration>.<route>_<kind>` after
+the declaration it bounds.
+
+Each operator is also covered in the orders `pairwise`, `blocked ?width`, `ofTree ?tree` and
+`grid ?width ?blocks` (`Tensor.ReduceOrder`), the width, tree and block variables of their routes;
+`grid 256 65535` is the CUDA sum and the default order of model sums and means. A sum in such an
+order is bounded at the depth of the order's tree (`Roundoff.Rules.ReduceOrder`), from zero at the
+depth of the tree without its start leaves, with no coverage premise, on the native Float32
+backend too, and a product with the left fold's relative error and the absolute error from
+underflow that the tree accumulates; a maximum or minimum on finite entries has the real value of
+the left fold, whose bound applies.
+-/
+
+public section
+
+namespace TorchLean
+
+#roundoff_coverage
+  indexing := Op.reduce, Op.mean, Op.contract,
+    Op.reduce (order := .pairwise), Op.reduce (order := .blocked ?width),
+    Op.reduce (order := .ofTree ?tree), Op.mean (order := .pairwise),
+    Op.mean (order := .blocked ?width), Op.mean (order := .ofTree ?tree),
+    Op.contract (order := .pairwise), Op.contract (order := .blocked ?width),
+    Op.contract (order := .ofTree ?tree), Op.reduce (order := .grid ?width ?blocks),
+    Op.mean (order := .grid ?width ?blocks), Op.contract (order := .grid ?width ?blocks)
+
+end TorchLean

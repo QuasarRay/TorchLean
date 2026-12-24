@@ -6,11 +6,10 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CNN
+public import TorchLeanExamples.Zoo.CNN
 public import TorchLean.NN.Trainer.Train
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.CLI.Training.Command
-public import TorchLean.Tensor.Constructors.Checked
 public import TorchLeanExamples.Bench.Bytes
 
 /-!
@@ -19,9 +18,11 @@ public import TorchLeanExamples.Bench.Bytes
 `bench_charcnn` trains the small model of Zhang, Zhao and LeCun (2015, Table 1) on AG News:
 
 - the input is the one-hot `70 × 1014` quantization of the text, the characters read from the end,
-  one channel per letter of the paper's alphabet and an all-zero column for any other character
-  (`scripts/datasets/prepare_bench_data.py ag_news` writes the character indices, `0` outside the
-  alphabet);
+  one channel per letter of the paper's alphabet and an all-zero column for any other character.
+  The model reads the character indices (`scripts/datasets/prepare_bench_data.py ag_news` writes
+  them, `0` outside the alphabet), and its first step builds the one-hot texts from them on the
+  device, as an embedding of a frozen identity table (`oneHot`), so a minibatch crosses to the
+  device as `128 × 1014` indices;
 - six one-dimensional convolutions into 256 channels with ReLU, of widths 7, 7, 3, 3, 3 and 3,
   the first, second and sixth followed by max pooling of width 3 and stride 3, so the head reads
   `256 × 34` features;
@@ -41,6 +42,7 @@ not counted.
 
 namespace TorchLeanExamples.Bench.CharCNN
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- The command's name. -/
 def exeName : String := "bench_charcnn"
@@ -58,13 +60,44 @@ abbrev window (k : Nat) (stride : Nat := 1) : Shape.Window 1 :=
 hidden fully connected layer; `p = 0` leaves dropout out. -/
 def config (p : Float := 0.5) : nn.CNN.Config 1 :=
   let conv (k : Nat) : nn.ConvBlock.Config 1 :=
-    { convolution := { window k with outChannels := 256, weightInit? := some (.normal 0 0.05) } }
+    { convolution :=
+      { window k with outChannels := 256, weightInit? := some (Init.Scheme.normal 0 0.05) } }
   { inChannels := alphabet, spatial := [length], classCount := classes
     stages :=
       [ { block := conv 7, pooling := window 3 3 }
       , { block := conv 7, pooling := window 3 3 }
       , { leading := [conv 3, conv 3, conv 3], block := conv 3, pooling := window 3 3 } ]
     head := { hiddenWidths := [1024, 1024], dropout? := if p == 0 then none else some p } }
+
+/-- The rows of the one-hot quantization: row `0`, for a character outside the alphabet, is zero,
+and row `c` is the unit vector of the alphabet's `c`-th letter. -/
+def oneHotTable {α : Type} [Storage α] [Context α] : Tensor α [alphabet + 1, alphabet] :=
+  Tensor.ofFlatFn fun i => if i.val / alphabet == i.val % alphabet + 1 then 1 else 0
+
+/-- The one-hot texts of a minibatch of character indices, the model's first step: each index reads
+its row of `oneHotTable` (`nn.functional.embedding`), a constant the optimizer never sees, and the
+alphabet axis moves before the text positions. Every entry is an exact `0` or `1`, so the
+convolution reads the words of the one-hot batch built on the host. -/
+def oneHot (batch : Nat) :
+    nn.IndexedModel [batch, length] [batch, alphabet, length] (Fin (alphabet + 1)) :=
+  { kind := s!"OneHot({alphabet + 1}, {alphabet})"
+    stateShapes := []
+    init := .nil
+    roles := .nil
+    forward := fun _ {α} _ _ {m} _ _ indices =>
+      (show m (Ops.Ref (m := m) (α := α) [batch, alphabet, length]) from do
+        let table ← Ops.const (m := m) (α := α) oneHotTable
+        let rows ← nn.functional.embedding (m := m) (α := α) indices table
+        Ops.apply (m := m) (α := α)
+          (Op.permute (s := [batch, length, alphabet])
+            (Shape.adjacentSwap [batch, length, alphabet] 1)
+            (Shape.swapAdjacentAtDepth [batch, length, alphabet] 1)
+            (Shape.permute_adjacentSwap [batch, length, alphabet] 1).symm) (rows, ())) }
+
+/-- The model on minibatches of `batch` texts: `oneHot`, then the CNN of `config p`. -/
+def model (p : Float) (batch : Nat) :
+    nn.Builder (nn.IndexedModel [batch, length] [batch, classes] (Fin (alphabet + 1))) :=
+  (nn.cnn (config p) [batch]).map (oneHot batch).andThen
 
 /-- The command's flags. -/
 structure Flags where
@@ -113,38 +146,25 @@ def Split.classOf (s : Split) (r : Nat) : Nat :=
 @[inline] def Split.charAt (s : Split) (r j : Nat) : Nat :=
   (u32At s.text (s.textAt + 4 * (r * length + j))).toNat
 
-/-- The minibatch of `rows` (`none` for a padding row): the one-hot texts and one-hot classes. -/
+/-- The model's index of the character at position `j` of `row`: its letter's place in the
+alphabet, `1` to `70`, and `0` for any other character and for a padding row (`none`). -/
+def Split.indexAt (s : Split) (row : Option Nat) (j : Nat) : Fin (alphabet + 1) :=
+  match row with
+  | some r =>
+      let c := s.charAt r j
+      if h : c ≤ alphabet then ⟨c, Nat.lt_succ_of_le h⟩ else 0
+  | none => 0
+
+/-- The minibatch of `rows` (`none` for a padding row): the character indices and one-hot
+classes. -/
 def Split.batch (s : Split) (n : Nat) (rows : Array (Option Nat)) :
-    Sample.Batch Float n [alphabet, length] [classes] :=
+    Sample.Supervised (Fin (alphabet + 1)) [n, length] [n, classes] Float :=
   { input := Tensor.ofFlatFn fun i =>
-      let b := i.val / (alphabet * length)
-      let c := (i.val / length) % alphabet
-      let j := i.val % length
-      match rows.getD b default with
-      | some r => if s.charAt r j == c + 1 then 1 else 0
-      | none => 0
+      s.indexAt (rows.getD (i.val / length) default) (i.val % length)
     target := Tensor.ofFlatFn fun i =>
       match rows.getD (i.val / classes) default with
       | some r => if s.classOf r == i.val % classes then 1 else 0
       | none => 0 }
-
-/-- `Split.batch` built by writing the ones of the one-hot texts into an array of zeros, one per
-character, instead of deciding each of the `n × 70 × 1014` entries; the tensor is the same. -/
-def Split.batchIO (s : Split) (n : Nat) (rows : Array (Option Nat)) :
-    IO (Sample.Batch Float n [alphabet, length] [classes]) := do
-  let mut text : Array Float := Array.replicate (n * alphabet * length) 0
-  for b in [0:n] do
-    if let some r := rows.getD b default then
-      for j in [0:length] do
-        let c := s.charAt r j
-        if 1 ≤ c && c ≤ alphabet then
-          text := text.set! ((b * alphabet + (c - 1)) * length + j) 1
-  let input ← Tensor.requireArray exeName [n, alphabet, length] text
-  let target : Tensor Float [n, classes] := Tensor.ofFlatFn fun i =>
-    match rows.getD (i.val / classes) default with
-    | some r => if s.classOf r == i.val % classes then 1 else 0
-    | none => 0
-  pure { input, target }
 
 /-- Train under the protocol of the module docstring. -/
 def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
@@ -155,11 +175,12 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
     (rows? := some train.rows)
   let steps := flags.protocol.budget order.size
   let perEpoch := train.rows / batch
-  let trainer := Trainer.create (nn.cnn (config flags.dropout) [batch])
+  let trainer := Trainer.create (model flags.dropout batch)
     { runtime with
       optimizer := optim.sgd { lr := flags.lr, momentum := some 0.9 }
-      objective := .crossEntropy 1 }
-  let session ← trainer.open (scheduler := some (.step flags.lr (flags.halveEvery * perEpoch) 0.5))
+      objective := crossEntropy 1 }
+  let session ← trainer.open
+    (scheduler := some (Trainer.Schedule.step flags.lr (flags.halveEvery * perEpoch) 0.5))
   if let some path := flags.protocol.saveInit? then session.save path
   let metrics ← flags.protocol.openLog "bench-out"
   let accuracy : IO Float := do
@@ -168,14 +189,14 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
       let rows := (Array.range batch).map fun k =>
         let r := chunk * batch + k
         if r < test.rows then some r else none
-      let logits := (← session.predict (← test.batchIO batch rows).input).toArray
+      let logits := (← session.predict (test.batch batch rows).input).toArray
       for k in [0:batch] do
         let r := chunk * batch + k
         if r < test.rows then
           if argmaxAt logits (k * classes) classes == test.classOf r then correct := correct + 1
     pure (100 * correct.toFloat / test.rows.toFloat)
   for step in [0:steps] do
-    let b ← train.batchIO batch ((order.getD step default).map some)
+    let b := train.batch batch ((order.getD step default).map some)
     let _ ← metrics.update step (session.step b (loss := true))
     if (step + 1) % perEpoch == 0 then
       metrics.eval (step + 1) [("epoch", ((step + 1) / perEpoch).toFloat), ("accuracy", ← accuracy)]

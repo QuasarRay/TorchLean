@@ -17,17 +17,21 @@ flags, the bit patterns of scalars) and byte strings (`blobs`: the bytes of tens
 buffers). `encode` writes a list of blocks as one byte string and `decode` reads one back. Both
 are pure: the file layer only writes and reads the byte string.
 
-The format: the number `magic`, then the number of blocks, then each block as its number of
-words, its words, its number of blobs, and each blob as its length and its bytes. A number is
-written seven bits to a byte, low bits first, the high bit of a byte saying that more follow, so
-a number of any size has an encoding and the format has no field that can overflow.
+The format: the number `magic`, whose low byte is the format version, then the number of blocks,
+then each block as its number of words, its words, its number of blobs, and each blob as its length
+and its bytes. A number is written seven bits to a byte, low bits first, the high bit of a byte
+saying that more follow, so a number of any size has an encoding and the format has no field that
+can overflow.
 
 `decode_encode` is the round trip, for every list of blocks: `decode (encode blocks) = some
 blocks`. `decode` reads the whole string: bytes after the last block, a missing byte, another
 magic number, and a length that runs past the end are all `none`, and so is a number written with
 more bytes than it needs, which `encode` never writes. So every list of blocks has one encoding,
 and `encode_decode` is the converse: a byte string that decodes is the encoding of its blocks,
-`decode bytes = some blocks` exactly when `encode blocks = bytes` (`decode_eq_some_iff`).
+`decode bytes = some blocks` exactly when `encode blocks = bytes` (`decode_eq_some_iff`). `refusal`
+says why bytes do not decode: another kind of file, another format version, or damage.
+Compiled code writes a number from a 64-bit machine word once its bits fit in 63
+(`putNat_eq_putNatFast`).
 
 A decoder `read` takes the bytes and a position and returns a value and the position after it.
 `Reads put read` says that `read` inverts `put` wherever the bytes of `put x` stand in a byte
@@ -194,6 +198,72 @@ theorem writes_nat : Writes putNat readNat := by
           ext1
           simp
     · simp [hlt] at hread
+
+/-! ## Numbers in machine words -/
+
+/-- Pushing a byte appends the array of that byte. -/
+private theorem push_eq_append (out : ByteArray) (byte : UInt8) :
+    out.push byte = out ++ ByteArray.empty.push byte := by
+  ext1
+  simp
+
+/-- `putNat` of a machine word, appended to `out` (`pushWord_eq`). -/
+def pushWord (out : ByteArray) (word : UInt64) : ByteArray :=
+  if word < 128 then out.push word.toUInt8
+  else pushWord (out.push (word % 128 + 128).toUInt8) (word / 128)
+termination_by word.toNat
+decreasing_by
+  rename_i h
+  have : ¬ word.toNat < 128 := h
+  show (word / 128).toNat < word.toNat
+  rw [show (word / 128).toNat = word.toNat / 128 from rfl]
+  omega
+
+/-- `pushWord` appends the bytes `putNat` gives the number of the word. -/
+theorem pushWord_eq (out : ByteArray) (word : UInt64) :
+    pushWord out word = out ++ putNat word.toNat := by
+  induction hn : word.toNat using Nat.strongRecOn generalizing out word with
+  | _ n ih =>
+    subst hn
+    have hlt : word < 128 ↔ word.toNat < 128 := by simp [UInt64.lt_iff_toNat_lt]
+    rw [pushWord, putNat]
+    by_cases h : word.toNat < 128
+    · rw [ite_eq_left (hlt.2 h), ite_eq_left h, push_eq_append]
+      rfl
+    · have hdiv : (word / 128).toNat = word.toNat / 128 := by simp
+      rw [ite_eq_right (mt hlt.1 h), ite_eq_right h, ih _ (by omega) _ _ hdiv,
+        push_eq_append out, ByteArray.append_assoc]
+      congr 3
+      apply UInt8.toNat_inj.mp
+      have : (word % 128 + 128).toNat = word.toNat % 128 + 128 := by
+        rw [UInt64.toNat_add, show (word % 128).toNat = word.toNat % 128 from rfl,
+          show (128 : UInt64).toNat = 128 from rfl, Nat.mod_eq_of_lt (by omega)]
+      rw [UInt64.toNat_toUInt8, this, Nat.toUInt8, UInt8.toNat_ofNat']
+
+/-- `putNat` with the bytes appended to one array, from a machine word once the number fits one. -/
+def pushNat (out : ByteArray) (n : Nat) : ByteArray :=
+  -- Compiled code holds this bound as a scalar.
+  if n ≤ 9223372036854775807 then pushWord out n.toUInt64
+  else pushNat (out.push (n % 128 + 128).toUInt8) (n / 128)
+decreasing_by omega
+
+/-- `pushNat` appends the bytes of `putNat`. -/
+theorem pushNat_eq (out : ByteArray) (n : Nat) : pushNat out n = out ++ putNat n := by
+  induction n using Nat.strongRecOn generalizing out with
+  | _ n ih =>
+    rw [pushNat]
+    split
+    · rw [pushWord_eq, Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega)]
+    · rw [ih _ (by omega), putNat.eq_def n, ite_eq_right (by omega), push_eq_append out,
+        ByteArray.append_assoc]
+
+/-- `putNat` by `pushNat`. -/
+def putNatFast (n : Nat) : ByteArray := pushNat .empty n
+
+/-- Compiled code writes a number through machine words. -/
+@[csimp] theorem putNat_eq_putNatFast : @putNat = @putNatFast := by
+  funext n
+  rw [putNatFast, pushNat_eq, ByteArray.empty_append]
 
 /-! ## Lists -/
 
@@ -409,7 +479,8 @@ theorem writes_block : Writes putBlock readBlock := by
 
 /-! ## A checkpoint -/
 
-/-- The number every encoding begins with: the letters `TLRUN` and the format version `1`. -/
+/-- The number every encoding begins with: the letters `TLRUN`, which every version of the format
+keeps, and in the low byte the format version, `1`. -/
 def magic : Nat := 0x544C52554E01
 
 /-- The bytes of a list of blocks. -/
@@ -427,6 +498,17 @@ def decode (bytes : ByteArray) : Option (List Block) :=
       | none => none
       | some (blocks, last) => if last = bytes.size then some blocks else none
     else none
+
+/-- Why `bytes`, which do not decode, are refused: they begin with no `TLRUN` magic number, their
+format version is another one, or bytes are missing, left over or malformed. -/
+def refusal (bytes : ByteArray) : String :=
+  match readNat bytes 0 with
+  | none => "the file is no TorchLean checkpoint"
+  | some (found, _) =>
+    if found / 256 ≠ magic / 256 then "the file is no TorchLean checkpoint"
+    else if found ≠ magic then
+      s!"unsupported format version {found % 256}; expected {magic % 256}"
+    else "the checkpoint is damaged"
 
 /-- **Round trip.** Every list of blocks decodes from its encoding, byte for byte. -/
 theorem decode_encode (blocks : List Block) : decode (encode blocks) = some blocks := by

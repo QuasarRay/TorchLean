@@ -168,19 +168,57 @@ void values(uint64_t mode, const Tensor& weights, const Tensor& dp, const Tensor
 // `dp` (`torchlean_cuda_buffer_attention_values_finish` states the rule).
 Tensor asks(const Tensor& slots, const Tensor& range, uint64_t batch);
 
+// The source of a kernel over the words of `dtype`: the format's definitions, its words as values
+// and ATen's sum, difference and product of two of them (`word_prelude` in `exact.cpp`), and `body`.
+std::string word_source(ScalarType dtype, const std::string& body);
+
+// The binary32 kernel `text` over entries of the 16-bit format `dtype`: in it `float` is a value of
+// the format, held as its word, so each operation of the text computes in binary32 and rounds its
+// result once to the format, as ATen's operations in these formats do, and a value that the text
+// reads, selects or stores unchanged keeps its word.
+std::string sixteen_source(ScalarType dtype, const std::string& text);
+
+// The prefix sums of `x` viewed as `[outer, n, inner]` along its middle axis in the order
+// `blocked width`, `width >= 1`, `1` the left fold (`Tensor.cumsum`): entry `p` of a fiber is the fold
+// of its positions `0` to `p` from `+0`, each block of `width` positions folded from its first entry
+// and added to the value of the blocks before it, the last one as far as `p`; with `reverse` the
+// positions run from the last index down. Every step is ATen's sum of two values of the format, a new
+// tensor of `x`'s size (`scan.cpp`). A fiber of 2048 blocks or more is scanned in parts at once, a
+// shorter one by one thread.
+Tensor scan(const Tensor& x, uint64_t outer, uint64_t n, uint64_t inner, uint64_t width,
+            bool reverse);
+
 // The sums of the contiguous `x` viewed as `[outer, extent, inner]` along its middle axis, each the
 // fold in order from `+0` in the format, every step ATen's sum of two values of the format (the
 // sums of `torchlean_cuda_buffer_reduce_sum_axis` with deterministic algorithms), as a new tensor
 // of `outer * inner` entries.
 Tensor ordered(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner);
 
-// One pass of the deterministic flat sum (`deterministic_sum`, `LibTorch.reduceSumTree`) over the
-// contiguous `x` of `n` entries: `min(ceil(n / 256), 65535)` blocks of 256 lanes, lane `j` of block
-// `b` folding from `+0` the entries at `256 b + j` plus each multiple of the pass's lane count, in
-// increasing order, then each block adding its lanes `i` and `i + w` into lane `i` for `w` = 128,
-// 64, ..., 1, every step ATen's sum of two values of the format. Returns the blocks' sums, a new
-// tensor of one entry per block.
-Tensor tree_pass(const Tensor& x);
+// The sums of the contiguous `x` viewed as `[outer, extent, inner]` along its middle axis in the
+// order `ReduceOrder.pairwise`: `+0` and the balanced tree over each fiber, the first `m / 2`
+// of a node's `m` positions on its left, every step ATen's sum of two values of the format; a new
+// tensor of `outer * inner` entries, in `⌈⌈log₂ extent⌉ / 8⌉` launches (one for an extent of one).
+Tensor pairwise(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner);
+
+// The sums of the contiguous `x` viewed as `[outer, extent, inner]` along its middle axis in the
+// order `ReduceOrder.grid`, with `2^levels` lanes a block (`1 <= levels <= 63`) and at most
+// `max(blocks, 1)` blocks a pass (`gridEval`): each pass runs `min(ceil(m / 2^levels), blocks)`
+// blocks over each fiber's `m` values, lane `j` folding from `+0` the values at `j` plus each
+// multiple of the pass's lane count, in increasing order, and each block halving its lanes, lane
+// `i` with lane `i + w` for `w` = half the lanes, a quarter, ..., 1; the blocks' sums are the next
+// pass's values until one remains. Every step is ATen's sum of two values of the format. A new
+// tensor of `outer * inner` entries, `+0` for an empty fiber. The passes are one tree, which a
+// launch evaluates up to 13 levels of.
+Tensor grid(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner, unsigned int levels,
+            uint64_t blocks);
+
+// The sums of the contiguous `x` viewed as `[outer, extent, inner]` along its middle axis by the
+// reduction tree whose post-order program is `code` (Long, on the operation's device): `1` the
+// start value `+0`, `i + 2` the fiber's entry `i`, `0` the sum of the last two values, the first
+// one on the left, holding at most `depth` values at once. Every step is ATen's sum of two values
+// of the format. A new tensor of `outer * inner` entries, one launch, a thread a fiber.
+Tensor tree(const Tensor& x, uint64_t outer, uint64_t extent, uint64_t inner, const Tensor& code,
+           uint64_t depth);
 
 // The sums of `count` segments of the rows of the rank-two `data`: column `c` of segment `s` folds
 // the rows `offsets[s]` to `offsets[s + 1] - 1` of column `c` in increasing order from `initial`,
@@ -228,8 +266,11 @@ std::pair<Tensor, Tensor> rescaled(const Tensor& x, const Tensor& flag, const Te
 
 // Batch normalization with running statistics: each entry of `xHat` that is not finite becomes
 // `(x / 2 - mean / 2) / (denominator / 2)` (`BatchNorm.runningNormalized`), each halving the exact
-// quotient rounded once, where that is finite; every other entry is copied. Operands of one size.
-Tensor halved(const Tensor& xHat, const Tensor& x, const Tensor& mean, const Tensor& denominator);
+// quotient rounded once, where that is finite; every other entry is copied. `xHat` and `x` have one
+// size, `mean` and `denominator` one entry for each channel, and entry `i` lies in channel
+// `(i / inner) % channels`.
+Tensor halved(const Tensor& xHat, const Tensor& x, const Tensor& mean, const Tensor& denominator,
+              uint64_t inner);
 
 // The rescaled retry of the statistics of the rows of the row-major `[rows, cols]` tensor `x`, from
 // their plain means `mean` and two-pass population variances `variance` (`[rows]` each): a plain

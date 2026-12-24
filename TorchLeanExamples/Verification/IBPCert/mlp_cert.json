@@ -1,4 +1,6 @@
 {
+  "format": "torchlean.ibp",
+  "version": 1,
   "graph": "mlp_graph_workflow_v1",
   "input_box": {
     "id": 0,

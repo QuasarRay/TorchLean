@@ -87,36 +87,42 @@ structure IntervalRule where
 /-- The rule table, one entry per operator, from which the kind of its interval rule, its constant
 references and the dispatch of the engine's rule `Op.ibp?` and of the certificate rule `cert?` are
 read. A linear layer reads its weight and bias, and a convolution its kernel and bias, from its
-first two references. A matrix product has a rule only in the left fold, a division only with
-rounding `none` or `trunc`, a clamp only with frozen bounds at both ends or tensor bounds (as
-`maximum`, `minimum` or both) and a reduction only by sum, maximum or minimum. -/
+first two references. An operator that takes reduction orders has a rule only with every order
+the left fold, a division only with rounding `none` or `trunc`, a clamp only with frozen bounds at
+both ends or tensor bounds (as `maximum`, `minimum` or both) and a reduction only by sum, maximum
+or minimum. -/
 def intervalRule : IR.Operator → IntervalRule
-  | ⟨_, _, .linear⟩ | ⟨_, _, .conv ..⟩ => { kind := .shared, consts := 2 }
-  | ⟨_, _, .detach⟩ | ⟨_, _, .add⟩ | ⟨_, _, .sub⟩ | ⟨_, _, .mul⟩ | ⟨_, _, .relu⟩
-  | ⟨_, _, .silu⟩ | ⟨_, _, .softplus ..⟩ | ⟨_, _, .safeLogSoftplus⟩
+  | ⟨_, _, .linear .leftFold⟩ | ⟨_, _, .conv (order := .leftFold) ..⟩ =>
+      { kind := .shared, consts := 2 }
+  | ⟨_, _, .detach⟩ | ⟨_, _, .add .scalar⟩ | ⟨_, _, .sub .scalar⟩ | ⟨_, _, .mul .scalar⟩
+  | ⟨_, _, .relu⟩ | ⟨_, _, .silu⟩ | ⟨_, _, .softplus ..⟩ | ⟨_, _, .safeLogSoftplus⟩
   | ⟨_, _, .matmul (order := .leftFold) ..⟩ | ⟨_, _, .scaledMatmul (order := .leftFold) ..⟩
-  | ⟨_, _, .cat _ _⟩ => { kind := .shared }
+  | ⟨_, _, .cat _ _ .scalar⟩ => { kind := .shared }
   | ⟨_, _, .tanh⟩ | ⟨_, _, .sigmoid⟩ | ⟨_, _, .sin⟩ | ⟨_, _, .cos⟩ => { kind := .backend }
-  | ⟨_, _, .reshape _⟩ | ⟨_, _, .exp⟩ | ⟨_, _, .log⟩ | ⟨_, _, .sqrt _⟩ | ⟨_, _, .reciprocal⟩
-  | ⟨_, _, .neg⟩ | ⟨_, _, .square⟩ | ⟨_, _, .batchNormRunning _⟩ | ⟨_, _, .scale⟩
+  | ⟨_, _, .reshape _ .scalar⟩ | ⟨_, _, .exp⟩ | ⟨_, _, .log⟩ | ⟨_, _, .sqrt _⟩ | ⟨_, _, .reciprocal⟩
+  | ⟨_, _, .neg .scalar⟩ | ⟨_, _, .square⟩ | ⟨_, _, .batchNormRunning _⟩ | ⟨_, _, .scale⟩
   | ⟨_, _, .leakyReLU⟩ | ⟨_, _, .elu⟩ | ⟨_, _, .gelu _⟩ | ⟨_, _, .sinh⟩
-  | ⟨_, _, .cosh⟩ | ⟨_, _, .logSoftmax _⟩ | ⟨_, _, .cumsum _⟩ | ⟨_, _, .select⟩
-  | ⟨_, _, .pad _ _ _⟩ | ⟨_, _, .gather _ _ _⟩ | ⟨_, _, .embedding⟩ | ⟨_, _, .sign⟩
+  | ⟨_, _, .cosh⟩ | ⟨_, _, .logSoftmax _ .leftFold⟩ | ⟨_, _, .cumsum _ .leftFold⟩
+  | ⟨_, _, .select .scalar⟩ | ⟨_, _, .pad _ _ _ .scalar⟩ | ⟨_, _, .gather _ _ _ .scalar⟩
+  | ⟨_, _, .embedding⟩ | ⟨_, _, .sign⟩
   | ⟨_, _, .floor⟩ | ⟨_, _, .ceil⟩ | ⟨_, _, .round⟩ | ⟨_, _, .trunc⟩ | ⟨_, _, .frac⟩ | ⟨_, _, .atan⟩
   | ⟨_, _, .asin⟩ | ⟨_, _, .acos⟩ | ⟨_, _, .erf⟩ | ⟨_, _, .expm1⟩ | ⟨_, _, .exp2⟩ | ⟨_, _, .asinh⟩
   | ⟨_, _, .tan⟩ | ⟨_, _, .log1p⟩ | ⟨_, _, .log2⟩ | ⟨_, _, .log10⟩ | ⟨_, _, .rsqrt⟩
-  | ⟨_, _, .fmax⟩ | ⟨_, _, .fmin⟩ | ⟨_, _, .atan2⟩ | ⟨_, _, .hypot⟩ | ⟨_, _, .contract _ _ _⟩
-  | ⟨_, _, .fmod⟩ | ⟨_, _, .remainder⟩ | ⟨_, _, .copysign⟩ | ⟨_, _, .pool _ _ _⟩
-  | ⟨_, _, .abs⟩ | ⟨_, _, .maximum⟩ | ⟨_, _, .minimum⟩ | ⟨_, _, .softmax _⟩ | ⟨_, _, .rand _⟩
-  | ⟨_, _, .bernoulli _⟩ | ⟨_, _, .permute _ _ _⟩ | ⟨_, _, .slice _ _ _ _ _⟩ | ⟨_, _, .flip _⟩
-  | ⟨_, _, .broadcast _ _⟩ | ⟨_, _, .indexAt _ _⟩ | ⟨_, _, .mseLoss _⟩ | ⟨_, _, .maskedSoftmax _⟩
-  | ⟨_, _, .layerNorm _ _ _⟩ | ⟨_, _, .mulDiv⟩ | ⟨_, _, .mulDivTangent⟩
-  | ⟨_, _, .mean _ _⟩ => { kind := .directed }
-  | ⟨_, _, .div rounding⟩ =>
+  | ⟨_, _, .fmax⟩ | ⟨_, _, .fmin⟩ | ⟨_, _, .atan2⟩ | ⟨_, _, .hypot⟩
+  | ⟨_, _, .contract _ _ _ .leftFold⟩ | ⟨_, _, .fmod⟩ | ⟨_, _, .remainder .scalar⟩
+  | ⟨_, _, .copysign⟩ | ⟨_, _, .pool _ _ _ .leftFold⟩ | ⟨_, _, .abs⟩ | ⟨_, _, .maximum .scalar⟩
+  | ⟨_, _, .minimum .scalar⟩ | ⟨_, _, .softmax _ .leftFold⟩ | ⟨_, _, .rand _⟩ | ⟨_, _, .bernoulli _⟩
+  | ⟨_, _, .permute _ _ _ .scalar⟩ | ⟨_, _, .slice _ _ _ _ _ .scalar⟩ | ⟨_, _, .flip _ .scalar⟩
+  | ⟨_, _, .broadcast _ _ .scalar⟩ | ⟨_, _, .indexAt _ _⟩ | ⟨_, _, .mseLoss _ .leftFold⟩
+  | ⟨_, _, .maskedSoftmax _ .leftFold⟩ | ⟨_, _, .mulDiv⟩ | ⟨_, _, .mulDivTangent⟩
+  | ⟨_, _, .mean _ _ .leftFold⟩ => { kind := .directed }
+  | ⟨_, _, .layerNorm _ _ _ mean variance⟩ =>
+      { kind := if mean = .leftFold ∧ variance = .leftFold then .directed else .unsupported }
+  | ⟨_, _, .div rounding .scalar⟩ =>
       { kind := if rounding = .none ∨ rounding = .trunc then .directed else .unsupported }
   | ⟨_, _, .clamp bounds bound _⟩ =>
       { kind := if bounds = .both ∨ bound = .tensor then .directed else .unsupported }
-  | ⟨_, _, .reduce op _ _ _⟩ =>
+  | ⟨_, _, .reduce op _ _ _ .leftFold⟩ =>
       { kind := if op = .sum ∨ op = .max ∨ op = .min then .directed else .unsupported }
   | _ => { kind := .unsupported }
 
@@ -228,9 +234,9 @@ reading the threshold. -/
 def sharedTransfer (G : IR.Graph) (P : IR.Payload α) :
     IR.Operator → List IR.Ref → Option (List (FlatBox α) → Option (FlatBox α))
   | ⟨_, _, .detach⟩, _ => some (fun | [B] => some B | _ => none)
-  | ⟨_, _, .add⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.add B₁ B₂ | _ => none)
-  | ⟨_, _, .sub⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.sub B₁ B₂ | _ => none)
-  | ⟨_, _, .mul⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.mul B₁ B₂ | _ => none)
+  | ⟨_, _, .add .scalar⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.add B₁ B₂ | _ => none)
+  | ⟨_, _, .sub .scalar⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.sub B₁ B₂ | _ => none)
+  | ⟨_, _, .mul .scalar⟩, _ => some (fun | [B₁, B₂] => FlatBox.zip? Box.mul B₁ B₂ | _ => none)
   | ⟨_, _, .relu⟩, _ => some (fun | [B] => some (FlatBox.relu B) | _ => none)
   | ⟨_, _, .silu⟩, _ => some (fun | [B] => FlatBox.silu? B | _ => none)
   | ⟨_, _, .softplus .smooth⟩, _ =>
@@ -240,7 +246,7 @@ def sharedTransfer (G : IR.Graph) (P : IR.Payload α) :
       | _ => none)
   | ⟨_, _, .safeLogSoftplus⟩, _ =>
       some (fun | [B, epsilon] => FlatBox.safeLogSoftplus? B epsilon | _ => none)
-  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m)⟩, [rW, rb, _] => some (fun
+  | ⟨_, _, .linear (lead := L) (inDim := n) (outDim := m) .leftFold⟩, [rW, rb, _] => some (fun
       | [X] => do
           let W ← constAt? G P rW (.value [m, n])
           let b ← constAt? G P rb (.value [m])
@@ -257,14 +263,14 @@ def sharedTransfer (G : IR.Graph) (P : IR.Payload α) :
           let s ← FlatBox.scalar? S
           some (FlatBox.scale W s)
       | _ => none)
-  | ⟨_, _, .conv (k := k) dims stride padLow padHigh dilation groups _ _ _ _⟩,
+  | ⟨_, _, .conv (k := k) dims stride padLow padHigh dilation groups _ _ _ _ .leftFold⟩,
       [rK, rb, _] => some (fun
       | [X] => do
           let K ← constAt? G P rK (.value k)
           let b ← constAt? G P rb (.value [k.extent (dims.kernel ⟨0, by omega⟩)])
           convBox? dims stride padLow padHigh dilation groups K b X
       | _ => none)
-  | ⟨_, _, .cat (s := s) dim sizes⟩, _ =>
+  | ⟨_, _, .cat (s := s) dim sizes .scalar⟩, _ =>
       some fun bs => Box.cat? (catLayout s dim sizes) bs.toArray
   | _, _ => none
 

@@ -9,7 +9,7 @@ module
 import TorchLean.Tensor.Elementwise.Real
 public import TorchLean.Tensor.LinearAlgebra.Matrix
 public import TorchLean.Tensor.Numeric.Real
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 public import TorchLean.Tensor.Layers.Activation
 public import TorchLean.Tensor.Layers.Attention
 public import TorchLean.Tensor.Context.Real

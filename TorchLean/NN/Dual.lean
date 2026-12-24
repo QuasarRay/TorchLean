@@ -346,6 +346,10 @@ instance instContext {α : Type} [Context α] : Context (Dual α) where
     Algebraic.weightedMul w.tangent v.primal + Algebraic.weightedMul w.primal v.tangent⟩
   defaultEpsilon := ⟨Algebraic.defaultEpsilon (α := α), 0⟩
   decidableGT := fun x y => (Algebraic.decidableGT) x.primal y.primal
+  unitBelow d x := Algebraic.unitBelow d x.primal
+  unitCut := ⟨fun x => (Algebraic.unitCut (α := α)).val x.primal,
+    fun x d hd => (Algebraic.unitCut (α := α)).property x.primal d hd⟩
+  binary64Tables := Algebraic.binary64Tables (α := α)
   detach? := some fun x => ⟨Context.detach x.primal, 0⟩
   straightThrough? := some fun x y => ⟨Context.straightThrough x.primal y.primal, x.tangent⟩
   ratCast value := ⟨(value : α), 0⟩

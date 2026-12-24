@@ -9,6 +9,7 @@ module
 public import TorchLean.Tensor.Reduce
 public import TorchLean.Tensor.FromFloat
 public import TorchLean.Tensor.Op.Capability
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # L-BFGS
@@ -115,7 +116,7 @@ def LBFGS.Options.map {α β : Type} (cast : α → β) (options : LBFGS.Options
 /-- L-BFGS at binary64 with the defaults of `torch.optim.LBFGS`: `lr = 1`, `max_iter = 20`,
 `max_eval = max_iter * 5 // 4`, `tolerance_grad = 1e-7`, `tolerance_change = 1e-9`,
 `history_size = 100` and no line search. Torch's strong Wolfe line search is
-`lineSearch? := some .torch`. -/
+`lineSearch? := some torch`. -/
 structure LBFGS.Config extends LBFGS.Options Float where
   lr := 1
   maxIter := 20
@@ -498,3 +499,5 @@ end LBFGS
 
 end optim
 end TorchLean
+
+plain_options TorchLean.optim.LBFGS.StrongWolfe

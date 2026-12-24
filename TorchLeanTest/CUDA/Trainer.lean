@@ -10,6 +10,7 @@ public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLean.NN.RL.DQN.Autograd
 public import TorchLeanTest.Harness
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # LibTorch trainer state and validation checks
@@ -25,12 +26,12 @@ CUDA eager tape has the bits of the specification for both reductions.
 
 namespace TorchLeanTest
 open TorchLean
+open TorchLean.Options.Words
 
 open FloatLib.Floats.Native (Half BFloat16)
 namespace CUDA
 namespace Trainer
 
-open Backend.Device
 open Param
 open Session
 open TorchLeanTest.Harness (isClose)
@@ -51,7 +52,7 @@ identity and therefore has mean-squared error four against the zero target.
 -/
 def checkEvaluationMode : IO Unit := do
   let trainer := Trainer.create dropoutModel
-    { backend := .maintained cuda }
+    { backend := .maintained (← Harness.Runtime.device) }
   let session ← trainer.open
   let prediction ← session.predict sample.input
   let evaluationLoss ← session.loss sample
@@ -76,7 +77,7 @@ def checkParameterViews : IO Unit := do
     let parameter ← Param.create
       ([1.0, 2.0] : Tensor Float [2]) (requiresGrad := requiresGrad)
     let session ← Session.create (α := Float)
-      { backend := .maintained cuda }
+      { backend := .maintained (← Harness.Runtime.device) }
     for _ in [0:3] do
       let reference ← session.use parameter
       let detached ← session.detach reference
@@ -95,7 +96,7 @@ must therefore follow the same parameter trajectory when batch sizes and loss re
 -/
 def checkMixedBatchOptimizer (optimizer : optim.Config) : IO Unit := do
   let trainer := Trainer.create (nn.linear 1 1)
-    { backend := .maintained cuda, optimizer, seed := 37 }
+    { backend := .maintained (← Harness.Runtime.device), optimizer, seed := 37 }
   let reference ← trainer.open
   let mixed ← trainer.open
   for i in [0:8] do
@@ -124,7 +125,7 @@ def checkLargeBatchMeanAt {α : Type} [Storage α] [Context α]
     [TensorTransfer α] (large rate : α) : IO Unit := do
   let makeTrainer := ScalarTrainer.create
     (α := α) (δ := α) (paramShapes := [[]]) (inputShapes := [])
-    (dataInputShapes := []) (options := { backend := .maintained cuda })
+    (dataInputShapes := []) (options := { backend := .maintained (← Harness.Runtime.device) })
     (loss := fun {m} _ _ parameter =>
       (show m (Ops.Ref m α []) from do
         let value ← Ops.const
@@ -163,7 +164,7 @@ def checkUnreachedParameters : IO Unit := do
     for samples in #[1, 3] do
       let makeTrainer := ScalarTrainer.create
         (α := Float) (δ := Float) (paramShapes := [[], [], []]) (inputShapes := [])
-        (dataInputShapes := []) (options := { backend := .maintained cuda })
+        (dataInputShapes := []) (options := { backend := .maintained (← Harness.Runtime.device) })
         (loss := fun {m} _ _ used _ detached =>
           (show m (Ops.Ref m Float []) from do
             let square ← Ops.apply (m := m) .mul (used, used, ())
@@ -208,7 +209,7 @@ def checkRunningMeanBits : IO Unit := do
   let samples : Array Float := #[1, 33554432, -33554432, 0]
   let makeTrainer := ScalarTrainer.create
     (α := Float32) (δ := Float32) (paramShapes := [[]]) (inputShapes := [[]])
-    (dataInputShapes := []) (options := { backend := .maintained cuda })
+    (dataInputShapes := []) (options := { backend := .maintained (← Harness.Runtime.device) })
     (loss := fun {m} _ _ parameter input =>
       Ops.apply (m := m) .mul (parameter, input, ()))
   let trainer ← makeTrainer (Tensor.scalar 0)
@@ -232,7 +233,7 @@ def checkRunningMeanBits : IO Unit := do
 def checkBatchNormState : IO Unit := do
   let model := nn.batchNorm (batchShape := [1]) (channels := 1) ([2] : Tensor Nat [1])
     (momentum := 0.5)
-  let trainer := Trainer.create model { backend := .maintained cuda }
+  let trainer := Trainer.create model { backend := .maintained (← Harness.Runtime.device) }
   let session ← trainer.open
   let sample : Sample.Supervised Float [1, 1, 2] [1, 1, 2] :=
     { input := [[[1, 3]]], target := Tensor.zeros [1, 1, 2] }
@@ -252,7 +253,7 @@ the device with a zero gradient, as on the CPU. -/
 def checkDisconnectedParameter : IO Unit := do
   let objective ← nn.ObjectiveModule.create
     (α := Float) (β := Float) (stateShapes := [[], []]) (inputShapes := [])
-    (dataInputShapes := []) (runtime := { backend := .maintained cuda })
+    (dataInputShapes := []) (runtime := { backend := .maintained (← Harness.Runtime.device) })
     (loss := fun {m} _ _ used _unused =>
       Ops.apply (m := m) .mul (used, used, ()))
     (initState := .cons (Tensor.scalar 1.0) (.cons (Tensor.scalar 2.0) .nil))
@@ -270,7 +271,7 @@ def quadraticObjective (initial : Float) :
     IO (nn.ObjectiveModule Float Float [[]] []) := do
   let objective ← nn.ObjectiveModule.create
     (α := Float) (β := Float) (stateShapes := [[]]) (inputShapes := [])
-    (dataInputShapes := []) (runtime := { backend := .maintained cuda })
+    (dataInputShapes := []) (runtime := { backend := .maintained (← Harness.Runtime.device) })
     (loss := fun {m} _ _ parameter =>
       Ops.apply (m := m) .mul (parameter, parameter, ()))
     (initState := .cons (Tensor.scalar initial) .nil)
@@ -317,13 +318,14 @@ def checkOptimizerReset : IO Unit := do
 
 /-- Reject epsilon underflow/overflow before a native update changes parameters or moments. -/
 def checkAdamEpsilon : IO Unit := do
-  -- The smallest positive float32 subnormal is valid: a positive epsilon is rejected only when it
-  -- rounds to zero or overflows in float32.
+  -- The smallest positive binary32 subnormal is valid: a positive epsilon is rejected only when it
+  -- rounds to zero or overflows in binary32.
   for (kind, acceptedEpsilon) in (#[
       (.adam, 1e-8), (.adam, 1e-45), (.adamW, 1e-8), (.adamW, 1e-45)] :
       Array (CUDAAdamKind × Float)) do
     let parameter ← Param.create (Tensor.scalar (2.0 : Float32))
-    let session ← Session.create (α := Float32) { backend := .maintained cuda }
+    let session ← Session.create (α := Float32)
+      { backend := .maintained (← Harness.Runtime.device) }
     let config ← IO.mkRef (none : Option CUDAAdamConfig)
     let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
     discard <| session.use parameter
@@ -345,7 +347,7 @@ def checkAdamEpsilon : IO Unit := do
         let after ← LibTorch.MemoryStats.read
         unless rejected && (← config.get).isNone && (← state.get).size == 0 &&
             after.allocCount == before.allocCount do
-          throw <| IO.userError "CUDA Adam accepted epsilon outside the float32 denominator range"
+          throw <| IO.userError "CUDA Adam accepted epsilon outside the binary32 denominator range"
         syncToHost parameter
         unless (← Param.getHostValue parameter).item.toBits ==
           (2.0 : Float32).toBits do
@@ -433,7 +435,7 @@ def checkAdamCheckpointEpsilon : IO Unit := do
 /-- A CUDA result owns its parameter snapshot after the live trainer moves on. -/
 def checkSnapshot : IO Unit := do
   let trainer := Trainer.create (nn.linear 1 1)
-    { backend := .maintained cuda
+    { backend := .maintained (← Harness.Runtime.device)
       optimizer := optim.adam { lr := 0.1 }, seed := 37 }
   let session ← trainer.open
   let sample : Sample.Supervised Float [1] [1] := { input := [1.0], target := [4.0] }
@@ -459,7 +461,7 @@ reductions. -/
 def checkDQNHuberAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (predictions targets : Tensor α [6]) (delta : α) : IO Unit := do
   let bits := fun (x : Float) => if x.isNaN then none else some x.toBits
-  for device in (#[cuda] : Array Backend.Device) do
+  for device in (#[(← Harness.Runtime.device)] : Array Backend.Device) do
     for reduction in (#[.mean, .sum] : Array Loss.Reduction) do
       let makeTrainer := ScalarTrainer.create
         (α := α) (δ := α) (paramShapes := [[6]]) (inputShapes := [])
@@ -531,7 +533,7 @@ def checkAdamSpecAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
     (expected : Array (Option UInt64)) : IO Unit := do
   let rule := ruleWords word lr beta1 beta2 epsilon weightDecay start gradient expected.size
   let parameter ← Param.create (Tensor.scalar start)
-  let session ← Session.create (α := α) { backend := .maintained cuda }
+  let session ← Session.create (α := α) { backend := .maintained (← Harness.Runtime.device) }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   try
@@ -630,7 +632,7 @@ def checkCoupledAdamAt {α : Type} [Storage α] [Context α] [TensorTransfer α]
     IO Unit := do
   let rule := coupledRuleWords word lr beta1 beta2 epsilon decay one one torch.size
   let parameter ← Param.create (Tensor.scalar one)
-  let session ← Session.create (α := α) { backend := .maintained cuda }
+  let session ← Session.create (α := α) { backend := .maintained (← Harness.Runtime.device) }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   let distance (a b : UInt64) : Nat := if a ≤ b then (b - a).toNat else (a - b).toNat

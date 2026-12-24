@@ -44,9 +44,9 @@ representation. Over `ℝ`, `TorchLean.Tensor.Factorization.Solve` proves that t
 return exact solutions: `triSolveFn` and `choleskySolve` for triangular factors with nonzero
 diagonal, and `solveRidge K γ b` for $(K+\gamma I)x=b$ with symmetric `K`
 when the Cholesky pivots of $K+\gamma I$ are positive. Compiled code runs array versions of
-`choleskyColumns`, `choleskySolve` and `solveRidge`, and `@[csimp]` theorems prove each
-equal to its definition for every scalar type `α` with `[Context α]`, `Float` and `Float32`
-included. We prove no floating-point accuracy bound.
+`choleskyColumns`, `choleskySolve`, `solveRidge`, `Tensor.cholesky` and `Tensor.solveRidge`,
+and `@[csimp]` theorems prove each equal to its definition for every scalar type `α` with
+`[Context α]`, `Float` and `Float32` included. We prove no floating-point accuracy bound.
 
 ## Intent / tradeoffs
 
@@ -162,30 +162,17 @@ namespace TorchLean.Factorization
 open TorchLean.Tensor
 variable {α : Type} [Storage α] [Context α]
 
-/-- For an array `xs` of size `m ≤ n`, the fold over `List.finRange n` that applies `G` to
-`xs.getD k d` when `k < m` and skips `k` otherwise equals `xs.toList.foldl G init`. -/
-private theorem foldl_finRange_ite_lt {β γ : Type*} {n m : Nat} (xs : Array β) (hm : xs.size = m)
-    (hmn : m ≤ n) (d : β) (G : γ → β → γ) (init : γ) :
-    (List.finRange n).foldl (fun s k => if k.val < m then G s (xs.getD k.val d) else s) init
-      = xs.toList.foldl G init := by
+/-- For an array `xs` of size `m`, the fold over the indices below `m` that applies `G` to
+`xs.getD k d` equals `xs.toList.foldl G init`. -/
+private theorem fin_foldl_getD {β γ : Type*} {m : Nat} (xs : Array β) (hm : xs.size = m)
+    (d : β) (G : γ → β → γ) (init : γ) :
+    Fin.foldl m (fun s k => G s (xs.getD k.val d)) init = xs.toList.foldl G init := by
   subst hm
-  suffices h : ∀ p, (List.finRange p).foldl
-      (fun s k => if k.val < xs.size then G s (xs.getD k.val d) else s) init
-        = (xs.toList.take p).foldl G init by
-    rw [h, List.take_of_length_le (by rw [Array.length_toList]; exact hmn)]
-  intro p
-  induction p with
-  | zero => simp
-  | succ p ih =>
-    rw [List.finRange_succ_last, List.foldl_append, List.foldl_map, List.take_add_one,
-      List.foldl_append, Array.getElem?_toList]
-    simp only [Fin.val_castSucc, Fin.val_last, List.foldl_cons, List.foldl_nil]
-    rw [ih]
-    by_cases hp : p < xs.size
-    · rw [ite_eq_left hp, Array.getElem?_eq_getElem hp]
-      simp [Array.getElem?_eq_getElem hp]
-    · rw [ite_eq_right hp, Array.getElem?_eq_none (Nat.le_of_not_lt hp)]
-      rfl
+  rw [Fin.foldl_eq_finRange_foldl, ← List.foldl_map (f := fun k : Fin xs.size => xs.getD k.val d)]
+  congr 1
+  apply List.ext_getElem (by simp)
+  intro p h1 h2
+  simp
 
 /-- Index `i` of `Array.ofFn f` holds `f i`. -/
 private theorem getD_ofFn {β : Type*} {n : Nat} (f : Fin n → β) (i : Fin n) (d : β) :
@@ -223,6 +210,11 @@ A `@[csimp]` theorem proves each of these three definitions equal to an array fu
   `solveCholeskyEntries` (`choleskySolve_eq_choleskySolveFast`).
 - `solveRidge` runs `solveRidgeFast`, which factors $K+\gamma I$ with
   `choleskyColumnsArray` and calls `solveCholeskyEntries` (`solveRidge_eq_solveRidgeFast`).
+- `Tensor.cholesky` and `Tensor.solveRidge` run `Tensor.choleskyFast` and `Tensor.solveRidgeFast`,
+  which compute the columns and the solution array once per call and read each entry from them
+  (`Tensor.cholesky_eq_choleskyFast`, `Tensor.solveRidge_eq_solveRidgeFast`). Read entry by entry,
+  the functions `choleskyFn A` and `solveRidge K γ b` would compute them again for every entry,
+  since compiled code takes the entry's index as one more argument of the whole definition.
 
 The proofs reason about the closure forms. The three `@[csimp]` proofs use no law of the
 arithmetic, so the equalities hold on `Float` and `Float32` as well as on `ℝ`, and compiled code
@@ -235,27 +227,26 @@ evaluates the earlier columns again, at a cost exponential in `n`.
 
 /--
 The Cholesky columns of `A` as arrays, computed left to right by the recurrence of
-`choleskyColumns`, so reading `L[i,k]` is an array lookup. It backs compiled `choleskyColumns`
-and `solveRidge`, and read through `Factorization.choleskyColumnsFast` its columns are
-`choleskyColumns A` (`choleskyColumns_eq_choleskyColumnsFast`).
+`choleskyColumns`, so reading `L[i,k]` is an array lookup. The sums of column `j` loop over the
+`j` columns before it and no further, so the factorization takes about `n³ / 6` multiply-adds,
+the additions of the recurrence in its order. It backs compiled `choleskyColumns`,
+`Tensor.cholesky` and `solveRidge`, and read through `Factorization.choleskyColumnsFast` its
+columns are `choleskyColumns A` (`choleskyColumns_eq_choleskyColumnsFast`).
 -/
 def choleskyColumnsArray {n : Nat} (A : Fin n → Fin n → α) : Array (Array α) :=
   (List.finRange n).foldl (fun cols j =>
     let jv := j.val
-    -- Σ_{k<j} L[j,k]²  (previous columns at row `j`, read from the materialized arrays).
-    let sumsq := (List.finRange n).foldl
-      (fun s k =>
-        if k.val < jv then s + (cols.getD k.val #[]).getD jv 0 * (cols.getD k.val #[]).getD jv 0
-        else s) 0
+    -- Σ_{k<j} L[j,k]²: the `j` columns built so far, read at row `j`.
+    let sumsq := Fin.foldl jv
+      (fun s k => s + (cols.getD k.val #[]).getD jv 0 * (cols.getD k.val #[]).getD jv 0) 0
     let Ljj := MathFunctions.sqrt (A j j - sumsq)
     let colArr : Array α := Array.ofFn (fun i : Fin n =>
       if i.val < jv then 0
       else if i.val == jv then Ljj
       else
         -- Σ_{k<j} L[i,k]·L[j,k]
-        let s := (List.finRange n).foldl
-          (fun acc k => if k.val < jv then
-            acc + (cols.getD k.val #[]).getD i.val 0 * (cols.getD k.val #[]).getD jv 0 else acc) 0
+        let s := Fin.foldl jv (fun acc k =>
+          acc + (cols.getD k.val #[]).getD i.val 0 * (cols.getD k.val #[]).getD jv 0) 0
         (A i j - s) / Ljj)
     cols.push colArr) #[]
 
@@ -330,9 +321,9 @@ As a `@[csimp]` lemma it makes compiled code call `choleskyColumnsFast`. -/
     congr 2
     funext i
     simp only [choleskyStep, getD_ofFn, List.map_map, List.foldl_map, Function.comp_apply]
-    rw [foldl_finRange_ite_lt cA hj j.isLt.le #[]
+    rw [fin_foldl_getD cA hj #[]
         (fun s (col : Array α) => s + col.getD j.val 0 * col.getD j.val 0) 0,
-      foldl_finRange_ite_lt cA hj j.isLt.le #[]
+      fin_foldl_getD cA hj #[]
         (fun s (col : Array α) => s + col.getD i.val 0 * col.getD j.val 0) 0]
   rw [choleskyColumnsFast, hcols, ← map_finRange_getD _ hsize #[], List.map_map]
   rfl
@@ -360,6 +351,23 @@ PyTorch analogue: `torch.linalg.cholesky(A)`.
 -/
 def cholesky {n : Nat} (matrix : Tensor α [n, n]) : Tensor α [n, n] :=
   Tensor.ofCoordFn fun (i, j, _) => choleskyFn (get2 matrix) i j
+
+/-- `cholesky` with the columns of the factor computed once per call
+(`Factorization.choleskyColumnsArray`), each entry an array lookup: `choleskyFn` read entry by
+entry would factor the matrix again for every entry. -/
+def choleskyFast {n : Nat} (matrix : Tensor α [n, n]) : Tensor α [n, n] :=
+  let cols := Factorization.choleskyColumnsArray (get2 matrix)
+  Tensor.ofCoordFn fun (i, j, _) => (cols.getD j.val #[]).getD i.val 0
+
+/-- Compiled code runs `cholesky` as `choleskyFast`, at every scalar type. -/
+@[csimp] theorem cholesky_eq_choleskyFast : @cholesky = @choleskyFast := by
+  funext α _ _ n matrix
+  simp only [cholesky, choleskyFast, choleskyFn, choleskyColumns_eq_choleskyColumnsFast,
+    choleskyColumnsFast]
+  congr 1
+  funext c
+  obtain ⟨i, j, u⟩ := c
+  simp
 
 end TorchLean.Tensor
 
@@ -400,12 +408,11 @@ def triSolveFn {n : Nat} (T : Fin n → Fin n → α) (b : Fin n → α) (upper 
 
 /--
 Forward substitution with `L`, then back substitution with `Lᵀ`, over arrays, where `entry i j`
-reads `L[i,j]`: the arithmetic of the two `triSolveFn` solves in the same order. It backs compiled
-`choleskySolve` and `solveRidge`, and on every scalar type it equals `choleskySolve L b` when
-`entry i j = L i j` for all `i j : Fin n`.
+reads `L[i,j]`: the arithmetic of the two `triSolveFn` solves in the same order, returning the
+solution as an array of `n` entries. `solveCholeskyEntries` reads it, and `Tensor.solveRidge`
+computes it once per call.
 -/
-def solveCholeskyEntries (n : Nat) (entry : Nat → Nat → α)
-    (b : Fin n → α) : Fin n → α :=
+def solveCholeskyArray (n : Nat) (entry : Nat → Nat → α) (b : Fin n → α) : Array α :=
   -- Keep the full dot-product order from triSolveFn, including zero-initialized entries.
   -- Dropping those terms would change IEEE behavior for infinite coefficients and signed zeros.
   let z : Array α := (List.finRange n).foldl (fun z i =>
@@ -414,12 +421,20 @@ def solveCholeskyEntries (n : Nat) (entry : Nat → Nat → α)
       (fun acc k => acc + entry iv k.val * z.getD k.val 0) 0
     z.push ((b i - s) / entry iv iv)) #[]
   -- Back solve `Lᵀ · x = z`: `x[i] = (z[i] − Σ_{k>i} L[k,i]·x[k]) / L[i,i]`, `i = n−1 … 0`.
-  let x : Array α := (List.finRange n).reverse.foldl (fun xs i =>
+  (List.finRange n).reverse.foldl (fun xs i =>
     let iv := i.val
     let s := (List.finRange n).foldl
       (fun acc k => acc + entry k.val iv * xs.getD k.val 0) 0
     xs.set! iv ((z.getD iv 0 - s) / entry iv iv)) (Array.replicate n 0)
-  fun i => x.getD i.val 0
+
+/--
+The entries of `solveCholeskyArray n entry b` as a function. It backs compiled `choleskySolve` and
+`solveRidge`, and on every scalar type it equals `choleskySolve L b` when `entry i j = L i j` for
+all `i j : Fin n`.
+-/
+def solveCholeskyEntries (n : Nat) (entry : Nat → Nat → α)
+    (b : Fin n → α) : Fin n → α :=
+  fun i => (solveCholeskyArray n entry b).getD i.val 0
 
 /-- Materialize a Cholesky factor once, then use the shared strict substitution loops. -/
 def choleskySolveFast {n : Nat} (L : Fin n → Fin n → α) (b : Fin n → α) : Fin n → α :=
@@ -441,8 +456,8 @@ for all `i j : Fin n`. -/
 private theorem solveCholeskyEntries_eq {n : Nat} (entry : Nat → Nat → α) (L : Fin n → Fin n → α)
     (hentry : ∀ i j : Fin n, entry i.val j.val = L i j) (b : Fin n → α) :
     solveCholeskyEntries n entry b = choleskySolve L b := by
-  unfold solveCholeskyEntries choleskySolve
-  extract_lets z x
+  unfold solveCholeskyEntries solveCholeskyArray choleskySolve
+  extract_lets z
   have hz : z.size = n ∧ ∀ k : Fin n, z.getD k.val 0 = triSolveFn L b false k := by
     unfold triSolveFn
     simp only [z, triSolveIndex, Bool.false_eq_true, ite_false]
@@ -463,7 +478,6 @@ private theorem solveCholeskyEntries_eq {n : Nat} (entry : Nat → Nat → α) (
     · rw [Function.update_of_ne hk, ← hza k, Array.getD_eq_getD_getElem?, Array.getElem?_push,
         ite_eq_right (fun h => hk (Fin.ext (h.trans hzs))), ← Array.getD_eq_getD_getElem?]
   funext k
-  simp only [x]
   rw [triSolveFn, List.finRange_reverse, List.foldl_map]
   simp only [triSolveIndex, ite_true]
   refine (List.foldl_finRange_rel (fun _ (xs : Array α) (acc : Fin n → α) =>
@@ -532,14 +546,30 @@ variable {α : Type} [Storage α] [Context α]
 /-- Solve `(kernel + regularization * I) x = target` through the Cholesky path, for symmetric
 positive-semidefinite kernels and positive regularization. Over `ℝ`,
 `sum_mul_add_mul_solveRidge_eq_getScalar` proves the solution exact for a symmetric kernel when the
-Cholesky pivots of `kernel + regularization * I` are positive. Compiled code runs
-`Factorization.solveRidgeFast`, proved equal to `Factorization.solveRidge` by
-`Factorization.solveRidge_eq_solveRidgeFast`.
+Cholesky pivots of `kernel + regularization * I` are positive. Compiled code runs `solveRidgeFast`
+(`solveRidge_eq_solveRidgeFast`), which solves the system once per call.
 
 PyTorch analogue: `torch.linalg.solve(K + gamma * I, b)` (specialized to the SPD Cholesky path). -/
 def solveRidge {n : Nat} (kernel : Tensor α [n, n]) (regularization : α)
     (target : Tensor α [n]) : Tensor α [n] :=
   Tensor.ofFn (Factorization.solveRidge (get2 kernel) regularization (Tensor.getScalar target))
+
+/-- `solveRidge` with the factorization and both substitutions computed once per call
+(`Factorization.solveCholeskyArray`), each entry an array lookup: the function
+`Factorization.solveRidge` read entry by entry would solve the system again for every entry. -/
+def solveRidgeFast {n : Nat} (kernel : Tensor α [n, n]) (regularization : α)
+    (target : Tensor α [n]) : Tensor α [n] :=
+  let columns := Factorization.choleskyColumnsArray
+    (Factorization.addScaledIdFn (get2 kernel) regularization)
+  let x := Factorization.solveCholeskyArray n (fun i j => (columns.getD j #[]).getD i 0)
+    (Tensor.getScalar target)
+  Tensor.ofFn fun i => x.getD i.val 0
+
+/-- Compiled code runs `solveRidge` as `solveRidgeFast`, at every scalar type. -/
+@[csimp] theorem solveRidge_eq_solveRidgeFast : @solveRidge = @solveRidgeFast := by
+  funext α _ _ n kernel regularization target
+  rw [solveRidge, Factorization.solveRidge_eq_solveRidgeFast]
+  rfl
 
 end TorchLean.Tensor
 

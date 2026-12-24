@@ -134,7 +134,7 @@ Example:
 def model : nn.Builder (nn.Sequential [16, 32] [16, 32]) := do
   let router ← nn.linear 32 8 (batchShape := [16])
   let experts ← (List.range 8).mapM fun _ =>
-    nn.Sequential![nn.linear 32 64 (batchShape := [16]), nn.op .relu,
+    nn.Sequential![nn.linear 32 64 (batchShape := [16]), nn.op Op.relu,
       nn.linear 64 32 (batchShape := [16])]
   pure (nn.moe 2 router fun e => experts.getD e.val (nn.Sequential.id _))
 ```

@@ -3,9 +3,9 @@
 # nothing interactive. The stages: unpack the tarball, install elan and the pinned toolchain,
 # install the pinned ROCm torch (and a CMake of at least 3.25 if the node's is older), check the
 # device's runtime compiler and kernel launches (`device_check.py`), fetch Mathlib's build cache,
-# build the LibTorch bridge, build `gpu_checks` (`TorchLeanTest.GPU.Main`) and the modules it
-# imports with the examples' `torchlean`, run each check of `gpu_checks list` in its own process,
-# run each example of TL_MODELS on the device, and write the summary. Each stage prints its time
+# build the LibTorch bridge, build `gpu_checks` (`TorchLeanTest.GPU.Main`)
+# and the modules it imports with the examples' `torchlean`, run each check of `gpu_checks list` in
+# its own process, run each example of TL_MODELS on the device, and write the summary. Each stage prints its time
 # and leaves a marker in <work>/stages when it ends; a rerun, for example after the container
 # stopped, starts at the first stage without one, so it loses at most the stage it interrupted
 # (Lake resumes an interrupted build at the modules it had not finished). The checks and

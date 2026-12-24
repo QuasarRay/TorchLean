@@ -52,7 +52,7 @@ Sec. 2.1, writes the gate as `Softmax(TopK(x · W_g))`, which agrees with `gates
 steps of `gates` and of `forward (sparse := true)` are those of the sparse block in Hugging Face
 Transformers' `src/transformers/models/mixtral/modeling_mixtral.py`. Over `ℝ`,
 `TorchLean.MoE.getScalar_gates_softmax` proves the gate statement above and
-`TorchLean.MoE.forward_sparse` that the two evaluations agree (`TorchLean/NN/MoE.lean`).
+`TorchLean.MoE.forward_sparse` that the two evaluations agree (`TorchLean/NN/Models/MoE.lean`).
 `TorchLeanTest/IR/MoEImport.lean` imports a recorded capture of a top-2 block written in PyTorch.
 In binary32 the imported graph comes within `8 · m / 2^24` of torch's output, for the largest
 output magnitude `m`, and in `Float` it computes `forward` bit for bit.

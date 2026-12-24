@@ -15,7 +15,7 @@ This module holds the checked arithmetic of the RL numerics, in any configured F
 format, and the value-learning recurrences built on it: the one-step discounted backup and
 fixed-horizon discounted returns. A checked operation fails with an error naming the operation as
 soon as its result is not finite. `discountedBackup_eq_ok` turns a successful backup into the
-finiteness hypotheses of the rounding chains in `TorchLean.Verify.RuntimeApprox.RL.Backup`.
+finiteness hypotheses of the rounding chains in `TorchLean.Verify.Roundoff.RL.Backup`.
 
 The checked recurrences are the `RL.LabelledArithmetic` programs that also define the specs, run
 in the checked `arithmetic`. `RL.discountedBackup` is one step of the return recursion (3.9) of
@@ -28,8 +28,7 @@ with the product and the sum each rounded once. No theorem covers the checked
 
 ## Main declarations
 
-* `requireFinite`, `add`, `sub`, `mul`, `exp`, `min` and
-  `max`: the checked primitives.
+* `requireFinite`, `add`, `sub` and `mul`: the checked primitives.
 * `arithmetic`: the checked arithmetic of the recurrences.
 * `discountedBackup` and `discountedReturns`: the checked recurrences.
 * `discountedBackup_eq_ok`: a successful backup equals `TorchLean.RL.discountedBackup`, and every
@@ -89,28 +88,6 @@ def mul
     [ExecFloat.Mul (Configured.Family format code plan)]
     (label : String) (x y : Value) : Except String Value :=
   let z := ExecFloat.mul x y
-  (requireFinite label z).map fun _ => z
-
-/--
-`CorrectlyRounded.exp x` when it is finite, otherwise an error naming `label`. In an IEEE format
-a finite result for a finite `x` is the nearest-even rounding of the real exponential.
--/
-def exp (label : String) (x : Value) : Except String Value :=
-  let z := Binary.CorrectlyRounded.exp x
-  (requireFinite label z).map fun _ => z
-
-/--
-The IEEE 754-2019 `minimum` of `x` and `y` when it is finite, otherwise an error naming `label`.
--/
-protected def min (label : String) (x y : Value) : Except String Value :=
-  let z := Min.min x y
-  (requireFinite label z).map fun _ => z
-
-/--
-The IEEE 754-2019 `maximum` of `x` and `y` when it is finite, otherwise an error naming `label`.
--/
-protected def max (label : String) (x y : Value) : Except String Value :=
-  let z := Max.max x y
   (requireFinite label z).map fun _ => z
 
 /-!

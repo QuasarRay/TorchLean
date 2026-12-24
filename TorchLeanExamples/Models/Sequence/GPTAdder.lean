@@ -23,7 +23,7 @@ public import TorchLean.NN.Text.Generation
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 public import TorchLeanExamples.Models.Training
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 
 /-!
 # minGPT-Style Addition Example
@@ -60,10 +60,11 @@ Reference: <https://github.com/karpathy/minGPT/tree/master/projects/adder>.
 
 @[expose] public section
 
-open TorchLean.Backend.Device
 
 namespace TorchLeanExamples.Models.Sequence.GPTAdder
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model.Loss (custom)
 
 /-- CLI subcommand label used by the shared model runner. -/
 def exeName : String := "gpt_adder"
@@ -188,9 +189,9 @@ def loss {α : Type} [Storage α] [Context α] :
   fun {m} _ _ logits targetOneHot =>
     show m (Ops.Ref (m := m) (α := α) ([] : Shape)) from do
       let summed ← Loss.crossEntropy
-        (m := m) (α := α) (s := vocabularyShape) 2 logits (.weights targetOneHot)
+        (m := m) (α := α) (s := vocabularyShape) 2 logits (Loss.ClassTarget.weights targetOneHot)
             (reduction := Loss.Reduction.sum)
-      Ops.apply (m := m) (α := α) (.scale (s := ([] : Shape)))
+      Ops.apply (m := m) (α := α) (Op.scale (s := ([] : Shape)))
           (summed, .data
             (Ops.dataConst (m := m) (α := α)
               (Tensor.scalar ((1 : α) / (activeTargetCount : α)))), ())
@@ -625,7 +626,7 @@ def train (runtime : Session.Config) (options : Options) :
     Trainer.create model <|
       { runtime with
           optimizer := options.optim
-          objective := .custom "gpt_adder" loss }
+          objective := custom "gpt_adder" loss }
   IO.println (s!"  mode=adder operandDigits={operandDigits} vocabularySize={vocabularySize} "
     ++ s!"contextLength={contextLength} steps={options.training.steps}")
   trainer.printSummary

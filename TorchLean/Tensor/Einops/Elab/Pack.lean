@@ -7,11 +7,12 @@ module
 
 -- A pack result is cast with `Tensor.castShape`, so every file that elaborates `pack` needs it.
 public import TorchLean.Tensor.Datatype -- shake: keep-downstream
-public import TorchLean.Tensor.Einops.Elab.Pack.Dispatch
-public import TorchLean.Tensor.Einops.Elab.Pack.Unpack
-public meta import TorchLean.Tensor.Einops.Elab.Pack.Dispatch -- shake: keep
-public meta import TorchLean.Tensor.Einops.Elab.Pack.Unpack -- shake: keep
+public meta import TorchLean.Tensor.Einops.Elab
+-- The terms the elaborators build run these programs, also when `#eval` evaluates them.
+public meta import TorchLean.Tensor.Einops.Ops.Pack
+public import TorchLean.Tensor.Einops.Elab
 public import TorchLean.Tensor.Einops.Elab.Syntax
+public import TorchLean.Tensor.Einops.Ops.Pack
 
 /-!
 # Elaboration of pack and unpack
@@ -22,7 +23,9 @@ packed axis, and return the dependent tensor family that the checked metadata di
 
 Scalar promotion picks one common scalar type before the family is built, and `unpack` returns
 the components at that common type with their original shapes. Symbolic dimensions need a
-statically known shape-list structure.
+statically known shape-list structure. The checked plans run on the operator table: `pack` as
+`OpTable.pack` (a reshape of each component and one `Tensor.cat`) and `unpack` as `OpTable.unpack`
+(a `Tensor.slice` and a reshape per component).
 -/
 
 public meta section
@@ -274,7 +277,7 @@ def elabPack : TermElab := fun stx expectedType? => withRef stx do
         let checked ←
           symbolicCheckedPackExpr "pack" source pattern inputShapes
         let packedTensor ←
-          mkAppOptM ``Lowering.pack #[
+          mkAppOptM ``OpTable.pack #[
             some scalarType, some storage, some checked, some inputFamily]
         let metadata ←
           mkAppM ``Pack.starShapes #[checked]
@@ -290,18 +293,12 @@ def elabPack : TermElab := fun stx expectedType? => withRef stx do
               throwPatternDiagnostic "pack" "shape" source
                 diagnostic.message diagnostic.span
           | .ok checked => pure checked
-        let compilerChecked ← reifyCheckedPack checkedValue
-        let checkedType ← inferType compilerChecked
-        withLetDecl `checkedPack checkedType compilerChecked fun checked => do
+        let checkedExpr ← reifyCheckedPack checkedValue
+        let checkedType ← inferType checkedExpr
+        withLetDecl `checkedPack checkedType checkedExpr fun checked => do
           let packedTensor ←
-            match ←
-                compileNativePack? compilerChecked checked inputFamily
-                  checkedValue with
-            | some packedTensor => pure packedTensor
-            | none =>
-              mkAppOptM ``Lowering.pack #[
-                  some scalarType, some storage, some checked,
-                  some inputFamily]
+            mkAppOptM ``OpTable.pack #[
+              some scalarType, some storage, some checked, some inputFamily]
           let metadata ←
             mkAppM ``Pack.starShapes #[checked]
           let result ←
@@ -369,8 +366,7 @@ def elabUnpack : TermElab := fun stx expectedType? => withRef stx do
   let concretePackedShape? ← concreteNatExpressions? dimensions
   let concreteRequestedShapes? ←
     concreteRequestedShapes? requestedShapes
-  let (checked, hOutputShape, arithmeticFacts,
-      checkedResult?, checkedValue?) ←
+  let (checked, hOutputShape, arithmeticFacts, checkedResult?) ←
     -- Concrete shapes are checked now; symbolic ones give a plan with arithmetic side facts.
     match concretePackedShape?, concreteRequestedShapes? with
     | some packedShape, some concreteRequestedShapes =>
@@ -392,30 +388,17 @@ def elabUnpack : TermElab := fun stx expectedType? => withRef stx do
         let checkedResult ←
           mkAppM ``PackPattern.checkUnpack #[
             Lean.toExpr pattern, Lean.toExpr packedShape, requestedShapes]
-        pure
-          (checked, hOutputShape, [], some checkedResult,
-            some checkedValue)
+        pure (checked, hOutputShape, [], some checkedResult)
     | _, _ =>
         let (checked, hOutputShape, arithmeticFacts) ←
           symbolicCheckedUnpackExpr source pattern dimensions
             symbolicRequestedShapes
-        pure (checked, hOutputShape, arithmeticFacts, none, none)
+        pure (checked, hOutputShape, arithmeticFacts, none)
   let packedTensor ←
     mkAppM ``TorchLean.Tensor.castShape #[packedTensor, ← mkAppM ``Eq.symm #[hOutputShape]]
-  -- A concrete plan tries the native kernels; otherwise, or when they fail, the lowering.
   let result ←
-    match checkedValue? with
-    | some checkedValue =>
-        match ←
-            compileNativeUnpack? scalarType storage checked packedTensor
-              checkedValue with
-        | some result => pure result
-        | none =>
-            mkAppOptM ``Lowering.unpack #[
-              some scalarType, some storage, some checked, some packedTensor]
-    | none =>
-        mkAppOptM ``Lowering.unpack #[
-          some scalarType, some storage, some checked, some packedTensor]
+    mkAppOptM ``OpTable.unpack #[
+      some scalarType, some storage, some checked, some packedTensor]
   let result ← ensureHasType expectedType? result
   synthesizeSyntheticMVarsNoPostponing
   let result ← instantiateMVars result

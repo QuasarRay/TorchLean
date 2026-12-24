@@ -11,7 +11,10 @@ public import TorchLean.CUDA.LibTorch.DType
 public import TorchLean.Tensor.Datatype
 public import TorchLean.CUDA.Kernel.Scalar
 public import TorchLean.Tensor.HalfPrecision
+public import TorchLean.Tensor.Native.FFT
+public import TorchLean.Tensor.Op.Table.Compiled
 import all Init.Data.FloatArray.Basic
+import TorchLean.Tensor.Trust
 
 /-!
 # Runtime Tensor Transfer
@@ -24,6 +27,15 @@ and instances from one command, `native_transfer`. A scalar with a configured en
 `TensorTransfer.bufferPlan` chooses the buffer of a transfer before any data moves, and
 `TensorTransfer.devicePlan?` the buffer on the GPU tape, which sessions, custom kernels and
 recordings read to choose their tape (`Session.Config.tapeDevice`).
+
+The host paths of an upload are proved equal to the general one on their Lean models: the flat
+values of each native scalar (`toFloatArray?`) are the buffer of its widened tensor
+(`TensorTransfer.foldl_push_eq_buffer_map`, and `flattenFloat32_eq`, `flattenHalf_eq` and
+`flattenBFloat16_eq` from `native_transfer`), the packed binary32 values (`binary32Array?`) widen to
+those flat values (`TensorTransfer.map_toFloat_binary32Array`), and the C loop that rounds binary64
+to binary32 is the entrywise `Float.toFloat32` (`TensorTransfer.float32OfFloat_eq_map`). That the C
+loops compute their Lean models, and that the device stores the same words for these paths, is
+trusted and tested (`docs/TRUST_BOUNDARIES.md`).
 -/
 
 @[expose] public section
@@ -41,7 +53,7 @@ Native transfer and host inspection are separate operations. A scalar can let `r
 show every element as a `Float` while `toFloatTensor` rejects a native transfer, as the configured
 binary32 instance does.
 -/
-class TensorTransfer (α : Type) [Storage α] where
+class TensorTransfer (α : Type) [Storage α] [Context α] where
   /-- Native dtype, when this carrier can use the native tensor runtime. The default `none` keeps
   custom scalar types on CPU, so they are never narrowed through `Float`. Device availability is
   checked separately, and the dtype does not certify native arithmetic. -/
@@ -63,11 +75,21 @@ class TensorTransfer (α : Type) [Storage α] where
   default leaves the upload to `toFloatTensor` followed by flattening, which builds an
   intermediate `Float` tensor first. -/
   toFloatArray? : Option ({s : Shape} → Tensor α s → FloatArray) := none
-  /-- The binary32 values of a tensor as an `Array Float32` in row-major order, for a scalar whose
-  storage is that array: a native upload then reads the boxed values directly
+  /-- The binary32 values of a tensor as a `Float32Array` in row-major order, for a scalar whose
+  storage is that array: a native upload then copies the packed values directly
   (`LibTorch.Buffer.ofBinary32ArrayIO`), without the `FloatArray` of `toFloatArray?`. Its widened
-  values must be those of `toFloatArray?`. Only the stock binary32 instance sets it. -/
-  binary32Array? : Option ({s : Shape} → Tensor α s → Array Float32) := none
+  values must be those of `toFloatArray?`, which `map_toFloat_binary32Array` proves for the stock
+  binary32 instance, the only one that sets it. -/
+  binary32Array? : Option ({s : Shape} → Tensor α s → Float32Array) := none
+  /-- The scalar's values as binary64 and back, pure, for the host kernels that compute in binary64
+  (the host Fourier transforms of `Backend.Host`): `toBinary64` widens exactly and `ofBinary64`
+  rounds once to the scalar. The stock binary64, binary32 and 16-bit instances set it; with `none`
+  the CPU session runs the operators' rules. -/
+  binary64? : Option (Native.FFT.Scalar α) := none
+  /-- The rule table the CPU tape of a session runs (`Backend.Host.rule?`): `Op.rule?` compiled at
+  this scalar type, with the proof that it is `Op.rule?`. The stock binary64 and binary32 instances
+  set it; the default is `Op.rule?` compiled once for every scalar type. -/
+  rules : Op.RuleTable α := Op.RuleTable.generic
   /-- Whether a CUDA run may keep binary64 values unconverted until they are uploaded, a
   parameter's initial values (`Param.Residency.source`) and the value inputs of a step
   (`TensorTransfer.toSomeBufferOfBinary64`): `ofFloatTensor` rounds every entry with the scalar's
@@ -103,7 +125,7 @@ mixed-precision session does. A request that would convert configured words, a r
 configured words of a scalar without them, and every transfer of a scalar with neither
 representation are rejected.
 -/
-def TensorTransfer.bufferPlan (α : Type) [Storage α] [TensorTransfer α]
+def TensorTransfer.bufferPlan (α : Type) [Storage α] [Context α] [TensorTransfer α]
     (dtype? : Option LibTorch.DType := none) : Except String (BufferPlan α) :=
   let native : Except String (BufferPlan α) :=
     match TensorTransfer.dtype? (α := α), dtype? with
@@ -127,7 +149,7 @@ lossless `bufferPlan`, kept for packed words only when the device supports their
 (`Kernel.ScalarFormat.isSupportedOnGPU`). Device availability is checked separately, and a plan does
 not certify native arithmetic: native kernels and optimizers do not read configured words.
 -/
-def TensorTransfer.devicePlan? (α : Type) [Storage α] [TensorTransfer α] :
+def TensorTransfer.devicePlan? (α : Type) [Storage α] [Context α] [TensorTransfer α] :
     Option (BufferPlan α) :=
   match bufferPlan α with
   | .ok (.encoded scalar format) =>
@@ -137,7 +159,7 @@ def TensorTransfer.devicePlan? (α : Type) [Storage α] [TensorTransfer α] :
 
 /-- The dtype of the GPU tape's buffers of `α` (`devicePlan?`): its native dtype, or `encoded` for
 configured words. A carrier without a device plan must stay on CPU. -/
-def TensorTransfer.dtype {α : Type} [Storage α] [TensorTransfer α] :
+def TensorTransfer.dtype {α : Type} [Storage α] [Context α] [TensorTransfer α] :
     IO LibTorch.DType :=
   match devicePlan? α with
   | some plan => pure plan.dtype
@@ -152,21 +174,23 @@ instance (priority := 1000) : TensorTransfer Float where
   toFloat := pure
   -- A `Float` tensor is stored as a row-major `FloatArray` already.
   toFloatArray? := some fun tensor => tensor.buffer
+  binary64? := some ⟨id, id⟩
+  rules := Op.RuleTable.binary64
   deferredInitial := true
 
 /-- Every binary64 entry of `values` rounded once to binary32 with `Float.toFloat32`, ties to even.
 Compiled code runs the C loop `torchlean_float32_array_of_float_array`
 (`csrc/cpu/torchlean_tensor.c`), which rounds each entry with the C conversion that Lean's runtime
-uses for `Float.toFloat32` and boxes it into a new array of the final size, without a closure call
-or a reallocation per entry. -/
-@[extern "torchlean_float32_array_of_float_array"]
-def TensorTransfer.float32Array (values : @& FloatArray) : Array Float32 :=
-  values.data.map Float.toFloat32
+uses for `Float.toFloat32` into a new array of the final size. -/
+@[extern "torchlean_float32_array_of_float_array", trusted host]
+def TensorTransfer.float32Array (values : @& FloatArray) : Float32Array :=
+  Float32Array.ofArray (values.data.map Float.toFloat32)
 
 /-- The rounded array has one entry for every entry of `values`. -/
 theorem TensorTransfer.size_float32Array (values : FloatArray) :
     (TensorTransfer.float32Array values).size = values.size := by
-  rw [TensorTransfer.float32Array, Array.size_map]
+  rw [← Float32Array.size_toArray, TensorTransfer.float32Array, Float32Array.toArray_ofArray,
+    Array.size_map]
   cases values
   rfl
 
@@ -174,18 +198,55 @@ theorem TensorTransfer.size_float32Array (values : FloatArray) :
 Compiled code runs the C loop `torchlean_float_array_of_float32_array`
 (`csrc/cpu/torchlean_tensor.c`), which widens each entry with the C conversion that Lean's runtime
 uses for `Float32.toFloat` into a `FloatArray` of the final size, without a push per entry. -/
-@[extern "torchlean_float_array_of_float32_array"]
-def TensorTransfer.float32Values (values : @& Array Float32) : FloatArray :=
+@[extern "torchlean_float_array_of_float32_array", trusted host]
+def TensorTransfer.float32Values (values : @& Float32Array) : FloatArray :=
   values.foldl (fun output value => output.push value.toFloat)
     (FloatArray.emptyWithCapacity values.size)
 
+/-- Pushing `f` of every value of `l` onto `init` appends `l.map f` to its entries. -/
+private theorem TensorTransfer.data_foldl_push {τ : Type} (f : τ → Float) :
+    ∀ (l : List τ) (init : FloatArray),
+      (l.foldl (fun output value => output.push (f value)) init).data =
+        init.data ++ (l.map f).toArray
+  | [], init => by simp
+  | a :: l, init => by
+      rw [List.foldl_cons, data_foldl_push f l]
+      cases init
+      simp [FloatArray.push]
+
+/-- Widening every row-major value of a tensor into a `FloatArray`, one push per entry into a buffer
+of the final size, gives the buffer of the widened tensor `Tensor.map widen x`, for every scalar
+type, storage, shape and widening. This is the flat path of an upload (`toFloatArray?`) against the
+general one, `toFloatTensor` and then the buffer. -/
+theorem TensorTransfer.foldl_push_eq_buffer_map {τ : Type} [storage : Storage τ] {s : Shape}
+    (widen : τ → Float) (x : Tensor τ s) :
+    storage.foldl (fun output value => output.push (widen value))
+        (FloatArray.emptyWithCapacity (storage.size x.buffer)) x.buffer =
+      (Tensor.map widen x).buffer := by
+  apply instStorageFloat.toArray_injective
+  rw [storage.toArray_foldl]
+  show ((storage.toArray x.buffer).foldl (fun output value => output.push (widen value))
+      (FloatArray.emptyWithCapacity (storage.size x.buffer))).data =
+    Storage.toArray (Storage.ofFn (α := Float) fun i => widen (x.getFlat i))
+  have hEmpty : (FloatArray.emptyWithCapacity (storage.size x.buffer)).data = #[] := rfl
+  rw [Storage.toArray_ofFn, ← Array.foldl_toList, data_foldl_push, hEmpty, Array.empty_append]
+  apply Array.ext
+  · simp [storage.toArray_size, x.size_eq]
+  · intro i h1 h2
+    simp only [List.getElem_toArray, List.getElem_map, Array.getElem_toList, Array.getElem_ofFn,
+      Tensor.getFlat]
+    rw [storage.toArray_get]
+
 /--
-`native_transfer τ dtype rnd widen flat boxed ofName toName flatName deferred` declares, for a
-scalar `τ` that the native dtype `dtype` holds exactly, three conversions and an instance: `ofName`
-rounds every binary64 entry of a tensor once to `τ` with `rnd`, `toName` widens every entry exactly
-with `widen`, `flatName` lists the widened entries in row-major order, read once from the
-storage by `flat`, and `TensorTransfer τ` uses them. `boxed` is `TensorTransfer.binary32Array?`
-and `deferred` is `TensorTransfer.deferredInitial`.
+`native_transfer τ dtype rnd widen narrow flat packed rules ofName toName flatName flatEq deferred`
+declares, for a scalar `τ` that the native dtype `dtype` holds exactly, three conversions, a theorem
+and an instance: `ofName` rounds every binary64 entry of a tensor once to `τ` with `rnd`, `toName`
+widens every entry exactly with `widen`, `flatName` lists the widened entries in row-major order,
+read once from the storage by `flat`, `flatEq` proves `flatName` the buffer of `toName` (the flat
+upload path against the general one, by `TensorTransfer.foldl_push_eq_buffer_map`, so `flat` must be
+that fold), and `TensorTransfer τ` uses them. `packed` is `TensorTransfer.binary32Array?`,
+`rules` is `TensorTransfer.rules`, `deferred` is `TensorTransfer.deferredInitial`, and `widen` with
+`narrow`, the rounding of one binary64 value to `τ`, are `TensorTransfer.binary64?`.
 
 The conversions are top-level definitions with both scalar types fixed, which the compiler turns
 into one loop over the two storages. The same map written inside an instance, or in code generic
@@ -193,8 +254,8 @@ in the scalar, compiles to calls of the conversion and the storage operations th
 for every entry (read in the generated C; the cost was not measured).
 -/
 local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:term:max
-    flat:term:max boxed:term:max ofName:ident toName:ident flatName:ident deferred:term:max :
-    command =>
+    narrow:term:max flat:term:max packed:term:max rules:term:max ofName:ident toName:ident
+    flatName:ident flatEq:ident deferred:term:max : command =>
   `(/-- Round every binary64 entry once to this native scalar, ties to even; values downloaded from
     a buffer of its dtype are values of the scalar already, so for them the rounding is exact. -/
     def $ofName {s : Shape} (tensor : Tensor Float s) : Tensor $τ s :=
@@ -205,6 +266,11 @@ local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:ter
     /-- The widened entries in row-major order, read once from the storage. -/
     def $flatName {s : Shape} (tensor : Tensor $τ s) : FloatArray :=
       $flat tensor.buffer
+    /-- The flat upload values of a tensor are the buffer of the widened tensor, the values the
+    general path (`toFloatTensor`, then the buffer) uploads. -/
+    theorem $flatEq {s : Shape} (tensor : Tensor $τ s) :
+        $flatName tensor = ($toName tensor).buffer :=
+      TensorTransfer.foldl_push_eq_buffer_map $widen tensor
     /-- Native transfers of this scalar use ATen buffers of its dtype. Every value that is not a
     NaN crosses with its bits, and a NaN crosses as a NaN. -/
     instance (priority := 1000) : TensorTransfer $τ where
@@ -213,7 +279,9 @@ local macro "native_transfer " τ:term:max dtype:term:max rnd:term:max widen:ter
       ofFloatTensor := fun tensor => pure ($ofName tensor)
       toFloat := fun x => pure ($widen x)
       toFloatArray? := some $flatName
-      binary32Array? := $boxed
+      binary32Array? := $packed
+      binary64? := some ⟨$widen, $narrow⟩
+      rules := $rules
       deferredInitial := $deferred)
 
 /-- The widened entries of a 16-bit scalar's storage in order, one push per entry. -/
@@ -221,21 +289,51 @@ local macro "widened_values " τ:term:max widen:term:max : term =>
   `(fun (values : Array $τ) => values.foldl (fun output value => output.push ($widen value))
       (FloatArray.emptyWithCapacity values.size))
 
--- Binary32 entries are boxed objects (`Storage Float32` is an `Array`), so the rounding and the
--- widening run as native loops (`TensorTransfer.float32Array`, `TensorTransfer.float32Values`);
--- the 16-bit scalars are not boxed and keep the map and the fold.
+-- The rounding and the widening of binary32 run as native loops over the two packed arrays
+-- (`TensorTransfer.float32Array`, `TensorTransfer.float32Values`); the 16-bit scalars keep the map
+-- and the fold.
 native_transfer Float32 .float32
   (fun {s : Shape} (tensor : Tensor Float s) => (⟨TensorTransfer.float32Array tensor.buffer,
     (TensorTransfer.size_float32Array tensor.buffer).trans tensor.size_eq⟩ : Tensor Float32 s))
-  Float32.toFloat TensorTransfer.float32Values
-  (some fun {s : Shape} (tensor : Tensor Float32 s) => (tensor.buffer : Array Float32))
-  TensorTransfer.float32OfFloat TensorTransfer.floatOfFloat32 TensorTransfer.flattenFloat32 true
+  Float32.toFloat Float.toFloat32 TensorTransfer.float32Values
+  (some fun {s : Shape} (tensor : Tensor Float32 s) => (tensor.buffer : Float32Array))
+  Op.RuleTable.binary32
+  TensorTransfer.float32OfFloat TensorTransfer.floatOfFloat32 TensorTransfer.flattenFloat32
+  TensorTransfer.flattenFloat32_eq true
 native_transfer Native.Half .float16 (Tensor.map Native.Half.ofFloat) Native.Half.toFloat
-  (widened_values Native.Half Native.Half.toFloat) none
-  TensorTransfer.halfOfFloat TensorTransfer.floatOfHalf TensorTransfer.flattenHalf false
+  Native.Half.ofFloat (widened_values Native.Half Native.Half.toFloat) none
+  Op.RuleTable.generic
+  TensorTransfer.halfOfFloat TensorTransfer.floatOfHalf TensorTransfer.flattenHalf
+  TensorTransfer.flattenHalf_eq false
 native_transfer Native.BFloat16 .bfloat16 (Tensor.map Native.BFloat16.ofFloat)
-  Native.BFloat16.toFloat (widened_values Native.BFloat16 Native.BFloat16.toFloat) none
-  TensorTransfer.bfloat16OfFloat TensorTransfer.floatOfBFloat16 TensorTransfer.flattenBFloat16 false
+  Native.BFloat16.toFloat Native.BFloat16.ofFloat
+  (widened_values Native.BFloat16 Native.BFloat16.toFloat) none Op.RuleTable.generic
+  TensorTransfer.bfloat16OfFloat TensorTransfer.floatOfBFloat16 TensorTransfer.flattenBFloat16
+  TensorTransfer.flattenBFloat16_eq false
+
+/-- The packed binary32 values that a native upload reads (`binary32Array?` of the binary32
+instance), widened exactly, are the flat values of `toFloatArray?`, for every tensor. -/
+theorem TensorTransfer.map_toFloat_binary32Array {s : Shape} (tensor : Tensor Float32 s) :
+    (tensor.buffer : Float32Array).toArray.map Float32.toFloat = (flattenFloat32 tensor).data := by
+  show _ = ((tensor.buffer : Float32Array).foldl (fun output value => output.push value.toFloat)
+    (FloatArray.emptyWithCapacity (Float32Array.size tensor.buffer))).data
+  have hEmpty : (FloatArray.emptyWithCapacity (Float32Array.size tensor.buffer)).data = #[] := rfl
+  rw [Float32Array.foldl_eq, ← Array.foldl_toList, data_foldl_push, hEmpty, Array.empty_append]
+  apply Array.ext <;> simp
+
+/-- The rounding of a binary64 tensor to binary32 by the C loop of `float32Array` (the conversion
+`ofFloatTensor` makes for binary32) is the entrywise `Float.toFloat32`, `Tensor.map` of it, on the
+Lean model of the loop. -/
+theorem TensorTransfer.float32OfFloat_eq_map {s : Shape} (tensor : Tensor Float s) :
+    float32OfFloat tensor = Tensor.map Float.toFloat32 tensor := by
+  apply Tensor.mk_eq_ofFlatFn
+  show (TensorTransfer.float32Array tensor.buffer).toArray = _
+  rw [TensorTransfer.float32Array, Float32Array.toArray_ofArray]
+  apply Array.ext
+  · simp only [Array.size_map, Array.size_ofFn]; exact tensor.size_eq
+  · intro i h1 h2
+    simp [Tensor.getFlat]
+    rfl
 
 /--
 Host-side conversion for a scalar with a configured encoding (`Kernel.Scalar`), which `encoding?`
@@ -246,7 +344,7 @@ whose words have the format's width and whose values are binary64 values (`forma
 cast into binary64 is then exact except for NaN payloads (`cast_exact_of_formatEmbedsIn`). Other
 readback throws.
 -/
-instance (priority := 100) (α : Type) [Storage α] [Kernel.Scalar α] :
+instance (priority := 100) (α : Type) [Storage α] [Context α] [Kernel.Scalar α] :
     TensorTransfer α :=
   -- One check of the format serves every element of a tensor.
   let read? : Option (α → Float) :=
@@ -277,7 +375,7 @@ CPU-preserving fallback for scalar types without a native tensor representation.
 Add a higher-priority `TensorTransfer α` instance when a scalar type has an honest host `Float`
 encoding. CPU execution does not invoke these failing transfer operations.
 -/
-instance (priority := 10) (α : Type) [Storage α] : TensorTransfer α where
+instance (priority := 10) (α : Type) [Storage α] [Context α] : TensorTransfer α where
   toFloatTensor := fun {_s} _ =>
     throw <| IO.userError <|
       "torch: this scalar type cannot be converted to a native tensor; " ++

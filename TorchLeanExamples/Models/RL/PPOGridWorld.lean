@@ -90,6 +90,7 @@ open TorchLean.RL TorchLean.Tensor
 
 namespace TorchLeanExamples.Models.RL.PPOGridWorld
 open TorchLean
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 
 /-- Name of this executable target (used in CLI error messages and banners). -/
 def exeName : String := "ppo_gridworld"
@@ -379,7 +380,7 @@ def main (args : List String) : IO UInt32 := do
         "  --path PATH        greedy-path JSON output"
       ]
       printSuccess := true
-      precision := .binary64 })
+      precision := binary64 })
     exeName args
     (fun runtime rest => do
       let (policyPath, rest) ← CLI.orThrow exeName <|

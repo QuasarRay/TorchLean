@@ -25,7 +25,7 @@ carrying the stepper's count of completed steps (`Profiler.stage`, which on a CU
 measures device time as the capture's settings select), and the host update of `Runner.step`
 runs inside an `update` phase.
 
-Everything here is indexed by the runtime scalar `α`. `Trainer.open (.cpu α)` keeps that scalar at
+Everything here is indexed by the runtime scalar `α`. `Trainer.open α` keeps that scalar at
 the session boundary, while the paths whose scalar the runtime selects (`Trainer.open`,
 `Trainer.train` and `Trainer.predict`) expose `Float`.
 -/
@@ -253,6 +253,76 @@ def loss {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ ind
     | .eval => Evaluator.run (lossEvaluator runner) arguments data
   pure value.item
 
+/-- `forward` at a binary64 input (`Sample.Entry Float`), its value input recorded from its binary64
+values (`Evaluator.runInputs`, `Session.inputBinary64`): the output `forward` gives at the input
+converted with `TensorTransfer.ofFloatTensor`, which on CUDA builds no host tensor in `α` for a
+scalar with `TensorTransfer.deferredInitial` and no other compute dtype. -/
+def forwardBinary64 {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α]
+    (runner : Runner α model target)
+    (input : Tensor (Sample.Entry Float indices) σ) (mode : nn.Mode := .train) :
+    IO (Tensor α τ) :=
+  Evaluator.runInputs (predictor runner mode)
+    (.binary64 (inputValues indices input)) (inputData target indices input)
+
+/-- The evaluation-mode `loss` of a binary64 sample, its value inputs recorded from their binary64
+values (`Runner.binary64Inputs`, `Evaluator.runInputs`): the loss of the sample converted with
+`TensorTransfer.ofFloatTensor`. -/
+def evalLossBinary64 {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α]
+    (runner : Runner α model target) (sample : target.Sample Float σ indices) : IO α := do
+  let (arguments, data) := runner.binary64Inputs sample
+  pure (← Evaluator.runInputs (lossEvaluator runner) arguments data).item
+
+/-- The objective's inputs at a sample with its value inputs kept on the device of a session with
+the runner's options (`Session.Stored.keep`): on CUDA each is uploaded once here, as recording the
+sample would upload it, and later steps, losses and predictions record the kept buffers with no
+upload (`ScalarTrainer.Inputs.stored`). -/
+def keepInputs {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α] [TensorTransfer α]
+    (runner : Runner α model target) (sample : target.Sample α σ indices) :
+    IO (Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes) ×
+      TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)) := do
+  let (values, data) := runner.inputs sample
+  pure (← Pack.mapM (Session.Stored.keep runner.runtime) values, data)
+
+/-- The evaluation-mode loss of objective inputs whose value inputs are kept (`keepInputs`): the
+loss of the sample they were kept from. -/
+def evalLossStored {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α]
+    (runner : Runner α model target)
+    (values : Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes))
+    (data : TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)) :
+    IO α := do
+  pure (← Evaluator.runInputs (lossEvaluator runner) (.stored values) data).item
+
+/-- The model's inputs among kept objective inputs (`keepInputs`): the value inputs before the
+target's and the data inputs before the target's. -/
+def predictorInputs {σ : Shape} {indices : Option Nat} {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α]
+    (values : Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes))
+    (data : TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)) :
+    ScalarTrainer.Inputs α (valueInputs σ indices) ×
+      TensorPack (DataElem target indices) (dataInputs σ indices) :=
+  (.stored (Pack.split (ss₁ := valueInputs σ indices) (ss₂ := target.valueShapes) values).1,
+    (Pack.split (ss₁ := dataInputs σ indices) (ss₂ := target.dataShapes) data).1)
+
+/-- The evaluation-mode prediction at kept objective inputs (`keepInputs`), on the host: the
+prediction at the input of the sample they were kept from. -/
+def predictStored {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
+    {target : autograd.Model.Target}
+    {α : Type} [TorchLean.Storage α] [Context α]
+    (runner : Runner α model target)
+    (values : Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes))
+    (data : TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)) :
+    IO (Tensor α τ) :=
+  let (inputs, inputData) := predictorInputs (target := target) values data
+  Evaluator.runInputs (predictor runner .eval) inputs inputData
+
 end Runner
 
 /-! ## Optimizer binding -/
@@ -402,16 +472,20 @@ def Runner.meanGradAndLoss {σ τ : Shape} {indices : Option Nat} {model : Train
         Mean.value count ⟨sum, divided, low, high⟩) ranges
       pure (meanGradient, loss.value count)
 
-/-- The samples of one step of a runner (`Runner.step`): in its scalar `α`, or binary64 samples,
+/-- The samples of one step of a runner (`Runner.step`): in its scalar `α`, binary64 samples,
 whose value inputs a trainer with its own step converts as it records them
 (`ScalarTrainer.Inputs.binary64`): on CUDA without host tensors in `α` where the scalar allows it
-(`Session.inputBinary64`). -/
+(`Session.inputBinary64`), or the objective's inputs at samples with their value inputs kept on the
+device (`Runner.keepInputs`, `ScalarTrainer.Inputs.stored`), which a step records with no upload. -/
 inductive Runner.Batch (α : Type) [TorchLean.Storage α] (σ : Shape) (target : autograd.Model.Target)
     (indices : Option Nat) where
   /-- Samples in the runner's scalar. -/
   | samples (batch : Array (target.Sample α σ indices))
   /-- Binary64 samples. -/
   | binary64 (batch : Array (target.Sample Float σ indices))
+  /-- Objective inputs with their value inputs kept on the device. -/
+  | stored (batch : Array (Pack (Session.Stored α) (valueInputs σ indices ++ target.valueShapes) ×
+      TensorPack (DataElem target indices) (dataInputs σ indices ++ target.dataShapes)))
 
 /-- The number of samples of a batch. -/
 def Runner.Batch.size {α : Type} [TorchLean.Storage α] {σ : Shape}
@@ -419,6 +493,7 @@ def Runner.Batch.size {α : Type} [TorchLean.Storage α] {σ : Shape}
     Runner.Batch α σ target indices → ℕ
   | .samples batch => batch.size
   | .binary64 batch => batch.size
+  | .stored batch => batch.size
 
 /-- The objective's inputs at every sample of a batch, value inputs in binary64 for binary64
 samples (`Runner.inputs`, `Runner.binary64Inputs`). -/
@@ -433,6 +508,7 @@ def Runner.batchInputs {σ τ : Shape} {indices : Option Nat} {model : Trainer.M
       let (values, data) := runner.inputs sample
       (.values values, data)
   | .binary64 samples => samples.map runner.binary64Inputs
+  | .stored batch => batch.map fun (values, data) => (.stored values, data)
 
 /--
 Apply one optimizer update to a nonempty batch.
@@ -448,8 +524,9 @@ goes to that step as a batch does. A step that fails, in a forward, in the updat
 or after it, puts the trainer back as it was before it (`ScalarTrainer.saveStep`) and rethrows;
 `state` stays the optimizer state to continue from. Set `loss := true` to return
 `(nextOptimizerState, meanLoss)`. A trainer with its own step takes binary64 samples
-(`Runner.Batch.binary64`) with their value inputs in binary64 (`ScalarTrainer.Inputs.binary64`);
-other trainers convert them first (`TensorTransfer.ofFloatTensor`).
+(`Runner.Batch.binary64`) with their value inputs in binary64 (`ScalarTrainer.Inputs.binary64`),
+and kept inputs (`Runner.Batch.stored`) as they are; other trainers convert the first
+(`TensorTransfer.ofFloatTensor`) and read the second on the host (`Session.Stored.read`).
 -/
 def Runner.step {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
@@ -497,7 +574,7 @@ def Runner.step {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ
           return (nextState, 0)
       tryCatch (do
           let (meanGradient, meanLoss) ← meanGradAndLoss runner (← hostInputs) withLoss
-          let nextOptimizerState ← Profiler.stage .phase "update" objective.runtime.isCUDA <|
+          let nextOptimizerState ← objective.runtime.stage .phase "update" <|
             TorchLean.nn.ObjectiveModule.update objective optimizer state meanGradient
           pure (nextOptimizerState, meanLoss))
         fun error => do restore; throw error
@@ -508,11 +585,11 @@ def Runner.step {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ
         return ← single arguments data
       let arguments := samples.map runner.inputs
       many (arguments.map fun (values, data) => (.values values, data)) (pure arguments)
-    | .binary64 samples =>
+    | .binary64 _ | .stored _ =>
       let arguments := runner.batchInputs batch
       let hostInputs := arguments.mapM fun (values, data) => return (← values.toPack, data)
-      -- A trainer with its own step takes the binary64 inputs as they are.
-      if objective.step?.isNone && samples.size == 1 then
+      -- A trainer with its own step takes the binary64 or kept inputs as they are.
+      if objective.step?.isNone && batch.size == 1 then
         if let some (arguments, data) := (← hostInputs)[0]? then
           return ← single arguments data
       many arguments hostInputs
@@ -545,9 +622,9 @@ namespace Stepper
 optimizer's host state (`hostStateValues`), which by default reports that the state is not listed,
 and from the action that saves what a step changes and returns the action that puts it back
 (`Stepper.save`), which by default saves the counter. Each batch step runs in a profiler span of
-kind `step` with the counter's value before it (`Profiler.stage`); `device` says that the steps run
-on a CUDA session, whose step spans then measure device time and run the capture's meters
-(allocator deltas and native counts) as its settings select. -/
+kind `step` with the counter's value before it (`Session.Config.stage`); the step spans of a CUDA
+session, by its options `runtime`, measure device time and run the capture's meters (allocator
+deltas and native counts) as the capture's settings select. -/
 opaque create {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ τ indices}
     {target : autograd.Model.Target}
     {α : Type} [TorchLean.Storage α] [Context α]
@@ -561,10 +638,10 @@ opaque create {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model σ �
     (save : IO (IO Unit) := do
       let steps ← stepRef.get
       pure (stepRef.set steps))
-    (device : Bool := false) :
+    (runtime : Session.Config := {}) :
     Stepper α model target :=
   let span {β : Type} (action : IO β) : IO β := do
-    Profiler.stage .step "step" device action (step := some (← stepRef.get))
+    runtime.stage .step "step" action (step := some (← stepRef.get))
   ⟨(span <| runBatch ·), (span <| runBatchSilently ·), stepRef, hostState, restoreHost, save⟩
 
 end Stepper
@@ -734,7 +811,7 @@ def Runner.stepper {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model
         unless values.isEmpty do
           throw <| IO.userError "Trainer: host optimizer state for an optimizer whose state the \
             backend holds"
-        pure (pure ())) save (device := (Runner.runtime runner).isCUDA))
+        pure (pure ())) save (runtime := Runner.runtime runner))
   withBoundOptimizer runner optimizer scheduler (native? := some native)
       fun runtimeOptimizer initialState scheduleState => do
     let stateRef ← IO.mkRef initialState
@@ -772,7 +849,7 @@ def Runner.stepper {σ τ : Shape} {indices : Option Nat} {model : Trainer.Model
         stateRef.set state
         stepRef.set steps
     pure (Stepper.create runBatch runBatchSilently stepRef hostState restoreHost save
-      (device := (Runner.runtime runner).isCUDA))
+      (runtime := Runner.runtime runner))
 
 end Trainer
 end TorchLean

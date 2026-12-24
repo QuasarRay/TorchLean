@@ -7,17 +7,19 @@ module
 
 public import TorchLean.CUDA.Tree.Arena
 public import TorchLean.CUDA.Kernel.Raw
+import TorchLean.Tensor.Trust
 
 /-!
 # Arenas in device memory
 
 An arena travels to the device as two blocks of bytes. The words block holds the tag column and
 then each index column as little-endian `UInt64` words, and the scalar block holds each scalar
-column as complete words of the scalar's precision. `Arena.Columns.ofBlocks` reads the blocks
-back, and `Arena.Columns.ofBlocks_words_scalars` proves that it returns the columns we packed.
-With `Arena.ofColumns_columns` and `Arena.decode_encode`, a value that we encode, pack and read back
-decodes to itself (`Arena.decode_ofBlocks_encode`). A value of a type without scalar fields goes
-through the blocks of any scalar type by `Arena.map` (`Arena.decode_map_ofBlocks_encode`).
+column as the words of its scalars (`Numeric.Word.pushLE`). `Arena.Columns.ofBlocks` reads the
+blocks back, and `Arena.Columns.ofBlocks_words_scalars` proves that it returns the columns we
+packed. With `Arena.ofColumns_columns` and `Arena.decode_encode`, a value that we encode, pack and
+read back decodes to itself (`Arena.decode_ofBlocks_encode`). A value of a type without scalar
+fields goes through the blocks of any scalar type by `Arena.map`
+(`Arena.decode_map_ofBlocks_encode`).
 Lean's `Float` and `Float32` hold a single NaN, so arenas of them carry no NaN payloads. Arenas
 of `Kernel.Raw Float` and `Kernel.Raw Float32` hold the encodings themselves, and the same round
 trips return every word, payloads included.
@@ -69,60 +71,66 @@ variable {α : Type}
 /-- The words block of columns: the tag column and then each index column, as little-endian
 `UInt64` words. -/
 def words (c : Columns α) : ByteArray :=
-  c.index.foldl (fun out col => Bytes.pushWords out 8 UInt64.toNat col)
-    (Bytes.pushWords .empty 8 UInt64.toNat c.tag)
+  c.index.foldl (fun out col => col.foldl Bytes.pushUInt64LE out)
+    (c.tag.foldl Bytes.pushUInt64LE .empty)
 
-/-- The scalar block of columns: each scalar column as complete words of `width` bytes. -/
-def scalars [Numeric.Word α] (width : Nat) (c : Columns α) : ByteArray :=
-  c.scalar.foldl
-    (fun out col => Bytes.pushWords out width (fun x => (Numeric.Word.toBits x).toNat) col) .empty
+/-- The scalar block of columns: the little-endian word of each scalar (`Numeric.Word.pushLE`), one
+column after another. -/
+def scalars [Numeric.Word α] (c : Columns α) : ByteArray :=
+  c.scalar.foldl (fun out col => col.foldl Numeric.Word.pushLE out) .empty
 
-/-- Columns of `count` rows read from a words block and a block of `width`-byte scalar words, with
-`indexSlots` index columns, `scalarSlots` scalar columns and the level sizes `sizes`. The blocks
-should hold `8 * (indexSlots + 1) * count` and `width * scalarSlots * count` bytes, as
-`DeviceArena.download` checks: a byte past the end of a block reads as zero, after a panic. -/
-def ofBlocks [Numeric.Word α] (sizes : Array Nat) (count indexSlots scalarSlots width : Nat)
+/-- Columns of `count` rows read from a words block and a scalar block, with `indexSlots` index
+columns, `scalarSlots` scalar columns and the level sizes `sizes`. The blocks should hold
+`8 * (indexSlots + 1) * count` bytes and `scalarSlots * count` scalar words, as
+`DeviceArena.download` checks: a byte past the end of a block reads as zero. -/
+def ofBlocks [Numeric.Word α] (sizes : Array Nat) (count indexSlots scalarSlots : Nat)
     (words scalars : ByteArray) : Columns α where
   sizes := sizes
-  tag := Array.ofFn fun k : Fin count => (Bytes.wordFromLE words (8 * k) 8).toUInt64
+  tag := Array.ofFn fun k : Fin count => Bytes.uint64LE words (8 * k)
   index := Array.ofFn fun c : Fin indexSlots => Array.ofFn fun k : Fin count =>
-    (Bytes.wordFromLE words (8 * ((c + 1) * count + k)) 8).toUInt64
+    Bytes.uint64LE words (8 * ((c + 1) * count + k))
   scalar := Array.ofFn fun c : Fin scalarSlots => Array.ofFn fun k : Fin count =>
-    Numeric.Word.ofNatBits (Bytes.wordFromLE scalars (width * (c * count + k)) width)
+    Numeric.Word.readLE scalars ((Numeric.Word.width α + 7) / 8 * (c * count + k))
 
-private theorem toUInt64_toNat_mod (x : UInt64) : (x.toNat % 256 ^ 8).toUInt64 = x := by
-  rw [Nat.mod_eq_of_lt (by simpa using x.toNat_lt), Nat.toUInt64_eq, UInt64.ofNat_toNat]
+private theorem uint64LE_eq {bytes : ByteArray} {offset : Nat} {x : UInt64}
+    (h : Bytes.wordFromLE bytes offset 8 = x.toNat % 256 ^ 8) : Bytes.uint64LE bytes offset = x :=
+  UInt64.toNat_inj.1 (by rw [Bytes.toNat_uint64LE, h, Nat.mod_eq_of_lt (by simpa using x.toNat_lt)])
 
-private theorem ofNatBits_toNat_mod [Numeric.Word α] {width : Nat}
-    (hwidth : Numeric.Word.width α ≤ 8 * width) (x : α) :
-    Numeric.Word.ofNatBits ((Numeric.Word.toBits x).toNat % 256 ^ width) = x := by
-  have hlt : (Numeric.Word.toBits x).toNat < 256 ^ width :=
+private theorem readLE_eq [Numeric.Word α] {bytes : ByteArray} {offset : Nat} {x : α}
+    (h : Bytes.wordFromLE bytes offset ((Numeric.Word.width α + 7) / 8) =
+      (Numeric.Word.toBits x).toNat % 256 ^ ((Numeric.Word.width α + 7) / 8)) :
+    Numeric.Word.readLE bytes offset = x := by
+  have hlt : (Numeric.Word.toBits x).toNat < 256 ^ ((Numeric.Word.width α + 7) / 8) :=
     Nat.lt_of_lt_of_le (BitVec.isLt _) (by
       rw [show (256 : Nat) = 2 ^ 8 by rfl, ← Nat.pow_mul]
-      exact Nat.pow_le_pow_right (by decide) hwidth)
-  rw [Nat.mod_eq_of_lt hlt, Numeric.Word.ofNatBits_eq, BitVec.ofNat_toNat, BitVec.setWidth_eq,
-    Numeric.Word.ofBits_toBits]
+      exact Nat.pow_le_pow_right (by decide) (by omega))
+  rw [Numeric.Word.readLE_eq, h, Nat.mod_eq_of_lt hlt, Numeric.Word.ofNatBits_eq,
+    BitVec.ofNat_toNat, BitVec.setWidth_eq, Numeric.Word.ofBits_toBits]
 
-/-- Reading back the blocks of columns whose columns all have `count` rows gives the columns,
-when the scalar words fit in `width` bytes. -/
-theorem ofBlocks_words_scalars [Numeric.Word α] {c : Columns α} {count width : Nat}
+/-- Reading back the blocks of columns whose columns all have `count` rows gives the columns. -/
+theorem ofBlocks_words_scalars [Numeric.Word α] {c : Columns α} {count : Nat}
     (htag : c.tag.size = count) (hindex : ∀ col ∈ c.index, col.size = count)
-    (hscalar : ∀ col ∈ c.scalar, col.size = count) (hwidth : Numeric.Word.width α ≤ 8 * width) :
-    ofBlocks c.sizes count c.index.size c.scalar.size width c.words (c.scalars width) = c := by
+    (hscalar : ∀ col ∈ c.scalar, col.size = count) :
+    ofBlocks c.sizes count c.index.size c.scalar.size c.words c.scalars = c := by
   obtain ⟨sizes, tag, index, scalar⟩ := c
   simp only at htag hindex hscalar
   have hfirst : (Bytes.pushWords .empty 8 UInt64.toNat tag).size = 8 * count := by
     simp [htag]
-  simp only [ofBlocks, words, scalars, Columns.mk.injEq, true_and]
+  have hword (xs : Array UInt64) (out : ByteArray) : xs.foldl Bytes.pushUInt64LE out =
+      Bytes.pushWords out 8 UInt64.toNat xs := by
+    simp only [Bytes.pushWords, ← Bytes.pushUInt64LE_eq]
+  have hvalue (xs : Array α) (out : ByteArray) : xs.foldl Numeric.Word.pushLE out =
+      Bytes.pushWords out ((Numeric.Word.width α + 7) / 8)
+        (fun x => (Numeric.Word.toBits x).toNat) xs := by
+    simp only [Bytes.pushWords, ← Numeric.Word.pushLE_eq]
+  simp only [ofBlocks, words, scalars, hword, hvalue, Columns.mk.injEq, true_and]
   refine ⟨?_, ?_, ?_⟩
   · refine Array.ext (by simp [htag]) fun k _ hk => ?_
     have hkc : k < count := htag ▸ hk
-    have hw : Bytes.wordFromLE (index.foldl (fun out col => Bytes.pushWords out 8 UInt64.toNat col)
-        (Bytes.pushWords .empty 8 UInt64.toNat tag)) (8 * k) 8 = tag[k].toNat % 256 ^ 8 := by
-      rw [← Array.foldl_toList, Bytes.wordFromLE_foldl_pushWords_of_le _ (by rw [hfirst]; omega)]
-      have := Bytes.wordFromLE_pushWords .empty 8 UInt64.toNat tag hk
-      rwa [ByteArray.size_empty, Nat.zero_add] at this
-    simp only [Array.getElem_ofFn, hw, toUInt64_toNat_mod]
+    simp only [Array.getElem_ofFn]
+    refine uint64LE_eq ?_
+    rw [← Array.foldl_toList, Bytes.wordFromLE_foldl_pushWords_of_le _ (by rw [hfirst]; omega)]
+    simpa using Bytes.wordFromLE_pushWords .empty 8 UInt64.toNat tag hk
   · refine Array.ext (by simp) fun c _ hc => ?_
     have hcol : index[c].size = count := hindex _ (Array.getElem_mem hc)
     simp only [Array.getElem_ofFn]
@@ -131,57 +139,55 @@ theorem ofBlocks_words_scalars [Numeric.Word α] {c : Columns α} {count width :
       (Bytes.pushWords .empty 8 UInt64.toNat tag)
       (fun xs hxs => hindex xs (Array.mem_toList_iff.1 hxs)) (c := c) (k := k)
       (by simpa using hc) (hcol ▸ hk)
-    rw [hfirst, Array.foldl_toList] at hw
-    have hoff : 8 * ((c + 1) * count + k) = 8 * count + 8 * (c * count + k) := by
-      simp only [Nat.add_mul, Nat.one_mul, Nat.mul_add]; omega
-    simp only [Array.getElem_ofFn, hoff, hw, Array.getElem_toList, toUInt64_toNat_mod]
+    rw [hfirst, Array.foldl_toList, show 8 * count + 8 * (c * count + k) =
+      8 * ((c + 1) * count + k) by simp only [Nat.add_mul, Nat.one_mul, Nat.mul_add]; omega] at hw
+    simp only [Array.getElem_ofFn]
+    exact uint64LE_eq hw
   · refine Array.ext (by simp) fun c _ hc => ?_
     have hcol : scalar[c].size = count := hscalar _ (Array.getElem_mem hc)
     simp only [Array.getElem_ofFn]
     refine Array.ext (by simp [hcol]) fun k _ hk => ?_
-    have hw := Bytes.wordFromLE_foldl_pushWords (width := width)
+    have hw := Bytes.wordFromLE_foldl_pushWords (width := (Numeric.Word.width α + 7) / 8)
       (f := fun x : α => (Numeric.Word.toBits x).toNat) scalar.toList .empty
       (fun xs hxs => hscalar xs (Array.mem_toList_iff.1 hxs)) (c := c) (k := k)
       (by simpa using hc) (hcol ▸ hk)
     rw [Array.foldl_toList, ByteArray.size_empty, Nat.zero_add] at hw
-    simp only [Array.getElem_ofFn, hw, Array.getElem_toList,
-      ofNatBits_toNat_mod hwidth]
+    simp only [Array.getElem_ofFn]
+    exact readLE_eq hw
 
 end Columns
 
 /-- A value that we encode, pack into blocks and read back decodes to itself, if it has fewer
-than `2 ^ 64` nodes and the scalar words fit in `width` bytes. These are the reads that
-`DeviceArena.download` makes of the blocks that `upload` sends. -/
+than `2 ^ 64` nodes. These are the reads that `DeviceArena.download` makes of the blocks that
+`upload` sends. -/
 theorem decode_ofBlocks_encode {σ : Sig} {α : Type} {T : Fin σ.sorts → Type} [σ.Inductive α T]
     [Numeric.Word α] [Inhabited α] {s : Fin σ.sorts} (t : T s)
-    (ht : Sig.Inductive.count t < UInt64.size) {width : Nat}
-    (hwidth : Numeric.Word.width α ≤ 8 * width) :
+    (ht : Sig.Inductive.count t < UInt64.size) :
     let c := (encode t : Arena α).columns σ
-    (ofColumns (Columns.ofBlocks c.sizes c.tag.size σ.indexSlots σ.scalarSlots width c.words
-      (c.scalars width))).decode T s = some t := by
+    (ofColumns (Columns.ofBlocks c.sizes c.tag.size σ.indexSlots σ.scalarSlots c.words
+      c.scalars)).decode T s = some t := by
   intro c
   have hw : (encode t : Arena α).Wide σ := wide_ofValues _
   have hi : c.index.size = σ.indexSlots := Array.size_ofFn
   have hs : c.scalar.size = σ.scalarSlots := Array.size_ofFn
-  rw [← hi, ← hs, Columns.ofBlocks_words_scalars rfl hw.size_of_mem_index hw.size_of_mem_scalar
-    hwidth, ofColumns_columns hw, decode_encode t ht]
+  rw [← hi, ← hs, Columns.ofBlocks_words_scalars rfl hw.size_of_mem_index hw.size_of_mem_scalar,
+    ofColumns_columns hw, decode_encode t ht]
 
 /-- A value of a type without scalar fields that we encode, map to scalars of type `β`, pack
 into blocks, read back and map back to `Unit` decodes to itself. These are the reads of a device
 round trip of `(encode t).map f`. -/
 theorem decode_map_ofBlocks_encode {σ : Sig} {T : Fin σ.sorts → Type} [σ.Inductive Unit T]
     {β : Type} [Numeric.Word β] {s : Fin σ.sorts} (t : T s)
-    (ht : Sig.Inductive.count t < UInt64.size) (f : Unit → β) {width : Nat}
-    (hwidth : Numeric.Word.width β ≤ 8 * width) :
+    (ht : Sig.Inductive.count t < UInt64.size) (f : Unit → β) :
     let c := ((encode t : Arena Unit).map f).columns σ
-    ((ofColumns (Columns.ofBlocks (α := β) c.sizes c.tag.size σ.indexSlots σ.scalarSlots width
-      c.words (c.scalars width))).map fun _ => ()).decode T s = some t := by
+    ((ofColumns (Columns.ofBlocks (α := β) c.sizes c.tag.size σ.indexSlots σ.scalarSlots
+      c.words c.scalars)).map fun _ => ()).decode T s = some t := by
   intro c
   have hw : ((encode t : Arena Unit).map f).Wide σ := (wide_ofValues _).map f
   have hi : c.index.size = σ.indexSlots := Array.size_ofFn
   have hs : c.scalar.size = σ.scalarSlots := Array.size_ofFn
-  rw [← hi, ← hs, Columns.ofBlocks_words_scalars rfl hw.size_of_mem_index hw.size_of_mem_scalar
-    hwidth, ofColumns_columns hw, map_map_unit, decode_encode t ht]
+  rw [← hi, ← hs, Columns.ofBlocks_words_scalars rfl hw.size_of_mem_index hw.size_of_mem_scalar,
+    ofColumns_columns hw, map_map_unit, decode_encode t ht]
 
 /-- The native handle of arena columns in device memory, the `torchlean_tree` of
 `csrc/libtorch/tree.cpp`. Builds without LibTorch cannot create one. -/
@@ -197,23 +203,23 @@ instance : Nonempty Handle := HandlePointed.property
 first, with `indexSlots` index and `scalarSlots` scalar columns, in scalar storage `format` with
 words of `width` bytes of the precision `descriptor`. The handle keeps the sizes. The runtime
 rejects sizes whose sum overflows and blocks whose sizes do not match this description. -/
-@[never_extract, extern "torchlean_tree_upload"]
+@[never_extract, extern "torchlean_tree_upload", trusted transfer]
 opaque Handle.ofBlocks (format : UInt32) (descriptor : @& String)
     (width indexSlots scalarSlots : UInt64) (sizes : @& Array UInt64)
     (words scalars : @& ByteArray) : IO Handle
 
 /-- The level sizes of a native handle, root level first, as it was made with them. -/
-@[never_extract, extern "torchlean_tree_sizes"]
+@[never_extract, extern "torchlean_tree_sizes", trusted runtime]
 opaque Handle.sizes (handle : @& Handle) : IO (Array UInt64)
 
 /-- The words block of a native handle. The runtime rejects a read with another scalar
 storage `format`, precision `descriptor` or word width `width` than the handle was made with. -/
-@[never_extract, extern "torchlean_tree_words"]
+@[never_extract, extern "torchlean_tree_words", trusted transfer]
 opaque Handle.words (handle : @& Handle) (format : UInt32) (descriptor : @& String)
     (width : UInt64) : IO ByteArray
 
 /-- The scalar block of a native handle, read with the same checks as `Arena.Handle.words`. -/
-@[never_extract, extern "torchlean_tree_scalars"]
+@[never_extract, extern "torchlean_tree_scalars", trusted transfer]
 opaque Handle.scalars (handle : @& Handle) (format : UInt32) (descriptor : @& String)
     (width : UInt64) : IO ByteArray
 
@@ -263,14 +269,12 @@ arena (`Arena.decode_ofBlocks_encode`). -/
   let precision := Kernel.Scalar.precision α
   unless precision.isSupportedOnGPU do
     throw <| IO.userError "tree upload: the device has no arithmetic for the scalar format"
-  let width := precision.bytes
   let c := a.columns σ
   -- Each level size is at most the count, so none wraps around below.
   unless c.tag.size < UInt64.size ∧ σ.indexSlots < UInt64.size ∧ σ.scalarSlots < UInt64.size do
     throw <| IO.userError "tree upload: the arena has more rows or slots than 64 bits count"
-  let handle ← Handle.ofBlocks precision.tag precision.descriptor width.toUInt64
-    σ.indexSlots.toUInt64 σ.scalarSlots.toUInt64 (c.sizes.map (·.toUInt64)) c.words
-    (c.scalars width)
+  let handle ← Handle.ofBlocks precision.tag precision.descriptor precision.bytes.toUInt64
+    σ.indexSlots.toUInt64 σ.scalarSlots.toUInt64 (c.sizes.map (·.toUInt64)) c.words c.scalars
   return ⟨handle, σ.indexSlots, σ.scalarSlots⟩
 
 end Arena
@@ -292,7 +296,7 @@ to that value (`Arena.decode_ofBlocks_encode`). -/
   unless words.size = 8 * (d.indexSlots + 1) * count ∧
       scalars.size = width * d.scalarSlots * count do
     throw <| IO.userError "tree download: the device returned blocks of the wrong size"
-  return ofColumns (Columns.ofBlocks sizes count d.indexSlots d.scalarSlots width words scalars)
+  return ofColumns (Columns.ofBlocks sizes count d.indexSlots d.scalarSlots words scalars)
 
 end DeviceArena
 

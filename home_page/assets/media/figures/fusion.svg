@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="378" viewBox="0 0 960 378" font-family="Liberation Sans, Arial, Helvetica, sans-serif">
+<title>A chain of six operators fused into one kernel, with the theorem that its value is the same</title>
+<defs><marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path fill="#898781" d="M0 0L10 5L0 10Z"/></marker></defs>
+<rect width="960" height="378" fill="#fcfcfb"/>
+<text x="24" y="32" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="start">The graph</text>
+<text x="24" y="54" font-size="14" fill="#52514e" font-weight="400" text-anchor="start">six operators, six kernels</text>
+<text x="600" y="32" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="start">After Graph.fuse</text>
+<text x="600" y="54" font-size="14" fill="#52514e" font-weight="400" text-anchor="start">one kernel</text>
+<rect x="24" y="84" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="93" y="114" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">add</text>
+<text x="93" y="135" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">a + b</text>
+<path d="M164 117H194" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="198" y="84" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="267" y="114" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">mul</text>
+<text x="267" y="135" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">· c</text>
+<path d="M338 117H368" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="372" y="84" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="441" y="114" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">sub</text>
+<text x="441" y="135" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">− a</text>
+<rect x="24" y="190" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="93" y="220" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">div</text>
+<text x="93" y="241" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">/ b</text>
+<path d="M164 223H194" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="198" y="190" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="267" y="220" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">neg</text>
+<text x="267" y="241" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">−</text>
+<path d="M338 223H368" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="372" y="190" width="138" height="66" rx="8" fill="#ffffff" stroke="#c3c2b7" stroke-width="1.5"/>
+<text x="441" y="229" font-size="17" fill="#0b0b0b" font-weight="700" text-anchor="middle">reshape</text>
+<path d="M441 152V169H93V186" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<path d="M524 170H590" fill="none" stroke="#898781" stroke-width="2" marker-end="url(#tip)"/>
+<rect x="600" y="84" width="336" height="172" rx="8" fill="#f1f6fd" stroke="#2a78d6" stroke-width="2"/>
+<text x="768" y="156" font-size="21" fill="#0b0b0b" font-weight="700" text-anchor="middle">−(((a + b) · c − a) / b)</text>
+<text x="768" y="186" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">read, computed and written per entry,</text>
+<text x="768" y="205" font-size="14" fill="#52514e" font-weight="400" text-anchor="middle">the same operations in the same order</text>
+<rect x="24" y="290" width="912" height="70" rx="8" fill="#eef9f4" stroke="#1baf7a" stroke-width="2"/>
+<text x="44" y="320" font-size="16" fill="#0b0b0b" font-weight="700" text-anchor="start" style="font-family: ui-monospace, Menlo, Consolas, Liberation Mono, monospace">Graph.eval_fuse</text>
+<text x="44" y="344" font-size="15" fill="#52514e" font-weight="400" text-anchor="start">Where the graph evaluates to ys, the fused graph evaluates to ys. No law of arithmetic is used, so no bit can change.</text>
+</svg>

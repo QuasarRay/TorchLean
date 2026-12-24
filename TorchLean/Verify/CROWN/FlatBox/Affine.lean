@@ -436,6 +436,28 @@ def phaseRelaxUpperVector {n : Nat} (lo hi : Tensor α [n]) (ph : Tensor ReLU.Ph
   Tensor.stackLeading fun i =>
     Tensor.scalar <| phaseRelaxUpperScalar (lo.getScalar i) (hi.getScalar i) (ph.getScalar i)
 
+/-- The upper relaxation of ReLU on `[l, u]` under the phase `ph` with the slope `ρ` puts on CROWN's
+chord: the line `0` when inactive, the identity when active and, when unstable, the line above ReLU
+on `[l, u]` (`ReLU.chordUpper`) of slope `ρ s`, for the slope `s` of `ReLU.relaxUpperScalar l u`. An
+exact scalar keeps the bit length of its forms in check by rounding `s` to a short dyadic
+(`Certificate.CROWNQuery.roundSlope`); the bias is the larger end gap, so the line stays above ReLU
+for every slope. -/
+def phaseChordUpperScalar [BoundOps α] (ρ : α → α) (l u : α) (ph : ReLU.Phase) :
+    ReLU.Relaxation α :=
+  match ph with
+  | .inactive => { slope := 0, bias := 0 }
+  | .active   => { slope := 1, bias := 0 }
+  | .unstable => ReLU.chordUpper l u (ρ (ReLU.relaxUpperScalar l u).slope)
+
+/-- The upper relaxation of ReLU on the box `[lo, hi]` under the phases `ph`: at each neuron
+`phaseRelaxUpperScalar` when `chord` is none, and `phaseChordUpperScalar ρ` at `some ρ`. -/
+def upperVector [BoundOps α] (chord : Option (α → α)) {n : Nat} (lo hi : Tensor α [n])
+    (ph : Tensor ReLU.Phase [n]) : Tensor (ReLU.Relaxation α) [n] :=
+  match chord with
+  | none => phaseRelaxUpperVector lo hi ph
+  | some ρ => Tensor.stackLeading fun i =>
+      Tensor.scalar <| phaseChordUpperScalar ρ (lo.getScalar i) (hi.getScalar i) (ph.getScalar i)
+
 /-- The phases of the ReLU node `id` with pre-activation box `preB`: every neuron `unstable` when
 `phases` has no array for the node, and its array when that has one phase per coordinate of `preB`,
 each consistent with the interval of its neuron (`phaseConsistentScalar?`). An array of another

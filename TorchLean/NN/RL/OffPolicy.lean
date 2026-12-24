@@ -15,7 +15,7 @@ public import TorchLean.NN.Module.Evaluator
 public import TorchLean.NN.Checkpoint
 public import TorchLean.NN.Module.Auxiliary
 public import TorchLean.NN.Random
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 public import TorchLean.Tensor.Random
 
 /-!

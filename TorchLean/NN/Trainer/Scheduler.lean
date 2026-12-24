@@ -7,6 +7,8 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Elementwise
+public import TorchLean.Tensor.Options.Words
+public meta import TorchLean.Tensor.Patterns
 
 /-!
 # Learning-Rate Schedules
@@ -265,3 +267,6 @@ def Schedule.rate : Schedule → Nat → Float
 
 end Trainer
 end TorchLean
+
+plain_options TorchLean.Trainer.Schedule
+plain_options TorchLean.Trainer.Schedule.Annealing

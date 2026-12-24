@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 public import TorchLean.NN.CLI.Trainer
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
@@ -32,6 +32,9 @@ which has no next token, has the weight zero.
 
 namespace TorchLeanExamples.Models.Sequence.LLaMA
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- Tokens, counted modulo `vocabulary`. -/
 abbrev vocabulary : Nat := 8
@@ -45,7 +48,7 @@ abbrev sequences : Nat := 3 * vocabulary
 /-- Two layers of four heads of width 8 over two key-value heads, LLaMA's options. -/
 def config : nn.CausalTransformer.Config :=
   { sequenceLength := length, vocabularySize := vocabulary, headCount := 4, headWidth := 8
-    feedForwardWidth := 64, layerCount := 2, activation := .silu, attentionOutputBias := false
+    feedForwardWidth := 64, layerCount := 2, activation := Op.silu, attentionOutputBias := false
     learnedPositions := false, rope? := some {}, keyValueHeadCount? := some 2, rmsNorm := true
     gatedFeedForward := true }
 
@@ -74,9 +77,10 @@ def model : nn.Builder (nn.IndexedModel (config.tokenShape [sequences])
 
 /-- The next-token cross-entropy averaged over the positions. -/
 def objective : autograd.Model.Loss (config.vocabularyShape [sequences])
-    (.value (config.vocabularyShape [sequences])) :=
-  .custom "llama next-token cross-entropy" fun {_} _ _ => fun {_} _ _ => fun logits target =>
-    Loss.crossEntropy (s := [sequences, length, vocabulary]) 2 logits (.weights target)
+    (value (config.vocabularyShape [sequences])) :=
+  custom "llama next-token cross-entropy" fun {_} _ _ => fun {_} _ _ => fun logits target =>
+    Loss.crossEntropy (s := [sequences, length, vocabulary]) 2 logits
+      (Loss.ClassTarget.weights target)
 
 /-- Default run settings: Adam at rate `0.01`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.01 } }
@@ -84,7 +88,7 @@ def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.01 } }
 /-- The trainer of `model` under `objective`. -/
 def trainer (runtime : Trainer.RunConfig) :
     TorchLean.Trainer (config.tokenShape [sequences]) (config.vocabularyShape [sequences])
-      (.value (config.vocabularyShape [sequences])) (some vocabulary) :=
+      (value (config.vocabularyShape [sequences])) (some vocabulary) :=
   Trainer.create model { runtime with objective }
 
 /-- The next tokens from the second position to the next-to-last that `logits` predicts, the

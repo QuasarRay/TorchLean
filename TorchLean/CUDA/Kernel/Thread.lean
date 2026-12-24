@@ -21,9 +21,9 @@ writes slot `s` at its own address when its mask holds.
 
 A tuple is bound with `TorchLean.Kernel.Env.slots`, component `0` newest, and its components are
 the variables `Var.slot`. As for expressions, arithmetic is a parameter and no algebraic law is
-assumed. `Body.eval` is the reference semantics; `TorchLean.CUDA.Thread` lowers bodies to named
-CUDA statements and renders them. `Program.ofExpr` is the program of one kernel expression, which
-stores the expression's value at the thread's index through the `identity` store.
+assumed. `Body.eval` is the reference semantics; `TorchLean.CUDA.Kernel.Emit.Thread` lowers bodies
+to named CUDA statements and renders them. `Program.ofExpr` is the program of one kernel expression,
+which stores the expression's value at the thread's index through the `identity` store.
 
 `Program.Fits` certifies that a program's reads succeed and `Program.Owns` that its threads write
 every output index below a count exactly once (`Program.owns_ofExpr`; `perm_range_of_owner` turns a

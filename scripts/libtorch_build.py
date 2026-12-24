@@ -28,11 +28,12 @@ import tempfile
 
 
 SOURCES = (
-    "buffer.cpp", "controls.cpp", "kernels.cpp", "torchlean.cpp", "matmul.cpp", "exact.cpp",
-    "losses.cpp", "conv_pool.cpp", "tree.cpp", "replay.cpp", "replay_capture.cpp",
-    "replay_launch.cpp", "unstable.cpp", "nvrtc.cpp", "hiprtc.cpp", "torchlean_libtorch.h",
-    "replay.h", "replay_log.h", "abi.h", "operations.h", "binary.h", "stable.h", "schemas.h",
-    "unstable.h", "gpu.h", "compiler.h", "exact.h",
+    "buffer.cpp", "controls.cpp", "host.cpp", "kernels.cpp", "torchlean.cpp", "matmul.cpp",
+    "exact.cpp", "scan.cpp", "losses.cpp", "conv_pool.cpp", "tree.cpp", "replay.cpp",
+    "replay_capture.cpp", "replay_launch.cpp", "unstable.cpp", "nvrtc.cpp", "hiprtc.cpp",
+    "torchlean_libtorch.h", "replay.h", "replay_log.h", "abi.h", "operations.h", "binary.h",
+    "stable.h", "schemas.h", "unstable.h", "gpu.h", "host.h", "compiler.h", "exact.h",
+    "pointwise_kernels.h",
     "CMakeLists.txt",
 )
 # `PATH` is among them: CMake selects tools through it, `nvcc` for the CUDA toolkit among them, and
@@ -92,7 +93,7 @@ def resolve_home(package: Path, configured: str | None) -> Path:
         path = home / relative
         if not (path.is_file() if relative.endswith(".cmake") else path.is_dir()):
             raise ValueError(
-                f"cuda=true or rocm=true requires a LibTorch SDK; missing {home / relative}. "
+                f"cuda, rocm and libtorch=true require a LibTorch SDK; missing {home / relative}. "
                 "Pass -Klibtorch_home=/path/to/libtorch or set TORCHLEAN_LIBTORCH_HOME."
             )
     return home
@@ -183,11 +184,12 @@ def run(command: list[str], *, env: dict[str, str]) -> None:
     subprocess.run(command, check=True, env=env, stdout=sys.stderr)
 
 
-def check_abi(package: Path, home: Path, output: Path, build: str, rocm: bool,
+def check_abi(package: Path, home: Path, output: Path, build: str, flags: list[str],
               env: dict[str, str]) -> None:
-    """Run the ABI check on `output`, the library of the build with digest `build`, for a ROCm build
-    if `rocm`, unless it passed with the same checker and TRUST file. The record is kept outside
-    build.json, so a TRUST edit reruns the check without changing the fingerprint Lake sees."""
+    """Run the ABI check on `output`, the library of the build with digest `build`, with the build's
+    `flags` (`--rocm` or `--cpu`), unless it passed with the same checker and TRUST file. The record
+    is kept outside build.json, so a TRUST edit reruns the check without changing the fingerprint
+    Lake sees."""
     checker = package / "scripts/checks/libtorch_abi.py"
     record_file = output.parent / "abi_check.json"
     record = {"build": build, "checker": file_record(checker),
@@ -199,7 +201,7 @@ def check_abi(package: Path, home: Path, output: Path, build: str, rocm: bool,
         pass
     record_file.unlink(missing_ok=True)
     run([sys.executable, "-I", str(checker), "--torch", str(home), "--library", str(output)] +
-        (["--rocm"] if rocm else []), env=env)
+        flags, env=env)
     write_json(record_file, record)
 
 
@@ -286,7 +288,7 @@ def name_wheel_files(library: Path, links: Path) -> None:
 
 def build(args: argparse.Namespace, package: Path, home: Path) -> str:
     if sys.platform != "linux":
-        raise ValueError("cuda=true or rocm=true requires a Linux LibTorch SDK")
+        raise ValueError("cuda, rocm and libtorch=true require a Linux LibTorch SDK")
     if not args.build_dir or not args.lean_include:
         raise ValueError("building requires --build-dir and --lean-include")
     source = package / "csrc/libtorch"
@@ -319,7 +321,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
         "helper": file_record(Path(__file__).resolve()),
         "cmakelists": file_record(source / "CMakeLists.txt"),
         "environment": {name: os.environ.get(name) for name in BUILD_ENV},
-        "cuda_home": args.cuda_home, "rocm": args.rocm, "extra": extra,
+        "cuda_home": args.cuda_home, "rocm": args.rocm, "cpu": args.cpu, "extra": extra,
         "sdk_cmake": tree_records(home / "share/cmake"),
         "sdk_metadata": [
             file_record(home / name) for name in ("version.py", "build-version", "build-hash")
@@ -337,6 +339,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
         "sources": [file_record(path) for path in sorted(source.iterdir())
                     if path.suffix in (".cpp", ".h", ".hpp")],
     }
+    flags = [f"--{name}" for name in ("rocm", "cpu") if getattr(args, name)]
     build_root = Path(args.build_dir).resolve() / "libtorch"
     build_root.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -363,7 +366,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
                 and previous.get("discovered") == discovered
                 and output.is_file()
                 and previous.get("output_sha256") == file_hash(output)):
-            check_abi(package, home, output, digest(previous), args.rocm, env)
+            check_abi(package, home, output, digest(previous), flags, env)
             return digest(previous)
 
         # A changed compiler, SDK, header or flag must not survive CMake's own timestamp cache,
@@ -386,6 +389,8 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
             command.extend([f"-DCUDAToolkit_ROOT={toolkit}", f"-DCUDA_TOOLKIT_ROOT_DIR={toolkit}"])
         if args.rocm:
             command.append("-DTORCHLEAN_ROCM=ON")
+        if args.cpu:
+            command.append("-DTORCHLEAN_CPU=ON")
         command.extend(extra)
         run(command, env=env)
         jobs = os.environ.get("TORCHLEAN_LIBTORCH_JOBS", "2")
@@ -406,7 +411,7 @@ def build(args: argparse.Namespace, package: Path, home: Path) -> str:
             "output": str(output), "output_sha256": file_hash(output),
         }
         write_json(state_file, state)
-        check_abi(package, home, output, digest(state), args.rocm, env)
+        check_abi(package, home, output, digest(state), flags, env)
         return digest(state)
 
 
@@ -419,6 +424,8 @@ def main() -> int:
     parser.add_argument("--cuda-home", default="")
     parser.add_argument("--rocm", action="store_true",
                         help="build for a ROCm torch, with the HIP runtime and hipRTC")
+    parser.add_argument("--cpu", action="store_true",
+                        help="build for the CPU alone, with no GPU runtime")
     parser.add_argument("--resolve-home", action="store_true")
     args = parser.parse_args()
     try:
@@ -430,7 +437,7 @@ def main() -> int:
         if args.rocm:
             print("rocm=true requires a compatible ROCm LibTorch SDK, and its CMake discovery "
                   "a ROCm installation (ROCM_PATH) and PYTORCH_ROCM_ARCH.", file=sys.stderr)
-        else:
+        elif not args.cpu:
             print("cuda=true requires a compatible LibTorch CUDA SDK. "
                   "SDK CMake discovery may require a matching CUDA development toolkit.",
                   file=sys.stderr)

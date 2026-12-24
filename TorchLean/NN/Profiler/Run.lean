@@ -8,6 +8,9 @@ module
 
 public import TorchLean.NN.Profiler.Export
 public import TorchLean.NN.Profiler.Schedule
+public import TorchLean.NN.Profiler.Timeline
+public import TorchLean.NN.Profiler.Tracer
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Profiler Runs
@@ -22,15 +25,18 @@ marks the end of a training step. They play the roles of `torch.profiler.profile
   timed marks at a given granularity, a synchronization, or host clocks only), when a thread
   resolves its marks early (`flushAt`), whether step, phase and region spans on device sessions
   carry the installed device's memory and native-work meters (`Device.memory`,
-  `Device.counters`), where the traces and summaries are written, the process name in the traces,
-  and a callback for each saved capture.
+  `Device.counters`), whether the device's tracer records its kernels, copies, synchronizations
+  and graph launches for the spans that queued them (`kernels`) and whether every operator and
+  backward span carries the memory meter (`nodeMemory`), where the traces and summaries are
+  written, the process name in the traces, and a callback for each saved capture.
 - `run` drives the capture with the commands of `Profiler.transition` between steps and
   `Action.exit` at the end. This is the command table about which `Driver.run_eq` and
   `Schedule.saved_run` are proved: each saved capture holds the recorded steps of its cycle,
   warmup steps are recorded and discarded, and a run that ends during recorded steps saves what it
   has. Every saved capture becomes a `Report`, which is written as `DIR/trace-N.json` when
   `output?` is `some DIR` and as `S/summary-N.json` into `summary?` (by default the same
-  directory), passed to `onCapture`, and returned. Without a schedule the whole action is one
+  directory), with `DIR/timeline-N.svg` beside the trace (`Report.timeline`), passed to
+  `onCapture`, and returned. Without a schedule the whole action is one
   capture, saved at the end. A run that ends during a step that would be recorded saves what ran
   since the last `step` call, possibly nothing, as torch does on exit.
 - A capture saved between two steps leaves out the spans that are open across the step boundary,
@@ -44,8 +50,10 @@ marks the end of a training step. They play the roles of `torch.profiler.profile
   the action's result or error.
 - `Config.fromEnv` reads the environment: `TORCHLEAN_PROFILE=DIR` for the traces and summaries,
   `TORCHLEAN_PROFILE_SUMMARY=DIR` for the summaries alone or in a separate directory,
-  `TORCHLEAN_PROFILE_MAX_EVENTS` for the number of spans each thread stores, and
-  `TORCHLEAN_PROFILE_PROCESS_NAME` for the process name. `Config.ofEnv` performs the same reading
+  `TORCHLEAN_PROFILE_MAX_EVENTS` for the number of spans each thread stores,
+  `TORCHLEAN_PROFILE_PROCESS_NAME` for the process name, `TORCHLEAN_PROFILE_KERNELS=1` for
+  `kernels` and `nodeMemory`, and `TORCHLEAN_PROFILE_COUNTS=1` for `nodeCounters`.
+  `Config.ofEnv` performs the same reading
   for any lookup function and returns an error when `TORCHLEAN_PROFILE_MAX_EVENTS` is not a natural
   number. `takeFlag` reads the command-line flag `--profile[=DIR]`.
 
@@ -86,6 +94,17 @@ structure Config where
   /-- The installed device's meter of native work (`Device.counters`) on the phase, region and
   step spans of device sessions. -/
   counters : Bool := true
+  /-- The device's tracer (`Device.tracer`) records the device's own work, and each record goes
+  to the span that queued it (`Activity`): kernels, copies, memsets, synchronizations and graph
+  launches, in the rows, the kernel table and the replay table of each report. -/
+  kernels : Bool := false
+  /-- The installed device's memory meter on every operator and backward span of device sessions,
+  so that rows carry the allocator's deltas per node. -/
+  nodeMemory : Bool := false
+  /-- The installed device's meter of native work (`Device.counters`) on every operator and
+  backward span of device sessions, so that each node carries its launches, native calls, ATen
+  calls and waits, as the cost model reads them (`TorchLean.Cost.steps`). -/
+  nodeCounters : Bool := false
   /-- The directory of `trace-N.json` for capture `N`, and of its summary unless `summary?` names
   another. -/
   output? : Option System.FilePath := none
@@ -102,12 +121,17 @@ def Config.settings (c : Config) (d : Device) : Settings :=
   { ops := c.ops, backward := c.backward, shapes := c.shapes, timing := c.device
     flushAt := c.flushAt
     meter := (if c.memory then d.memory else .none).around
-      (if c.counters then d.counters else .none) }
+      (if c.counters then d.counters else .none)
+    kernels := c.kernels
+    nodeMeter := (if c.nodeMemory then d.memory else .none).around
+      (if c.nodeCounters then d.counters else .none) }
 
 /-- What a summary records of the configuration beyond its capture's settings
-(`Settings.info`): the meters. -/
+(`Settings.info`): the meters, and the memory and native meters per node when they are on. -/
 def Config.info (c : Config) : List (String × String) :=
-  [("memory", toString c.memory), ("counters", toString c.counters)]
+  [("memory", toString c.memory), ("counters", toString c.counters)] ++
+    (if c.nodeMemory then [("node_memory", "true")] else []) ++
+    if c.nodeCounters then [("node_counters", "true")] else []
 
 /-- The action of step `n` under the configuration: the schedule's, or `record` for every step
 without one. -/
@@ -125,9 +149,11 @@ def Config.ofDir? : Option String → Option Config
 /-- The configuration of the environment `env`: `none` when neither `TORCHLEAN_PROFILE` nor
 `TORCHLEAN_PROFILE_SUMMARY` names a directory; otherwise the traces and summaries go into
 `TORCHLEAN_PROFILE`, the summaries into `TORCHLEAN_PROFILE_SUMMARY` when it is set, each thread
-stores `TORCHLEAN_PROFILE_MAX_EVENTS` spans when it is set, and the traces name the process
-`TORCHLEAN_PROFILE_PROCESS_NAME` when it is set. Empty values count as unset; a limit that is not
-a natural number is an error. -/
+stores `TORCHLEAN_PROFILE_MAX_EVENTS` spans when it is set, the traces name the process
+`TORCHLEAN_PROFILE_PROCESS_NAME` when it is set, `TORCHLEAN_PROFILE_KERNELS=1` turns on
+`kernels` and `nodeMemory`, and `TORCHLEAN_PROFILE_COUNTS=1` turns on `nodeCounters`. Empty values
+count as unset; a limit that is not a natural number, and a `TORCHLEAN_PROFILE_KERNELS` or
+`TORCHLEAN_PROFILE_COUNTS` other than `0` or `1`, are errors. -/
 def Config.ofEnv (env : String → Option String) : Except String (Option Config) := do
   let get (name : String) : Option String := (env name).bind fun v =>
     let v := v.trimAscii.toString
@@ -141,12 +167,19 @@ def Config.ofEnv (env : String → Option String) : Except String (Option Config
       | some n => pure n
       | none => throw s!"TORCHLEAN_PROFILE_MAX_EVENTS: expected a natural number, found `{v}`"
   let processName := (get "TORCHLEAN_PROFILE_PROCESS_NAME").getD ({} : Config).processName
-  return some { output?, summary?, limit, processName }
+  let switch (name : String) : Except String Bool := match get name with
+    | none | some "0" => pure false
+    | some "1" => pure true
+    | some v => throw s!"{name}: expected 0 or 1, found `{v}`"
+  let kernels ← switch "TORCHLEAN_PROFILE_KERNELS"
+  let nodeCounters ← switch "TORCHLEAN_PROFILE_COUNTS"
+  return some
+    { output?, summary?, limit, processName, kernels, nodeMemory := kernels, nodeCounters }
 
 /-- The configuration of the process's environment (`Config.ofEnv`), read when called. -/
 def Config.fromEnv : IO (Option Config) := do
   let names := ["TORCHLEAN_PROFILE", "TORCHLEAN_PROFILE_SUMMARY", "TORCHLEAN_PROFILE_MAX_EVENTS",
-    "TORCHLEAN_PROFILE_PROCESS_NAME"]
+    "TORCHLEAN_PROFILE_PROCESS_NAME", "TORCHLEAN_PROFILE_KERNELS", "TORCHLEAN_PROFILE_COUNTS"]
   let values ← names.mapM fun n => return (n, ← IO.getEnv n)
   match Config.ofEnv fun n => (values.lookup n).join with
   | .ok c => pure c
@@ -161,12 +194,13 @@ def takeFlag (args : List String) : Option String × List String :=
       (dir.orElse fun _ => some (a.drop "--profile=".length).toString, rest)
     else (dir, a :: rest)) (none, [])
 
-/-- Write the report's trace into the directory `trace?` and its summary into `summary?`, each
-when it is given. -/
+/-- Write the report's trace and timeline into the directory `trace?` and its summary into
+`summary?`, each when it is given. -/
 def Report.write (r : Report) (trace? summary? : Option System.FilePath) : IO Unit := do
   if let some dir := trace? then
     IO.FS.createDirAll dir
     IO.FS.writeFile (dir / s!"trace-{r.cycle}.json") (r.trace.compress ++ "\n")
+    IO.FS.writeFile (dir / s!"timeline-{r.cycle}.svg") r.timeline
   if let some dir := summary? then
     IO.FS.createDirAll dir
     IO.FS.writeFile (dir / s!"summary-{r.cycle}.json") (r.toProfile.toJson.pretty ++ "\n")
@@ -227,6 +261,10 @@ def exec (atStep : Bool) (r : Running) : Command → IO Running
     discard w.stop
     pure { r with window := none, held := #[] }
 
+/-- `r` after its step: the open capture, if any, holds the step, and the next one runs. -/
+def advance (r : Running) : Running :=
+  { r with step := r.step + 1, held := if r.window.isSome then r.held.push r.step else r.held }
+
 end Running
 
 /-- End the step that runs now on the calling thread's run: the step joins the open capture, and
@@ -235,10 +273,11 @@ def step : IO Unit := do
   if (← running.get) == 0 then return
   let some ref := (← runners.get)[← threadId]? | return
   let r ← ref.get
-  let k := r.step
-  let r := { r with step := k + 1, held := if r.window.isSome then r.held.push k else r.held }
-  ref.set (← (transition (r.config.action k) (r.config.action (k + 1))).foldlM
-    (Running.exec true) r)
+  let commands := transition (r.config.action r.step) (r.config.action (r.step + 1))
+  -- Most steps run no command, and `modify` then adds the step to those held in place. A failed
+  -- command leaves the run as it was.
+  if commands.isEmpty then ref.modify Running.advance
+  else ref.set (← commands.foldlM (Running.exec true) r.advance)
 
 /-- Profile `action` under `config`: returns its result and the saved captures, oldest first.
 On a thread that already records, `action` runs with its spans going where they already go and
@@ -267,3 +306,4 @@ def run {α : Type} (config : Config) (action : IO α) : IO (α × Array Report)
 
 end Profiler
 end TorchLean
+plain_options TorchLean.Profiler.Action

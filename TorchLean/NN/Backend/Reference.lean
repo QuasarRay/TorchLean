@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Backend.Capsule
 public import TorchLean.Tensor.Op.Need
+public import TorchLean.Tensor.Op.Schedule
 
 /-!
 # Reference CPU Contracts
@@ -53,19 +54,30 @@ def checkedContract (tag : String) (vjp : Bool) (reduction : ReductionPolicy) : 
           evidence := .notApplicable }
     numericalPolicy := { reduction } }
 
-/-- The reduction order of `op`'s rule in `Op.rule?`. It is the operator's order for an operator
-that takes one (`reduce`, `mean`, `contract`, `matmul`, `pool`, `cumsum`, `cumprod`, `cummax`,
-`cummin`), whose forward map folds in it (the pullback is the left fold's). It is
-implementation-defined for the attention operators. For `scaledMatmul`, `softmax`, `maskedSoftmax`
-and `distillLoss`, whose rules replay a sum in exact arithmetic after range loss or an absorbed
-nonzero term, it is that order or exact: the order of `scaledMatmul`, the left fold for the others.
-It is not applicable when neither the forward map nor the pullback adds terms, and the left fold
-from zero for every other operator. -/
+/-- The policy of folds in the orders of `op`'s order sites (`Op.orders`): the one order they hold
+(`Op.order?`), the left fold where there is no site, and each site in its order where two sites
+hold different orders, with exact replay where `exact`. -/
+def ofOrders {ins outs : List Port} (op : Op ins outs) (exact : Bool) : ReductionPolicy :=
+  match op.order? with
+  | some order => if exact then .fixedOrExact order else .fixed order
+  | none =>
+    if op.orders.isEmpty then (if exact then .fixedOrExact .leftFold else .fixed .leftFold)
+    else .sites op.orders exact
+
+/-- The reduction order of `op`'s rule in `Op.rule?`. It is implementation-defined for the
+attention operators. For `scaledMatmul`, `softmax`, `maskedSoftmax` and `distillLoss`, whose rules
+replay a sum in exact arithmetic after range loss or an absorbed nonzero term, it is the orders of
+their sites or exact (`ofOrders`). It is not applicable when neither the forward map nor the
+pullback adds terms. For every other operator it is the orders of its order sites, in which the
+forward map folds (the pullback is the left fold's), and the left fold from zero where there is
+none. -/
 def reduction {ins outs : List Port} : Op ins outs → ReductionPolicy
   | .attentionFromScores .. | .multiheadAttention .. | .scaledDotProductAttention .. =>
       .implementationDefined
   | .scaledMatmul (order := order) .. => .fixedOrExact order
-  | .softmax .. | .maskedSoftmax .. | .distillLoss .. => .fixedOrExact .leftFold
+  | op@(.softmax ..) => ofOrders op true
+  | op@(.maskedSoftmax ..) => ofOrders op true
+  | op@(.distillLoss ..) => ofOrders op true
   -- Pointwise maps, comparisons and conversions add no terms.
   | .relu | .sigmoid | .tanh | .exp | .abs | .sqrt .. | .sin | .cos | .neg .. | .add .. | .mul ..
   | .maximum .. | .log | .detach | .softplus .. | .silu | .square | .reciprocal | .sub .. | .div ..
@@ -85,11 +97,7 @@ def reduction {ins outs : List Port} : Op ins outs → ReductionPolicy
   | .sort .. | .topk .. | .rand .. | .randn .. | .reshape .. | .permute .. | .flip ..
   | .broadcastedIota .. | .slice .. | .indexAt .. | .cat .. | .topkMask .. | .bernoulli ..
     => .notApplicable
-  | .reduce (order := order) .. | .mean (order := order) .. | .contract (order := order) ..
-  | .matmul (order := order) .. | .pool (order := order) .. | .cumsum (order := order) ..
-  | .cumprod (order := order) .. | .cummax (order := order) .. | .cummin (order := order) ..
-    => .fixed order
-  | _ => .fixed .leftFold
+  | op => ofOrders op false
 
 /-- The reference contract of multi-head attention, which names the multi-head attention
 definitions its rule runs. -/

@@ -249,6 +249,91 @@ LEAN_EXPORT lean_obj_res torchlean_array_transpose2d(
   return result;
 }
 
+/*
+ * `Float32Array` (TorchLean/Tensor/Storage.lean): a Lean `ByteArray` holding the four bytes of each
+ * binary32 value, least significant first, so on a little-endian target its data is a C array of
+ * `float`. The Lean definitions store `Float32.toBits`, which has one NaN, so every write below
+ * stores that NaN for any NaN.
+ */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "torchlean Float32Array: the packed binary32 layout is little-endian"
+#endif
+static inline void torchlean_store_float32(uint8_t *to, float value) {
+  uint32_t bits = UINT32_C(0x7fc00000);
+  if (value == value) {
+    memcpy(&bits, &value, sizeof bits);
+  }
+  memcpy(to, &bits, sizeof bits);
+}
+
+/* `bytes`, owned by the caller alone and with room for `needed` bytes, its size unchanged: the
+ * object itself where it is so already, else a copy with the capacity doubled as needed. */
+static lean_obj_res torchlean_byte_array_reserve(lean_obj_arg bytes, size_t needed) {
+  size_t size = lean_sarray_size(bytes);
+  size_t capacity = lean_sarray_capacity(bytes);
+  if (lean_is_exclusive(bytes) && capacity >= needed) {
+    return bytes;
+  }
+  if (capacity < needed) {
+    capacity = torchlean_grown_capacity(capacity, needed);
+  }
+  if (lean_alloc_sarray_would_overflow(1, capacity)) {
+    lean_internal_panic_out_of_memory();
+  }
+  lean_object *result = lean_alloc_sarray(1, size, capacity);
+  memcpy(lean_sarray_cptr(result), lean_sarray_cptr(bytes), size);
+  lean_dec(bytes);
+  return result;
+}
+
+/* `Float32Array.push`: one value after those of `values`. */
+LEAN_EXPORT lean_obj_res torchlean_float32_array_push(lean_obj_arg values, float value) {
+  size_t size = lean_sarray_size(values);
+  if (size > SIZE_MAX - sizeof(float)) {
+    lean_internal_panic_out_of_memory();
+  }
+  values = torchlean_byte_array_reserve(values, size + sizeof(float));
+  torchlean_store_float32(lean_sarray_cptr(values) + size, value);
+  lean_sarray_set_size(values, size + sizeof(float));
+  return values;
+}
+
+/* `Float32Array.set`: the value at `index`, which the Lean caller proves in bounds, replaced. */
+LEAN_EXPORT lean_obj_res torchlean_float32_array_set(
+    lean_obj_arg values, b_lean_obj_arg index, float value) {
+  values = torchlean_byte_array_reserve(values, lean_sarray_size(values));
+  torchlean_store_float32(lean_sarray_cptr(values) + sizeof(float) * lean_unbox(index), value);
+  return values;
+}
+
+/* `Float32Array.transpose2D`: the row-major [rows, columns] values into [columns, rows]. The Lean
+ * caller proves that rows * columns is the number of values, so the checks only defend the FFI
+ * boundary. */
+LEAN_EXPORT lean_obj_res torchlean_float32_array_transpose2d(
+    b_lean_obj_arg source, b_lean_obj_arg rows_obj,
+    b_lean_obj_arg columns_obj) {
+  size_t rows = lean_usize_of_nat(rows_obj);
+  size_t columns = lean_usize_of_nat(columns_obj);
+  size_t source_size = lean_sarray_size(source);
+
+  if (rows != 0 && columns > SIZE_MAX / sizeof(float) / rows) {
+    lean_internal_panic("torchlean Float32Array transpose dimensions overflow");
+  }
+  if (rows * columns * sizeof(float) != source_size) {
+    lean_internal_panic("torchlean Float32Array transpose size mismatch");
+  }
+  lean_object *result = lean_alloc_sarray(1, source_size, source_size);
+  /* A zero column count permits arbitrarily large row dimensions. */
+  if (source_size == 0) {
+    return result;
+  }
+  const float *source_data = (const float *)lean_sarray_cptr(source);
+  float *result_data = (float *)lean_sarray_cptr(result);
+  TORCHLEAN_TRANSPOSE_TILES(
+      result_data[result_index] = source_data[source_index];);
+  return result;
+}
+
 /* Allocate the output of Array.zipWith, which truncates to the shorter input.
  * Tensor callers have matching shapes, but the safe Lean buffer primitives
  * also accept unequal lengths and their native bodies must preserve that model.
@@ -450,6 +535,58 @@ lp_TorchLean_TorchLean_Native_floatBufferTranspose2D___boxed(
   return result;
 }
 
+/* `Float32Array.get` and `Float32Array.uget`, which compiled code reads inline. */
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Float32Array_get___boxed(
+    lean_obj_arg values, lean_obj_arg index, lean_obj_arg h_index) {
+  (void)h_index;
+  float value = ((const float *)lean_sarray_cptr(values))[lean_unbox(index)];
+  lean_dec(index);
+  lean_dec_ref(values);
+  return lean_box_float32(value);
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Float32Array_uget___boxed(
+    lean_obj_arg values, lean_obj_arg index, lean_obj_arg h_index) {
+  (void)h_index;
+  float value = ((const float *)lean_sarray_cptr(values))[lean_unbox_usize(index)];
+  lean_dec(index);
+  lean_dec_ref(values);
+  return lean_box_float32(value);
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Float32Array_push___boxed(lean_obj_arg values, lean_obj_arg value) {
+  float unboxed = lean_unbox_float32(value);
+  lean_dec_ref(value);
+  return torchlean_float32_array_push(values, unboxed);
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Float32Array_set___boxed(
+    lean_obj_arg values, lean_obj_arg index, lean_obj_arg value, lean_obj_arg h_index) {
+  (void)h_index;
+  float unboxed = lean_unbox_float32(value);
+  lean_dec_ref(value);
+  lean_object *result = torchlean_float32_array_set(values, index, unboxed);
+  lean_dec(index);
+  return result;
+}
+
+LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
+lp_TorchLean_TorchLean_Float32Array_transpose2D___boxed(
+    lean_obj_arg source, lean_obj_arg rows, lean_obj_arg columns,
+    lean_obj_arg h_size) {
+  (void)h_size;
+  lean_object *result =
+      torchlean_float32_array_transpose2d(source, rows, columns);
+  lean_dec(columns);
+  lean_dec(rows);
+  lean_dec_ref(source);
+  return result;
+}
+
 LEAN_EXPORT TORCHLEAN_WEAK lean_obj_res
 lp_TorchLean_TorchLean_Native_arrayBufferTranspose2D___boxed(
     lean_obj_arg type, lean_obj_arg source, lean_obj_arg rows,
@@ -511,43 +648,19 @@ lp_TorchLean_TorchLean_Checkpoint_readLink_x3f___boxed(lean_obj_arg path) {
 /*
  * Every binary64 entry of `values` rounded once to binary32, ties to even, as `Float.toFloat32`
  * rounds it (`(float)x` in C, which is how Lean's runtime implements that function), into a new
- * array of boxed binary32 values: the Lean definition `TensorTransfer.float32Array` without its
- * per-entry closure calls and array growth.
- *
- * Entries with the same binary32 bits may share one boxed object. A direct-mapped table of
- * `TORCHLEAN_FLOAT32_SHARED` slots, local to the call, remembers the box of the latest value whose
- * bits hash to each slot; an entry whose bits equal its slot's takes a reference to that box
- * instead of allocating one. The boxes are immutable and are owned by the result, which holds
- * every box the table names until the call returns, so the table owns nothing. Data with few
- * distinct values (one-hot encodings, binary features, padding) then costs about one allocation
- * per distinct value instead of one per entry, as long as those values' slots do not collide (two
- * values that alternate in one slot allocate at every entry, as before), and so does freeing the
- * result; other data allocates as before. The values, and so every bit a reader sees, are the
- * same either way.
+ * `Float32Array` of the final size: the Lean definition `TensorTransfer.float32Array` without its
+ * intermediate array.
  */
-#define TORCHLEAN_FLOAT32_SHARED 256
 LEAN_EXPORT lean_obj_res torchlean_float32_array_of_float_array(b_lean_obj_arg values) {
   size_t size = lean_sarray_size(values);
   const double *data = lean_float_array_cptr(values);
-  lean_object *result = lean_alloc_array(size, size);
-  lean_object **out = lean_array_cptr(result);
-  lean_object *shared[TORCHLEAN_FLOAT32_SHARED] = {NULL};
-  uint32_t shared_bits[TORCHLEAN_FLOAT32_SHARED];
+  if (lean_alloc_sarray_would_overflow(sizeof(float), size)) {
+    lean_internal_panic_out_of_memory();
+  }
+  lean_object *result = lean_alloc_sarray(1, size * sizeof(float), size * sizeof(float));
+  uint8_t *out = lean_sarray_cptr(result);
   for (size_t i = 0; i < size; ++i) {
-    float value = (float)data[i];
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    /* Fibonacci hashing: the top eight bits of the product pick the slot. */
-    uint32_t slot = (uint32_t)(bits * UINT32_C(2654435769)) >> 24;
-    lean_object *box = shared[slot];
-    if (box != NULL && shared_bits[slot] == bits) {
-      lean_inc_ref(box);
-    } else {
-      box = lean_box_float32(value);
-      shared[slot] = box;
-      shared_bits[slot] = bits;
-    }
-    out[i] = box;
+    torchlean_store_float32(out + sizeof(float) * i, (float)data[i]);
   }
   return result;
 }
@@ -560,17 +673,20 @@ lp_TorchLean_TorchLean_TensorTransfer_float32Array___boxed(lean_obj_arg values) 
 }
 
 /*
- * Every boxed binary32 entry of `values` widened exactly to binary64 (`(double)x`, as Lean's
+ * Every value of the `Float32Array` `values` widened exactly to binary64 (`(double)x`, as Lean's
  * runtime implements `Float32.toFloat`), in order, into a new `FloatArray` of the final size: the
  * Lean definition `TensorTransfer.float32Values` without its per-entry pushes.
  */
 LEAN_EXPORT lean_obj_res torchlean_float_array_of_float32_array(b_lean_obj_arg values) {
-  size_t size = lean_array_size(values);
-  lean_object *const *in = lean_array_cptr((lean_object *)values);
+  size_t size = lean_sarray_size(values) / sizeof(float);
+  const float *in = (const float *)lean_sarray_cptr(values);
+  if (lean_alloc_sarray_would_overflow(sizeof(double), size)) {
+    lean_internal_panic_out_of_memory();
+  }
   lean_object *result = lean_alloc_sarray(sizeof(double), size, size);
   double *out = lean_float_array_cptr(result);
   for (size_t i = 0; i < size; ++i) {
-    out[i] = (double)lean_unbox_float32(in[i]);
+    out[i] = (double)in[i];
   }
   return result;
 }
@@ -658,9 +774,10 @@ static int torchlean_memo_same_entries(b_lean_obj_arg a, b_lean_obj_arg b) {
  * scalar, or objects of one kind whose contents are equal, compared pair by pair with an explicit
  * stack: constructors by tag, fields and scalar bytes; closures by code pointer, arity and fixed
  * arguments; arrays by entries; scalar arrays, strings and big numbers by contents. Thunks, tasks,
- * references, promises and external objects are the same value only as the same object. Past
- * `TORCHLEAN_MEMO_COMPARE` pairs, or when the stack cannot grow, the answer is "different". So an
- * answer "same" means compiled code given `a` or `b` reads the same representation.
+ * references, promises and external objects are the same value only as the same object. The stack
+ * holds only pairs of two different objects. Past `TORCHLEAN_MEMO_COMPARE` of them, or when it
+ * cannot grow, the answer is "different". So an answer "same" means compiled code given `a` or `b`
+ * reads the same representation.
  */
 static int torchlean_memo_same_value(b_lean_obj_arg a, b_lean_obj_arg b) {
   size_t capacity = 64, top = 0, budget = TORCHLEAN_MEMO_COMPARE;
@@ -671,6 +788,13 @@ static int torchlean_memo_same_value(b_lean_obj_arg a, b_lean_obj_arg b) {
   int same = 1;
 #define TORCHLEAN_MEMO_PUSH(x, y)                                                              \
   do {                                                                                         \
+    if ((x) == (y)) {                                                                          \
+      break;                                                                                   \
+    }                                                                                          \
+    if (lean_is_scalar(x) || lean_is_scalar(y) || budget-- == 0) {                             \
+      same = 0;                                                                                \
+      goto done;                                                                               \
+    }                                                                                          \
     if (top == capacity) {                                                                     \
       lean_object **grown =                                                                    \
           (lean_object **)realloc(stack, 4 * capacity * sizeof(lean_object *));                \
@@ -690,11 +814,7 @@ static int torchlean_memo_same_value(b_lean_obj_arg a, b_lean_obj_arg b) {
     --top;
     lean_object *x = stack[2 * top];
     lean_object *y = stack[2 * top + 1];
-    if (x == y) {
-      continue;
-    }
-    if (budget-- == 0 || lean_is_scalar(x) || lean_is_scalar(y) ||
-        lean_ptr_tag(x) != lean_ptr_tag(y)) {
+    if (lean_ptr_tag(x) != lean_ptr_tag(y)) {
       same = 0;
       goto done;
     }
@@ -799,18 +919,28 @@ static size_t torchlean_memo_candidates(b_lean_obj_arg owner, b_lean_obj_arg key
 LEAN_EXPORT lean_obj_res torchlean_positions_memo(b_lean_obj_arg owner, b_lean_obj_arg key,
                                                   lean_obj_arg compute) {
   lean_object *found = NULL;
-  int scalar_owner = torchlean_memo_scalar_array(owner);
+  int scalar_owner = 0;
   torchlean_memo_entry candidates[TORCHLEAN_MEMO_SLOTS];
-  /* The references were taken under the lock, atomically, since kept objects are marked shared; a
-     dropped entry's references go only after the lock. */
-  size_t count = torchlean_memo_candidates(owner, key, scalar_owner, candidates);
-  for (size_t i = 0; i < count; ++i) {
-    if (found == NULL && torchlean_memo_same_value(candidates[i].compute, compute)) {
-      found = candidates[i].value;
-    } else {
-      lean_dec(candidates[i].value);
+  /* First the entries of this very owner, then, reading its entries only when none is the one, those
+     of an equal array of scalars. */
+  for (int by_entries = 0; by_entries < 2 && found == NULL; ++by_entries) {
+    if (by_entries) {
+      scalar_owner = torchlean_memo_scalar_array(owner);
+      if (!scalar_owner) {
+        break;
+      }
     }
-    lean_dec(candidates[i].compute);
+    /* The references were taken under the lock, atomically, since kept objects are marked shared; a
+       dropped entry's references go only after the lock. */
+    size_t count = torchlean_memo_candidates(owner, key, scalar_owner, candidates);
+    for (size_t i = 0; i < count; ++i) {
+      if (found == NULL && torchlean_memo_same_value(candidates[i].compute, compute)) {
+        found = candidates[i].value;
+      } else {
+        lean_dec(candidates[i].value);
+      }
+      lean_dec(candidates[i].compute);
+    }
   }
   if (found != NULL) {
     lean_dec(compute);

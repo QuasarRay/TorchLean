@@ -33,7 +33,7 @@ a `Threshold`. Smaller values are better.
   that was not measured) is listed as unmeasured and never compared as if it were 0. `of_self`: a
   summary compared with itself has no regression and no row left over, under every metric and
   threshold.
-- `Options.parse` reads the arguments of `profile compare`; `TorchLean.Profiler.Export` reads the
+- `Options.parse` reads the arguments of `profile compare`; `TorchLean.NN.Profiler.Export` reads the
   summary files and runs the comparison.
 
 These theorems hold for every pair of summaries and every grouping type with a lawful order.

@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.Op.Adjoint
 public import TorchLean.NN.Tactic.OpDeriv
 public import TorchLean.Tensor.Op.Table.Linear
 public import TorchLean.Tensor.Op.Cert
@@ -20,11 +21,14 @@ inner product identity between a transform and its stored pullback.
 Each transform fits its input along `dim` with `Tensor.resizeAlong`, then contracts a fiber of
 length `n` with a matrix of shape `[n, (n / 2 + 1) * 2]` or its transpose
 (`RealFFT.toSpectrum` and `RealFFT.fromSpectrum`). The pullback is the transposed contraction, then
-the fit back. Fitting back is the transpose of fitting for any two splittings of the coordinates
-(`Tensor.inner_resizeAlong`). For the contractions we pair an entry of the packed spectrum and a
-time index with the time-domain entry and the packed frequency index that the contraction
-multiplies, as an equivalence `rfftIndexEquiv`, and read both sides of the inner product identity
-as one sum over this equivalence, for every matrix (`Tensor.inner_toSpectrum`).
+the fit back. Fitting and fitting back read through the relation of equal indices along the axis
+and equal other coordinates, so fitting back is the transpose of fitting for any two splittings of
+the coordinates (`Tensor.inner_resizeAlong`, an instance of `Tensor.inner_eq_of_rel`). For the
+contractions we pair an entry of the packed spectrum and a time index with the time-domain entry
+and the packed frequency index that the contraction multiplies, as an equivalence
+`rfftIndexEquiv`, through which both contractions read, for every matrix
+(`Tensor.inner_toSpectrum`, an instance of `Tensor.inner_eq_of_cells`). The continuous linear maps
+are the transforms with these transposes (`clmOfTranspose`).
 -/
 
 @[expose] public section
@@ -73,69 +77,39 @@ def rfftIndexEquiv (dim : Fin s.rank) (n : Nat) :
 
 /-! ## Resizing an axis -/
 
-/-- Zero-filled reads at the indices below `m` of a fiber of length `n`, paired with the fiber,
-are the reads below `n` of a fiber of length `m`, paired with it: both are the sum below
-`min m n`. -/
-private theorem sum_fit {m n : Nat} (f : Fin m → ℝ) (g : Fin n → ℝ) :
-    ∑ i : Fin n, (if h : i.val < m then f ⟨i.val, h⟩ else 0) * g i =
-      ∑ j : Fin m, f j * (if h : j.val < n then g ⟨j.val, h⟩ else 0) := by
-  let F : ℕ → ℝ := fun i =>
-    if h : i < m then if h' : i < n then f ⟨i, h⟩ * g ⟨i, h'⟩ else 0 else 0
-  have hF {N : Nat} (hN : min m n ≤ N) :
-      ∑ i ∈ Finset.range N, F i = ∑ i ∈ Finset.range (min m n), F i := by
-    refine (Finset.sum_subset (Finset.range_subset_range.2 hN) fun i _ hi => ?_).symm
-    have hmn : ¬ (i < m ∧ i < n) := by simp only [Finset.mem_range] at hi; omega
-    simp only [F]
-    split_ifs with h1 h2
-    · exact absurd ⟨h1, h2⟩ hmn
-    · rfl
-    · rfl
-  have hl : ∑ i : Fin n, (if h : i.val < m then f ⟨i.val, h⟩ else 0) * g i =
-      ∑ i ∈ Finset.range n, F i := by
-    rw [Finset.sum_range]
-    refine Finset.sum_congr rfl fun i _ => ?_
-    simp only [F, i.isLt, ↓reduceDIte]
-    split_ifs
-    · rfl
-    · exact zero_mul _
-  have hr : ∑ j : Fin m, f j * (if h : j.val < n then g ⟨j.val, h⟩ else 0) =
-      ∑ j ∈ Finset.range m, F j := by
-    rw [Finset.sum_range]
-    refine Finset.sum_congr rfl fun j _ => ?_
-    simp only [F, j.isLt, ↓reduceDIte]
-    split_ifs
-    · rfl
-    · exact mul_zero _
-  rw [hl, hr, hF (Nat.min_le_right m n), hF (Nat.min_le_left m n)]
+open Classical in
+/-- An entry of `resizeAlong source target x` is the sum of the input entries with its index along
+the axis and its other coordinates: one entry below `m`, none past it. -/
+theorem resizeAlong_eq_sum {t : Shape} {m n : Nat} {R : Type} (source : s.Coord ≃ Fin m × R)
+    (target : t.Coord ≃ Fin n × R) (x : Tensor ℝ s) (c : t.Coord) :
+    resizeAlong source target x c =
+      ∑ a, if (target c).2 = (source a).2 ∧ (target c).1.val = (source a).1.val then x a
+        else 0 := by
+  rw [resizeAlong_apply]
+  split_ifs with h
+  · rw [Finset.sum_eq_single (source.symm (⟨(target c).1.val, h⟩, (target c).2))
+      (fun a _ ha => ite_eq_right fun hc => ha ((Equiv.eq_symm_apply source).mpr
+        (Prod.ext (Fin.ext hc.2.symm) hc.1.symm))) (by simp)]
+    simp
+  · exact (Finset.sum_eq_zero fun a _ => ite_eq_right fun hc :
+      (target c).2 = (source a).2 ∧ (target c).1.val = (source a).1.val =>
+        h (hc.2 ▸ (source a).1.isLt)).symm
 
 /-- Fitting back, `resizeAlong target source`, is the transpose of fitting, `resizeAlong source
-target`, for the inner product of tensors. -/
-theorem inner_resizeAlong {t : Shape} {m n : Nat} {R : Type} [Fintype R]
+target`, for the inner product of tensors: both read through the relation of equal indices along
+the axis and equal other coordinates (`inner_eq_of_rel`). -/
+theorem inner_resizeAlong {t : Shape} {m n : Nat} {R : Type}
     (source : s.Coord ≃ Fin m × R) (target : t.Coord ≃ Fin n × R) (x : Tensor ℝ s)
     (g : Tensor ℝ t) :
-    ⟪resizeAlong source target x, g⟫ = ⟪x, resizeAlong target source g⟫ := by
-  simp only [inner_eq_sum, resizeAlong_apply]
-  rw [Fintype.sum_equiv target _ (fun q =>
-      (if h : q.1.val < m then x (source.symm (⟨q.1.val, h⟩, q.2)) else 0) * g (target.symm q))
-      fun c => by rw [Equiv.symm_apply_apply],
-    Fintype.sum_equiv source _ (fun q =>
-      x (source.symm q) * (if h : q.1.val < n then g (target.symm (⟨q.1.val, h⟩, q.2)) else 0))
-      fun c => by rw [Equiv.symm_apply_apply],
-    Fintype.sum_prod_type_right, Fintype.sum_prod_type_right]
-  exact Finset.sum_congr rfl fun r _ =>
-    sum_fit (fun j => x (source.symm (j, r))) (fun i => g (target.symm (i, r)))
+    ⟪resizeAlong source target x, g⟫ = ⟪x, resizeAlong target source g⟫ :=
+  inner_eq_of_rel (resizeAlong_eq_sum source target) (resizeAlong_eq_sum target source)
+    (fun _ _ => and_congr eq_comm eq_comm) x g
 
 /-- `resizeAlong source target`, as a continuous linear map. -/
 noncomputable def resizeAlongCLM {t : Shape} {m n : Nat} {R : Type} (source : s.Coord ≃ Fin m × R)
     (target : t.Coord ≃ Fin n × R) : Tensor ℝ s →L[ℝ] Tensor ℝ t :=
-  LinearMap.toContinuousLinearMap
-    { toFun := resizeAlong source target
-      map_add' := fun x y => Tensor.ext fun c => by
-        simp only [resizeAlong_apply, Tensor.add_apply]
-        split_ifs <;> simp
-      map_smul' := fun a x => Tensor.ext fun c => by
-        simp only [resizeAlong_apply, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul]
-        split_ifs <;> simp }
+  clmOfTranspose (resizeAlong source target) (resizeAlong target source)
+    (inner_resizeAlong source target)
 
 /-- `resizeAlongCLM source target` applied to `x` is `resizeAlong source target x`. -/
 @[simp] theorem resizeAlongCLM_apply {t : Shape} {m n : Nat} {R : Type}
@@ -153,8 +127,11 @@ theorem toSpectrum_apply_eq_sum (entry : Fin n → Fin ((n / 2 + 1) * 2) → ℝ
     (x : Tensor ℝ (s.set dim n)) (c : Shape.Coord (s.set dim (n / 2 + 1) ++ [2])) :
     RealFFT.toSpectrum dim n entry x c =
       ∑ t : Fin n, x (rfftIndexEquiv dim n (c, t)).1 * entry t (rfftIndexEquiv dim n (c, t)).2 := by
-  simp only [RealFFT.toSpectrum, Tensor.get_ofCoordFn,
-    TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
+  simp only [RealFFT.toSpectrum, Tensor.get_ofCoordFn]
+  rw [Tensor.ReduceOrder.fold_eq_leftFold (step := fun a b : ℝ => a + b)
+      (Or.inl (Tensor.ReduceOrder.covers_pairwise n)) (fun _ _ _ => add_assoc _ _ _)
+      (fun _ _ => add_comm _ _),
+    Tensor.ReduceOrder.fold_leftFold, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
   rfl
 
 /-- An entry of `RealFFT.fromSpectrum dim n entry g` is the sum over the packed frequency `p` of
@@ -164,44 +141,35 @@ theorem fromSpectrum_apply_eq_sum (entry : Fin ((n / 2 + 1) * 2) → Fin n → �
     RealFFT.fromSpectrum dim n entry g c = ∑ p : Fin ((n / 2 + 1) * 2),
       g ((rfftIndexEquiv dim n).symm (c, p)).1 *
         entry p ((rfftIndexEquiv dim n).symm (c, p)).2 := by
-  simp only [RealFFT.fromSpectrum, Tensor.get_ofCoordFn,
-      TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
+  simp only [RealFFT.fromSpectrum, Tensor.get_ofCoordFn]
+  rw [Tensor.ReduceOrder.fold_eq_leftFold (step := fun a b : ℝ => a + b)
+      (Or.inl (Tensor.ReduceOrder.covers_pairwise _)) (fun _ _ _ => add_assoc _ _ _)
+      (fun _ _ => add_comm _ _),
+    Tensor.ReduceOrder.fold_leftFold, TorchLean.List.finRange_foldl_add_eq_add_sum, zero_add]
   rfl
+
+/-- The contraction out of the packed spectrum with the transposed matrix is the transpose of the
+contraction into it, for the inner product of tensors: both read through `rfftIndexEquiv`
+(`inner_eq_of_cells`). -/
+theorem inner_toSpectrum (entry : Fin n → Fin ((n / 2 + 1) * 2) → ℝ) (u : Tensor ℝ (s.set dim n))
+    (δ : Tensor ℝ (s.set dim (n / 2 + 1) ++ [2])) :
+    ⟪RealFFT.toSpectrum dim n entry u, δ⟫ =
+      ⟪u, RealFFT.fromSpectrum dim n (fun p t => entry t p) δ⟫ :=
+  inner_eq_of_cells (rfftIndexEquiv dim n) (fun q => entry q.2 (rfftIndexEquiv dim n q).2)
+    (toSpectrum_apply_eq_sum dim n entry) (fun δ c => (fromSpectrum_apply_eq_sum dim n _ δ c).trans
+      (by simp only [Equiv.apply_symm_apply])) u δ
 
 /-- The contraction into the packed spectrum with `entry`, as a continuous linear map. -/
 noncomputable def toSpectrumCLM (entry : Fin n → Fin ((n / 2 + 1) * 2) → ℝ) :
     Tensor ℝ (s.set dim n) →L[ℝ] Tensor ℝ (s.set dim (n / 2 + 1) ++ [2]) :=
-  LinearMap.toContinuousLinearMap
-    { toFun := RealFFT.toSpectrum dim n entry
-      map_add' := fun x y => Tensor.ext fun c => by
-        simp only [toSpectrum_apply_eq_sum, Tensor.add_apply, add_mul, Finset.sum_add_distrib]
-      map_smul' := fun a x => Tensor.ext fun c => by
-        simp only [toSpectrum_apply_eq_sum, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul,
-          Finset.mul_sum, mul_assoc] }
+  clmOfTranspose (RealFFT.toSpectrum dim n entry) (RealFFT.fromSpectrum dim n fun p t => entry t p)
+    (inner_toSpectrum dim n entry)
 
 /-- The contraction out of the packed spectrum with `entry`, as a continuous linear map. -/
 noncomputable def fromSpectrumCLM (entry : Fin ((n / 2 + 1) * 2) → Fin n → ℝ) :
     Tensor ℝ (s.set dim (n / 2 + 1) ++ [2]) →L[ℝ] Tensor ℝ (s.set dim n) :=
-  LinearMap.toContinuousLinearMap
-    { toFun := RealFFT.fromSpectrum dim n entry
-      map_add' := fun x y => Tensor.ext fun c => by
-        simp only [fromSpectrum_apply_eq_sum, Tensor.add_apply, add_mul, Finset.sum_add_distrib]
-      map_smul' := fun a x => Tensor.ext fun c => by
-        simp only [fromSpectrum_apply_eq_sum, Tensor.smul_apply, RingHom.id_apply, smul_eq_mul,
-          Finset.mul_sum, mul_assoc] }
-
-/-- The contraction out of the packed spectrum with the transposed matrix is the transpose of the
-contraction into it, for the inner product of tensors. -/
-theorem inner_toSpectrum (entry : Fin n → Fin ((n / 2 + 1) * 2) → ℝ) (u : Tensor ℝ (s.set dim n))
-    (δ : Tensor ℝ (s.set dim (n / 2 + 1) ++ [2])) :
-    ⟪RealFFT.toSpectrum dim n entry u, δ⟫ =
-      ⟪u, RealFFT.fromSpectrum dim n (fun p t => entry t p) δ⟫ := by
-  simp only [inner_eq_sum, toSpectrum_apply_eq_sum, fromSpectrum_apply_eq_sum, Finset.sum_mul,
-    Finset.mul_sum]
-  rw [← Fintype.sum_prod_type', ← Fintype.sum_prod_type']
-  refine Fintype.sum_equiv (rfftIndexEquiv dim n) _ _ fun q => ?_
-  simp only [Prod.mk.eta, Equiv.symm_apply_apply]
-  ring
+  clmOfTranspose (RealFFT.fromSpectrum dim n entry) (RealFFT.toSpectrum dim n fun t p => entry p t)
+    fun g x => by rw [real_inner_comm, ← inner_toSpectrum, real_inner_comm]
 
 /-! ## The transforms -/
 

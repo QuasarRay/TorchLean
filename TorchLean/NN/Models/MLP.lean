@@ -29,7 +29,7 @@ derivative. Parameter gradients come from the autograd tape. On the torch side, 
 ## Implementation status
 
 No `nn.models` builder exists for this model. In the API it is a composition of `nn.linear` and
-`nn.op .relu`, or `nn.mlp inDim outDim { hiddenWidths := [hidDim] }`, whose default activation is
+`nn.op Op.relu`, or `nn.mlp inDim outDim { hiddenWidths := [hidDim] }`, whose default activation is
 ReLU. `MLP.sequential` is the chain with fixed weight seeds and any activation kind; the
 `Autoencoder` record and the model of the sequential tutorial
 (`TorchLeanExamples/DeepDives/Sequential/MLP.lean`) are its instances.

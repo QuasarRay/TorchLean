@@ -11,6 +11,7 @@ public import TorchLeanTest.Harness.Sequence
 public import TorchLeanExamples.Models.Supervised.MLP
 public import TorchLeanExamples.Models.Supervised.KAN
 public import TorchLeanExamples.Models.Supervised.LSTMRegression
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # The supervised example models
@@ -114,7 +115,7 @@ def checks : List Check :=
       run := do
         let mlp ← trainMLP .cpu
         expectLearned "mlp on a plane" mlp steps 0.0035
-        pure [do expectSameRun "mlp" mlp (← trainMLP .cuda) 1e-3] }
+        pure [do expectSameRun "mlp" mlp (← trainMLP (← Harness.Runtime.device)) 1e-3] }
   , { name := "kan training"
       run := do
         pure [← learn "kan on a plane" (nn.build 0 KAN.model) .mse ((Array.range 4).map tabular)

@@ -62,6 +62,7 @@ References:
 
 namespace TorchLeanExamples.Models.RL.OffPolicyPointMass
 open TorchLean TorchLean.RL
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 
 /-- The three algorithms of `RL.OffPolicy`. -/
 inductive Algorithm where
@@ -158,7 +159,7 @@ def main (algorithm : Algorithm) (args : List String) : IO UInt32 := do
         s!"{algorithm.title} on a point mass (horizon={horizon})"
       usage? := some <| CLI.Options.usage exeName #[]
       printSuccess := true
-      precision := .binary64 })
+      precision := binary64 })
     exeName args
     (fun runtime rest => do
       let (options, rest) ← CLI.orThrow exeName <|

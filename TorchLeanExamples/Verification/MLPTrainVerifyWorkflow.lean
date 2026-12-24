@@ -40,6 +40,8 @@ Run:
 
 namespace TorchLeanExamples.Verification.MLPTrainVerifyWorkflow
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model.Loss (crossEntropy)
 
 
 /-- Eight two-dimensional training inputs, separated by the sign of the first coordinate. -/
@@ -66,7 +68,7 @@ def labels : Tensor Float [8, 2] :=
 
 /-- The workflow model `Linear(2 → 8)`, ReLU, `Linear(8 → 2)`, built from initialization seed 0. -/
 def model : nn.Sequential [2] [2] :=
-  nn.build 0 <| nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 2]
+  nn.build 0 <| nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 2]
 
 /--
 Train `model` on the eight labelled points under the scalar backend `α`, then check that class 0
@@ -81,7 +83,7 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
   let trainer := Trainer.create model <|
     { options with
         optimizer := optim.sgd { lr := 0.1 }
-        objective := .crossEntropy 0
+        objective := crossEntropy 0
         seed := 0 }
   IO.println "== Train and verify classifier (2 → 8 → 2) =="
   IO.println
@@ -95,7 +97,7 @@ def run {α : Type} [Storage α] [Context α] [ToString α]
   IO.println s!"Checking class 0 throughout ||x - center||_∞ ≤ {radius}"
   let report ← trained.verify center
     (radius := radius)
-    (property := .topLabel 0)
+    (property := topLabel 0)
   report.printSummary
 
 /--
@@ -107,7 +109,7 @@ def main (args : List String) : IO Unit := do
   CLI.withSelectedRuntime args
     (fun {α} _ _ _ _ _cast options rest => do
       CLI.requireNoArgs "torchlean-mlp-workflow" rest
-      if options.isCUDA then
+      if options.usesLibTorch then
         throw <| IO.userError
           ("torchlean-mlp-workflow: CUDA eager training is not used here; this workflow keeps " ++
             "trained parameters as Lean tensors so the verifier can lower and check them. " ++

@@ -41,6 +41,8 @@ def certificate(graph, node, inputs, outputs) -> dict[str, Any]:
     x_lo, x_hi = inputs
     y_lo, y_hi = outputs
     return {
+        "format": "torchlean.ibp",
+        "version": 1,
         "graph": graph,
         "input_box": {"id": 0, "dim": len(x_lo), "lo": x_lo, "hi": x_hi},
         "result": {"node_id": node, "dim": len(y_lo), "lo": y_lo, "hi": y_hi},

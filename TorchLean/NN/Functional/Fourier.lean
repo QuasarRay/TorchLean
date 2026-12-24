@@ -8,7 +8,8 @@ module
 
 public import TorchLean.NN.Program
 public import TorchLean.Tensor.Layers.RealFFT
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Differentiable real Fourier transforms
@@ -24,7 +25,7 @@ and `irfft` passes `Op.irfft` the bins `[b, n / 2 + 1, 2]` and receives the rows
 the operand is rank two and its axis `1` already has the extent that the transform length `n`
 expects, so the operator neither trims nor pads it, and the recorder lowers it to the product of
 `Fourier.denseRFFT` or `Fourier.denseIRFFT`. At a CPU scalar the two paths give
-the same values, because the rule sums in the order of the matrix product
+the same values, because the rule and the products both sum in the `pairwise` order
 (`Tensor.rfft_eq_reshape_matmul` and `Tensor.irfft_eq_matmul_reshape`, and at the pure interpreter
 `Fourier.denseRFFT_eq_rfft` and `Fourier.denseIRFFT_eq_irfft`). On CUDA cuFFT and the dense matrix
 product round differently. Both paths have JVP and VJP rules, so their higher derivatives are
@@ -54,18 +55,20 @@ variable {α : Type} [Storage α] [Context α]
 namespace Fourier
 
 /--
-Dense reference transform, a product with `RealFFT.forwardMatrix n`, which `nn.functional.rfft`
-records under `SpectralPath.denseReference`.
+Dense reference transform, a product with `RealFFT.forwardMatrix n` in the `pairwise` order, which
+`nn.functional.rfft` records under `SpectralPath.denseReference`.
 -/
 def denseRFFT {batch n : Nat} (x : Ref (m := m) (α := α) [batch, n]) :
     m (Ref (m := m) (α := α) [batch, n / 2 + 1, 2]) := do
   let basis ← Ops.const (m := m) (RealFFT.forwardMatrix (α := α) n)
   let packed : Ref (m := m) (α := α) [batch, (n / 2 + 1) * 2] ← Ops.apply
       (.matmul (batchA := []) (batchB := []) (batch := []) false false (fun h => nomatch h)
-        (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (x, basis, ())
+        (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof .pairwise)
+      (x, basis, ())
   Ops.apply (.reshape (by simp)) (packed, ())
 
-/-- Dense normalized inverse, a product with `RealFFT.inverseMatrix n` for output length `n`. -/
+/-- Dense normalized inverse, a product with `RealFFT.inverseMatrix n` in the `pairwise` order for
+output length `n`. -/
 def denseIRFFT {batch n : Nat} (x : Ref (m := m) (α := α) [batch, n / 2 + 1, 2]) :
     m (Ref (m := m) (α := α) [batch, n]) := do
   let packed ← Ops.apply
@@ -73,14 +76,15 @@ def denseIRFFT {batch n : Nat} (x : Ref (m := m) (α := α) [batch, n / 2 + 1, 2
   let basis ← Ops.const (m := m) (RealFFT.inverseMatrix (α := α) n)
   Ops.apply
       (.matmul (batchA := []) (batchB := []) (batch := []) false false (fun h => nomatch h)
-        (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof) (packed, basis, ())
+        (fun h => nomatch h) Shape.BroadcastTo.proof Shape.BroadcastTo.proof .pairwise)
+      (packed, basis, ())
 
 /-- At the pure interpreter the dense transform is `Tensor.rfft` along the last axis. -/
 theorem denseRFFT_eq_rfft {b n : Nat} (x : Tensor α [b, n]) :
     denseRFFT (m := Id) (α := α) x = Tensor.rfft x ⟨1, Nat.one_lt_two⟩ n := by
   have h (broadcast : Shape.CanBroadcastTo [] []) :
-      Tensor.batchMatmul broadcast broadcast x (RealFFT.forwardMatrix n) =
-        Tensor.matmul x (RealFFT.forwardMatrix n) := by
+      Tensor.batchMatmul broadcast broadcast x (RealFFT.forwardMatrix n) .pairwise =
+        Tensor.matmul x (RealFFT.forwardMatrix n) .pairwise := by
     simp only [Tensor.batchMatmul, Tensor.broadcast_self, Tensor.matmulCommonBatch_scalar]
   rw [Tensor.rfft_eq_reshape_matmul]
   exact congrArg (fun t => Tensor.reshape t [b, n / 2 + 1, 2] (by simp))
@@ -91,8 +95,8 @@ theorem denseIRFFT_eq_irfft {b n : Nat} (x : Tensor α [b, n / 2 + 1, 2]) :
     denseIRFFT (m := Id) (α := α) x =
       Tensor.irfft (s := [b, n / 2 + 1]) x ⟨1, Nat.one_lt_two⟩ n := by
   have h (broadcast : Shape.CanBroadcastTo [] []) (packed : Tensor α [b, (n / 2 + 1) * 2]) :
-      Tensor.batchMatmul broadcast broadcast packed (RealFFT.inverseMatrix n) =
-        Tensor.matmul packed (RealFFT.inverseMatrix n) := by
+      Tensor.batchMatmul broadcast broadcast packed (RealFFT.inverseMatrix n) .pairwise =
+        Tensor.matmul packed (RealFFT.inverseMatrix n) .pairwise := by
     simp only [Tensor.batchMatmul, Tensor.broadcast_self, Tensor.matmulCommonBatch_scalar]
   rw [Tensor.irfft_eq_matmul_reshape]
   exact h Shape.BroadcastTo.proof _
@@ -139,3 +143,5 @@ def irfft {batch : Shape} {n : Nat} (hn : 0 < n)
   Ops.apply (.reshape (by simp [Shape.size_append])) (values, ())
 
 end TorchLean.nn.functional
+
+plain_options TorchLean.nn.functional.SpectralPath

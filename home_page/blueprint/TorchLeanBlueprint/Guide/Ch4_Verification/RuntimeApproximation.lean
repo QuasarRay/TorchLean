@@ -5,18 +5,18 @@ import TorchLean.Tensor.Einops.Elab.Transform
 import TorchLean.Tensor.Tactic.Einops.Report
 import TorchLean.Tensor.Literal
 import TorchLean.Tensor.Reduce.Fold
-import TorchLean.Verify.RuntimeApprox
-import TorchLean.Verify.RuntimeApprox.Tolerance
+import TorchLean.Verify.Roundoff
+import TorchLean.Verify.Roundoff.Tolerance
 import TorchLean.Verify.NumericalCertificate
-import TorchLean.Verify.RuntimeApprox.NF.Attention
-import TorchLean.Verify.RuntimeApprox.NF.Convolution
-import TorchLean.Verify.RuntimeApprox.NF.EndToEnd
-import TorchLean.Verify.RuntimeApprox.NF.Normalization
-import TorchLean.Verify.RuntimeApprox.NF.Optimizers
-import TorchLean.Verify.RuntimeApprox.NF.Elementwise.SafeDivSigmoid
-import TorchLean.Verify.RuntimeApprox.NF.ReductionOps
-import TorchLean.Verify.RuntimeApprox.NF.Softmax
-import TorchLean.Verify.RuntimeApprox.OptimizerContract
+import TorchLean.Verify.Roundoff.NF.Attention
+import TorchLean.Verify.Roundoff.NF.Convolution
+import TorchLean.Verify.Roundoff.NF.EndToEnd
+import TorchLean.Verify.Roundoff.NF.Normalization
+import TorchLean.Verify.Roundoff.NF.Optimizers
+import TorchLean.Verify.Roundoff.NF.Elementwise.SafeDivSigmoid
+import TorchLean.Verify.Roundoff.NF.ReductionOps
+import TorchLean.Verify.Roundoff.NF.Softmax
+import TorchLean.Verify.Roundoff.OptimizerContract
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 
@@ -96,9 +96,9 @@ alone leaves the rounding inside the graph unaccounted for.
 
 # Approximation Relations And Tolerances
 
-Three files define the vocabulary: {srcDir "TorchLean/Verify/RuntimeApprox"}[runtime
-approximation core], {src "TorchLean/Verify/RuntimeApprox.lean"}[spec
-approximation], and {src "TorchLean/Verify/RuntimeApprox/Tolerance.lean"}[tolerances].
+Three files define the vocabulary: {srcDir "TorchLean/Verify/Roundoff"}[runtime
+approximation core], {src "TorchLean/Verify/Roundoff.lean"}[spec
+approximation], and {src "TorchLean/Verify/Roundoff/Tolerance.lean"}[tolerances].
 
 The spec approximation layer defines the basic tensor relation. Given a conversion
 `toSpec : α → ℝ`, a runtime tensor approximates a spec tensor when every component is close after
@@ -240,8 +240,8 @@ universal; the claim's quantifiers determine its scope.
 
 # Forward Graph Approximation
 
-The forward graph theorem is in {src "TorchLean/Verify/RuntimeApprox/Graph/Forward.lean"}[
-TorchLean.Verify.RuntimeApprox.Graph.Forward API]. It has the structure of the autograd tape proof,
+The forward graph theorem is in {src "TorchLean/Verify/Roundoff/Graph/Forward.lean"}[
+TorchLean.Verify.Roundoff.Graph.Forward API]. It has the structure of the autograd tape proof,
 with approximation as the invariant in place of derivative soundness.
 
 The forward proof uses five objects:
@@ -341,7 +341,7 @@ data dependencies of the computation.
 
 # Backward Graph Approximation
 
-The {src "TorchLean/Verify/RuntimeApprox/Graph/Backward.lean"}[backward approximation API]
+The {src "TorchLean/Verify/Roundoff/Graph/Backward.lean"}[backward approximation API]
 develops the reverse-mode counterpart of forward runtime approximation.
 
 Its key objects are:
@@ -376,8 +376,8 @@ reasons the backward theorem needs more than approximation of the final forward 
 
 # Correspondence With Executable Autograd Graphs
 
-A bridge file, {src "TorchLean/Verify/RuntimeApprox/Graph/Autograd.lean"}[
-TorchLean.Verify.RuntimeApprox.Graph.Autograd API], connects the runtime approximation
+A bridge file, {src "TorchLean/Verify/Roundoff/Graph/Autograd.lean"}[
+TorchLean.Verify.Roundoff.Graph.Autograd API], connects the runtime approximation
 graphs to the executable autograd graphs `Tape.GraphData`.
 
 A program recorded once at `ℝ` and once at a runtime scalar `α` gives two `GraphData` values `gR`
@@ -392,7 +392,7 @@ the composed bounds on them:
 - `RuntimeApprox.GraphRuns.backpropCtx_approx` for `GraphData.backpropCtx`
 - `RuntimeApprox.GraphRuns.jvpCtx_approx` for `GraphData.jvpCtx`, over a graph of `TanNode`s, whose
   composition `RuntimeApprox.tangent_approx` is in
-  {src "TorchLean/Verify/RuntimeApprox/Graph/Tangent.lean"}[the tangent approximation API]
+  {src "TorchLean/Verify/Roundoff/Graph/Tangent.lean"}[the tangent approximation API]
 
 A certificate of one kind serves one pass, so a graph whose nodes have forward bounds but not all
 reverse ones still has its forward bound. None of these theorems establishes native kernel
@@ -413,9 +413,10 @@ rounding certificate for the same rule. A rounding certificate whose maps differ
 recorded node, because it uses different guards, parameter orders or selected slopes, does not run
 as that node.
 
-{src "TorchLean/Verify/RuntimeApprox/Graph/Program.lean"}[The program API] builds `G` with the
+{src "TorchLean/Verify/Roundoff/Graph/Program.lean"}[The program API] builds `G` with the
 program. A certificate program (`RuntimeApprox.CertM`) records one approximation node per recorded
-node, and `RuntimeApprox.Certifies runs mR mA mC` says that, wherever the spec builder `mR`
+node, with the builder state and the `push` of `GraphM` (`TypedGraph.GraphM.State`), and
+`RuntimeApprox.Certifies runs mR mA mC` says that, wherever the spec builder `mR`
 succeeds, the runtime builder `mA` and the certificate program `mC` succeed with the same result on
 states whose graphs run as each other. Its rules (`pure`, `bind`, `map`, `push`, `const` and
 `apply`, the last on arguments that name the same variables at both scalars) build the relation over
@@ -427,7 +428,7 @@ JVP of the lowered graphs. The single-output reverse pass `vjp` is the dense pas
 scalar without storage equality; with it, the single-output pass skips nodes unrelated to the
 output and need not agree with the dense one.
 
-{src "TorchLean/Verify/RuntimeApprox/Graph/Route.lean"}[Operator routes] give `apply` its nodes. A
+{src "TorchLean/Verify/Roundoff/Graph/Route.lean"}[Operator routes] give `apply` its nodes. A
 forward route (`RuntimeApprox.ForwardRoute fR fA`) bounds the value map of an operator at a runtime
 scalar against the one at `ℝ` from the bounds of its inputs and the runtime inputs, a tangent
 route (`RuntimeApprox.TangentRoute`) bounds its forward-mode map as well, and a reverse route
@@ -440,11 +441,10 @@ the route of each operator it records. These graph routes are not the routes tha
 `#roundoff_coverage` analyzes (below): each of those is one computation of a registered
 declaration, such as an operator's arm of `Op.rule?`, a tensor function or a tape constructor, and
 an analysis that succeeds gives a theorem on that computation alone, not a graph route. A random
-operator (`Certifies.applyRandom`) draws its key from the builder's counter, which the certificate
-state carries too, so the three programs draw the same key and the operator at that key is
-certified as any other.
+operator (`Certifies.applyRandom`) draws its key from the counter of the one builder state, so the
+three programs draw the same key and the operator at that key is certified as any other.
 
-{src "TorchLean/Verify/RuntimeApprox/Graph/Eager.lean"}[The eager tape] takes the same forward
+{src "TorchLean/Verify/Roundoff/Graph/Eager.lean"}[The eager tape] takes the same forward
 routes. `RuntimeApprox.TapeApprox toSpec tS tA eps` says that the CPU tape `tA` at a runtime scalar
 holds at each node a value within `eps i` of the value of the tape `tS` at `ℝ` there.
 `TapeApprox.leaf` and `TapeApprox.apply` keep it when both tapes record a leaf within its bound, or
@@ -563,7 +563,7 @@ kernel the accepted plan has for the node, refusing a plan with two kernels for 
 reference matrix products and sums advertise their own order, by default the fixed left fold used
 by the canonical tensor semantics. Grouped scaled products instead advertise `fixedOrExact` in
 their order (matching their staged-or-exact recovery), and their certificate rule requires
-`fixedOrExact .leftFold`. LibTorch CUDA accumulations are marked implementation-defined, so a
+`fixedOrExact leftFold`. LibTorch CUDA accumulations are marked implementation-defined, so a
 fixed-left certificate can't certify a cuBLAS, cuDNN, fused-attention or parallel-reduction
 schedule. Those paths need the order-independent reduction bounds of
 {ref "floating-point-literature"}[Rounding Error Analysis] or a stronger backend-specific contract.
@@ -638,7 +638,7 @@ a proof-carrying reverse graph.
 A third approach is the `roundoff` tactic: it reads an operator's Lean code and generates an error
 theorem from it (an absolute bound or a mixed relative and absolute one) for every IEEE format. The
 [numerical-runtime walkthrough](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/)
-describes its theorems, and the {src "TorchLean/Verify/RuntimeApprox/README.md"}[README of
+describes its theorems, and the {src "TorchLean/Verify/Roundoff/README.md"}[README of
 `RuntimeApprox`] runs `roundoff` on a function of one's own. Such a theorem bounds that one
 function; TorchLean does not compose these theorems into a bound of a whole model.
 
@@ -690,7 +690,7 @@ assumptions of `FloatLib/Tactic/Roundoff.lean`. Among them:
 the types a storage class supplies stay abstract to index computations, the types that index data
 mentions aren't chosen by a rounded value, and the screen for storage types is syntactic and
 doesn't unfold definitions. The analysis also folds over states that are tuples, which is how
-`TorchLean/Verify/RuntimeApprox/Roundoff/OnlineSoftmax.lean` generates a bound for FlashAttention's
+`TorchLean/Verify/Roundoff/Analysis/OnlineSoftmax.lean` generates a bound for FlashAttention's
 blocked pass ({ref "attention-roundoff"}[Rounding Error In Attention]). `scripts/lake.sh lint` fails
 unless every theorem of the libraries, the generated ones included, depends on at most the axioms
 `propext`, `Classical.choice` and `Quot.sound`.
@@ -698,7 +698,7 @@ unless every theorem of the libraries, the generated ones included, depends on a
 # Operator Rules In The Rounded-Real Model
 
 The largest collection of local rules is in
-{srcDir "TorchLean/Verify/RuntimeApprox/NF"}[`TorchLean/Verify/RuntimeApprox/NF`]. They use
+{srcDir "TorchLean/Verify/Roundoff/NF"}[`TorchLean/Verify/Roundoff/NF`]. They use
 FloatLib's `Floats.Formats.Flocq.NF`, a noncomputable rounded-real model whose radix, exponent
 function and valid rounder determine the representable values and the arithmetic. This is the
 rounded-real style of {Informal.citet flocq2011}[] in Rocq. Expressing an operation as the rounding
@@ -794,8 +794,8 @@ showing that neither execution activates the guard.
 
 Reductions and normalization layers create coupled error terms, because many inputs flow into one
 output. TorchLean's reduction approximation lemmas are in
-{src "TorchLean/Verify/RuntimeApprox/NF/ReductionOps.lean"}[
-TorchLean.Verify.RuntimeApprox.NF.ReductionOps]:
+{src "TorchLean/Verify/Roundoff/NF/ReductionOps.lean"}[
+TorchLean.Verify.Roundoff.NF.ReductionOps]:
 
 ```lean (name := reductions)
 -- One sum and one mean over any axes of any shape, in
@@ -891,7 +891,7 @@ division by the row count.
 
 Elementwise bounds don't give a bound for axis softmax, which couples every coordinate through the
 denominator. TorchLean's
-{src "TorchLean/Verify/RuntimeApprox/NF/Softmax.lean"}[axis softmax approximation API] proves
+{src "TorchLean/Verify/Roundoff/NF/Softmax.lean"}[axis softmax approximation API] proves
 the conditional NF rounded-real forward theorem `ApproxTensor.softmaxVec`, which accounts for
 the subtraction of the pivot (the first largest allowed entry), exponential approximation, the
 mask, a sequential denominator sum, and division, under a stated denominator-error margin, with or
@@ -923,7 +923,7 @@ excludes, and an all-blocked row, which has no pivot, follows the declared zero 
 
 Normalization and attention compose several domain-sensitive operations, so we record an
 intermediate error trace instead of assigning one unexplained tolerance to the layer. The
-{src "TorchLean/Verify/RuntimeApprox/NF/Normalization.lean"}[normalization approximation API]
+{src "TorchLean/Verify/Roundoff/NF/Normalization.lean"}[normalization approximation API]
 handles arbitrary tensor rank once the selected mean and variance reductions have been certified,
 and its stages (centering, variance stabilization, square root, division, and affine) expose the
 lower bounds needed to keep the denominator away from zero. In particular,
@@ -937,7 +937,7 @@ autograd proof] connects the ideal reverse rule to the mathematical forward map,
 cotangents (input, scale, and bias). So the rounded normalization bounds can be read against a
 proved ideal reverse rule, not against an independently written gradient formula.
 
-Our {src "TorchLean/Verify/RuntimeApprox/NF/Attention.lean"}[attention approximation API] builds
+Our {src "TorchLean/Verify/Roundoff/NF/Attention.lean"}[attention approximation API] builds
 scaled dot-product attention {Informal.citep transformer2017}[] from matrix multiplication,
 scaling, stable axis softmax, and a second matrix multiplication. A hard attention mask is
 semantic: blocked entries have zero softmax numerator. We don't represent it by adding a large
@@ -968,7 +968,7 @@ agreement statement with that schedule.
 In `normAttn`, the first signature constructs a trace and the second proves what its final bound
 means when the supplied reduction and domain evidence hold. The theorem takes two error margins.
 The first asks the error in variance plus epsilon to stay below the exact stabilized-variance lower
-bound. The proof doesn't use it, since the square root `Tensor.sqrt _ .clampNegative` takes the
+bound. The proof doesn't use it, since the square root `Tensor.sqrt _ clampNegative` takes the
 root of `max x 0`. The second, which the proof uses, asks the square-root error to stay below the
 square root of that lower bound (keeping the division denominator positive). The theorem also takes
 broadcasting evidence for the reduced statistics, scale, and bias, so these quantities are compared
@@ -994,7 +994,7 @@ On the ideal side, {src "TorchLean/NN/Op/Conv.lean"}[the convolution proofs] hol
 proof: `TorchLean.Op.conv_prod_backward_eq_adjoint` proves that the kernel, bias, and input reverse
 rules of `Op.conv` are the adjoint of the Fréchet derivative of its forward map.
 
-Then the {src "TorchLean/Verify/RuntimeApprox/NF/Convolution.lean"}[rounded convolution proof]
+Then the {src "TorchLean/Verify/Roundoff/NF/Convolution.lean"}[rounded convolution proof]
 follows the folds that define each entry. `approx_conv` bounds one entry of `Tensor.conv`, and
 `approx_conv_add_broadcast` adds the bias of the forward of `Op.conv`. `approx_convBackwardWeight`,
 `approx_reduce_sum` (from the reduction proofs above) and `approx_convBackwardInput` bound the
@@ -1033,12 +1033,12 @@ might differ.
 
 The backward theorem bounds the error of the gradients, and a training claim must also account for
 the optimizer arithmetic. The generic
-{src "TorchLean/Verify/RuntimeApprox/OptimizerContract.lean"}[optimizer numerical contract] records
+{src "TorchLean/Verify/Roundoff/OptimizerContract.lean"}[optimizer numerical contract] records
 an exact state, a rounded state, their relation, a one-step bound transformer, and the proof that
 the relation survives one update. `optim.Contract.runApprox_of_stepStreamApprox` then proves the
 corresponding finite-run result once, for every optimizer satisfying that interface.
 
-The concrete {src "TorchLean/Verify/RuntimeApprox/NF/Optimizers.lean"}[NF optimizer proofs] work
+The concrete {src "TorchLean/Verify/Roundoff/NF/Optimizers.lean"}[NF optimizer proofs] work
 from the update equations:
 
 - SGD propagates learning-rate, gradient, and parameter error.
@@ -1225,9 +1225,9 @@ budget the tolerance evaluates to at the norms of the two tensors.
 
 # Verification Margins
 
-The {src "TorchLean/Verify/RuntimeApprox/NF/Layers.lean"}[linear-layer bounds],
-{src "TorchLean/Verify/RuntimeApprox/NF/MLP.lean"}[MLP bounds] and
-{src "TorchLean/Verify/RuntimeApprox/NF/CROWN.lean"}[CROWN/IBP box bounds] of the `NF` model connect
+The {src "TorchLean/Verify/Roundoff/NF/Layers.lean"}[linear-layer bounds],
+{src "TorchLean/Verify/Roundoff/NF/MLP.lean"}[MLP bounds] and
+{src "TorchLean/Verify/Roundoff/NF/CROWN.lean"}[CROWN/IBP box bounds] of the `NF` model connect
 the approximation style to layerwise and verifier reasoning. `Rounded format` is their instance on
 the grid of a binary format, and `IEEE754.toRounded_add` and its companions read a finite
 configured result as the `Rounded format` operation, so an evaluation with finite intermediates is
@@ -1269,7 +1269,7 @@ approximation theorem that transfers it.
 
 # End-To-End Training Steps
 
-{src "TorchLean/Verify/RuntimeApprox/NF/EndToEnd.lean"}[The rounded-real end-to-end proofs] read
+{src "TorchLean/Verify/Roundoff/NF/EndToEnd.lean"}[The rounded-real end-to-end proofs] read
 the bounds of a proof-carrying reverse graph on the executable autograd `GraphData` it runs as,
 extract typed parameter gradients and compose them with the optimizer contracts:
 

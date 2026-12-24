@@ -31,7 +31,7 @@ Mathlib's `gramSchmidtNormed_orthonormal'`.
 * `eq_of_isQR`: under positive pivots the executable factors are the only QR factorization of
   `A` whose `R` has a positive diagonal (`IsQR.iff_exists_diagonal_signs`).
 * `qrQ_orthonormal`: the tensor-level corollary for the `Q` factor
-  `(Tensor.qr A .sameShape).q`.
+  `(Tensor.qr A sameShape).q`.
 
 ## Method
 
@@ -282,7 +282,7 @@ theorem eq_of_isQR (A : Fin m → Fin n → ℝ) (hrank : ∀ j : Fin n, 0 < rMa
     linarith
   exact ⟨by rw [hQ, hs1, Matrix.mul_one], by rw [hR', hs1, Matrix.one_mul]⟩
 
-/-- For a tensor `A` whose `R` factor of `Tensor.qr A .sameShape` has positive diagonal pivots, the
+/-- For a tensor `A` whose `R` factor of `Tensor.qr A sameShape` has positive diagonal pivots, the
 columns of the `Q` factor are orthonormal: `Σ_i Q[i,a]·Q[i,b] = δₐᵦ`. -/
 theorem qrQ_orthonormal (A : Tensor ℝ [m, n])
     (hrank : ∀ j : Fin n, 0 < Tensor.get2 (Tensor.qr A .sameShape).r j j) (a b : Fin n) :

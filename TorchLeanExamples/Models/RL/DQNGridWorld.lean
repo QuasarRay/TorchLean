@@ -45,6 +45,7 @@ scripts/lake.sh exe torchlean double_dqn_gridworld
 
 namespace TorchLeanExamples.Models.RL.DQNGridWorld
 open TorchLean TorchLean.RL
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 open TorchLeanExamples.Models.RL.DynamicProgramming (mdp optimalValue)
 
 /-- The width of the observation, a one-hot vector of the 16 cells. -/
@@ -61,7 +62,7 @@ def env : DQN.Environment (Fin (4 * 4)) observationWidth 4 where
 
 /-- The DQN settings of this example; `double` selects Double DQN. -/
 def config (double : Bool) : DQN.Config :=
-  { gamma := 0.9, double, network := { hiddenWidths := [32], activation := .tanh },
+  { gamma := 0.9, double, network := { hiddenWidths := [32], activation := Op.tanh },
     learningStarts := 100, trainFrequency := 1, targetUpdateInterval := 50,
     explorationSteps := 500, optimizer := optim.adam { lr := 1e-3 } }
 
@@ -107,7 +108,7 @@ def main (double : Bool) (args : List String) : IO UInt32 := do
       banner? := some <| Training.banner exeName "DQN on the 4x4 GridWorld"
       usage? := some <| CLI.Options.usage exeName #[]
       printSuccess := true
-      precision := .binary64 })
+      precision := binary64 })
     exeName args
     (fun runtime rest => do
       let (options, rest) ← CLI.orThrow exeName <|

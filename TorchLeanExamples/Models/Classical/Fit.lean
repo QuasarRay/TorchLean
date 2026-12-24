@@ -18,7 +18,7 @@ EfficientNet-B0 and DenseNet-121) train on a small dataset written in Lean, so e
 with no download. They train with `Trainer.Session.fullBatch`, full-batch optimizer steps that
 return the mean loss before and after. `main` parses the run flags (`--device`, `--seed`, ...),
 trains and prints the two losses. `mix` is the deterministic hash that draws the data of BERT and
-Word2Vec; the word2vec check of `TorchLeanTest.Models.Learning` states a loss threshold for it.
+Word2Vec; the word2vec check in the private test suite states a loss threshold for it.
 -/
 
 @[expose] public section

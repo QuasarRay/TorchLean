@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -41,7 +41,6 @@ import TorchLean.NN.Loss
 import TorchLean.NN.Session.Random
 import TorchLean.NN.RL.Numerics.Advantage
 import TorchLean.NN.RL.Numerics.Intervals
-import TorchLean.NN.RL.Numerics.PPO
 import TorchLean.NN.RL.PolicyGradient
 import TorchLean.Verify.Trainer
 
@@ -930,9 +929,9 @@ bootstrap with `done := true` returns the reward. This checked routine and the i
 are one program, `RL.LabelledArithmetic.discountedBackup`, run in two arithmetics, and in the plain
 arithmetic of a scalar type the program is the spec `RL.discountedBackup`
 (`RL.LabelledArithmetic.plain_discountedBackup`), so all three perform the same operations in the
-same order. Inside a larger checked routine the label names that routine, as
-`gae/mul(gamma,bootstrap)` does in the checked GAE, so the diagnostic locates the failing
-calculation within the update.
+same order. Inside a larger routine the label names that routine, as `gae/mul(gamma,bootstrap)` does
+in `RL.LabelledArithmetic.gae`, so the diagnostic locates the failing calculation within the
+update.
 
 For background on formal floating-point analysis, see {Informal.citep flocq2011}[]. The same
 recurrence can also be run with intervals: compute the returns in binary32, propagate intervals
@@ -944,8 +943,7 @@ alongside them, and check whether each binary32 result lies inside its interval:
 open RL.Checked in
 #eval do
   let g : Binary32 ← RL.Checked.ofFloat 0.5
-  let r ← castTensor (s := [3])
-    ([1.0, 2.0, 3.0] : Tensor Float [3])
+  let r : Tensor Binary32 [3] := [1, 2, 3]
   let out ← discountedReturns (n := 3) g r
   let iv := discountedReturnsIntervals (n := 3) g r
   pure (isReturnVectorEnclosed (n := 3) out iv)
@@ -990,7 +988,7 @@ The second conjunct says the checked routine agrees with the spec-layer formula,
 every value the routine computed was finite (the reward at a terminal step, the product and the sum
 otherwise). One successful call therefore gives both the value equality and the finiteness
 conditions that the bridge theorems in
-{src "TorchLean/Verify/RuntimeApprox/RL/Backup.lean"}[`TorchLean.Verify.RuntimeApprox.RL.Backup`]
+{src "TorchLean/Verify/Roundoff/RL/Backup.lean"}[`TorchLean.Verify.Roundoff.RL.Backup`]
 ask for.
 
 These results cover selected scalar recurrences. They do not establish agreement with a parallel
@@ -1867,7 +1865,7 @@ convergence theorem for the coupled online and target networks.
 # Implementation And Proof Coverage
 
 Specifications, runtime code and proofs are separate modules under `TorchLean/NN/RL` and
-`TorchLean/Verify/RuntimeApprox/RL`, and the command registry identifies maintained examples. The
+`TorchLean/Verify/Roundoff/RL`, and the command registry identifies maintained examples. The
 table pairs each implementation area with its proof scope.
 
 :::table +header

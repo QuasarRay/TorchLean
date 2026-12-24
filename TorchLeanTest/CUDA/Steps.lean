@@ -8,6 +8,8 @@ module
 
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
+public import TorchLeanTest.Harness.CUDA
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # CUDA training steps: formats, optimizers, random streams and run checkpoints
@@ -15,13 +17,17 @@ public import TorchLean.NN.Trainer.Session
 Two training steps of a small network on CUDA, in binary64, in binary16 and bfloat16, and with mixed
 precision, must leave values of the right format, and repeat bit for bit. Muon's and SOAP's device
 kernels must follow their host specifications (SOAP's basis order is `List.mergeSort`'s, ties and
-NaNs included), and return an error on buffers for which their native
-code would end the process. A sample's dropout masks must be the same on the host and the device,
-and BatchNorm's running statistics must carry from sample to sample within a step. The running-mean
-and Adam kernels on several buffers at once must give each the bits of its own update. A run saved
-with `Trainer.Session.saveRun` and continued with `loadRun` must end with the bits of a run that
-never stopped, `Trainer.Session.forOptimizerValues` must read every built-in optimizer's state, and
-`Trainer.Session.stateValues` the parameters. These are runtime regressions.
+NaNs included), and return an error on buffers for which their native code would end the process. A
+sample's dropout masks must be the same on the host and the device, and BatchNorm's running
+statistics must carry from sample to sample within a step. The running-mean and Adam kernels on
+several buffers at once must give each the bits of its own update, and the running means of one
+call, a gradient merge, are one generated kernel. A run saved with `Trainer.Session.saveRun` and
+continued with `loadRun` must end with the bits of a run that never stopped, a save must remove no
+file but those it supersedes and refuse a directory that holds a generation of more steps
+(`runHost`, which needs no device), `Trainer.Session.forOptimizerValues` must read every built-in
+optimizer's state, and `Trainer.Session.stateValues` the parameters. A trainer replays by default
+(`Session.Config.replay`): two steps with the default launch CUDA graphs and give the bits of two
+with `replay := false`. These are runtime regressions.
 -/
 
 @[expose] public section
@@ -47,8 +53,8 @@ def train (optimizer : optim.Config := optim.adam { lr := 0.01 })
     (lossScale : Float := 1) (replay : Bool := true) :
     IO (Array UInt64 × UInt64) := do
   let trainer := Trainer.create mlp
-    { backend := .maintained .cuda, seed := 3, deterministic := true, optimizer, precision, mixed
-      lossScale, replay }
+    { backend := .maintained (← Harness.Runtime.device), seed := 3, deterministic := true, optimizer
+      precision, mixed, lossScale, replay }
   let session ← trainer.open
   let mut loss : Float := 0
   for b in [0, 1] do
@@ -71,6 +77,33 @@ def checkRepeatable : IO Unit := do
     let reference ← train (optimizer := optimizer)
     unless (← train (optimizer := optimizer) (replay := false)) == reference do
       throw <| IO.userError s!"{name}: a run replayed as CUDA graphs differs from one that is not"
+
+/-- The default configuration replays the steps of a trainer. -/
+example : (({} : Session.Config).replay) = true := rfl
+
+/-- Two steps with the default configuration, whose `replay` is on, launch CUDA graphs, and give
+the parameter and loss bits of two steps with `replay := false`. -/
+def checkDefaultReplay : IO Unit := do
+  let run (eager : Bool) : IO (Array UInt64 × UInt64) := do
+    let device ← Harness.Runtime.device
+    let trainer := if eager then
+        Trainer.create mlp { backend := .maintained device, seed := 3
+                             deterministic := true, replay := false
+                             optimizer := optim.adam { lr := 0.01 } }
+      else
+        Trainer.create mlp { backend := .maintained device, seed := 3
+                             deterministic := true, optimizer := optim.adam { lr := 0.01 } }
+    let session ← trainer.open
+    let mut loss : Float := 0
+    for b in [0, 1] do
+      loss ← session.step (batch := true) (loss := true) (batch b)
+    pure ((← session.state).bits, loss.toBits)
+  let before ← LibTorch.Replay.launches
+  let replayed ← run false
+  unless (← Harness.CUDA.onCPU) || (← LibTorch.Replay.launches) > before do
+    throw <| IO.userError "a trainer with the default configuration launched no CUDA graph"
+  unless replayed == (← run true) do
+    throw <| IO.userError "the default configuration's replays differ from steps without them"
 
 /-- Binary64 training uses the bits that binary32 lacks. -/
 def checkBinary64 : IO Unit := do
@@ -115,12 +148,14 @@ def checkHalfPrecision : IO Unit := do
         unless ((toString error).splitOn "binary32 and binary64").length > 1 do
           throw <| IO.userError s!"16-bit {what} failed with: {error}"
   refused "the reproducible product"
-    { backend := .maintained .cuda, precision := .binary16, reproducibleMatmul := true, optimizer }
+    { backend := .maintained (← Harness.Runtime.device), precision := .binary16
+      reproducibleMatmul := true, optimizer }
   refused "SOAP"
-    { backend := .maintained .cuda, precision := .bfloat16, optimizer := optim.soap {} }
+    { backend := .maintained (← Harness.Runtime.device), precision := .bfloat16
+      optimizer := optim.soap {} }
 
 /-- Muon's Newton–Schulz iteration on the device computes `optim.Muon.newtonSchulz`: it agrees
-with the specification run on the host in binary64 up to float32 rounding, and its Gram matrix
+with the specification run on the host in binary64 up to binary32 rounding, and its Gram matrix
 is close to the identity. -/
 def checkNewtonSchulz : IO Unit := do
   let config : optim.Muon.NewtonSchulz.Config Float := optim.Muon.NewtonSchulz.tunedQuintic
@@ -173,7 +208,7 @@ def checkDeviceRefusals : IO Unit := do
         (discard <| Session.newtonSchulzCUDA config x 3 4)
   finally
     LibTorch.setReproducibleMatmul selected
-  let session ← Session.create (α := Half) { backend := .maintained .cuda }
+  let session ← Session.create (α := Half) { backend := .maintained (← Harness.Runtime.device) }
   let parameter ← Param.create (Tensor.full [2, 3] (Half.ofFloat 1))
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : Session.CUDASOAPState)
   session.resetTape
@@ -229,8 +264,10 @@ def regressionBatch : Array (Sample.Supervised Float [3] [3]) :=
 
 /-- Four SOAP steps, on the GPU or the host, refreshing the bases every second step. -/
 def soapOn (cuda : Bool) : IO (Array UInt64) := do
+  let device ← if cuda then Harness.Runtime.device else pure .cpu
   let session ← (Trainer.create regression
-    { backend := .maintained (if cuda then .cuda else .cpu), seed := 3, deterministic := true
+    { backend := .maintained device, seed := 3
+      deterministic := true
       optimizer := optim.soap { lr := 0.05, preconditionFrequency := 2 } }).open
   for _ in [0:4] do
     session.step (batch := true) regressionBatch
@@ -277,8 +314,9 @@ def dropped : nn.Builder (nn.Sequential [3] [1]) :=
 /-- Two Adam steps of `dropped` on the GPU or on the host. -/
 def trainDropout (cuda : Bool := true) (mixed : Option Precision := none) :
     IO (Array UInt64 × UInt64) := do
+  let device ← if cuda then Harness.Runtime.device else pure .cpu
   let trainer := Trainer.create dropped
-    { backend := .maintained (if cuda then .cuda else .cpu), seed := 3
+    { backend := .maintained device, seed := 3
       deterministic := true, optimizer := optim.adam { lr := 0.01 }, mixed }
   let session ← trainer.open
   let mut loss : Float := 0
@@ -313,9 +351,10 @@ def batchNormModel : nn.Builder (nn.Sequential [2, 1, 1] [2, 1, 1]) :=
 
 /-- The state after one step over two samples, filled with `2` and `4`, with learning rate zero. -/
 def batchNormModelState (cuda : Bool) : IO (Array UInt64) := do
+  let device ← if cuda then Harness.Runtime.device else pure .cpu
   let session ← (Trainer.create batchNormModel
-    { backend := .maintained (if cuda then .cuda else .cpu), seed := 3, deterministic := true
-      objective := .mse, optimizer := optim.sgd { lr := 0 } }).open
+    { backend := .maintained device, seed := 3
+      deterministic := true, objective := .mse, optimizer := optim.sgd { lr := 0 } }).open
   let sample (v : Float) : Sample.Supervised Float [2, 1, 1] [2, 1, 1] :=
     { input := Tensor.full _ v, target := Tensor.full _ 0 }
   session.step (batch := true) #[sample 2, sample 4]
@@ -337,8 +376,9 @@ def checkRunningStatistics : IO Unit := do
 def trainNormalized (mixed : Option Precision := none) (replay : Bool := true)
     (step : ScalarTrainer.BatchStep := .standard) : IO (Array UInt64 × UInt64) := do
   let session ← (Trainer.create batchNormModel
-    { backend := .maintained .cuda, seed := 3, deterministic := true, objective := .mse
-      optimizer := optim.adam { lr := 0.05 }, mixed, replay }).open (step := step)
+    { backend := .maintained (← Harness.Runtime.device), seed := 3, deterministic := true
+      objective := .mse, optimizer := optim.adam { lr := 0.05 }
+      mixed, replay }).open (step := step)
   let mut loss : Float := 0
   for b in [0, 1] do
     let samples := (Array.range 7).map fun i =>
@@ -437,35 +477,21 @@ def optimizerBits {σ τ : Shape} {trainer : Trainer σ τ} (session : Trainer.S
 def squaredError : ∀ {α : Type}, [TorchLean.Storage α] → [Context α] → Program α [[1], [1]] [] :=
   fun {_} _ _ => fun {_} _ _ => fun output target => Loss.mse output target
 
-/-- A run saved with `Trainer.Session.saveRun` and continued with `Trainer.Session.loadRun` in
-new sessions ends with the parameter and optimizer-state bits of a run that never stopped, for
-every optimizer on CUDA and on the CPU with dropout: on CUDA every one keeps its state on the
-GPU, Adam, AdamW, Muon and SOAP in their own histories and SGD with momentum, AdaGrad, RMSProp,
-Adadelta and plain SGD in the history of their entrywise rule. Adam also runs with dropout on CUDA
-(the random counter carries over), and Adam and SGD with momentum with a binary32 master and a
-bfloat16 compute format. A save
-before the first step, a directory whose `current` names no run, a run saved with another
-learning rate and a damaged generation are rejected, and a run saved with a custom objective
-continues under its name, with the bits it was saved with, and is rejected under another name and
-under the built-in objective of the same loss. A run is rejected by a model of the same state
-layout with another activation, and by one with dropout at another rate, whose forward differs
-in training mode only, and a run saved in binary32 is rejected by a typed binary64 session of the
-same trainer. A save whose write fails leaves no
-generation; one that fails at `current` and reads another name there removes its generation, and
-one that cannot read `current` back keeps it. A save keeps the generation that another writer
-publishes before its cleanup, and the lock of a run directory keeps every other handle of its lock
-file out while a save holds it and is released when the save returns or fails. A file and a
-directory sync to disk (`Checkpoint.syncPath`), and syncing a missing path is an error.
-`Checkpoint.createDirAll` creates a directory and the missing ones above it, leaves an existing one
-and fails under a file, and it syncs the parent of a directory that exists already, such as one
-whose creator stopped before syncing its parent or failed to, and passes over a parent that it may
-not read (`Checkpoint.syncPath` with `skipUnreadable`), which `Checkpoint.syncPath` rejects without
-it, while every failed sync is an error, whatever Lean's `permissionDenied` stands for. Through
-symbolic links it syncs the directories that hold the entries of their targets and of the links on
-the way to them, and the walk ends in a loop of links. A save creates the missing directories of
-its store. -/
-def checkRunCheckpoint : IO Unit := do
-  checkBlocks
+/-- The files of a run directory (`Trainer.RunCheckpoint.save` on `Store.io`), on the host. A save
+whose write fails leaves no generation; one that fails at `current` and reads another name there
+removes its generation, and one that cannot read `current` back keeps it. A save keeps the
+generation that another writer publishes before its cleanup, and the lock of a run directory keeps
+every other handle of its lock file out while a save holds it and is released when the save returns
+or fails, while a load shares it with other loads and keeps saves out. A file and a directory sync
+to disk (`Checkpoint.syncPath`), and syncing a missing path is an error. `Checkpoint.createDirAll`
+creates a directory and the missing ones above it, leaves an existing one and fails under a file,
+and it syncs the parent of a directory that exists already, such as one whose creator stopped before
+syncing its parent or failed to, and passes over a parent that it may not read
+(`Checkpoint.syncPath` with `skipUnreadable`), which `Checkpoint.syncPath` rejects without it, while
+every failed sync is an error, whatever Lean's `permissionDenied` stands for. Through symbolic links
+it syncs the directories that hold the entries of their targets and of the links on the way to them,
+and the walk ends in a loop of links. A save creates the missing directories of its store. -/
+def checkRunDirectory : IO Unit :=
   IO.FS.withTempDir fun directory => do
     let generations (path : System.FilePath) : IO ℕ :=
       return ((← path.readDir).filter (·.fileName.startsWith "run-")).size
@@ -572,6 +598,19 @@ def checkRunCheckpoint : IO Unit := do
     unless (← generations (directory / "kept")) == 2 &&
         (← Trainer.RunCheckpoint.load (store "kept")) == some (ByteArray.empty.push 3) do
       throw <| IO.userError "three saves: not the last generation and the one before it"
+    -- A save removes its own old files, the temporary ones of a killed write among them, and no
+    -- other file of the directory.
+    let kept := ["run-notes.md", "run-1", "run-1-2.json", "current.tmp-old", "current.bak"]
+    let left := ["run-1-2.tmp-3", "current.tmp-4"]
+    for name in kept ++ left do
+      IO.FS.writeFile (directory / "kept" / name) ""
+    Trainer.RunCheckpoint.save (store "kept") 4 (ByteArray.empty.push 4)
+    for name in kept do
+      unless ← (directory / "kept" / name).pathExists do
+        throw <| IO.userError s!"a save removed {name}, which no save made"
+    for name in left do
+      if ← (directory / "kept" / name).pathExists then
+        throw <| IO.userError s!"a save left {name}, the temporary file of a killed write"
     let nested := Trainer.RunCheckpoint.Store.io (directory / "nested" / "run")
     Trainer.RunCheckpoint.save nested 1 (ByteArray.empty.push 1)
     unless (← Trainer.RunCheckpoint.load nested) == some (ByteArray.empty.push 1) do
@@ -602,6 +641,145 @@ def checkRunCheckpoint : IO Unit := do
       throw <| IO.userError s!"the lock of a run directory: taken by another handle while held \
         {← during.get}, free after the action returned {afterReturn}, after it failed \
         {← lockable}"
+    -- A load shares the lock with other loads and holds it against saves until its bytes are read.
+    let during ← IO.mkRef (true, false)
+    discard <| Trainer.RunCheckpoint.load { store "shared" with
+      read := fun name => do
+        let handle ← IO.FS.Handle.mk (directory / "shared" / "lock") .read
+        let saves ← handle.tryLock
+        if saves then handle.unlock
+        let loads ← handle.tryLock (exclusive := false)
+        if loads then handle.unlock
+        during.set (saves, loads)
+        (store "shared").read name }
+    unless (← during.get) == (false, true) do
+      throw <| IO.userError s!"during a load, a save and another load can take the lock: \
+        {← during.get}"
+    -- The first saves of a directory run while a load reads it, which found no lock file yet: the
+    -- third removes the generation that the load chose, and the load reads again under the lock.
+    let saved ← IO.mkRef 0
+    let saveUpTo (steps : ℕ) : IO Unit := do
+      for n in List.range steps do
+        if (← saved.get) == n then
+          saved.set (n + 1)
+          Trainer.RunCheckpoint.save (store "first") (n + 1) (ByteArray.empty.push (n + 1).toUInt8)
+    let first ← Trainer.RunCheckpoint.load { store "first" with
+      current := do saveUpTo 1; (store "first").current
+      read := fun name => do saveUpTo 3; (store "first").read name }
+    unless first == some (ByteArray.empty.push 3) do
+      throw <| IO.userError "a load during the first saves of a directory: not the generation \
+        published last"
+
+/-- A save removes only what it supersedes. The user's own files, whose names begin like a
+generation's, keep their bytes over ten saves. A session at step 1 is refused by a directory that
+holds a generation of 1000 steps, whether `current` is missing, as in a copied directory, or names
+it: the error names the directory, the generation and both step counts, and every file but the lock
+keeps its name and bytes, and where nothing is published the error says to name the generation in
+`current`. A save at the steps of the newest generation, unpublished or published, is allowed, and
+so is one beside the unfinished file of a save of more steps, which it removes, and beside a whole
+generation of more steps that a stopped save left unpublished, which stays until a save has taken
+more steps. A folder with a generation's name is no generation. A run saved at steps 1, 2 and 3,
+continued by `Trainer.Session.loadRun` in a new session and saved at 4 and 5 keeps after each save
+the new generation and the one before it. -/
+def checkLaterGeneration : IO Unit :=
+  IO.FS.withTempDir fun directory => do
+    let store (name : String) := Trainer.RunCheckpoint.Store.io (directory / name)
+    let bytes (n : ℕ) : ByteArray := (toString n).toUTF8
+    -- The files of a directory with their bytes, by name, but for the lock.
+    let files (name : String) : IO (Array (String × ByteArray)) := do
+      let entries := (← (directory / name).readDir).filter (·.fileName != "lock")
+      let read ← entries.mapM fun entry => return (entry.fileName, ← IO.FS.readBinFile entry.path)
+      pure (read.qsort (·.1 < ·.1))
+    -- The step counts of the generations of a directory, in order.
+    let generations (name : String) : IO (Array ℕ) := do
+      let entries ← (directory / name).readDir
+      pure ((entries.filterMap (Trainer.RunCheckpoint.generationSteps? ·.fileName)).qsort (· < ·))
+    let users := ["run-2026-12-23.log", "run-config.json", "part-list-3", "run-5", "current.bak"]
+    IO.FS.createDir (directory / "users")
+    for name in users do
+      IO.FS.writeFile (directory / "users" / name) s!"the user's {name}"
+    for steps in List.range 10 do
+      Trainer.RunCheckpoint.save (store "users") (steps + 1) (bytes (steps + 1))
+    for name in users do
+      let path := directory / "users" / name
+      unless (← path.pathExists) && (← IO.FS.readFile path) == s!"the user's {name}" do
+        throw <| IO.userError s!"ten saves removed or changed the user's {name}"
+    unless (← generations "users") == #[9, 10] do
+      throw <| IO.userError "ten saves: not the last generation and the one before it"
+    let trainer := Trainer.create mlp
+      { backend := .maintained .cpu, seed := 3, optimizer := optim.adam { lr := 0.01 } }
+    let fresh ← trainer.open
+    fresh.step (batch := true) (batch 0)
+    for (name, published) in [("copied", false), ("published", true)] do
+      IO.FS.createDir (directory / name)
+      IO.FS.writeBinFile (directory / name / "run-1000-7") (bytes 1000)
+      IO.FS.writeBinFile (directory / name / "run-900-6") (bytes 900)
+      IO.FS.writeFile (directory / name / "run-config.json") "{}"
+      if published then IO.FS.writeFile (directory / name / "current") "run-1000-7\n"
+      let before ← files name
+      let some message ← Harness.failure (fresh.saveRun (directory / name))
+        | throw <| IO.userError s!"{name}: a save after 1 step into a directory of 1000 returned"
+      unless message.contains s!"{directory / name} holds run-" &&
+          message.contains "0 steps, and this save is after 1:" && message.contains "loadRun" &&
+          message.contains "write its name into the file `current`" == !published do
+        throw <| IO.userError s!"{name}: a save after 1 step was refused with \"{message}\""
+      -- One step short of the newest generation, which the error then names.
+      Harness.refuses s!"{name}: a save after 999 steps"
+        s!"{directory / name} holds run-1000-7, saved after 1000 steps, and this save is after 999:"
+        (Trainer.RunCheckpoint.save (store name) 999 (bytes 999))
+      unless (← files name) == before do
+        throw <| IO.userError s!"{name}: a refused save wrote or removed a file"
+      -- The newest generation's own step count, twice: beside it, then beside its successor.
+      for _ in [0, 1] do
+        Trainer.RunCheckpoint.save (store name) 1000 (bytes 1001)
+        unless (← Trainer.RunCheckpoint.load (store name)) == some (bytes 1001) do
+          throw <| IO.userError s!"{name}: a save at the newest step count is not published"
+    -- A save killed in its write at 1000 steps leaves no generation of 1000 steps.
+    Trainer.RunCheckpoint.save (store "killed") 900 (bytes 900)
+    IO.FS.writeFile (directory / "killed" / "run-1000-7.tmp-8") "1"
+    Trainer.RunCheckpoint.save (store "killed") 950 (bytes 950)
+    unless (← generations "killed") == #[900, 950] &&
+        !(← (directory / "killed" / "run-1000-7.tmp-8").pathExists) do
+      throw <| IO.userError "a save after a killed one: not its generation and the one before it"
+    -- A save killed at 100 steps between its write and its publication: the run goes on from 90.
+    Trainer.RunCheckpoint.save (store "stopped") 90 (bytes 90)
+    IO.FS.writeBinFile (directory / "stopped" / "run-100-7") (bytes 100)
+    IO.FS.createDir (directory / "stopped" / "run-2026-12")
+    for (steps, kept) in [(95, #[90, 95, 100, 2026]), (99, #[95, 99, 100, 2026]),
+        (105, #[99, 105, 2026])] do
+      Trainer.RunCheckpoint.save (store "stopped") steps (bytes steps)
+      unless (← generations "stopped") == kept &&
+          (← Trainer.RunCheckpoint.load (store "stopped")) == some (bytes steps) do
+        throw <| IO.userError s!"a save at step {steps} beside an unpublished generation of step \
+          100: {← generations "stopped"}"
+    let mut session := fresh
+    for steps in [1, 2, 3, 4, 5] do
+      if steps == 4 then
+        session ← trainer.open
+        session.loadRun (directory / "normal")
+      if steps > 1 then session.step (batch := true) (batch (steps - 1))
+      session.saveRun (directory / "normal")
+      unless (← session.steps) == steps &&
+          (← generations "normal") == (if steps == 1 then #[1] else #[steps - 1, steps]) &&
+          (← files "normal").size == min steps 2 + 1 do
+        throw <| IO.userError s!"a run saved at step {steps}: not its generation and the one \
+          before it"
+
+/-- A run saved with `Trainer.Session.saveRun` and continued with `Trainer.Session.loadRun` in new
+sessions ends with the parameter and optimizer-state bits of a run that never stopped, for every
+optimizer on CUDA and on the CPU with dropout: on CUDA every one keeps its state on the GPU, Adam,
+AdamW, Muon and SOAP in their own histories and SGD with momentum, AdaGrad, RMSProp, Adadelta and
+plain SGD in the history of their entrywise rule. Adam also runs with dropout on CUDA (the random
+counter carries over), and Adam and SGD with momentum with a binary32 master and a bfloat16 compute
+format. A save before the first step, a directory whose `current` names no run, a run saved with
+another learning rate and a damaged generation are rejected, and a run saved with a custom objective
+continues under its name, with the bits it was saved with, and is rejected under another name and
+under the built-in objective of the same loss. A run is rejected by a model of the same state layout
+with another activation, and by one with dropout at another rate, whose forward differs in training
+mode only, and a run saved in binary32 is rejected by a typed binary64 session of the same trainer.
+-/
+def checkRunCheckpoint : IO Unit :=
+  IO.FS.withTempDir fun directory => do
     let run (model : nn.Builder (nn.Sequential [3] [1])) (optimizer : optim.Config)
         (device : Backend.Device) (mixed : Option Precision) (segments : List ℕ)
         (label : String) : IO (Array UInt64 × Array UInt64) := do
@@ -637,9 +815,9 @@ def checkRunCheckpoint : IO Unit := do
     let named (names : List String) := optimizers.filter fun (name, _) => names.contains name
     let mut count := 0
     for (device, mixed, model, what, chosen) in [
-        (Backend.Device.cuda, none, mlp, "CUDA", optimizers),
-        (.cuda, none, dropped, "CUDA, dropout", named ["Adam"]),
-        (.cuda, some Precision.bfloat16, mlp, "CUDA, bfloat16 compute",
+        ((← Harness.Runtime.device), none, mlp, "CUDA", optimizers),
+        ((← Harness.Runtime.device), none, dropped, "CUDA, dropout", named ["Adam"]),
+        ((← Harness.Runtime.device), some Precision.bfloat16, mlp, "CUDA, bfloat16 compute",
           named ["Adam", "SGD with momentum"]),
         (.cpu, none, dropped, "CPU, dropout", optimizers)] do
       for (name, optimizer) in chosen do
@@ -655,8 +833,9 @@ def checkRunCheckpoint : IO Unit := do
       CUDA and on the CPU with dropout; Adam with dropout on CUDA; Adam and SGD with momentum \
       with bfloat16 compute)"
     -- Learning rates that `repr` prints alike: the settings compare their bits.
+    let device ← Harness.Runtime.device
     let session (lr : Float) := (Trainer.create mlp
-      { backend := .maintained .cuda, seed := 3, deterministic := true
+      { backend := .maintained device, seed := 3, deterministic := true
         optimizer := optim.adam { lr } }).open
     let saved ← session 1e-7
     let early ← try saved.saveRun (directory / "early"); pure false catch _ => pure true
@@ -674,12 +853,13 @@ def checkRunCheckpoint : IO Unit := do
     for (optimizer, what) in [(optim.adam { lr := 3e-7 }, "another learning rate"),
         (optim.sgd { lr := 1e-7, momentum := some 0.9 }, "another optimizer")] do
       let other ← (Trainer.create mlp
-        { backend := .maintained .cuda, seed := 3, deterministic := true, optimizer }).open
+        { backend := .maintained device, seed := 3, deterministic := true
+          optimizer }).open
       let refused ← try other.loadRun (directory / "rate"); pure false catch _ => pure true
       unless refused do
         throw <| IO.userError s!"a run saved with {what} loaded"
     let custom (objective : autograd.Model.Loss [1] (.value [1])) := (Trainer.create mlp
-      { backend := .maintained .cuda, seed := 3, deterministic := true
+      { backend := .maintained device, seed := 3, deterministic := true
         optimizer := optim.adam { lr := 1e-7 }, objective }).open
     let named ← custom (.custom "squared error" squaredError)
     named.step (batch := true) (batch 0)
@@ -699,7 +879,7 @@ def checkRunCheckpoint : IO Unit := do
     -- Models of the state layouts of `mlp` and of `dropped` that compute otherwise: another
     -- activation, and dropout at another rate, whose evaluation forward is `dropped`'s.
     let modelSession (model : nn.Builder (nn.Sequential [3] [1])) := (Trainer.create model
-      { backend := .maintained .cuda, seed := 3, deterministic := true
+      { backend := .maintained device, seed := 3, deterministic := true
         optimizer := optim.adam { lr := 1e-7 } }).open
     let rated : nn.Builder (nn.Sequential [3] [1]) :=
       nn.Sequential![nn.linear 3 40, nn.op .tanh, nn.dropout (shape := [40]) 0.25, nn.linear 40 1]
@@ -755,10 +935,10 @@ and Adadelta. After two Adam steps the last array holds, for each of the four pa
 count `2` and the two bias-correction powers the next step reads, `CUDAAdamConfig.power` of each
 beta at step `2`, on the GPU and in the host state of a CPU run alike. -/
 def checkOptimizerValues : IO Unit := do
-  let words (optimizer : optim.Config) (device : Backend.Device := .cuda) :
+  let words (optimizer : optim.Config) (device : IO Backend.Device := Harness.Runtime.device) :
       IO (Array (Array UInt64)) := do
     let session ← (Trainer.create mlp
-      { backend := .maintained device, seed := 3, deterministic := true, optimizer }).open
+      { backend := .maintained (← device), seed := 3, deterministic := true, optimizer }).open
     for b in List.range 2 do
       session.step (batch := true) (batch b)
     let out ← IO.mkRef #[]
@@ -784,8 +964,8 @@ def checkOptimizerValues : IO Unit := do
     { kind := .adam, beta1 := 0.9, beta2 := 0.999, eps := 1e-8, weightDecay := 0 }
   let expected := ((List.replicate 4 [2, config.power 0.9 2, config.power 0.999 2]).flatten.map
     Float.toBits).toArray
-  for device in [Backend.Device.cuda, .cpu] do
-    let last := (← words (optim.adam { lr := 0.01 }) device).back?
+  for device in [(← Harness.Runtime.device), .cpu] do
+    let last := (← words (optim.adam { lr := 0.01 }) (pure device)).back?
     unless last == some expected do
       throw <| IO.userError
         s!"Adam on {device.cliName}: the counts and powers read back are {last}, not {expected}"
@@ -794,7 +974,7 @@ def checkOptimizerValues : IO Unit := do
 bits of `Trainer.Session.state`. -/
 def checkStateValues : IO Unit := do
   let session ← (Trainer.create mlp
-    { backend := .maintained .cuda, seed := 3, deterministic := true
+    { backend := .maintained (← Harness.Runtime.device), seed := 3, deterministic := true
       optimizer := optim.adam { lr := 0.01 } }).open
   for b in List.range 2 do
     session.step (batch := true) (batch b)
@@ -808,7 +988,8 @@ def checkStateValues : IO Unit := do
 open TorchLean.LibTorch in
 /-- `meanUpdates` gives every pair the bits of its own `meanUpdate`, for buffers updated together
 and alone, and for means that are the results of an earlier `meanUpdates`, in its order (read
-where they are) or in another. The weight `1 / 3` rounds differently in binary64 and binary32. -/
+where they are) or in another, and one call launches one generated kernel for all of them. The
+weight `1 / 3` rounds differently in binary64 and binary32. -/
 def checkMeanUpdates : IO Unit := do
   let values (n : ℕ) (scale : Float) : IO Buffer :=
     Buffer.ofFloatArrayIO ⟨(Array.range n).map fun i => scale * (i.toFloat * 0.37 + scale).sin⟩
@@ -825,6 +1006,10 @@ def checkMeanUpdates : IO Unit := do
         throw <| IO.userError "running means updated together differ from those updated alone"
     pure together
   let first ← check means samples (1.0 / 3.0)
+  let (_, merge, _) ← Harness.CUDA.countOf fun _ => pure (Buffer.meanUpdates means samples 0.5)
+  unless merge == 1 do
+    throw <| IO.userError s!"running means updated together launched {merge} generated kernels, \
+      not one"
   let second ← check first means 0.25
   discard <| check second.reverse samples.reverse 0.2
 
@@ -832,7 +1017,8 @@ open TorchLean.LibTorch in
 /-- `adamSteps` gives every buffer the bits of its own `adamStep`: binary32 and binary64 buffers in
 one call, updated together and alone (one is larger than 16 MiB), at two pairs of denominators,
 with a decay and without, and from moments that are the results of an earlier `adamSteps`, in its
-order (read where they are) or in another. With `homes`, the buffers of index `i` are made on
+order (read where they are) or in another. One call launches three generated kernels for each
+dtype and pair of denominators, nine here. With `homes`, the buffers of index `i` are made on
 device `homes[i % homes.size]`, and every result must be on the device of its parameter;
 without, on the selected device. -/
 def checkAdamSteps (homes : Array UInt32 := #[]) : IO Unit := do
@@ -854,8 +1040,12 @@ def checkAdamSteps (homes : Array UInt32 := #[]) : IO Unit := do
     ⟨layout.mapIdx fun i _ => if i % 2 == 0 then 1 - 0.999 else 1 - 0.999 * 0.999⟩
   let step (decay : Option Float) (parameters gradients firstMoments secondMoments : Array Buffer)
       (first second : FloatArray) : IO (Array (Buffer × Buffer × Buffer)) := do
-    let together := Buffer.adamSteps parameters gradients firstMoments secondMoments
-      0.9 0.1 0.999 0.001 first second 1e-8 decay (-0.01)
+    let (together, launches, _) ← Harness.CUDA.countOf fun _ => pure <|
+      Buffer.adamSteps parameters gradients firstMoments secondMoments
+        0.9 0.1 0.999 0.001 first second 1e-8 decay (-0.01)
+    unless launches == 9 || !homes.isEmpty do
+      throw <| IO.userError s!"Adam steps taken together launched {launches} generated kernels, \
+        not nine"
     unless together.size == parameters.size do
       throw <| IO.userError "Adam steps taken together: wrong count"
     let inputs := parameters.zip (gradients.zip (firstMoments.zip (secondMoments.zip
@@ -881,12 +1071,20 @@ def checkAdamSteps (homes : Array UInt32 := #[]) : IO Unit := do
       (secondStep.map (·.2.1)).reverse (secondStep.map (·.2.2)).reverse (reverse first)
       (reverse second)
 
-/-- Run every check of this file. -/
+/-- Run the checks of this file that need no device: the blocks and the files of run checkpoints. -/
+def runHost : IO Unit := do
+  checkBlocks
+  checkRunDirectory
+  checkLaterGeneration
+  IO.println "  run directories: passed"
+
+/-- Run every other check of this file, on CUDA. -/
 def run : IO Unit := do
   IO.println "=== CUDA training steps ==="
   checkMeanUpdates
   checkAdamSteps
   checkRepeatable
+  checkDefaultReplay
   checkRunCheckpoint
   checkOptimizerValues
   checkStateValues

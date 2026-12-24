@@ -87,6 +87,28 @@ private theorem packRoundedNormal_binary64 (neg : Bool) (overflow : Model .binar
   rw [ite_eq_right (by omega), ite_eq_right (by simp; omega)]
   rfl
 
+/-- Packing `m * 2 ^ q` into binary64, as a subnormal or a normal by its exponent, gives its exact
+word when `m ≠ 0`, `log2 m ≤ 52`, `-1074 ≤ q` and `log2 m + q ≤ 1023`: the significand `r` is
+`m <<< (52 - log2 m)`, which both roundings below reach without rounding. -/
+private theorem packRounded_binary64 (neg : Bool) (zero overflow : Model .binary64) (m r : Nat)
+    (q : Int) (hm : m ≠ 0) (hlog : Nat.log2 m ≤ 52) (hq : -1074 ≤ q)
+    (htop : (Nat.log2 m : Int) + q ≤ 1023) (hr : r = m <<< (52 - Nat.log2 m)) :
+    (if (Nat.log2 m : Int) + q < -1022 then
+      Model.packRoundedSubnormal .binary64 neg zero (m <<< (q + 1074).toNat)
+    else Model.packRoundedNormal .binary64 neg overflow ((Nat.log2 m : Int) + q) r) =
+      if (Nat.log2 m : Int) + q < -1022 then
+        Model.ofFields .binary64 neg 0 (m <<< (q + 1074).toNat)
+      else
+        Model.ofFields .binary64 neg ((Nat.log2 m : Int) + q + 1023).toNat
+          (m <<< (52 - Nat.log2 m) - 2 ^ 52) := by
+  subst hr
+  split_ifs with hsub
+  · exact packRoundedSubnormal_binary64 _ _ _
+      (by rw [Nat.shiftLeft_eq]; exact Nat.mul_ne_zero hm (Nat.two_pow_pos _).ne')
+      (shiftLeft_lt_two_pow_of_log2_add_le _ _ _ (by omega))
+  · exact packRoundedNormal_binary64 _ _ _ _ (by omega) htop
+      (two_pow_le_shiftLeft_sub_log2 52 m hm) (shiftLeft_sub_log2_lt_two_pow 52 m hlog)
+
 /-- Nearest-even rounding into binary64 gives the exact word of `m * 2 ^ q` when `m ≠ 0`,
 `log2 m ≤ 52`, `-1074 ≤ q`, and `log2 m + q ≤ 1023`. -/
 private theorem roundDyadicGeneral_binary64 (neg : Bool) (m : Nat) (q : Int) (hm : m ≠ 0)
@@ -97,8 +119,6 @@ private theorem roundDyadicGeneral_binary64 (neg : Bool) (m : Nat) (q : Int) (hm
       else
         Model.ofFields .binary64 neg ((Nat.log2 m : Int) + q + 1023).toNat
           (m <<< (52 - Nat.log2 m) - 2 ^ 52) := by
-  have hnlo := two_pow_le_shiftLeft_sub_log2 52 m hm
-  have hnhi : m <<< (52 - m.log2) < 2 ^ 53 := shiftLeft_sub_log2_lt_two_pow 52 m hlog
   have hk : q - FloatFormat.binary64.minSubnormalExponent = Int.ofNat (q + 1074).toNat := by
     rw [show FloatFormat.binary64.minSubnormalExponent = -1074 by decide, Int.ofNat_eq_natCast]
     omega
@@ -108,18 +128,11 @@ private theorem roundDyadicGeneral_binary64 (neg : Bool) (m : Nat) (q : Int) (hm
     show FloatFormat.binary64.minNormalExponent = -1022 by decide,
     show FloatFormat.binary64.fracWidth = 52 by rfl]
   rw [ite_eq_right (by omega)]
-  have hround : (if 52 ≤ m.log2 then FloatLib.Numerics.roundShiftRightEven m (m.log2 - 52)
-      else m <<< (52 - m.log2)) = m <<< (52 - m.log2) := by
-    split_ifs with h
-    · rw [show m.log2 - 52 = 0 by omega, show 52 - m.log2 = 0 by omega,
-        FloatLib.Numerics.roundShiftRightEven_zero, Nat.shiftLeft_zero]
-    · rfl
-  rw [hround]
-  split_ifs with hsub
-  · exact packRoundedSubnormal_binary64 _ _ _
-      (by rw [Nat.shiftLeft_eq]; exact Nat.mul_ne_zero hm (Nat.two_pow_pos _).ne')
-      (shiftLeft_lt_two_pow_of_log2_add_le _ _ _ (by omega))
-  · exact packRoundedNormal_binary64 _ _ _ _ (by omega) htop hnlo hnhi
+  refine packRounded_binary64 neg _ _ m _ q hm hlog hq htop ?_
+  split_ifs with h
+  · rw [show m.log2 - 52 = 0 by omega, show 52 - m.log2 = 0 by omega,
+      FloatLib.Numerics.roundShiftRightEven_zero, Nat.shiftLeft_zero]
+  · rfl
 
 /-- Rounding the magnitude up into binary64 gives the exact word of `m * 2 ^ q` under the
 conditions of `roundDyadicGeneral_binary64`. -/
@@ -131,8 +144,6 @@ private theorem roundDyadicMagnitudeUp_binary64 (neg : Bool) (m : Nat) (q : Int)
       else
         Model.ofFields .binary64 neg ((Nat.log2 m : Int) + q + 1023).toNat
           (m <<< (52 - Nat.log2 m) - 2 ^ 52) := by
-  have hnlo := two_pow_le_shiftLeft_sub_log2 52 m hm
-  have hnhi : m <<< (52 - m.log2) < 2 ^ 53 := shiftLeft_sub_log2_lt_two_pow 52 m hlog
   have hk : q - FloatFormat.binary64.minSubnormalExponent = Int.ofNat (q + 1074).toNat := by
     rw [show FloatFormat.binary64.minSubnormalExponent = -1074 by decide, Int.ofNat_eq_natCast]
     omega
@@ -143,18 +154,11 @@ private theorem roundDyadicMagnitudeUp_binary64 (neg : Bool) (m : Nat) (q : Int)
   simp only [Int.ofNat_eq_natCast, Nat.shiftLeft_eq',
     show FloatFormat.binary64.minSubnormalExponent = -1074 by decide]
   rw [ite_eq_right (by omega), ite_eq_right (by omega)]
-  have hround : (if m.log2 ≥ 52 then FloatLib.Numerics.shiftRightCeil m (m.log2 - 52)
-      else m <<< (52 - m.log2)) = m <<< (52 - m.log2) := by
-    split_ifs with h
-    · rw [show m.log2 - 52 = 0 by omega, show 52 - m.log2 = 0 by omega,
-        FloatLib.Numerics.shiftRightCeil_zero, Nat.shiftLeft_zero]
-    · rfl
-  rw [hround]
-  split_ifs with hsub
-  · exact packRoundedSubnormal_binary64 _ _ _
-      (by rw [Nat.shiftLeft_eq]; exact Nat.mul_ne_zero hm (Nat.two_pow_pos _).ne')
-      (shiftLeft_lt_two_pow_of_log2_add_le _ _ _ (by omega))
-  · exact packRoundedNormal_binary64 _ _ _ _ (by omega) htop hnlo hnhi
+  refine packRounded_binary64 neg _ _ m _ q hm hlog hq htop ?_
+  split_ifs with h
+  · rw [show m.log2 - 52 = 0 by omega, show 52 - m.log2 = 0 by omega,
+      FloatLib.Numerics.shiftRightCeil_zero, Nat.shiftLeft_zero]
+  · rfl
 
 /-- Rounding the magnitude down into binary64 gives the exact word of `m * 2 ^ q` under the
 conditions of `roundDyadicGeneral_binary64`. -/

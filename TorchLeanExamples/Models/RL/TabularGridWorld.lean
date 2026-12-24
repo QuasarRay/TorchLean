@@ -28,6 +28,7 @@ scripts/lake.sh exe torchlean tabular_gridworld
 
 namespace TorchLeanExamples.Models.RL.TabularGridWorld
 open TorchLean
+open TorchLean.Options.Words
 open TorchLean.RL.Tabular (Rule rules)
 open TorchLeanExamples.Models.RL.DynamicProgramming (mdp episodeReturn)
 
@@ -53,7 +54,7 @@ def greedyReturn (rule : Rule) (s : RL.Tabular.State Float (4 * 4) 4) : Float :=
 /-- Train every rule from seed `0` and print its TD errors and greedy return. -/
 def run : IO Unit := do
   IO.println s!"{exeName}: begin"
-  IO.println s!"  zero table greedy return: {greedyReturn .qLearning .zero}"
+  IO.println s!"  zero table greedy return: {greedyReturn qLearning RL.Tabular.State.zero}"
   for rule in rules do
     let (s, errors) := RL.Tabular.train (mdp Float) rule config 0
     let blocks := (List.range 10).filterMap fun b => blockMean? errors (20 * b) 20

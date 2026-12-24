@@ -97,6 +97,28 @@ jobs:
           curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
+      # The dependencies and TorchLean's build that the CI workflow saved (ci.yml), so that the API
+      # documentation starts from them. This workflow saves neither.
+      - name: Restore dependencies
+        if: steps.plan.outputs.rebuild == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .lake/packages
+          key: lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            lean-packages-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+
+      - name: Restore TorchLean build
+        if: steps.plan.outputs.rebuild == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/torchlean/build
+          key: torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json') }}-
+            torchlean-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
+
       - name: Get Mathlib cache
         if: steps.plan.outputs.rebuild == 'true'
         run: |

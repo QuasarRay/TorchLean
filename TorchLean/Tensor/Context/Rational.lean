@@ -85,5 +85,6 @@ scoped instance instLawfulContextRat : LawfulContext ℚ where
   defaultEpsilon_pos := by
     show (0 : ℚ) < 1 / 1000000
     norm_num
+  unitBelow_iff _ _ _ := decide_eq_true_iff
 
 end TorchLean.RationalAlgebraic

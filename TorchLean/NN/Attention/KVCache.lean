@@ -32,13 +32,13 @@ both:
 So for every head, every length, scale and width, decoding one or more positions at a time with
 the cache gives the attention of recomputing the whole prefix. In floating point the step is the
 same computation as the full pass's row (same products, same reduction order), and the prefix
-fact holds up to the blocked keys' zero terms; the CUDA test `TorchLeanTest.Models.Decode` measures
+fact holds up to the blocked keys' zero terms; the private test suite measures
 both for whole stacks.
 
 Scope: the attention core of one head (scores, masked softmax, value product). That the projection
 of the queries, keys and values, the head split and merge, the normalizations and the feed-forward
 networks act on each position alone, which carries these facts from the core to a layer and a
-stack, is not proved here; `TorchLeanTest.Models.Decode` checks the layer and stack programs of
+stack, is not proved here; the private test suite checks the layer and stack programs of
 `TorchLean.Transformer` against the full forward pass on CUDA.
 -/
 

@@ -23,9 +23,10 @@ it imports are the TRUST list, every other torch symbol it imports, apart from f
 standard library, is under "Unstable Remainder", and it does not link the CUDA runtime. The imports
 that are not torch's may be the C and C++ runtimes', Lean's runtime's, the CUDA driver API's and
 NVRTC's, and with `--rocm`, for a bridge built for a ROCm torch, the HIP runtime's and hipRTC's.
-With both options, the libraries of the torch package define every torch symbol the bridge imports,
-so the bridge loads with them. `scripts/lake.sh lint` runs the source checks, and the build runs
-`--torch` and `--library` on the library it builds.
+With `--cpu`, for a bridge built for the CPU alone, the library may import fewer of the listed
+names. With both options, the libraries of the torch package define every torch symbol the bridge
+imports, so the bridge loads with them. `scripts/lake.sh lint` runs the source checks, and the build
+runs `--torch` and `--library` on the library it builds.
 
 Each bullet of a TRUST list names its entries in code spans, then gives one reason for all of them
 after a colon: `- `a`, `b`: reason`.
@@ -386,9 +387,11 @@ def check_exports(library: Path, torch: Path, rocm: bool) -> list[str]:
             for name in shims + others if name not in defined]
 
 
-def check_library(library: Path, trust: dict[str, list[str]], rocm: bool) -> list[str]:
+def check_library(library: Path, trust: dict[str, list[str]], rocm: bool,
+                  cpu: bool) -> list[str]:
     """A built bridge's operators, shims and torch imports against the table and TRUST, for a ROCm
-    build if `rocm`."""
+    build if `rocm`; for a build for the CPU alone (`cpu`), which has no CUDA calls, only that TRUST
+    lists each import."""
     data = library.read_bytes()
     keys = [key(schema) for schema in read_table()]
     named = sorted({(op + b"." + overload if overload else op).decode()
@@ -399,12 +402,15 @@ def check_library(library: Path, trust: dict[str, list[str]], rocm: bool) -> lis
                for name in sorted({op.decode() for op in LIBRARY_OPERATOR_RE.findall(data)})
                if name not in operators]
     shims, others = torch_imports(library, rocm)
-    errors += compare(shims, trust.get(SHIMS, []), f"the imports of {library.name}",
+    def listed(title: str, found: list[str]) -> list[str]:
+        return [name for name in trust.get(title, []) if not cpu or name in found]
+
+    errors += compare(shims, listed(SHIMS, shims), f"the imports of {library.name}",
                       f"TRUST's {SHIMS}")
     demangled = tool("c++filt", stdin="".join(name + "\n" for name in others)).splitlines()
     torch_names = {without_parameters(symbol) for symbol in demangled
                    if not (STANDARD_RE.match(symbol) and not TORCH_NAMESPACE_RE.search(symbol))}
-    errors += compare(sorted(torch_names), trust.get(UNSTABLE, []),
+    errors += compare(sorted(torch_names), listed(UNSTABLE, sorted(torch_names)),
                       f"the imports of {library.name}", f"TRUST's {UNSTABLE}")
     for line in tool("readelf", "-d", str(library)).splitlines():
         needed = re.search(r"\(NEEDED\).*\[(libcudart[^\]]*)\]", line)
@@ -419,6 +425,8 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--torch", type=Path, help="a torch package or LibTorch SDK directory")
     parser.add_argument("--library", type=Path, help="a built libtorchlean_libtorch.so")
+    parser.add_argument("--cpu", action="store_true",
+                        help="the library is built for the CPU alone (scripts/libtorch_build.py)")
     parser.add_argument("--rocm", action="store_true",
                         help="the library is built for a ROCm torch and imports the HIP runtime")
     parser.add_argument("--write", action="store_true",
@@ -443,7 +451,7 @@ def main() -> int:
         if args.torch:
             errors += check_registry(args.torch, trust)
         if args.library:
-            errors += check_library(args.library, trust, args.rocm)
+            errors += check_library(args.library, trust, args.rocm, args.cpu)
         if args.torch and args.library:
             errors += check_exports(args.library, args.torch, args.rocm)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

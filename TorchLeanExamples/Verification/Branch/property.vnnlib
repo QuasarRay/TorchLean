@@ -1,0 +1,14 @@
+; Unsafe: y0 - y1 <= 1.7 somewhere on the box [-1, 1]^2, or y0 <= -1.0 and y1 <= -14.0.
+(declare-const X_0 Real)
+(declare-const X_1 Real)
+(declare-const Y_0 Real)
+(declare-const Y_1 Real)
+
+(assert (>= X_0 -1.0))
+(assert (<= X_0 1.0))
+(assert (>= X_1 -1.0))
+(assert (<= X_1 1.0))
+
+(assert (or
+  (and (<= Y_0 (- Y_1 -1.7)))
+  (and (<= Y_0 -1.0) (<= Y_1 -14.0))))

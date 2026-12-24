@@ -9,6 +9,7 @@ module
 public import TorchLean.NN.PyTorch.Export
 public import TorchLean.NN.IR.Eval
 public import TorchLean.NN.IR.Lowered
+public import TorchLean.Tensor.Op.Schedule
 
 /-!
 # PyTorch code generation
@@ -52,10 +53,11 @@ outputs are `torch.long` tensors, as PyTorch returns them.
 
 A constant that `forward` reads as a tensor, or that is an output, becomes an attribute. A constant
 that reads slot `k` of the model's state (`LoweredGraph.state`) is `state_{k}`, set once however
-often the slot is read, so that every read sees one tensor: an `nn.Parameter` when the slot is
-trainable and a buffer otherwise. Every other constant `i` is the buffer `const_{i}`. So a graph
-without state reads, such as one built or imported without a model, has no parameters and the
-training script takes no step; nor does it where the loss has no path to a parameter. A
+often the slot is read, so that every read sees one tensor: an `nn.Parameter` when the slot's role
+is trainable (`StateRead.trainable`) and a buffer otherwise. Every other constant `i` is the buffer
+`const_{i}`. So a graph without state reads, such as one built or imported without a model, has no
+parameters and the training script takes no step; nor does it where the loss has no path to a
+parameter. A
 normalization's epsilon that is a constant is written as a literal, unless the constant has an
 attribute: an epsilon that reads a slot is `state_{k}`, so loading the state changes it.
 
@@ -85,13 +87,21 @@ divides an empty fiber's sum by one, while `torch.mean` returns a NaN there. The
 of empty inputs is the sum `+0` too, where `mse_loss` returns a NaN. `topk` is the first `k`
 entries of the stable sort, as `torch.topk` doesn't keep the index order of ties. A flip lists each
 of its axes once, since `Tensor.flip` reverses an axis listed twice only once and `torch.flip`
-rejects a repeated axis. A random node reads the buffer `draws_{i}`, which holds the draws of the
+rejects a repeated axis. A uniform node reads the buffer `draws_{i}`, which holds the draws of the
 exported key (`Random.uniform` at the node's shape, exact in binary64 and rounded once into the
-module's dtype). A Bernoulli mask compares its keep probability with them as `Random.keepBit` does.
+module's dtype). A Bernoulli node reads the buffer `words_{i}`, its 32-bit draws as integers, which
+a module's `to` leaves as they are, and keeps an entry where the draw is below `2^32` times the keep
+probability, both in binary64, where both are exact, as `Random.keepBit` compares exact values.
 A broadcast iota reads the buffer `iota_{i}`, which holds its indices, so they follow the module to
-its device without an input. A truncating division is the floor of the exact quotient `|a| / |b|`
-with the sign of `a / b`, as the operator computes it, since `rounding_mode='trunc'` truncates the
-rounded quotient: `10` at `(1, 0.1)`, where the operator returns `9`.
+its device without an input. The movements, `select`, `gather`, `sort`, the comparisons and the
+sums, products and extrema are written alike at a floating-point, an integer and a Boolean element
+type. Integer sums, products and negations wrap at the width in both. An index input held in an
+integer type (`decodeIndex`) is converted to `torch.long`, with its bound in place of a negative
+index: PyTorch reads a negative index from the end, where `Graph.eval` fails, and fails at the
+bound, as `Graph.eval` does. The module fails where the index is read, so an index out of range
+that nothing reads does not fail there. A truncating division is the floor of the exact quotient
+`|a| / |b|` with the sign of `a / b`, as the operator computes it, since `rounding_mode='trunc'`
+truncates the rounded quotient: `10` at `(1, 0.1)`, where the operator returns `9`.
 
 ## Rows that use PyTorch's kernels
 
@@ -104,10 +114,14 @@ can differ from `Graph.eval`'s left folds. The functions of the C library, such 
 and the special functions, are PyTorch's kernels, and autograd multiplies `g` by the rounded
 `exp x` where `Op.exp`'s pullback rounds `exp x * g` once (`Context.expMul`). Autograd's gradient of
 `torch.frexp` divides by the power of two of the exponent computed in binary32, which overflows or
-underflows where `Op.frexp`'s pullback `ldexp 1 (-e)` does not. A reduction, mean, matrix product,
-scaled matrix product, contraction, pool or cumulative sum, product, maximum or minimum in an order
-other than the left fold (`Tensor.ReduceOrder`) is rejected at either setting, as PyTorch fixes no
-order.
+underflows where `Op.frexp`'s pullback `ldexp 1 (-e)` does not. A row that is one PyTorch kernel
+doing all of its operator's ordered reductions, a sum or mean over axes, a matrix product, scaled
+matrix product, contraction, convolution, pool or cumulative sum or product
+(`kernelHoldsOrder`), is the same in every order of the node (`Tensor.ReduceOrder`), since that
+kernel adds in its own order, so at `nativeKernels := true` a node in any order is written as its
+row in the left fold, as the dense products of a recorded `rfft` and `irfft` are. Any other
+operator in an order other than the left fold is rejected at either setting, as its row computes
+the left fold or PyTorch fixes no order.
 
 The gradients of these rows differ from the pullbacks at special values. At a NaN operand
 `torch.maximum` and `torch.minimum` give the whole gradient to both operands, where the operators
@@ -167,7 +181,7 @@ graphs that `Graph.tangent` builds by default have no `mulDivJet` node.
 Emission fails with an `Except String` message in the following cases. The graph fails
 `Graph.check`, which every `LoweredGraph` is checked against here, since its fields are not checked
 when it is built. A constant node's payload is missing or does not read at the node's port
-(`Port.read`). `forward` reads an integer constant. The state reads list a node twice or a node
+(`Port.read`). The state reads list a node twice or a node
 that is not a constant, read one slot as two tensors or with two trainabilities, or make a Boolean
 or index constant trainable. With `includeTrainingSkeleton`, the training script would not run: the
 graph does not have exactly one output at a floating-point port, or lacks an input at a
@@ -178,6 +192,10 @@ calls.
 
 The emitter also rejects `custom`, a convolution, pooling or scatter outside the translated forms,
 and every operator without a row, with a message that names the node and the codec tag. It rejects
+an operator with a port, and `forward` reading a constant, of an integer type other than the
+signed ones of 8, 16, 32 and 64 bits and the unsigned one of 8 bits, for which PyTorch has no
+dtype or leaves out kernels, and an index encoded in a type that cannot hold every index below its
+bound, where the operator fails at such an index and PyTorch's conversion wraps it. It rejects
 forms that PyTorch rejects or evaluates differently: a convolution without input or output channels
 or without a window position along a spatial axis, a three-axis average pooling with an input
 extent below the kernel's, a layer normalization over no axes or over an empty axis, a batch
@@ -237,8 +255,22 @@ def localName (r : Ref) : String :=
 private def tuple (xs : List String) : String :=
   if xs.isEmpty then "()" else s!"({", ".intercalate xs},)"
 
+/-- PyTorch's dtype of the words of `width` bits of an integer type, or `none` for a type without
+one, or one for which PyTorch leaves out the kernels of sums, comparisons and selections, as it
+does for `torch.uint16`, `torch.uint32` and `torch.uint64`. -/
+private def integerDtype? (signed : Bool) (width : Nat) : Option String :=
+  if signed && [8, 16, 32, 64].contains width then some s!"torch.int{width}"
+  else if !signed && width == 8 then some "torch.uint8"
+  else none
+
+/-- The error for an integer type without a dtype. -/
+private def integerDtype (signed : Bool) (width : Nat) : Except String String :=
+  (integerDtype? signed width).elim
+    (throw s!"PyTorch has no kernels for {if signed then "signed" else "unsigned"} integers of \
+      {width} bits") pure
+
 /-- The `__init__` expression of a constant, with its entries when it has a value, frozen or
-detached port. An integer constant is rejected. -/
+detached port. -/
 private def constExpr : ErasedValue Float → Except String (String × Option (Array Float))
   | ⟨⟨.value, s⟩, t⟩ => pure (tensorExpr (flatListLiteral t) s, some (Tensor.to t (Array Float)))
   | ⟨⟨.frozen, s⟩, t⟩ => pure (tensorExpr (flatListLiteral t) s, some (Tensor.to t (Array Float)))
@@ -253,7 +285,12 @@ private def constExpr : ErasedValue Float → Except String (String × Option (A
       let listed := ", ".intercalate (entries.toList.map toString)
       pure (s!"torch.tensor([{listed}], dtype=torch.long)" ++
         s!".reshape({shapeLiteral (Port.irShape ⟨.index bounds, s⟩)})", none)
-  | ⟨⟨.integer _ _, _⟩, _⟩ => throw "IR→PyTorch: an integer constant has no export"
+  | ⟨⟨.integer signed width, s⟩, t⟩ => do
+      let entries := (Tensor.to t (Array (BitVec width))).map fun w =>
+        toString (Word.toInteger signed w)
+      let dtype ← (integerDtype signed width).mapError (s!"IR→PyTorch: {·}")
+      pure (s!"torch.tensor([{", ".intercalate entries.toList}], dtype={dtype})" ++
+        s!".reshape({shapeLiteral s})", none)
 
 /-- The Python literal of a scalar constant at a value or frozen port. -/
 private def scalarLiteral? : ErasedValue Float → Option String
@@ -266,7 +303,7 @@ constant without an attribute: input `3` of a layer normalization or of a batch 
 batch statistics and input `5` of a running batch normalization. -/
 private def literalInput : Operator → Nat → Bool
   | ⟨_, _, .layerNorm ..⟩, k => k == 3
-  | ⟨_, _, .batchNorm _⟩, k => k == 3
+  | ⟨_, _, .batchNorm ..⟩, k => k == 3
   | ⟨_, _, .batchNormRunning _⟩, k => k == 5
   | _, _ => false
 
@@ -289,6 +326,14 @@ private def bindings.drawsLine (i : Nat) (s : Shape) (key : UInt64) : String :=
   indent 4 <| s!"self.register_buffer(\"draws_{i}\", " ++
     s!"{tensorExpr (flatListLiteral (Random.uniform (α := Float) key (s := s))) s})"
 
+/-- The `__init__` line of the buffer `words_{i}`: the 32-bit draws `Random.sampleNat key j` at the
+row-major indices `j` of the shape `s` that `Random.bernoulli` compares for a Bernoulli node of key
+`key`, as a `torch.long` tensor. -/
+private def bindings.wordsLine (i : Nat) (s : Shape) (key : UInt64) : String :=
+  let words := (List.range s.size).map fun j => toString (Random.sampleNat key j)
+  indent 4 <| s!"self.register_buffer(\"words_{i}\", torch.tensor([{", ".intercalate words}], " ++
+    s!"dtype=torch.long).reshape({shapeLiteral s}))"
+
 /-- The `__init__` line of the buffer `iota_{i}`: the indices along axis `d` at the shape `s`, the
 output of the broadcast iota node `i`. A buffer moves with the module, so `forward` places the
 indices on the module's device without reading an input. -/
@@ -301,8 +346,9 @@ private def bindings.iotaLine (i : Nat) (s : Shape) (d : Fin s.rank) : String :=
 them. A constant read at an input other than an epsilon, read as an epsilon where it reads a slot
 of `state`, or an output, is bound: a read of slot `k` of `state` to `state_{k}`, set at the slot's
 first bound read, an `nn.Parameter` when the slot is trainable and a buffer otherwise, and every
-other constant `i` to the buffer `const_{i}`. The draws of each random node are the buffer
-`draws_{i}` (`bindings.drawsLine`) and the indices of each broadcast iota the buffer `iota_{i}`
+other constant `i` to the buffer `const_{i}`. The draws of each uniform node are the buffer
+`draws_{i}` (`bindings.drawsLine`), those of each Bernoulli node the buffer `words_{i}`
+(`bindings.wordsLine`), and the indices of each broadcast iota the buffer `iota_{i}`
 (`bindings.iotaLine`). Errors: a state read of no constant node or of a node read before, and a
 slot whose reads differ in their tensor or trainability or that is trainable at a Boolean or index
 port. -/
@@ -346,7 +392,7 @@ private def bindings (g : Graph) (P : Payload Float) (state : Array StateRead) :
               bound := bound.insert i name
     | some (.op ⟨_, _, .rand (s := s) key⟩ _) => lines := lines.push (bindings.drawsLine i s key)
     | some (.op ⟨_, _, .bernoulli (s := s) key⟩ _) =>
-        lines := lines.push (bindings.drawsLine i s key)
+        lines := lines.push (bindings.wordsLine i s key)
     | some (.op ⟨_, _, .broadcastedIota s d⟩ _) => lines := lines.push (bindings.iotaLine i s d)
     | _ => pure ()
   pure (bound, lines)
@@ -413,41 +459,48 @@ or mean over no axes, a replacing scatter, and `mulDiv` and `mulDivTangent`, who
 rows are PyTorch's kernels and autograd's gradients, and `emit` writes them only at
 `nativeKernels := true`. -/
 def nativeRow? : Operator → Option String
-  | ⟨_, _, .reduce rop dims _ _⟩ =>
+  | ⟨_, _, .reduce rop dims _ _ .leftFold⟩ =>
       if dims.isEmpty then none
       else some <| match rop with
-        | .sum => "torch.sum adds in PyTorch's order, not the left fold"
+        | .sum => "torch.sum adds in PyTorch's order, not the node's"
         | .prod => "the gradient of the product is autograd's, grouped otherwise than the pullback"
         | .max | .min => "torch.amax and torch.amin give a NaN extremum and a nonfinite seed other \
             gradients than the reduction"
-  | ⟨_, _, .mean dims _⟩ =>
-      if dims.isEmpty then none else some "torch.mean adds in PyTorch's order, not the left fold"
-  | ⟨_, _, .matmul ..⟩ | ⟨_, _, .linear⟩ | ⟨_, _, .contract ..⟩ =>
-      some "PyTorch's matrix product adds in its own order, not the left fold"
+  | ⟨_, _, .mean dims _ .leftFold⟩ =>
+      if dims.isEmpty then none else some "torch.mean adds in PyTorch's order, not the node's"
+  | ⟨_, _, .matmul ..⟩ | ⟨_, _, .linear ..⟩ | ⟨_, _, .contract ..⟩ =>
+      some "PyTorch's matrix product adds in its own order, not the node's"
   | ⟨_, _, .scaledMatmul ..⟩ =>
       some "PyTorch's matrix product adds in its own order and is not replayed where it leaves \
         the range or absorbs a product"
-  | ⟨_, _, .mseLoss _⟩ => some "mse_loss adds in PyTorch's order and its gradient is autograd's"
-  | ⟨_, _, .maximum⟩ | ⟨_, _, .minimum⟩ =>
+  | ⟨_, _, .mseLoss ..⟩ => some "mse_loss adds in PyTorch's order and its gradient is autograd's"
+  | ⟨_, _, .maximum .scalar⟩ | ⟨_, _, .minimum .scalar⟩ =>
       some "at a NaN operand torch gives both operands the whole gradient, where each gets half"
   | ⟨_, _, .abs⟩ => some "torch's gradient is +0 at -0 and at a NaN, where the pullback keeps them"
   | ⟨_, _, .relu⟩ =>
       some "torch's gradient is g at a NaN and +0 below zero, where the pullback sends 0 * g"
   | ⟨_, _, .exp⟩ | ⟨_, _, .expm1⟩ =>
       some "autograd multiplies the rounded exponential, where the pullback rounds exp x * g once"
-  | ⟨_, _, .div .none⟩ =>
+  | ⟨_, _, .div .none .scalar⟩ =>
       some "autograd's gradient of the divisor is not the pullback's mulDivSquare"
   | ⟨_, _, .scatter (.reduce .sum _) ..⟩ =>
       some "index_put adds the updates in an unspecified order"
   | ⟨_, _, .frexp⟩ =>
       some "torch's gradient divides by the exponent's power of two in binary32, which overflows \
         or underflows where the pullback's ldexp does not"
-  | ⟨_, _, .reshape _⟩ | ⟨_, _, .permute ..⟩ | ⟨_, _, .flip _⟩ | ⟨_, _, .cat ..⟩
-  | ⟨_, _, .slice ..⟩ | ⟨_, _, .select⟩ | ⟨_, _, .broadcastedIota ..⟩ | ⟨_, _, .cast _⟩
-  | ⟨_, _, .eq⟩ | ⟨_, _, .ne⟩ | ⟨_, _, .lt⟩ | ⟨_, _, .le⟩ | ⟨_, _, .gt⟩ | ⟨_, _, .ge⟩
+  | ⟨_, _, .maximum (.integer ..)⟩ | ⟨_, _, .minimum (.integer ..)⟩
+  | ⟨_, _, .reshape ..⟩ | ⟨_, _, .permute ..⟩ | ⟨_, _, .flip ..⟩ | ⟨_, _, .cat ..⟩
+  | ⟨_, _, .slice ..⟩ | ⟨_, _, .select _⟩ | ⟨_, _, .broadcast (e := .bool) ..⟩
+  | ⟨_, _, .broadcast (e := .integer ..) ..⟩ | ⟨_, _, .pad (e := .bool) ..⟩
+  | ⟨_, _, .pad (e := .integer ..) ..⟩ | ⟨_, _, .gather (e := .bool) ..⟩
+  | ⟨_, _, .gather (e := .integer ..) ..⟩ | ⟨_, _, .broadcastedIota ..⟩ | ⟨_, _, .cast _⟩
+  | ⟨_, _, .encodeIndex ..⟩ | ⟨_, _, .decodeIndex ..⟩ | ⟨_, _, .bitwiseAnd⟩ | ⟨_, _, .bitwiseOr⟩
+  | ⟨_, _, .bitwiseXor⟩ | ⟨_, _, .bitwiseNot⟩
+  | ⟨_, _, .eq _⟩ | ⟨_, _, .ne _⟩ | ⟨_, _, .lt _⟩ | ⟨_, _, .le _⟩ | ⟨_, _, .gt _⟩ | ⟨_, _, .ge _⟩
   | ⟨_, _, .isNaN⟩ | ⟨_, _, .isInf⟩ | ⟨_, _, .isFinite⟩ | ⟨_, _, .logicalNot⟩
   | ⟨_, _, .logicalAnd⟩ | ⟨_, _, .logicalOr⟩ | ⟨_, _, .logicalXor⟩
-  | ⟨_, _, .add⟩ | ⟨_, _, .sub⟩ | ⟨_, _, .mul⟩ | ⟨_, _, .neg⟩ | ⟨_, _, .detach⟩
+  | ⟨_, _, .add _⟩ | ⟨_, _, .sub _⟩ | ⟨_, _, .mul _⟩ | ⟨_, _, .neg _⟩
+  | ⟨_, _, .detach⟩
   | ⟨_, _, .fmax⟩ | ⟨_, _, .fmin⟩ | ⟨_, _, .sort ..⟩ | ⟨_, _, .topk ..⟩
   | ⟨_, _, .topkMask ..⟩ | ⟨_, _, .rand ..⟩ | ⟨_, _, .bernoulli ..⟩
   | ⟨_, _, .scatter .replace ..⟩ | ⟨_, _, .mulDiv⟩ | ⟨_, _, .mulDivTangent⟩ => none
@@ -694,6 +747,10 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
       indent 4 s!"{out} = torch.where({negative}, -((-_m{id}) + 0.0), _m{id} + 0.0)"]
   let refuse (what : String) : Except String (Array String) :=
     throw s!"IR→PyTorch: node {id}: {what}"
+  let unheld := (o.1 ++ o.2.1).any fun
+    | ⟨.integer signed width, _⟩ => (integerDtype? signed width).isNone
+    | _ => false
+  if unheld then refuse "PyTorch has no kernels for the integer type of one of its ports" else
   match o with
   | ⟨_, _, .relu⟩ =>
       -- `torch.relu` returns `-0` at `-0`, where `Activation.relu` returns `+0`. Adding `+0` gives
@@ -704,7 +761,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .abs⟩ => pure (call "torch.abs")
   | ⟨_, _, .sin⟩ => pure (call "torch.sin")
   | ⟨_, _, .cos⟩ => pure (call "torch.cos")
-  | ⟨_, _, .neg⟩ => pure (call "torch.neg")
+  | ⟨_, _, .neg _⟩ => pure (call "torch.neg")
   | ⟨_, _, .log⟩ => pure (call "torch.log")
   | ⟨_, _, .square⟩ => pure (call "torch.square")
   | ⟨_, _, .reciprocal⟩ => pure (call "torch.reciprocal")
@@ -725,13 +782,15 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
       (match specialCall f orders xs.toList with
         | .ok rhs => pure (line rhs)
         | .error what => refuse what)
-  | ⟨_, _, .add⟩ => pure (call "torch.add")
-  | ⟨_, _, .sub⟩ => pure (call "torch.sub")
-  | ⟨_, _, .mul⟩ => pure (call "torch.mul")
-  | ⟨_, _, .maximum⟩ =>
+  | ⟨_, _, .add _⟩ => pure (call "torch.add")
+  | ⟨_, _, .sub _⟩ => pure (call "torch.sub")
+  | ⟨_, _, .mul _⟩ => pure (call "torch.mul")
+  | ⟨_, _, .maximum (.integer ..)⟩ => pure (call "torch.maximum")
+  | ⟨_, _, .minimum (.integer ..)⟩ => pure (call "torch.minimum")
+  | ⟨_, _, .maximum .scalar⟩ =>
       pure (extremum s!"torch.maximum({x 0}, {x 1})"
         s!"torch.signbit({x 0}) & torch.signbit({x 1})")
-  | ⟨_, _, .minimum⟩ =>
+  | ⟨_, _, .minimum .scalar⟩ =>
       pure (extremum s!"torch.minimum({x 0}, {x 1})"
         s!"torch.signbit({x 0}) | torch.signbit({x 1})")
   | ⟨_, _, .fmax⟩ =>
@@ -786,23 +845,23 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .hypot⟩ => pure (call "torch.hypot")
   | ⟨_, _, .copysign⟩ => pure (call "torch.copysign")
   | ⟨_, _, .pow .scalar _⟩ => pure (call "torch.pow")
-  | ⟨_, _, .div .none⟩ => pure (call "torch.div")
-  | ⟨_, _, .div .trunc⟩ =>
+  | ⟨_, _, .div .none .scalar⟩ => pure (call "torch.div")
+  | ⟨_, _, .div .trunc .scalar⟩ =>
       -- `rounding_mode='trunc'` truncates the rounded quotient, `10` at `(1, 0.1)`, where the
       -- operator floors the exact `|a| / |b|`, `9`, and copies the sign of `a / b`. An infinite
       -- quotient is kept, as torch's floor division gives a NaN at an infinite dividend.
       pure #[indent 4 s!"_q{id} = torch.div({x 0}, {x 1}, rounding_mode='trunc')",
         indent 4 <| s!"{out} = torch.where(torch.isinf(_q{id}), _q{id}, torch.copysign(" ++
           s!"torch.div(torch.abs({x 0}), torch.abs({x 1}), rounding_mode='floor'), _q{id}))"]
-  | ⟨_, _, .div .floor⟩ => pure (call "torch.div" ["rounding_mode='floor'"])
+  | ⟨_, _, .div .floor .scalar⟩ => pure (call "torch.div" ["rounding_mode='floor'"])
   | ⟨_, _, .mulDiv⟩ => pure (call "_MulDiv.apply")
   | ⟨_, _, .mulDivTangent⟩ => pure (call "_MulDivTangent.apply")
-  | ⟨_, _, .eq⟩ => pure (call "torch.eq")
-  | ⟨_, _, .ne⟩ => pure (call "torch.ne")
-  | ⟨_, _, .lt⟩ => pure (call "torch.lt")
-  | ⟨_, _, .le⟩ => pure (call "torch.le")
-  | ⟨_, _, .gt⟩ => pure (call "torch.gt")
-  | ⟨_, _, .ge⟩ => pure (call "torch.ge")
+  | ⟨_, _, .eq _⟩ => pure (call "torch.eq")
+  | ⟨_, _, .ne _⟩ => pure (call "torch.ne")
+  | ⟨_, _, .lt _⟩ => pure (call "torch.lt")
+  | ⟨_, _, .le _⟩ => pure (call "torch.le")
+  | ⟨_, _, .gt _⟩ => pure (call "torch.gt")
+  | ⟨_, _, .ge _⟩ => pure (call "torch.ge")
   | ⟨_, _, .isNaN⟩ => pure (call "torch.isnan")
   | ⟨_, _, .isInf⟩ => pure (call "torch.isinf")
   | ⟨_, _, .isFinite⟩ => pure (call "torch.isfinite")
@@ -810,27 +869,31 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .logicalAnd⟩ => pure (call "torch.logical_and")
   | ⟨_, _, .logicalOr⟩ => pure (call "torch.logical_or")
   | ⟨_, _, .logicalXor⟩ => pure (call "torch.logical_xor")
-  | ⟨_, _, .select⟩ => pure (call "torch.where")
+  | ⟨_, _, .bitwiseAnd⟩ => pure (call "torch.bitwise_and")
+  | ⟨_, _, .bitwiseOr⟩ => pure (call "torch.bitwise_or")
+  | ⟨_, _, .bitwiseXor⟩ => pure (call "torch.bitwise_xor")
+  | ⟨_, _, .bitwiseNot⟩ => pure (call "torch.bitwise_not")
+  | ⟨_, _, .select _⟩ => pure (call "torch.where")
   | ⟨_, _, .gelu .tanh⟩ => pure (call "torch.nn.functional.gelu" ["approximate='tanh'"])
   | ⟨_, _, .gelu .none⟩ => pure (call "torch.nn.functional.gelu" ["approximate='none'"])
-  | ⟨_, _, .cumsum d⟩ => pure (call "torch.cumsum" [s!"dim={d.val}"])
-  | ⟨_, _, .cumprod d⟩ => pure (call "torch.cumprod" [s!"dim={d.val}"])
-  | ⟨_, _, .softmax d⟩ => pure (call "torch.softmax" [s!"dim={d.val}"])
-  | ⟨_, _, .logSoftmax d⟩ => pure (call "torch.log_softmax" [s!"dim={d.val}"])
-  | ⟨_, _, .reshape (t := t) _⟩ => pure (call "torch.reshape" [s!"shape={shapeLiteral t}"])
-  | ⟨_, _, .permute perm _ _⟩ =>
+  | ⟨_, _, .cumsum d .leftFold⟩ => pure (call "torch.cumsum" [s!"dim={d.val}"])
+  | ⟨_, _, .cumprod d .leftFold⟩ => pure (call "torch.cumprod" [s!"dim={d.val}"])
+  | ⟨_, _, .softmax d .leftFold⟩ => pure (call "torch.softmax" [s!"dim={d.val}"])
+  | ⟨_, _, .logSoftmax d .leftFold⟩ => pure (call "torch.log_softmax" [s!"dim={d.val}"])
+  | ⟨_, _, .reshape (t := t) ..⟩ => pure (call "torch.reshape" [s!"shape={shapeLiteral t}"])
+  | ⟨_, _, .permute perm ..⟩ =>
       pure (call "torch.permute" [s!"dims={shapeLiteral (List.ofFn fun i => (perm i).val)}"])
-  | ⟨_, _, .flip ds⟩ =>
+  | ⟨_, _, .flip ds _⟩ =>
       -- `Tensor.flip` reverses an axis listed twice only once, and `torch.flip` rejects a repeated
       -- axis.
       pure (call "torch.flip" [s!"dims={shapeLiteral (ds.map (·.val)).eraseDups}"])
-  | ⟨_, _, .cat d _⟩ =>
+  | ⟨_, _, .cat d ..⟩ =>
       if xs.isEmpty then refuse "a concatenation of no inputs has no PyTorch translation"
       else pure (line s!"torch.cat([{", ".intercalate xs.toList}], dim={d.val})")
   | ⟨_, _, .matmul (batchA := batchA) (batchB := batchB) (batch := batch) (m := m) (p := p)
       (order := .leftFold) lv rv ..⟩ =>
       pure (line (matmulExpr batchA batchB batch m p lv rv (x 0) (x 1)))
-  | ⟨_, _, .mseLoss (s := s) reduction⟩ =>
+  | ⟨_, _, .mseLoss (s := s) reduction .leftFold⟩ =>
       let total := s!"_t{id} = F.mse_loss({x 0}, {x 1}, reduction='sum')"
       match reduction with
       | .sum => pure (line s!"F.mse_loss({x 0}, {x 1}, reduction='sum')")
@@ -846,7 +909,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
             indent 4 s!"_e{id} = torch.where(_k{id}, 0.0, _d{id})",
             indent 4 <| s!"{out} = torch.where(_k{id}, _t{id} / {n}, " ++
               s!"torch.sum(_e{id} * (_e{id} / {n})))"]
-  | ⟨_, _, .linear⟩ => pure (line s!"F.linear({x 2}, {x 0}, {x 1})")
+  | ⟨_, _, .linear .leftFold⟩ => pure (line s!"F.linear({x 2}, {x 0}, {x 1})")
   | ⟨_, _, .sigmoid⟩ =>
       -- Select the exponent before exp: abs would give the emitted autograd program
       -- a zero slope at the origin.
@@ -890,12 +953,13 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
   | ⟨_, _, .sqrt .unclamped⟩ => pure (call "torch.sqrt")
   | ⟨_, _, .sqrt .clampNegative⟩ =>
       pure (line s!"torch.sqrt(torch.where({x 0} <= 0, torch.zeros_like({x 0}), {x 0}))")
-  | ⟨_, _, .maskedSoftmax d⟩ =>
+  | ⟨_, _, .maskedSoftmax d .leftFold⟩ =>
       pure #[indent 4 s!"masked{id} = {x 0}.masked_fill(~{x 1}, float('-inf'))",
         indent 4 s!"probs{id} = torch.softmax(masked{id}, dim={d.val})",
         indent 4 <| s!"{out} = torch.where({x 1}.any(dim={d.val}, keepdim=True), probs{id}, " ++
           s!"torch.zeros_like(probs{id}))"]
-  | ⟨_, _, .layerNorm (lead := lead) (normalized := normalized) ..⟩ =>
+  | ⟨_, _, .layerNorm (lead := lead) (normalized := normalized) (mean := .leftFold)
+      (variance := .leftFold) ..⟩ =>
       -- The first pass of the specification's formula (`Tensor.layerNorm`), without its fallback
       -- where a row's scale is not finite: each centred row, the entries at one index of the
       -- leading axes, is divided by its scale, the maximum of its largest magnitude and
@@ -920,7 +984,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
           indent 4 s!"_v{id} = (_w{id} * _w{id}).mean(dim=({dims}), keepdim=True)",
           indent 4 <| s!"{out} = _u{id} / torch.sqrt(_v{id} + _e{id} / _s{id} / _s{id}) * " ++
             s!"{x 1}.reshape(({view},)) + {x 2}.reshape(({view},))"]
-  | ⟨_, _, .batchNorm (s := s) d⟩ =>
+  | ⟨_, _, .batchNorm (s := s) d .leftFold .leftFold⟩ =>
       -- The first pass of the specification's formula (`Tensor.batchNorm` with batch
       -- statistics), without its fallback where a channel's scale is not finite: each centred
       -- channel, the entries at one index of `d`, is divided by its scale, the maximum of its
@@ -959,7 +1023,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
         indent 4 "_std = torch.sqrt(_var + _eps)",
         indent 4 s!"{out} = (_x - _mean) / _std * _gamma + _beta"]
   | ⟨_, _, .conv (s := s) (k := k) (r := r) dims stride padLow padHigh dilation groups
-      (lead := lead) ..⟩ =>
+      (lead := lead) (order := .leftFold) ..⟩ =>
       let channelsFirst := (List.finRange (r + 2)).all fun p =>
         (dims.input p).val == p.val && (dims.kernel p).val == p.val
       -- PyTorch rejects a spatial axis without a window position, where the output extent is
@@ -989,7 +1053,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
             s!"stride={shapeLiteral (List.ofFn stride)}, padding=0, " ++
             s!"dilation={shapeLiteral (List.ofFn dilation)}, groups=1)",
           indent 4 s!"{out} = _y.reshape((*_prefix, {outC}, *_y.shape[2:]))"]
-  | ⟨_, _, .pool (s := s) pop window ceilMode⟩ =>
+  | ⟨_, _, .pool (s := s) pop window ceilMode .leftFold⟩ =>
       let axes := window.pooledAxes
       let r := axes.length
       let kernel := axes.map window.kernel
@@ -1014,7 +1078,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
             and, for a three-axis average, input extents at least the kernel's has no PyTorch \
             translation"
       | none => refuse "this pooling has no PyTorch function"
-  | ⟨_, _, .reduce (s := s) rop dims keepdim _⟩ =>
+  | ⟨_, _, .reduce (s := s) rop dims keepdim _ .leftFold⟩ =>
       let listed := ", ".intercalate (dims.map fun d => toString d.val)
       let over := s!"dim=({listed},), keepdim={boolLiteral keepdim}"
       -- `torch.sum` over an empty tuple of dimensions would reduce every dimension.
@@ -1046,7 +1110,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
               indent 4 s!"for _j in range({n}):",
               indent 6 s!"_p{id} = _p{id} * _f{id}[..., _j]",
               indent 4 s!"{out} = _p{id}.reshape({shapeLiteral (s.reduce dims keepdim)})"]
-  | ⟨_, _, .mean (s := s) dims keepdim⟩ =>
+  | ⟨_, _, .mean (s := s) dims keepdim .leftFold⟩ =>
       let listed := ", ".intercalate (dims.map fun d => toString d.val)
       let over := s!"dim=({listed},), keepdim={boolLiteral keepdim}"
       -- `Tensor.mean` divides an empty fiber's sum `+0` by one, where `torch.mean` gives a NaN.
@@ -1054,19 +1118,19 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
         if dims.isEmpty then s!"torch.zeros_like({x 0}) + {x 0}"
         else if dims.any (s.extent · == 0) then s!"torch.sum({x 0}, {over})"
         else s!"torch.mean({x 0}, {over})"
-  | ⟨_, _, .broadcast (s := s) (t := t) dims _⟩ =>
+  | ⟨_, _, .broadcast (s := s) (t := t) dims ..⟩ =>
       let view := (List.range t.rank).map fun j =>
         match (List.finRange s.rank).find? fun i => (dims i).val = j with
         | some i => toString (s.extent i)
         | none => "1"
       pure (line s!"{x 0}.reshape({tuple view}).expand({shapeLiteral t})")
-  | ⟨_, _, .slice (s := s) dims starts stops steps _⟩ =>
+  | ⟨_, _, .slice (s := s) dims starts stops steps ..⟩ =>
       let entries := (List.range s.rank).map
         (sliceEntry (dims.map (·.val)) starts stops steps)
       -- At rank 0 the index is `()`, as `x[,]` is not Python.
       let index := if entries.isEmpty then "()" else s!"{", ".intercalate entries},"
       pure (line s!"{x 0}[{index}]")
-  | ⟨_, _, .pad (s := s) low high interior⟩ =>
+  | ⟨_, _, .pad (s := s) low high interior _⟩ =>
       let windows := (List.finRange s.rank).map fun d =>
         let lo := low d
         let step := interior d + 1
@@ -1077,7 +1141,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
       -- entries the input doesn't overwrite, as `Op.pad`'s pullback sends it.
       pure #[indent 4 s!"{out} = {x 1}.expand({shapeLiteral (s.pad low high interior)}).clone()",
         indent 4 s!"{out}[{tuple windows}] = {x 0}"]
-  | ⟨_, _, .gather (s := s) (t := t) dims batchDims _⟩ =>
+  | ⟨_, _, .gather (s := s) (t := t) dims batchDims ..⟩ =>
       let rank := s.rank
       let q := t.rank
       let used := dims.map (·.val) ++ batchDims.map (·.1.val)
@@ -1108,7 +1172,8 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
           s!"{read}.expand({shapeLiteral (t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst))})"
         else read
       pure #[indent 4 s!"_idx{id} = {index}", indent 4 s!"{out} = {result}"]
-  | ⟨_, _, .scatter (s := s) (t := t) rule dims _⟩ =>
+  | ⟨_, _, .embedding ..⟩ => pure (line s!"torch.nn.functional.embedding({x 1}, {x 0})")
+  | ⟨_, _, .scatter (s := s) (t := t) rule dims _ .scalar⟩ =>
       let rank := s.rank
       let q := t.rank
       let rest := (List.range rank).filter (· ∉ dims.map (·.val))
@@ -1154,7 +1219,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
               s!"[_t{id}] == _p{id}",
             put flatBase s!"_t{id}[_w{id}]" s!"{x 2}.reshape(-1)[_w{id}]" false]
       | _ => refuse "a scatter product, maximum or minimum is not exported"
-  | ⟨_, _, .contract (s := s) (t := t) dims batchDims _⟩ =>
+  | ⟨_, _, .contract (s := s) (t := t) dims batchDims _ .leftFold⟩ =>
       -- One einsum letter per axis: batch pairs and contracted pairs share a letter. The left
       -- axes take the first letters and the free right axes the next ones in their order.
       let letters := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".toList
@@ -1177,6 +1242,20 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
         pure (line s!"torch.einsum('{leftLetters},{rightLetters}->{outLetters}', {x 0}, {x 1})")
   | ⟨_, _, .broadcastedIota ..⟩ => pure (line s!"self.iota_{id}")
   | ⟨_, _, .cast _⟩ => pure (line s!"{x 0}.to({dtype})")
+  | ⟨_, _, .encodeIndex bounds signed width⟩ => do
+      -- `Op.encodeIndex` fails at an index the type cannot hold, where the conversion wraps it.
+      let largest := 2 ^ (if signed then width - 1 else width)
+      if bounds.any (largest < ·) then
+        refuse s!"an index bound above {largest} does not fit {width} bits, where PyTorch wraps"
+      else pure (line s!"{x 0}.to({← integerDtype signed width})")
+  | ⟨_, _, .decodeIndex bounds ..⟩ =>
+      -- `Op.decodeIndex` fails at an index outside its bound. PyTorch's read fails at one from the
+      -- bound on and reads a negative one from the end, so a negative index becomes the bound.
+      let bound := match bounds with
+        | [b] => toString b
+        | bs => s!"torch.tensor([{", ".intercalate (bs.map toString)}], device={x 0}.device)"
+      pure #[indent 4 s!"_i{id} = {x 0}.to(torch.long)",
+        indent 4 s!"{out} = torch.where(_i{id} < 0, {bound}, _i{id})"]
   | ⟨_, _, .topkMask d k⟩ =>
       -- `MoE.topkMask`: along `dim`, entry j ranks above entry i when it is larger, or when
       -- i is NaN and j is not (`MoE.above`); j beats i when it ranks above, or when neither
@@ -1193,7 +1272,7 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
           s!"((_ix{id}.unsqueeze(0) < _ix{id}.unsqueeze(1)) & ~_below{id})"),
         indent 4 <| s!"{out} = (_beats{id}.sum(-1) < {k}).to({x 0}.dtype)" ++
           s!".movedim(-1, {d.val})"]
-  | ⟨_, _, .sort d descending⟩ =>
+  | ⟨_, _, .sort d descending _⟩ =>
       pure (pair s!"torch.sort({x 0}, dim={d.val}, descending={boolLiteral descending}, \
         stable=True)")
   | ⟨_, _, .topk k d _ largest⟩ =>
@@ -1203,15 +1282,16 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
           s!"descending={boolLiteral largest}, stable=True)",
         indent 4 <| s!"{out}, {out}_1 = _v{id}.narrow({d.val}, 0, {k}), " ++
           s!"_i{id}.narrow({d.val}, 0, {k})"]
-  | ⟨_, _, .cummax d⟩ => pure (pair s!"torch.cummax({x 0}, dim={d.val})")
-  | ⟨_, _, .cummin d⟩ => pure (pair s!"torch.cummin({x 0}, dim={d.val})")
+  | ⟨_, _, .cummax d .leftFold⟩ => pure (pair s!"torch.cummax({x 0}, dim={d.val})")
+  | ⟨_, _, .cummin d .leftFold⟩ => pure (pair s!"torch.cummin({x 0}, dim={d.val})")
   | ⟨_, _, .frexp⟩ => pure (pair s!"torch.frexp({x 0})")
   | ⟨_, _, .rand ..⟩ => pure (line s!"self.draws_{id}")
   | ⟨_, _, .bernoulli ..⟩ =>
       -- `Random.keepBit`: zero unless the probability is above zero, one from one up, and
-      -- otherwise one where the probability is above the draw.
+      -- otherwise one where the 32-bit draw is below `2^32` times the probability, both exact in
+      -- binary64.
       pure (line <| s!"torch.where({x 0} > 0, torch.where({x 0} < 1, " ++
-        s!"({x 0} > self.draws_{id}).to({dtype}), 1), 0)")
+        s!"(self.words_{id}.double() < {x 0}.double() * 4294967296.0).to({dtype}), 1), 0)")
   | ⟨_, _, .scaledMatmul (batchA := batchA) (batchB := batchB) (batch := batch) (m := m) (p := p)
       (order := .leftFold) lv rv ..⟩ =>
       -- The product, then the scale, as in the reference `scaledProductsSlice`. The reference
@@ -1226,6 +1306,17 @@ private def opLines (id : Nat) (dtype : String) (literal : Nat → Option String
         refuse s!"{wire.tag} in an order other than the left fold has no PyTorch translation, \
           as PyTorch fixes no order"
       else refuse s!"{wire.tag} has no PyTorch translation"
+
+/-- Whether the row of `o` is one PyTorch kernel that does all of the operator's ordered
+reductions, so that it is the same in every order of the node: a sum or mean over axes, a matrix
+product, scaled matrix product or contraction, a convolution, a pool, and a cumulative sum or
+product. Such a node in any order is written at `nativeKernels := true` as its row in the left
+fold (`forward`). -/
+def kernelHoldsOrder : Operator → Bool
+  | ⟨_, _, .reduce .sum ..⟩ | ⟨_, _, .mean ..⟩ | ⟨_, _, .matmul ..⟩ | ⟨_, _, .scaledMatmul ..⟩
+  | ⟨_, _, .contract ..⟩ | ⟨_, _, .conv ..⟩ | ⟨_, _, .pool ..⟩ | ⟨_, _, .cumsum ..⟩
+  | ⟨_, _, .cumprod ..⟩ => true
+  | _ => false
 
 /-- The literal of input `k` of a node reading `refs`, when it is a scalar constant that has no
 attribute in `bound`. -/
@@ -1248,14 +1339,12 @@ private def operands (o : Operator) (refs : Array Ref) : Array String :=
     | some ⟨.frozen, _⟩ | some ⟨.detached, _⟩ => s!"{localName r}.detach()"
     | _ => localName r
 
-/-- The number of arguments of `forward`: one past the largest index of a graph input. -/
-private def arity (g : Graph) : Nat :=
-  g.nodes.foldl (fun n node => match node with | .input k _ => max n (k + 1) | _ => n) 0
-
 /-- The body of `forward` of a graph that passes `Graph.check`: graph input `k` is the argument
 `x{k}`, a constant that `bindings` binds its attribute, each operator node its row of `opLines` on
 its `operands`, then the return of the outputs in order, a tuple unless there is exactly one. A row
-for which `nativeRow?` returns a reason is rejected unless `options.nativeKernels` holds. -/
+for which `nativeRow?` returns a reason is rejected unless `options.nativeKernels` holds, and then a
+node whose row is one PyTorch kernel (`kernelHoldsOrder`) is written in the left fold at every
+order. -/
 private def forward (g : Graph) (P : Payload Float) (bound : Std.HashMap Nat String)
     (options : EmitOptions) : Except String (Array String) := do
   let mut lines : Array String := #[]
@@ -1265,6 +1354,8 @@ private def forward (g : Graph) (P : Payload Float) (bound : Std.HashMap Nat Str
     | some (.const _) =>
         if let some name := bound[i]? then lines := lines.push (indent 4 s!"v{i} = self.{name}")
     | some (.op o refs) =>
+        let o : Operator := if options.nativeKernels && kernelHoldsOrder o then
+          ⟨o.1, o.2.1, o.2.2.withLeftFold⟩ else o
         let rows ← opLines i options.dtypeExpr (scalarArg g P bound refs) (operands o refs) o
         if let some why := nativeRow? o then
           unless options.nativeKernels do
@@ -1302,17 +1393,15 @@ def emit (imported : IR.LoweredGraph Float) (options : EmitOptions := {}) :
   checkConstants g imported.payload
   let floating (p : Port) : Bool :=
     p.kind == .value || p.kind == .frozen || p.kind == .detached
-  let inputPort (k : Nat) : Option Port :=
-    g.nodes.findSome? fun | .input j p => if j = k then some p else none | _ => none
   -- `Graph.eval` reads an argument's tensor at each of its input nodes: at the same port, or at a
   -- frozen or detached port of the shape of a value.
   for node in g.nodes do
     if let .input k p := node then
-      if let some q := inputPort k then
+      if let some q := g.inputPort? k then
         unless q == p || (q.shape == p.shape && floating q && floating p) do
           throw s!"IR→PyTorch: argument {k} is read at {repr q} and at {repr p}, and no tensor \
             reads as both"
-  let arguments := (List.range (arity g)).map fun k => s!"x{k}"
+  let arguments := (List.range g.arity).map fun k => s!"x{k}"
 
   let (bound, initParamLines) ← bindings g imported.payload imported.state
   let forwardBody ← forward g imported.payload bound options
@@ -1352,15 +1441,15 @@ def emit (imported : IR.LoweredGraph Float) (options : EmitOptions := {}) :
       let #[output] := g.outputs | throw refusal
       let some outputPort := (g.nodes[output.node]?).bind (·.outs[output.out]?) | throw refusal
       unless floating outputPort do throw refusal
-      let inputShapes ← (List.range (arity g)).mapM fun k => do
-        let some p := inputPort k | throw refusal
+      let inputShapes ← (List.range g.arity).mapM fun k => do
+        let some p := g.inputPort? k | throw refusal
         unless floating p do throw refusal
         pure p.shape
       -- A graph ending in an MSE loss trains on its output; any other graph is fitted to a
       -- target `y` by MSE.
       let outIsLoss : Bool :=
         match g.nodes[output.node]? with
-        | some (.op ⟨_, _, .mseLoss _⟩ _) => true
+        | some (.op ⟨_, _, .mseLoss ..⟩ _) => true
         | _ => false
       let inputsLine := indent 2 <| "inputs = " ++ tuple (inputShapes.map fun s =>
         s!"torch.randn({shapeLiteral s}, dtype={options.dtypeExpr}, device=device)")

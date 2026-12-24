@@ -34,6 +34,7 @@ Flags: `--steps N`, `--seed S`, `--arithmetic`, `--device`, and `--show-backend`
 
 namespace TorchLeanExamples.Quickstart.MLP
 open TorchLean
+open TorchLean.Options.Words
 
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
@@ -43,7 +44,7 @@ def exeName : String := "quickstart_mlp"
 def model : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -65,7 +66,7 @@ def usage : String :=
     , ""
     , "Usage:"
     , "  scripts/lake.sh exe torchlean quickstart_mlp [--steps N] [--seed S]"
-    , "    [--arithmetic native|ieee] [--device cpu|cuda]"
+    , "    [--arithmetic native|ieee] [--device cpu|cuda|libtorch]"
     , "    [--show-backend]"
     ]
 
@@ -86,7 +87,7 @@ def main (args : List String) : IO Unit := do
 
   let trainer := Trainer.create model
     { runtime with
-        objective := .mse
+        objective := mse
         optimizer := optim.adam { lr := 0.03 }
         seed := seed }
 

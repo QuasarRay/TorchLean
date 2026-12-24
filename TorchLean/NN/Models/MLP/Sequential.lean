@@ -9,7 +9,7 @@ module
 public import TorchLean.NN.Layer.Activation
 public import TorchLean.NN.Layer.Recurrent
 public import TorchLean.NN.Models.MLP
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.NN.Sequential
 
 /-!

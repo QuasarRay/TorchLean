@@ -20,15 +20,11 @@ reaches the cast rounded to binary64 first, so the cast rounds it a second time.
 arithmetic is in `TorchLean.NN.RL.Numerics.Returns`.
 
 We wrote the casts by hand, and a cast that underflows passes. In binary32 `1e-50` becomes 0 and
-is accepted, while `1e39` overflows to infinity and is rejected. `castTransition` casts the
-observation, then the next observation, then the reward, and reports the first failure. No theorem
-or test covers these casts.
+is accepted, while `1e39` overflows to infinity and is rejected. No theorem covers the cast.
 
 ## Main declarations
 
 * `ofFloat`: the checked cast of one `Float`.
-* `castTensor` and `castTransition`: the checked casts of a tensor and of a boundary
-  transition.
 
 References:
 - IEEE Std 754-2019, "IEEE Standard for Floating-Point Arithmetic", for the binary formats:
@@ -79,34 +75,6 @@ def ofFloat (x : Float) : Except String Value :=
     .ok y
   else
     .error s!"RL numerics: Float cast produced a non-finite value (x={x}, y={y})."
-
-/--
-The cast of a tensor of host `Float`s, entry by entry with `ofFloat`, failing at the first
-entry, in row-major order, whose cast is not finite.
--/
-def castTensor {s : Shape} (t : Tensor Float s) :
-    Except String (Tensor Value s) :=
-  Tensor.mapM ofFloat t
-
-/--
-The cast of a host transition, failing when the cast of an entry of either observation or of the
-reward is not finite. The action and both episode flags are copied. A checked transition casts its
-`toObservedTransition`.
--/
-def castTransition {observationShape : Shape} {nActions : Nat}
-    (t : RL.ObservedTransition (Tensor Float observationShape) (Fin nActions) Float) :
-    Except String
-      (RL.ObservedTransition
-        (Tensor Value observationShape) (Fin nActions) Value) := do
-  let obs ← castTensor (s := observationShape) t.observation
-  let nextObs ← castTensor (s := observationShape) t.nextObservation
-  let r ← ofFloat t.reward
-  pure
-    { observation := obs
-      action := t.action
-      reward := r
-      nextObservation := nextObs
-      toEpisodeBoundary := t.toEpisodeBoundary }
 
 
 end Checked

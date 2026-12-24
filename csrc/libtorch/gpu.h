@@ -1,7 +1,9 @@
 #pragma once
 
 // The GPU runtime under the bridge's own device calls: the CUDA driver API, or the HIP runtime when
-// the bridge is built for ROCm (`TORCHLEAN_ROCM`, set by `-Krocm=true`). The callers are the
+// the bridge is built for ROCm (`TORCHLEAN_ROCM`, set by `-Krocm=true`), or none, whose every call
+// fails, when it is built for the CPU alone (`TORCHLEAN_CPU`, set by `-Klibtorch=true`; the CPU
+// itself is `host.h`). The callers are the
 // launcher of generated kernels and the copies between devices (`kernels.cpp`), the replay's
 // streams, graphs and events (`replay_log.h`) and the profiler's timed events (`controls.cpp`);
 // torch's own work goes through torch. Each name is one call of each runtime with the same
@@ -10,13 +12,12 @@
 #if defined(TORCHLEAN_ROCM)
 #include <hip/hip_runtime_api.h>
 #include <hip/hip_version.h>
-#else
+#elif !defined(TORCHLEAN_CPU)
 #include <cuda.h>
 #include <dlfcn.h>
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -89,6 +90,8 @@ inline status grid_dimension(std::uint64_t* blocks, std::int32_t index) {
 inline std::uint64_t grid_extent(std::uint64_t dimension, std::uint64_t threads) {
   return std::min<std::uint64_t>(dimension, UINT32_MAX / threads);
 }
+// The driver's version, which a cached module's key names (`disk::key` in kernels.cpp).
+inline status driver_version(int* version) { return hipDriverGetVersion(version); }
 inline status synchronize() { return hipDeviceSynchronize(); }
 inline status memory(std::size_t* free, std::size_t* total) { return hipMemGetInfo(free, total); }
 // Unloads `loaded` once the work of device `device` is done; the calling thread's device stays.
@@ -200,6 +203,46 @@ inline bool capture_error(status error) {
 // runtime that torch runs on, so the error torch's calls left is this one.
 inline status take_runtime_error() { return hipGetLastError(); }
 
+#elif defined(TORCHLEAN_CPU)
+
+using status = int;
+inline constexpr status ok = 0;
+using context = void*;
+using module = void*;
+using function = void*;
+using stream = void*;
+using event = void*;
+using graph = void*;
+struct graph_exec {
+  graph_exec(std::nullptr_t = nullptr) {}
+  explicit operator bool() const { return false; }
+};
+using address = std::uintptr_t;
+using capture_status = int;
+inline constexpr capture_status not_capturing = 0, capturing = 1;
+inline constexpr char platform[] = "CPU", driver[] = "GPU runtime";
+inline constexpr int release_major = 0, release_minor = 0;
+inline constexpr std::uint64_t timer_resolution_ns = 0;
+inline const char* message(status) { return "the bridge is built for the CPU alone"; }
+inline std::uint64_t grid_extent(std::uint64_t dimension, std::uint64_t) { return dimension; }
+inline bool capture_error(status) { return false; }
+inline status take_runtime_error() { return ok; }
+inline void unload(context, module) {}
+#define TORCHLEAN_NO_GPU(NAME) \
+  template <typename... T> status NAME(T&&...) { return 1; }
+TORCHLEAN_NO_GPU(count) TORCHLEAN_NO_GPU(retain) TORCHLEAN_NO_GPU(set_current)
+TORCHLEAN_NO_GPU(capability) TORCHLEAN_NO_GPU(architecture) TORCHLEAN_NO_GPU(grid_dimension)
+TORCHLEAN_NO_GPU(driver_version) TORCHLEAN_NO_GPU(synchronize) TORCHLEAN_NO_GPU(memory)
+TORCHLEAN_NO_GPU(load) TORCHLEAN_NO_GPU(find) TORCHLEAN_NO_GPU(block_limit)
+TORCHLEAN_NO_GPU(launch) TORCHLEAN_NO_GPU(copy_from_host) TORCHLEAN_NO_GPU(copy)
+TORCHLEAN_NO_GPU(copy_peer) TORCHLEAN_NO_GPU(fill) TORCHLEAN_NO_GPU(stream_synchronize)
+TORCHLEAN_NO_GPU(create) TORCHLEAN_NO_GPU(destroy) TORCHLEAN_NO_GPU(begin_capture)
+TORCHLEAN_NO_GPU(end_capture) TORCHLEAN_NO_GPU(capture_info) TORCHLEAN_NO_GPU(is_capturing)
+TORCHLEAN_NO_GPU(nodes) TORCHLEAN_NO_GPU(instantiate) TORCHLEAN_NO_GPU(create_timed)
+TORCHLEAN_NO_GPU(elapsed) TORCHLEAN_NO_GPU(record) TORCHLEAN_NO_GPU(wait)
+TORCHLEAN_NO_GPU(event_synchronize)
+#undef TORCHLEAN_NO_GPU
+
 #else
 
 using status = CUresult;
@@ -228,15 +271,10 @@ inline const char* message(status error) {
   cuGetErrorString(error, &text);
   return text;
 }
-// `cuInit`, until a call succeeds. The driver then stays initialized for the life of the process,
-// and each later `cuInit` would only take the driver's lock again: `count` and `device` run for
-// every device selection (`device_count`) and the first launch of a generated kernel on each
-// device (`grid_dimension`).
+// `cuInit`, called once. The driver stays initialized for the life of the process, and a failure is
+// kept too: where no device is visible a call takes about 0.1 s, every time.
 inline status initialize() {
-  static std::atomic<bool> initialized{false};
-  if (initialized.load(std::memory_order_acquire)) return CUDA_SUCCESS;
-  const auto result = cuInit(0);
-  if (result == CUDA_SUCCESS) initialized.store(true, std::memory_order_release);
+  static const status result = cuInit(0);
   return result;
 }
 inline status count(int* devices) {
@@ -283,6 +321,11 @@ inline status grid_dimension(std::uint64_t* blocks, std::int32_t index) {
 // The most blocks of `threads` threads a launch may have on a device whose grid dimension is
 // `dimension`: the dimension itself.
 inline std::uint64_t grid_extent(std::uint64_t dimension, std::uint64_t) { return dimension; }
+// The driver's version, which a cached module's key names (`disk::key` in kernels.cpp).
+inline status driver_version(int* version) {
+  const auto initialized = initialize();
+  return initialized != CUDA_SUCCESS ? initialized : cuDriverGetVersion(version);
+}
 inline status synchronize() { return cuCtxSynchronize(); }
 inline status memory(std::size_t* free, std::size_t* total) { return cuMemGetInfo(free, total); }
 // Unloads `loaded` once the work of `owner` is done, from any thread, though not during a stream

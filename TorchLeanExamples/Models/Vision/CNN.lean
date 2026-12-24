@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.CNN
+public import TorchLeanExamples.Zoo.CNN
 public import TorchLeanExamples.Models.Training
 
 /-!

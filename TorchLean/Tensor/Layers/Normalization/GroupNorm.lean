@@ -79,12 +79,13 @@ attribute [local semireducible] Shape.groupedView in
 at batch item `b`, channel `j` of group `g` (channel `g * k + j` for `k = channels / groups`) and
 spatial position `r` is `normalizedEntry` without recentering of the group: the vector of the
 `k * size spatial` entries `x (b, g * k + c.1, c.2)` at the coordinates `c` of `k :: spatial` in
-row-major order, with `gamma` and `beta` at the channel. -/
+row-major order, with `gamma` and `beta` at the channel, in every pair of orders. -/
 theorem groupNorm_one_apply {batch channels groups : Nat} {spatial : Shape}
     (x : Tensor α (batch :: channels :: spatial)) (gamma beta : Tensor α [channels])
     (hGroups : groups ∣ channels) (epsilon : α) (order : ReduceOrder)
-    (b : Fin batch) (g : Fin groups) (j : Fin (channels / groups)) (r : Shape.Coord spatial) :
-    groupNorm x ⟨1, by simp⟩ groups gamma beta hGroups epsilon order
+    (b : Fin batch) (g : Fin groups) (j : Fin (channels / groups)) (r : Shape.Coord spatial)
+    (varianceOrder : ReduceOrder := order) :
+    groupNorm x ⟨1, by simp⟩ groups gamma beta hGroups epsilon order varianceOrder
         (b, ⟨g * (channels / groups) + j, channel_lt hGroups g j⟩, r) =
       normalizedEntry (Shape.size (channels / groups :: spatial))
         (fun i => x (b, ⟨g * (channels / groups) + (unlinearize i).1,
@@ -92,7 +93,7 @@ theorem groupNorm_one_apply {batch channels groups : Nat} {spatial : Shape}
         (x (b, ⟨g * (channels / groups) + j, channel_lt hGroups g j⟩, r))
         (gamma.getScalar ⟨g * (channels / groups) + j, channel_lt hGroups g j⟩)
         (beta.getScalar ⟨g * (channels / groups) + j, channel_lt hGroups g j⟩) epsilon order
-        false := by
+        false varianceOrder := by
   have hb : channels * Shape.size spatial * b.val =
       channels / groups * Shape.size spatial * (groups * b.val) := by
     conv_lhs => rw [(Nat.mul_div_cancel' hGroups).symm]
@@ -141,7 +142,7 @@ theorem groupNorm_one_apply {batch channels groups : Nat} {spatial : Shape}
   unfold groupNorm
   rw [reshape_apply_of_val _ _ _ cv hentry.symm,
     Normalization.normalizedFibers_apply (n := Shape.size (channels / groups :: spatial)) _ _ _ _ _
-      _ _ _ _ (Shape.size_groupAxes _ _ _)]
+      _ _ _ _ (Shape.size_groupAxes _ _ _) _ varianceOrder]
   congr 1
   · funext i
     refine reshape_apply_of_val _ _ _ _ ?_
@@ -168,12 +169,13 @@ theorem groupNorm_one_apply {batch channels groups : Nat} {spatial : Shape}
 its ordinary branch: the entry of `x` less the mean `mean` of the group, divided by `scale`, the
 larger of the largest centered entry of the group and `sqrt |epsilon|` with its gradient stopped,
 and by the root of the mean `meanSquare` of the squared scaled group plus
-`epsilon / scale / scale`, then scaled by `gamma` and shifted by `beta` at its channel. The sums
-add in `order`. -/
+`epsilon / scale / scale`, then scaled by `gamma` and shifted by `beta` at its channel. The mean
+adds in `order` and the mean square in `varianceOrder`. -/
 theorem groupNorm_one_apply_of_isFinite {batch channels groups : Nat} {spatial : Shape}
     (x : Tensor α (batch :: channels :: spatial)) (gamma beta : Tensor α [channels])
     (hGroups : groups ∣ channels) (epsilon : α) (order : ReduceOrder)
-    (b : Fin batch) (g : Fin groups) (j : Fin (channels / groups)) (r : Shape.Coord spatial) :
+    (b : Fin batch) (g : Fin groups) (j : Fin (channels / groups)) (r : Shape.Coord spatial)
+    (varianceOrder : ReduceOrder := order) :
     let n := Shape.size (channels / groups :: spatial)
     let channel : Fin channels := ⟨g * (channels / groups) + j, channel_lt hGroups g j⟩
     let group : Fin n → α := fun i => x (b, ⟨g * (channels / groups) + (unlinearize i).1,
@@ -186,17 +188,18 @@ theorem groupNorm_one_apply_of_isFinite {batch channels groups : Nat} {spatial :
         (j, r)).isLt⟩ - mean))
     let scale := Context.detach
       (Context.maximum largest (MathFunctions.sqrt (Max.max (Algebraic.abs epsilon) 0)))
-    let meanSquare := Algebraic.divNat (order.fold n (· + ·) 0 fun i =>
+    let meanSquare := Algebraic.divNat (varianceOrder.fold n (· + ·) 0 fun i =>
       (group i - mean) / scale * ((group i - mean) / scale)) n
     let quotient := (x (b, channel, r) - mean) / scale /
       MathFunctions.sqrt (meanSquare + epsilon / scale / scale)
     Context.isFinite quotient = true →
-      groupNorm x ⟨1, by simp⟩ groups gamma beta hGroups epsilon order (b, channel, r) =
+      groupNorm x ⟨1, by simp⟩ groups gamma beta hGroups epsilon order varianceOrder
+          (b, channel, r) =
         quotient * gamma.getScalar channel + beta.getScalar channel := by
   intro n channel group mean largest scale meanSquare quotient hfinite
   have hpos : 0 < Shape.size (channels / groups :: spatial) :=
     Nat.zero_lt_of_lt (linearize (s := channels / groups :: spatial) (j, r)).isLt
-  refine (groupNorm_one_apply x gamma beta hGroups epsilon order b g j r).trans ?_
+  refine (groupNorm_one_apply x gamma beta hGroups epsilon order b g j r varianceOrder).trans ?_
   unfold normalizedEntry
   simp only [hpos, ↓reduceDIte, Nat.pos_iff_ne_zero.mp hpos, ↓reduceIte, Bool.false_eq_true]
   exact congrArg (fun q => q * gamma.getScalar channel + beta.getScalar channel)

@@ -7,15 +7,15 @@ the outputs of the loaded program, or of its flow where a ``cond`` or ``while`` 
 """
 
 import argparse
-import json
 from pathlib import Path
 import sys
 
 import jax
 import jax.numpy as jnp
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "languages" / "python"))
 
+from torchlean._artifact import dumps
 from torchlean.jaxpr import Unsupported, encode, export, references
 
 
@@ -86,7 +86,7 @@ def main() -> None:
         document["arguments"] = [encode(example)]
         document.update(references(function, example))
         path = args.directory / f"{name}.json"
-        path.write_text(json.dumps(document, allow_nan=False) + "\n")
+        path.write_text(dumps(document) + "\n")
         print(f"{name}: {steps(document['artifact'])} typed IR steps -> {path}")
 
 if __name__ == "__main__":

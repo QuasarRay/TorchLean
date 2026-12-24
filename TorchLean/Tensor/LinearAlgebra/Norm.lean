@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
--- Downstream Lipschitz proofs (`TorchLean.NN.Lipschitz.Network`) reach the
+-- Downstream Lipschitz proofs (`TorchLean.NN.Robustness.Network`) reach the
 -- `Context ℝ` instance only through this public import, so keep it even though nothing here names
 -- it.
 public import TorchLean.Tensor.Context.Real -- shake: keep-downstream

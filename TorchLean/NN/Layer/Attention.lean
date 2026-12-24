@@ -439,15 +439,16 @@ def multiheadAttention
     (optionalShapes outputBias outputShape ++
     (optionalShapes rotary angleShape ++
     (optionalShapes rotary angleShape ++ [])))))
-  let cosines := RoPE.cosines sequenceLength headWidth (ropeOffset?.getD 0) ropeBase
-  let sines := RoPE.sines sequenceLength headWidth (ropeOffset?.getD 0) ropeBase
+  let offset := ropeOffset?.getD 0
   let extraInit : Init.Plan extraShapes :=
     (optionalInit inputBias projectionShape (.scheme .zeros)).append <|
     (optionalInit inputBias keyValueShape (.scheme .zeros)).append <|
     (optionalInit inputBias keyValueShape (.scheme .zeros)).append <|
     (optionalInit outputBias outputShape (.scheme .zeros)).append <|
-    (optionalInit rotary angleShape (.tensor cosines)).append <|
-    (optionalInit rotary angleShape (.tensor sines)).append .nil
+    (optionalInit rotary angleShape
+      (.tensor (RoPE.cosines sequenceLength headWidth offset ropeBase))).append <|
+    (optionalInit rotary angleShape
+      (.tensor (RoPE.sines sequenceLength headWidth offset ropeBase))).append .nil
   let extraRoles : StateRoles extraShapes :=
     (optionalRole inputBias projectionShape .trainable).append <|
     (optionalRole inputBias keyValueShape .trainable).append <|

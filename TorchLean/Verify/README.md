@@ -32,20 +32,25 @@ for every real input in its box.
 
 ## Building and using it
 
-`scripts/lake.sh build TorchLean.Verify` builds the layer. `scripts/lake.sh exe verify -- all` runs
-the curated verification suite, and `scripts/lake.sh exe verify --help` lists the commands. A
-trained model is checked with `trained.verify center (radius := r)` from
-`TorchLean.Verify.Trainer`.
+`scripts/lake.sh build TorchLean.Verify TorchLean.Verify.Roundoff.Coverage` builds the layer with its
+roundoff coverage modules (`Roundoff/Coverage/`, a library of their own).
+`scripts/lake.sh exe verify -- all` runs the curated verification suite, and
+`scripts/lake.sh exe verify --help` lists the commands. A trained model is checked with
+`trained.verify center (radius := r)` from `TorchLean.Verify.Trainer`.
 
 - [`CROWN/`](CROWN/README.md): IBP and CROWN bound propagation over graphs of registered
   operators, and its soundness theorems.
 - `Certificate/`: JSON certificate formats and their checkers.
-- [`RuntimeApprox/`](RuntimeApprox/README.md) and [`Floats/`](Floats/README.md): rounding-error
+- [`Roundoff/`](Roundoff/README.md) and [`Floats/`](Floats/README.md): rounding-error
   theorems for runtime operators, and the rounded reals of a binary format.
-- [`Robustness/`](Robustness/README.md), [`Approximation/`](Approximation/README.md) and
-  [`LibTorch/`](LibTorch/README.md): Lipschitz and margin bounds, ReLU approximation in binary
-  arithmetic, and the contract for native LibTorch arithmetic.
-- `Coverage/`: the `#roundoff_coverage` runs over the operator specifications.
+- [`UniversalApproximation/`](UniversalApproximation/README.md) and
+  [`LibTorch/`](LibTorch/README.md): ReLU approximation in binary arithmetic, and the contract for
+  native LibTorch arithmetic. Lipschitz and margin bounds are in
+  [`TorchLean/NN/Robustness`](../NN/Robustness/README.md).
+- `Roundoff/Coverage/`: the `#roundoff_coverage` runs over the operator specifications.
+- `Reading/`: the readings of code that a translator wrote from another language, and the reader
+  that proves `f.reads : Rel f f.spec` for a translated definition `f`. The
+  [Rust bridge](../../languages/rust/README.md) builds on it.
 - `Reveal/`: rebuilds the binary tree a native sum adds along from its outputs on chosen inputs
   (`#reveal_order`). By `reveal_eq_canon`, when the labels read from the probes are the meet sizes
   of a binary tree without repeated leaves, the rebuilt tree is that tree up to the order of each

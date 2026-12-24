@@ -8,7 +8,7 @@ module
 public import TorchLean.CUDA.Kernel.Table
 public import TorchLean.CUDA.LibTorch.Buffer
 public import TorchLean.CUDA.Tree.Run
-public import TorchLean.NN.Backend
+public import TorchLean.NN.Backend.Profile
 public import TorchLean.NN.Profiler.Capture
 public import TorchLeanExamples.Tree.Folds
 public import TorchLeanExamples.Tree.Hylos
@@ -48,6 +48,7 @@ the numbers printed are their lengths.
 
 namespace TorchLeanExamples.Tree.Bench
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Tree.Types
 open TorchLeanExamples.Tree.Folds
 open TorchLeanExamples.Tree.Hylos
@@ -63,7 +64,7 @@ before the call. -/
 @[noinline] def touch {β : Type} (_ : β) : IO Unit := pure ()
 
 /-- The profiler key of a timed part, `name`: a user span, one row per stage, size and part. -/
-def key (name : String) : Profiler.Key := { kind := .user, name }
+def key (name : String) : Profiler.Key := { kind := user, name }
 
 /-- The result of an action and the nanoseconds it took, as the span `name` (`Profiler.measure`):
 under `--profile` the profile holds the spans whose lengths the benchmark prints. -/
@@ -99,7 +100,7 @@ def arenaStage (k : Nat) (device : Bool) : IO Unit := do
   let (c, columns) ← timed (name := part "columns")
     (fun a : Tree.Arena Float => a.columns BTree.sig) a
   let ((words, scalars), pack) ← timed (name := part "pack")
-    (fun c : Tree.Arena.Columns Float => (c.words, c.scalars 8)) c
+    (fun c : Tree.Arena.Columns Float => (c.words, c.scalars)) c
   let (back, decode) ← timed (name := part "decode") (fun a : Tree.Arena Float => a.decode
     (σ := BTree.sig) (fun _ => BTree Float) 0) a
   unless back.isSome do throw <| IO.userError "tree_bench: the arena does not decode"
@@ -111,7 +112,7 @@ def arenaStage (k : Nat) (device : Bool) : IO Unit := do
     let (d, upload) ← timedIO (name := part "upload") (Tree.Arena.upload BTree.sig a)
     let (a', download) ← timedIO (name := part "download") d.download
     let c' := a'.columns BTree.sig
-    unless c'.words.data == words.data && (c'.scalars 8).data == scalars.data do
+    unless c'.words.data == words.data && c'.scalars.data == scalars.data do
       throw <| IO.userError "tree_bench: the device returned other blocks"
     line := line ++ s!", upload {perRow upload n}, download {perRow download n}"
   IO.println (line ++ " ns per row")
@@ -385,48 +386,54 @@ def parseLog2 (v : String) : Except String (List Nat) :=
     | some k => if k ≤ 24 then .ok k else .error s!"tree_bench: 2^{k} inner nodes is over 2^24"
     | none => .error s!"tree_bench: --log2 takes numbers separated by commas, not {v}"
 
-/-- The exponents and the device choice (`auto`, `cpu` or `cuda`) of some arguments. -/
-def parseArgs : List String → List Nat → String → Except String (List Nat × String)
+/-- The exponents and the device of some arguments, `none` for `auto`. -/
+def parseArgs : List String → List Nat → Option Backend.Device →
+    Except String (List Nat × Option Backend.Device)
   | [], ks, device => .ok (ks, device)
   | "--log2" :: v :: rest, _, device => do parseArgs rest (← parseLog2 v) device
-  | "--device" :: "auto" :: rest, ks, _ => parseArgs rest ks "auto"
-  | "--device" :: v :: rest, ks, _ => do parseArgs rest ks (← Backend.Device.parse v).cliName
+  | "--device" :: "auto" :: rest, ks, _ => parseArgs rest ks none
+  | "--device" :: v :: rest, ks, _ => do parseArgs rest ks (some (← Backend.Device.parse v))
   | arg :: _, _, _ => .error s!"tree_bench: unknown or incomplete argument {arg}"
 
-/-- Makes the two tables, then runs the stages of each `k` in `--log2` and last the fold of the
-binary16 table, on the host and, with a device, also on the device. -/
+/-- Makes the two tables, then runs the stages of each `k` in `ks` and last the fold of the binary16
+table, on the host and, with `device`, also on the calling thread's device. -/
+def stages (ks : List Nat) (device : Bool) : IO Unit := do
+  let exp16 := fun x : FloatLib.Floats.ExecFloat.Binary 5 10 =>
+    FloatLib.Floats.ExecFloat.Binary.CorrectlyRounded.exp x {}
+  let log16 := fun x : FloatLib.Floats.ExecFloat.Binary 8 7 =>
+    FloatLib.Floats.ExecFloat.Binary.CorrectlyRounded.log x {}
+  let expTable ← makeTable "binary16 exp" exp16
+  let logTable ← makeTable "bfloat16 log" log16
+  let expResults := if device then Table.results exp16 else #[]
+  let logResults := if device then Table.results log16 else #[]
+  for k in ks do
+    arenaStage k device
+    folds k device
+    hylos k device
+    unfolds k device
+    if device then
+      tableStage "binary16 exp" expTable expResults k
+      tableStage "bfloat16 log" logTable logResults k
+  tableFoldStage "binary16 exp" expTable
+    (fun w => Numeric.Word.ofNatBits ((w % 0x3C00).toNat + 0x8000)) 16 device
+
+/-- Runs the stages (`stages`) of `--log2` on the host and, with `--device`, on that device. -/
 def main (args : List String) : IO UInt32 := do
   if args.contains "--help" || args.contains "-h" then
     IO.println usage
     return 0
-  match parseArgs args [16, 18, 20, 22] "cpu" with
+  match parseArgs args [16, 18, 20, 22] (some cpu) with
   | .error e => IO.eprintln (e ++ "\n" ++ usage); return 2
   | .ok (ks, choice) =>
-    let device ← match choice with
-      | "cuda" => do LibTorch.requireNativeRuntime; pure true
-      | "auto" => do
-        match ← LibTorch.RuntimeStatus.query with
-        | .nativeAvailable => pure true
-        | _ => pure false
-      | _ => pure false
-    let exp16 := fun x : FloatLib.Floats.ExecFloat.Binary 5 10 =>
-      FloatLib.Floats.ExecFloat.Binary.CorrectlyRounded.exp x {}
-    let log16 := fun x : FloatLib.Floats.ExecFloat.Binary 8 7 =>
-      FloatLib.Floats.ExecFloat.Binary.CorrectlyRounded.log x {}
-    let expTable ← makeTable "binary16 exp" exp16
-    let logTable ← makeTable "bfloat16 log" log16
-    let expResults := if device then Table.results exp16 else #[]
-    let logResults := if device then Table.results log16 else #[]
-    for k in ks do
-      arenaStage k device
-      folds k device
-      hylos k device
-      unfolds k device
-      if device then
-        tableStage "binary16 exp" expTable expResults k
-        tableStage "bfloat16 log" logTable logResults k
-    tableFoldStage "binary16 exp" expTable
-      (fun w => Numeric.Word.ofNatBits ((w % 0x3C00).toNat + 0x8000)) 16 device
+    let device ← match choice, ← LibTorch.RuntimeStatus.query with
+      | some device, _ => pure device
+      | none, .nativeAvailable => pure cuda
+      | none, _ => pure cpu
+    if device == cpu then stages ks false
+    else
+      let host := device == libTorch
+      LibTorch.requireNativeRuntime host
+      LibTorch.withRuntime host (stages ks true)
     return 0
 
 end TorchLeanExamples.Tree.Bench

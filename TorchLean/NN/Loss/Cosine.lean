@@ -164,7 +164,7 @@ theorem Loss.Cosine.fiberLoss_eq_one_sub_dot {s : Shape} (x t : Tensor ℝ s) (e
 tensors, in both of its branches. -/
 theorem Tensor.cosineLoss_eq_one_sub_dot {s : Shape} (x t : Tensor ℝ s) (keepdim : Bool)
     (epsilon : ℝ) (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
-    cosineLoss x t (List.finRange s.rank) keepdim epsilon o =
+    (cosineLoss x t (List.finRange s.rank) keepdim epsilon) o =
       1 - Tensor.sum ((Tensor.map (fun value => (value / (Loss.Cosine.normFactors x epsilon).1) /
           (Loss.Cosine.normFactors x epsilon).2) x) *
         (Tensor.map (fun value => (value / (Loss.Cosine.normFactors t epsilon).1) /
@@ -176,7 +176,7 @@ epsilon-clipped formula. In floating point the scaled and unscaled schedules can
 differently. -/
 theorem Tensor.cosineLoss_eq {s : Shape} (x t : Tensor ℝ s) (keepdim : Bool) (epsilon : ℝ)
     (he : 0 < epsilon) (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
-    cosineLoss x t (List.finRange s.rank) keepdim epsilon o =
+    (cosineLoss x t (List.finRange s.rank) keepdim epsilon) o =
       1 - Tensor.sum (x * t) /
         (max (Real.sqrt (Tensor.sum (Tensor.square x))) epsilon *
           max (Real.sqrt (Tensor.sum (Tensor.square t))) epsilon) := by

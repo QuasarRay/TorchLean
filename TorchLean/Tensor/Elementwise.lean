@@ -8,6 +8,7 @@ module
 
 public import TorchLean.Tensor.Numeric.InverseTrig
 public import TorchLean.Tensor.Arithmetic
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Elementwise operators of core ATen and `jax.lax`
@@ -427,7 +428,7 @@ theorem sqrt_clampNegative (x : Tensor α s) :
     (sqrt x) i = MathFunctions.sqrt (x i) :=
   Tensor.map_apply _ x i
 
-/-- Entry `i` of `sqrt x .clampNegative` is the square root of `max (x i) 0`. -/
+/-- Entry `i` of `sqrt x clampNegative` is the square root of `max (x i) 0`. -/
 @[simp] theorem sqrt_clampNegative_apply (x : Tensor α s) (i : s.Coord) :
     sqrt x .clampNegative i = MathFunctions.sqrt (Max.max (x i) 0) :=
   Tensor.map_apply _ x i
@@ -964,7 +965,7 @@ theorem clampDerivative_closed (x lo hi : Tensor α s) :
     clampDerivative x lo hi .interior i = if x i > lo i ∧ x i < hi i then 1 else 0 :=
   zipWith3_apply _ x lo hi i
 
-/-- Entry `i` of `clampDerivative x lo hi .closed` is one when `x i` lies in `[lo i, hi i]`, and
+/-- Entry `i` of `clampDerivative x lo hi closed` is one when `x i` lies in `[lo i, hi i]`, and
 zero elsewhere. -/
 @[simp] theorem clampDerivative_closed_apply (x lo hi : Tensor α s) (i : s.Coord) :
     clampDerivative x lo hi .closed i =
@@ -1384,3 +1385,7 @@ def geluBackward (x g : Tensor α s) (approximate : GELUApproximation := .none)
 end Tensor
 
 end TorchLean
+
+plain_options TorchLean.Tensor.ClampPolicy
+plain_options TorchLean.Tensor.ClampTies
+plain_options TorchLean.Tensor.SqrtPolicy

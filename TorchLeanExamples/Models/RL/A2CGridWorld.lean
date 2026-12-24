@@ -59,6 +59,7 @@ References:
 
 namespace TorchLeanExamples.Models.RL.A2CGridWorld
 open TorchLean TorchLean.RL
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 open TorchLeanExamples.Models.RL.PPOGridWorld (horizon discountFactor width height)
 
 /-- Name of this executable target. -/
@@ -99,7 +100,7 @@ def main (args : List String) : IO UInt32 := do
         s!"A2C on Lean-native GridWorld ({width}x{height}, horizon={horizon})"
       usage? := some <| CLI.Options.usage exeName #[]
       printSuccess := true
-      precision := .binary64 })
+      precision := binary64 })
     exeName args
     (fun runtime rest => do
       let (options, rest) ← CLI.orThrow exeName <|

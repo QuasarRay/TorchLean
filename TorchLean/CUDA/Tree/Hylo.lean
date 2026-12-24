@@ -350,7 +350,7 @@ theorem Branch.Correct.eval {arithmetic : Kernel.Arithmetic α} {inputs : Nat}
     b.combine.eval arithmetic R (rowScope.env first.toUInt64 index value) =
       reference read (slotScope.env index value) := by
   obtain ⟨hlength, hb⟩ := h
-  have hn' := Nat.toUInt64_inj hlength (show _ < UInt64.size by omega) hn
+  have hn' := Nat.eq_of_toUInt64_eq hlength (show _ < UInt64.size by omega) hn
   subst hn'
   refine hb read R index value first hR hP hfirst fun j hj => ?_
   obtain ⟨index', value', hi, hv, hRj⟩ := hcall j hj

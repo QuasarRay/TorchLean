@@ -11,6 +11,7 @@ public import TorchLean.NN.Session.Optimizer
 public import TorchLean.NN.ScalarTrainer.Checkpoint
 public import TorchLean.Tensor.Literal
 public import TorchLeanTest.Harness
+public import TorchLeanTest.Harness.Runtime
 import Std.Data.TreeMap.Basic -- shake: keep
 
 /-!
@@ -27,8 +28,10 @@ public section
 
 namespace TorchLeanTest.CUDA.ParameterAliases
 open TorchLean
+open TorchLean.Options.Words
 
-open Backend.Device ParamList Param
+open ParamList (checkpointSchema)
+open Param
 open Session
 open TorchLeanTest.Harness (expect)
 
@@ -91,7 +94,7 @@ storage, since their optimizer histories are separate. -/
 def checkCUDARetie : IO Unit := do
   let p ← scalar
   let q ← scalar
-  let session ← Session.create (α := Float) { backend := .maintained cuda }
+  let session ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   try
@@ -154,8 +157,8 @@ def checkCUDAOptimizer : IO Unit := do
   let q ← scalar
   let referenceP ← scalar
   let referenceQ ← scalar
-  let session ← Session.create (α := Float) { backend := .maintained cuda }
-  let reference ← Session.create (α := Float) { backend := .maintained cuda }
+  let session ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
+  let reference ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   let referenceConfig ← IO.mkRef (none : Option CUDAAdamConfig)
@@ -195,12 +198,12 @@ Restore tied AdamW state byte-for-byte, reject retied destinations, then match t
 def checkCUDACheckpoint : IO Unit := do
   let p ← scalar
   let q ← scalar
-  let session ← Session.create (α := Float) { backend := .maintained cuda }
+  let session ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
   let config ← IO.mkRef (none : Option CUDAAdamConfig)
   let state ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
   let restoredConfig ← IO.mkRef (none : Option CUDAAdamConfig)
   let restoredState ← IO.mkRef (Std.HashMap.emptyWithCapacity : CUDAAdamState)
-  let resumed ← Session.create (α := Float) { backend := .maintained cuda }
+  let resumed ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
   try
     for _ in [:4] do
       recordTriple session p q
@@ -270,7 +273,8 @@ def checkCUDACheckpoint : IO Unit := do
 /-- Native division retains the eager successive-division VJP at binary32 extremes. -/
 def checkCUDADivisionSchedule : IO Unit := do
   for (a, b) in [(1.0e30, 1.0e20), (1.0e-30, 1.0e-25)] do
-    let session ← Session.create (α := Float32) (options := { backend := .maintained cuda })
+    let session ← Session.create (α := Float32)
+      (options := { backend := .maintained (← Harness.Runtime.device) })
     let x ← session.input (Tensor.scalar a.toFloat32) (requiresGrad := true)
     let y ← session.input (Tensor.scalar b.toFloat32) (requiresGrad := true)
     let (quotient, ()) ← session.apply "div" (.div (s := []) .none) (x, y, ())
@@ -308,12 +312,12 @@ def runCPU : IO Unit := do
   checkResidency
   checkSnapshots .cpu
 
-/-- Require the native runtime, then run `checkCUDADivisionSchedule`, `checkSnapshots .cuda`,
-`checkCUDARetie`, `checkCUDAOptimizer` and `checkCUDACheckpoint`. -/
+/-- Require the native runtime, then run `checkCUDADivisionSchedule`, `checkSnapshots` on
+the device of the CUDA checks, `checkCUDARetie`, `checkCUDAOptimizer` and `checkCUDACheckpoint`. -/
 def runCUDA : IO Unit := do
-  LibTorch.requireNativeRuntime
+  LibTorch.requireNativeRuntime (host := (← Harness.Runtime.device) == .libTorch)
   checkCUDADivisionSchedule
-  checkSnapshots .cuda
+  checkSnapshots (← Harness.Runtime.device)
   checkCUDARetie
   checkCUDAOptimizer
   checkCUDACheckpoint

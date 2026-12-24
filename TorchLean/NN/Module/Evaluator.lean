@@ -31,9 +31,18 @@ session for each input batch.
 structure Evaluator (α β : Type) [Storage α] [Storage β]
     (stateShapes inputShapes dataInputShapes : List Shape)
     (outputShape : Shape) where
-  /-- Evaluate one input pack and return the program output. -/
-  evaluate : CurriedTensor α inputShapes
-    (CurriedTensor β dataInputShapes (IO (Tensor α outputShape)))
+  /-- Evaluate value inputs in `α`, in binary64 or kept on the device (`ScalarTrainer.Inputs`) and
+  discrete inputs, and return the program output. Each value input is recorded as a trainer step
+  records it (`Session.inputsPack`): binary64 inputs with `Session.inputBinary64`, which on CUDA
+  uploads their binary64 values with the words of the upload of their conversion
+  (`TensorTransfer.ofFloatTensor`), so the output is `run`'s at the converted inputs, and kept
+  inputs with no upload. -/
+  runInputs : ScalarTrainer.Inputs α inputShapes → TensorPack β dataInputShapes →
+    IO (Tensor α outputShape)
+  /-- `runInputs` with the output kept on the session's device (`Session.store`): a device buffer
+  on CUDA, which is not downloaded, and the host tensor on the CPU. -/
+  runStored : ScalarTrainer.Inputs α inputShapes → TensorPack β dataInputShapes →
+    IO (Session.Stored α outputShape)
 
 namespace Evaluator
 
@@ -45,11 +54,18 @@ def run {α β : Type} [Storage α] [Storage β]
     (xs : TensorPack α inputShapes)
     (dataInputs : TensorPack β dataInputShapes) :
     IO (Tensor α outputShape) :=
-  let withData := CurriedRef.uncurry (Ref := (Tensor α ·)) (ss := inputShapes)
-    (β := CurriedTensor β dataInputShapes (IO (Tensor α outputShape)))
-    evaluator.evaluate xs
-  CurriedRef.uncurry (Ref := (Tensor β ·)) (ss := dataInputShapes)
-    (β := IO (Tensor α outputShape)) withData dataInputs
+  evaluator.runInputs (.values xs) dataInputs
+
+/-- `run` in curried form: the value inputs one by one, then the discrete inputs. -/
+def evaluate {α β : Type} [Storage α] [Storage β]
+    {stateShapes inputShapes dataInputShapes : List Shape}
+    {outputShape : Shape}
+    (evaluator : Evaluator α β stateShapes inputShapes dataInputShapes outputShape) :
+    CurriedTensor α inputShapes (CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) :=
+  CurriedRef.curry (Ref := (Tensor α ·)) (ss := inputShapes)
+    (β := CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) fun xs =>
+      CurriedRef.curry (Ref := (Tensor β ·)) (ss := dataInputShapes)
+        (β := IO (Tensor α outputShape)) fun dataInputs => evaluator.run xs dataInputs
 
 /--
 Create a reusable no-gradient evaluator for an execution-polymorphic program.
@@ -73,30 +89,29 @@ def create
     | some counter => { sess with rngCounter := counter }
     | none => sess
   let programEager := program (m := SessionM α)
-  let evaluate : CurriedTensor α inputShapes
-      (CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) :=
-    CurriedRef.curry (Ref := (Tensor α ·)) (ss := inputShapes)
-      (β := CurriedTensor β dataInputShapes (IO (Tensor α outputShape))) (fun xs =>
-        CurriedRef.curry (Ref := (Tensor β ·)) (ss := dataInputShapes)
-          (β := IO (Tensor α outputShape)) (fun dataInputs => do
-            IO.ofExcept (validateDataInputs dataInputs)
-            sess.resetTape
-            try
-              let outRef ← (do
-                let pRefs ← ParamList.use (α := α) (ss := stateShapes) state
-                let xRefs ← Session.inputPack (α := α) (ss := inputShapes) xs
-                let allRefs := Pack.append
-                  (ss₁ := stateShapes) (ss₂ := inputShapes) pRefs xRefs
-                let withData := CurriedRef.uncurry
-                  (ss := stateShapes ++ inputShapes) programEager allRefs
-                CurriedRef.uncurry (Ref := Session.Data α β) (ss := dataInputShapes) withData
-                  (Pack.map (fun x => Session.Data.host x) dataInputs)) |>.run sess
-              Session.getValue (α := α) sess outRef
-            finally
-              sess.resetTape
-              if sess.options.isCUDA then
-                LibTorch.Buffer.collectGarbage))
-  pure { evaluate := evaluate }
+  -- The program at the inputs, its output read with `read` before the tape is reset.
+  let runWith {γ : Type} (read : TensorRef α outputShape → IO γ)
+      (xs : ScalarTrainer.Inputs α inputShapes) (dataInputs : TensorPack β dataInputShapes) :
+      IO γ := do
+    IO.ofExcept (validateDataInputs dataInputs)
+    sess.resetTape
+    try
+      let outRef ← (do
+        let pRefs ← ParamList.use (α := α) (ss := stateShapes) state
+        let xRefs ← Session.inputsPack (α := α) (ss := inputShapes) xs
+        let allRefs := Pack.append
+          (ss₁ := stateShapes) (ss₂ := inputShapes) pRefs xRefs
+        let withData := CurriedRef.uncurry
+          (ss := stateShapes ++ inputShapes) programEager allRefs
+        CurriedRef.uncurry (Ref := Session.Data α β) (ss := dataInputShapes) withData
+          (Pack.map (fun x => Session.Data.host x) dataInputs)) |>.run sess
+      read outRef
+    finally
+      sess.resetTape
+      if sess.options.usesLibTorch then
+        LibTorch.Buffer.collectGarbage
+  pure { runInputs := runWith (Session.getValue (α := α) sess)
+         runStored := runWith (Session.store (α := α) sess) }
 
 end Evaluator
 

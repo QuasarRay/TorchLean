@@ -233,6 +233,8 @@ def parts : Issue → String × List (String × Json)
   | .meter t i m => ("meter", [("thread", nat t.toNat), ("index", nat i), ("message", .str m)])
   | .untimed t n => ("untimed", [("thread", nat t.toNat), ("marks", nat n)])
   | .uncorrected t n => ("uncorrected", [("thread", nat t.toNat), ("readings", nat n)])
+  | .tracer t n m =>
+    ("tracer", [("thread", nat t.toNat), ("records", nat n), ("message", .str m)])
 
 /-- The issue as a JSON object: its name under `issue`, and its fields. -/
 def toJson (i : Issue) : Json := Json.mkObj (("issue", .str i.parts.1) :: i.parts.2)
@@ -245,7 +247,8 @@ def ofJson (path : String) (j : Json) : Except String Issue := do
     | "clamped" | "uncorrected" => ["readings"] | "unmatched" => ["finishes"]
     | "dropped" => ["spans", "self_ns"]
     | "reversed" | "early" | "escapes" => ["index"] | "unfinished" => ["spans"]
-    | "meter" => ["index", "message"] | "untimed" => ["marks"] | _ => []
+    | "meter" => ["index", "message"] | "untimed" => ["marks"]
+    | "tracer" => ["records", "message"] | _ => []
   if fields.isEmpty then throw s!"{path}.issue: unknown issue `{name}`"
   let o ← readObject path ("issue" :: "thread" :: fields) j
   let thread := (← readNat s!"{path}.thread" (← field path o "thread")).toUInt64
@@ -260,6 +263,9 @@ def ofJson (path : String) (j : Json) : Except String Issue := do
   | "unfinished" => return .unfinished thread (← n "spans")
   | "untimed" => return .untimed thread (← n "marks")
   | "uncorrected" => return .uncorrected thread (← n "readings")
+  | "tracer" =>
+    let message ← readString s!"{path}.message" (← field path o "message")
+    return .tracer thread (← n "records") message
   | _ =>
     let message ← readString s!"{path}.message" (← field path o "message")
     return .meter thread (← n "index") message
@@ -277,8 +283,54 @@ def message : Issue → String
   | .untimed t n => s!"thread {t}: {n} device marks or native calls were dropped or gave no time"
   | .uncorrected t n => s!"thread {t}: {n} device readings leave the device clock's drift out of \
       their error"
+  | .tracer t _ m => s!"thread {t}: {m}"
 
 end Issue
+
+/-! ## Kernel and replay tables -/
+
+/-- Counter readings as one object, each under its counter's name. -/
+def countersJson (cs : Counters) : Json := Json.mkObj (counterFields fun c => cs.lookup c)
+
+/-- The counter readings of the object at `path`. -/
+def readCounterObject (path : String) (j : Json) : Except String Counters := do
+  readCounters path (← readObject path (Counter.all.map Counter.name) j)
+
+/-- The fields of a row of the kernel table. -/
+def KernelRow.fieldNames : List String :=
+  Key.fieldNames ++ ["outside", "kernel", "family", "calls", "device_ns", "graph_calls"]
+
+/-- A row of the kernel table as a JSON object: the key of its spans' row, or `outside` for
+kernels given to no span, then the kernel and its counts. -/
+def KernelRow.toJson (r : KernelRow) : Json :=
+  Json.mkObj <| (match r.key with | some k => k.fields | none => [("outside", .bool true)]) ++
+    [("kernel", .str r.name), ("family", .str r.family), ("calls", nat r.calls),
+      ("device_ns", nat r.deviceNs), ("graph_calls", nat r.graphCalls)]
+
+/-- The row of the kernel table at `path`. -/
+def KernelRow.ofJson (path : String) (j : Json) : Except String KernelRow := do
+  let o ← readObject path KernelRow.fieldNames j
+  let key ← match o.get? "outside" with
+    | some (.bool true) => pure none
+    | some j => throw s!"{path}.outside: expected true, found {brief j}"
+    | none => some <$> Key.read path o
+  let n (k : String) : Except String Nat := do readNat s!"{path}.{k}" (← field path o k)
+  let s (k : String) : Except String String := do readString s!"{path}.{k}" (← field path o k)
+  return { key, name := ← s "kernel", family := ← s "family", calls := ← n "calls"
+           deviceNs := ← n "device_ns", graphCalls := ← n "graph_calls" }
+
+/-- A row of the replay table as a JSON object. -/
+def ReplayRow.toJson (r : ReplayRow) : Json :=
+  Json.mkObj [("replay", .str r.state), ("steps", nat r.steps), ("inside", countersJson r.inside),
+    ("outside", countersJson r.outside)]
+
+/-- The row of the replay table at `path`. -/
+def ReplayRow.ofJson (path : String) (j : Json) : Except String ReplayRow := do
+  let o ← readObject path ["replay", "steps", "inside", "outside"] j
+  return { state := ← readString s!"{path}.replay" (← field path o "replay")
+           steps := ← readNat s!"{path}.steps" (← field path o "steps")
+           inside := ← readCounterObject s!"{path}.inside" (← field path o "inside")
+           outside := ← readCounterObject s!"{path}.outside" (← field path o "outside") }
 
 /-! ## Profiles and reports -/
 
@@ -305,8 +357,9 @@ structure Profile where
   /-- The build that recorded it. -/
   build : Build
   /-- What it recorded under, by name: the device timing (`timing`), operator, backward and shape
-  spans (`ops`, `backward`, `shapes`), `flush_at`, the meters (`memory`, `counters`) and the
-  devices it timed (`devices`, `Device.describe`). Summaries compare only when these agree. -/
+  spans (`ops`, `backward`, `shapes`), `flush_at`, the meters (`memory`, `counters`,
+  `node_memory`), the devices it timed (`devices`, `Device.describe`) and, under `kernels`, the
+  tracer (`tracer`). Summaries compare only when these agree. -/
   capture : List (String × String) := []
   /-- The process's CPU time over the capture and its peak resident set. -/
   process : Counters
@@ -314,18 +367,26 @@ structure Profile where
   issues : List Issue
   /-- The rows, their shares and the totals. -/
   summary : Summary Key
+  /-- The kernel table, when the device's tracer recorded (`kernelRows`). -/
+  kernels : List KernelRow := []
+  /-- The work inside and outside graph launches of the steps of each replay state
+  (`replayRows`). -/
+  replays : List ReplayRow := []
+  /-- The counters of the tracer's records that went to no span. -/
+  outside : Counters := []
 
 /-- The name of the summary format. -/
 def Profile.schema : String := "torchlean-profiler-summary-1"
 
-/-- The fields of a summary file. -/
+/-- The fields of a summary file; the last three only when the device's tracer recorded. -/
 def Profile.fieldNames : List String :=
   ["schema", "cycle", "steps", "group_by", "build", "capture", "process", "issues", "totals",
-    "rows"]
+    "rows", "kernels", "replays", "outside"]
 
-/-- The summary file of `p`. -/
+/-- The summary file of `p`, with the kernel table, the replay table and the work outside every
+span only when the device's tracer recorded. -/
 def Profile.toJson (p : Profile) : Json :=
-  Json.mkObj
+  Json.mkObj <|
     [ ("schema", .str Profile.schema), ("cycle", nat p.cycle),
       ("steps", .arr (p.steps.map nat).toArray),
       ("group_by", .arr (p.groupBy.map (.str ·.name)).toArray),
@@ -335,7 +396,10 @@ def Profile.toJson (p : Profile) : Json :=
       ("issues", .arr (p.issues.map Issue.toJson).toArray),
       ("totals", Json.mkObj p.summary.totals.fields),
       ("rows", .arr ((p.summary.rows.zip p.summary.shares).map fun (r, s) =>
-        r.toJson s).toArray) ]
+        r.toJson s).toArray) ] ++
+    (if p.kernels.isEmpty then [] else [("kernels", .arr (p.kernels.map (·.toJson)).toArray)]) ++
+    (if p.replays.isEmpty then [] else [("replays", .arr (p.replays.map (·.toJson)).toArray)]) ++
+    (if p.outside.isEmpty then [] else [("outside", countersJson p.outside)])
 
 /-- The profile of a summary file, read strictly. -/
 def Profile.ofJson (j : Json) : Except String Profile := do
@@ -368,7 +432,16 @@ def Profile.ofJson (j : Json) : Except String Profile := do
     Row.ofJson s!"$.rows[{i}]" j
   let summary : Summary Key := { rows := rows.map (·.1), shares := rows.map (·.2), totals }
   if let .error message := summary.check then throw message
-  pure { cycle, steps, groupBy, build, capture, process, issues, summary }
+  let list {β : Type} (k : String) (read : String → Json → Except String β) :
+      Except String (List β) := do
+    match o.get? k with
+    | none => pure []
+    | some j => (← readArray s!"$.{k}" j).toList.mapIdxM fun i j => read s!"$.{k}[{i}]" j
+  let kernels ← list "kernels" KernelRow.ofJson
+  let replays ← list "replays" ReplayRow.ofJson
+  let outside ← (o.get? "outside").elim (pure []) (readCounterObject "$.outside")
+  pure { cycle, steps, groupBy, build, capture, process, issues, summary, kernels, replays,
+         outside }
 
 /-- Read the summary file at `path`. -/
 def Profile.read (path : System.FilePath) : IO Profile := do
@@ -391,6 +464,9 @@ structure Report extends Profile where
   /-- The device of each event with a device interval from a mark or a native call, by thread
   and index. -/
   devices : Std.HashMap (UInt64 × Nat) Nat := {}
+  /-- The records of the device's tracer, each with the position in `events` of the span it went
+  to (`owners`). -/
+  activities : Array (Activity × Option Nat) := #[]
 
 /-- The event `e` with the device time `c` measured for it (`Captured.devices`): its device
 interval, and the counters of its native calls after its own. Its marks are dropped, since they are
@@ -407,18 +483,33 @@ rows grouped by `groupBy`, and device intervals that start more than
 device readings. Spans still open when the capture ended are not reported when `atStep` holds:
 a capture saved between two steps of a schedule leaves out the spans around the steps. Each
 event is reported with its device time (`Captured.timed`) under its settled key
-(`Event.settle`). `capture` adds to what the capture recorded under (`Captured.info`), and
-`processName` names the trace's process. -/
+(`Event.settle`), and, when the device's tracer recorded, with the counters of the tracer's
+records it and its stored children queued (`owners`, `subtreeCounters`), so that its row's self
+readings are the work its own spans queued; the kernel and replay tables come from the same
+records. `capture` adds to what the capture recorded under (`Captured.info`), and `processName`
+names the trace's process. -/
 def Report.of (c : Captured) (cycle : Nat) (steps : List Nat) (groupBy : List Dim)
     (slack : Nat := c.error) (atStep : Bool := false) (capture : List (String × String) := [])
     (processName : String := "TorchLean") : Report :=
   let events := (c.threads.flatMap (·.events)).map fun e => (c.timed e).settle
   let issues := c.issues.filter fun | .unfinished .. => !atStep | _ => true
+  let acts := c.activities
+  -- The tracer's records, given to their spans; nothing to do without any.
+  let (events, kernels, replays, outside, activities) := if acts.isEmpty then
+      (events, [], [], [], #[]) else
+    let own := owners events acts ((c.threads[0]?.map (·.id)).getD 0)
+    let (spans, outside) := ownCounters events acts own
+    let totals := subtreeCounters events spans
+    let events := events.mapIdx fun i e =>
+      { e with counters := e.counters ++ totals[i]!.filter (·.2 != 0) }
+    (events, kernelRows (Key.group groupBy) events acts own, replayRows events acts own, outside,
+      acts.zip own)
   { cycle, steps, groupBy, build := .current
     capture := (c.info ++ capture).mergeSort fun a b => decide (a.1 ≤ b.1)
     process := c.counters
     issues := issues ++ causality slack events.toList
     summary := summarize (Key.group groupBy) (samples events.toList)
+    kernels, replays, outside, activities
     events, counterEvents := c.counterEvents, threads := c.threads.map (·.id), processName
     devices := c.devices.fold (fun m k t => m.insert k t.device) {} }
 
@@ -441,10 +532,28 @@ def Event.args (e : Event Key) : Json :=
     (e.flops.map fun f => [("flops", nat f)]).getD [] ++
     e.counters.map fun (c, v) => (c.name, int v)
 
-/-- The Trace Event JSON of the report. -/
+/-- The track of an activity in the trace and the timeline: one per device and stream for the
+device's work, one per thread for the host's waits and graph launches. -/
+def Activity.track (a : Activity) : String :=
+  match a.kind with
+  | .sync | .graphLaunch => s!"thread {a.thread} waits and launches"
+  | _ => s!"device {a.device} stream {a.stream}"
+
+/-- The name of an activity in the trace and the timeline: a kernel's name, a copy's direction, a
+synchronization's type or a graph launch's call. -/
+def Activity.label (a : Activity) : String :=
+  match a.kind with
+  | .kernel => a.name
+  | .copy => s!"copy {(a.direction.map Direction.name).getD "?"}"
+  | .memset => "memset"
+  | .sync => s!"sync {a.detail}"
+  | .graphLaunch => if a.name.isEmpty then "graph launch" else a.name
+
+/-- The Trace Event JSON of the report. The records of the device's tracer are on tracks of their
+own (`Activity.track`), each with the span it went to. -/
 def Report.trace (r : Report) : Json := Id.run do
   let starts := r.events.toList.flatMap (fun e => e.host.start :: (e.device.map (·.start)).toList)
-    ++ r.counterEvents.toList.map (·.time)
+    ++ r.counterEvents.toList.map (·.time) ++ r.activities.toList.map (·.1.interval.start)
   let origin := starts.min?.getD 0
   let ts (ns : Nat) : Json := micros ((ns : Int) - origin)
   let base (ph : String) (tid : Nat) : List (String × Json) :=
@@ -485,6 +594,19 @@ def Report.trace (r : Report) : Json := Id.run do
     for (c, v) in g.counters do
       out := out.push <| Json.mkObj (base "C" g.thread.toNat ++
         [("name", .str c.name), ("ts", ts g.time), ("args", Json.mkObj [("value", int v)])])
+  let tracks := (r.activities.toList.map (·.1.track)).eraseDups.mergeSort
+  for (t, i) in tracks.zipIdx do
+    out := out.push <| Json.mkObj (base "M" (deviceTrack + devices.length + i) ++
+      [("name", .str "thread_name"), ("args", Json.mkObj [("name", .str t)])])
+  for (a, owner) in r.activities do
+    let span := (owner.bind (r.events[·]?)).map (·.key.label)
+    out := out.push <| Json.mkObj (base "X" (deviceTrack + devices.length + tracks.idxOf a.track) ++
+      [("name", .str a.label), ("cat", .str a.kind.name), ("ts", ts a.interval.start),
+        ("dur", micros a.interval.length), ("args", Json.mkObj <|
+          (if a.family.isEmpty then [] else [("family", .str a.family)]) ++
+          (if a.bytes = 0 then [] else [("bytes", nat a.bytes)]) ++
+          (if a.graph = 0 then [] else [("graph", nat a.graph)]) ++
+          [("span", .str (span.getD "outside every span"))])])
   return Json.mkObj
     [ ("traceEvents", .arr out), ("displayTimeUnit", .str "ns"),
       ("otherData", Json.mkObj [("schema", .str "torchlean-profiler-trace-1"),
@@ -556,6 +678,136 @@ def Report.table (r : Report) (sortBy : Metric := .selfNs) (limit : Nat := 20) :
     {s.rows.length} rows, self time {formatNs s.totals.selfNs}"
   "\n".intercalate <| title :: r.issues.map (s!"issue: {·.message}") ++
     [columnsText 1 (header :: rows.map line)]
+
+/-! ## Device work -/
+
+/-- `n / d` with at most one decimal, rounded down, `n` when `d` is 0 or 1. -/
+def perStep (n : Int) (d : Nat) : String :=
+  if d ≤ 1 then toString n else
+    let tenths := n * 10 / d
+    if tenths % 10 == 0 then toString (tenths / 10) else s!"{tenths / 10}.{(tenths % 10).natAbs}"
+
+/-- Bytes in the largest decimal unit that keeps them at least 1: B, kB, MB or GB. -/
+def formatBytes (b : Nat) : String :=
+  if b < 1000 then s!"{b} B"
+  else if b < 1000000 then s!"{decimals b 1000} kB"
+  else if b < 1000000000 then s!"{decimals b 1000000} MB"
+  else s!"{decimals b 1000000000} GB"
+
+/-- The reading of `c` in `cs`, 0 when absent. -/
+def Counters.get (cs : Counters) (c : Counter) : Int := (cs.lookup c).getD 0
+
+/-- The copies of `cs` as one phrase: count and bytes of each direction that has any. -/
+def copiesText (cs : Counters) (per : Nat) : String :=
+  let parts := [("h2d", Counter.h2dCopies, Counter.h2dBytes), ("d2h", .d2hCopies, .d2hBytes),
+    ("d2d", .d2dCopies, .d2dBytes), ("h2h", .h2hCopies, .h2hBytes)].filterMap fun (n, c, b) =>
+      if cs.get c == 0 then none
+      else some s!"{n} {perStep (cs.get c) per} ({formatBytes ((cs.get b) / max per 1).toNat})"
+  if parts.isEmpty then "none" else ", ".intercalate parts
+
+/-- What the device did in a report, from the records of its tracer: per step, by row (largest
+kernel time first, at most `limit`), by kernel family, by kernel (at most `limit`), the work
+inside and outside graph launches of each replay state, and the records that went to no span.
+Figures are per step over the report's `step` spans, or for the whole capture when it has none.
+`""` when the tracer recorded nothing. -/
+def Report.attribution (r : Report) (limit : Nat := 15) : String := Id.run do
+  if r.activities.isEmpty then return ""
+  let stepRows := r.summary.rows.filter (·.key.kind == .step)
+  let steps := (stepRows.map (·.totals.calls)).sum
+  let per := max steps 1
+  let all := r.activities.foldl (fun cs (a, _) => addCounters cs a.counters) []
+  let inSteps : Counters := if steps = 0 then all else
+    stepRows.foldl (fun cs row => addCounters cs
+      (Counter.all.filterMap fun c => (row.totals.totalCounters c).map (c, ·))) []
+  let hostNs := if steps = 0 then r.summary.totals.selfNs
+    else (stepRows.map (·.totals.totalNs)).sum
+  let busy := union (r.activities.toList.filterMap fun (a, _) =>
+    if a.kind == .sync || a.kind == .graphLaunch then none else some a.interval)
+  let tracer := (r.capture.lookup "tracer").getD "the device's tracer"
+  let perEvent := ((r.events.toList.filter (·.key.kind == .step)).map fun e =>
+    (e.counters.lookup .kernels).getD 0).mergeSort
+  let range := match perEvent.head?, perEvent.getLast? with
+    | some lo, some hi => if lo == hi then "" else
+      s!"; the median step {perEvent[(perEvent.length - 1) / 2]!}, from {lo} to {hi}"
+    | _, _ => ""
+  let scope := if steps = 0 then "the whole capture" else if steps = 1 then "1 step" else
+    s!"{steps} steps"
+  let each := if steps = 0 then "in all" else "per step"
+  let count (c : Counter) (what : String) : List String :=
+    if inSteps.get c == 0 then [] else [s!"{perStep (inSteps.get c) per} {what}"]
+  let graphs := if inSteps.get .graphKernels == 0 then "" else
+    s!", {perStep (inSteps.get .graphKernels) per} of them in graph launches"
+  let waits := if inSteps.get .syncs == 0 then [] else
+    [s!"{perStep (inSteps.get .syncs) per} host waits \
+      ({formatNs ((inSteps.get .syncNs) / per).toNat})"]
+  let mut out : Array String := #[
+    s!"device work of profile {r.cycle}, {scope}: {r.activities.size} records from {tracer}",
+    s!"{each}: {perStep (inSteps.get .kernels) per} kernels for \
+      {formatNs ((inSteps.get .kernelNs) / per).toNat} on the device{range}{graphs}",
+    s!"{each}: copies {copiesText inSteps per}" ++ String.join ((count .memsets "memsets" ++
+      waits ++ count .graphLaunches "graph launches").map ("; " ++ ·)),
+    s!"host time {formatNs (hostNs / per)} {each}; the device ran kernels, copies or memsets for \
+      {formatNs (busy / per)} of it"]
+  -- Rows, by the work their own spans queued.
+  let own (row : Row Key) : Counters :=
+    Counter.all.filterMap fun c => (row.totals.counters c).map (c, ·)
+  let active := (r.summary.rows.filter fun row =>
+      [Counter.kernels, .h2dCopies, .d2hCopies, .d2dCopies, .memsets, .syncs, .allocatedBytes].any
+        fun c => (own row).get c != 0).mergeSort fun a b =>
+      (own b).get .kernelNs ≤ (own a).get .kernelNs
+  let memory := r.capture.lookup "node_memory" == some "true"
+  let header := ["row", "calls", "self/call", "kernels/call", "kernel time", "h2d", "d2h", "d2d",
+    "waits"] ++ (if memory then ["allocated/call"] else [])
+  let line (row : Row Key) : List String :=
+    let cs := own row
+    let calls := row.totals.calls
+    let bytes (c : Counter) := if cs.get c == 0 then "" else formatBytes ((cs.get c) / per).toNat
+    let waits := if cs.get .syncs == 0 then "" else perStep (cs.get .syncs) per
+    [row.key.label.replace "\n" "\\n", perStep calls per,
+      formatNs (row.totals.selfNs / max calls 1), perStep (cs.get .kernels) calls,
+      formatNs ((cs.get .kernelNs) / per).toNat, bytes .h2dBytes, bytes .d2hBytes,
+      bytes .d2dBytes, waits] ++
+      (if memory then [formatBytes ((cs.get .allocatedBytes).toNat / max calls 1)] else [])
+  out := out.push "" |>.push s!"rows by kernel time: the work each row's own spans queued, \
+    {if steps = 0 then "in all" else "per step"} or per call:" |>.push
+    (columnsText 1 (header :: (active.take limit).map line))
+  -- Kernel families and kernels.
+  let kernels := r.kernels
+  let kernelNs := (kernels.map (·.deviceNs)).sum
+  let families := (kernels.map (·.family)).eraseDups.map fun f =>
+    let ks := kernels.filter (·.family == f)
+    (f, (ks.map (·.calls)).sum, (ks.map (·.deviceNs)).sum)
+  let families := families.mergeSort fun a b => b.2.2 ≤ a.2.2
+  out := out.push "" |>.push "kernel families:" |>.push (columnsText 1 <|
+    ["family", "kernels", "time", "share"] :: families.map fun (f, n, t) =>
+      [f, perStep n per, formatNs (t / per),
+        s!"{decimals (t * 10000 / max kernelNs 1) 100}%"])
+  let names := (kernels.map (·.name)).eraseDups.map fun n =>
+    let ks := kernels.filter (·.name == n)
+    let byCalls := ks.mergeSort fun a b => b.calls ≤ a.calls
+    (n, (ks.head?.map (·.family)).getD "", (ks.map (·.calls)).sum, (ks.map (·.deviceNs)).sum,
+      (byCalls.take 2).map fun k => (k.key.map fun key => s!"{key.kind.name} {key.name}").getD
+        "outside every span")
+  let names := names.mergeSort fun a b => b.2.2.2.1 ≤ a.2.2.2.1
+  let short (n : String) : String := if n.length ≤ 70 then n else (n.take 67).toString ++ "..."
+  out := out.push "" |>.push s!"kernels by device time (of {names.length}):" |>.push
+    (columnsText 2 <| ["kernel", "family", "calls", "time", "rows"] ::
+      (names.take limit).map fun (n, f, c, t, rows) =>
+        [short n, f, perStep c per, formatNs (t / per), ", ".intercalate rows])
+  -- Replays.
+  unless r.replays.isEmpty do
+    out := out.push "" |>.push "steps by replay state (per step):" |>.push (columnsText 1 <|
+      ["replay", "steps", "graph launches", "kernels inside", "kernels outside", "time outside",
+        "copies outside"] :: r.replays.map fun row =>
+        let n := max row.steps 1
+        [row.state, toString row.steps, perStep (row.outside.get .graphLaunches) n,
+          perStep (row.inside.get .kernels) n, perStep (row.outside.get .kernels) n,
+          formatNs ((row.outside.get .kernelNs + row.outside.get .copyNs) / (n : Int)).toNat,
+          copiesText row.outside n])
+  unless r.outside.isEmpty do
+    out := out.push "" |>.push s!"outside every span: kernels {r.outside.get .kernels}, copies \
+      {copiesText r.outside 1}, host waits {r.outside.get .syncs}"
+  return "\n".intercalate out.toList
 
 /-! ## Comparing summary files -/
 

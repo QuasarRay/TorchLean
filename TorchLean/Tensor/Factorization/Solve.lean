@@ -26,6 +26,8 @@ neither the diagonal nor the pivots at run time.
   `isCholesky_of_pos` and `mulVec_choleskySolve`.
 * `sum_mul_add_mul_solveRidge_eq_getScalar`: the same equation, entry by entry, for
   `Tensor.solveRidge`.
+* `triSolveFn_map`: substitution commutes with a map that keeps the field operations, on every
+  scalar: a solve computed in `ℚ` and read in `ℝ` is the solve in `ℝ` of the system read there.
 
 ## Method
 
@@ -133,6 +135,51 @@ theorem mulVec_solveRidge (K : Fin n → Fin n → ℝ) (γ : ℝ) (hsymm : ∀ 
   obtain ⟨hlow, -, hmul⟩ := isCholesky_of_pos _ hsymmA hpos
   rw [hA, hmul]
   exact mulVec_choleskySolve _ hlow (fun j => (hpos j).ne') b
+
+/-! ## Solves read through a map -/
+
+section Map
+
+variable {α β : Type} [Context α] [Context β]
+
+/-- **A dot product commutes with a map that keeps sums and products**: the image of `dotFn u v`
+is the dot product of the images, for a map that sends `0` to `0`. -/
+theorem dotFn_map (f : α → β) (hadd : ∀ x y, f (x + y) = f x + f y)
+    (hmul : ∀ x y, f (x * y) = f x * f y) (h0 : f 0 = 0) {p : Nat} (u v : Fin p → α) :
+    f (dotFn u v) = dotFn (fun i => f (u i)) (fun i => f (v i)) := by
+  unfold dotFn
+  rw [← h0]
+  exact (List.foldl_hom f (g₁ := fun s i => s + u i * v i)
+    (g₂ := fun s i => s + f (u i) * f (v i)) fun x y => by simp only [hadd, hmul]).symm
+
+/-- **Substitution commutes with a map that keeps the field operations**: solving with the images
+of `T` and `b` gives the image of the solution, for a map that keeps sums, products, differences
+and quotients and sends `0` to `0`. A solve computed in `ℚ` and read in `ℝ` is the solve in `ℝ` of
+the system read in `ℝ`, for one. -/
+theorem triSolveFn_map (f : α → β) (hadd : ∀ x y, f (x + y) = f x + f y)
+    (hmul : ∀ x y, f (x * y) = f x * f y) (hsub : ∀ x y, f (x - y) = f x - f y)
+    (hdiv : ∀ x y, f (x / y) = f x / f y) (h0 : f 0 = 0) {n : Nat} (T : Fin n → Fin n → α)
+    (b : Fin n → α) (upper : Bool) (i : Fin n) :
+    f (triSolveFn T b upper i) = triSolveFn (fun i j => f (T i j)) (fun i => f (b i)) upper i := by
+  unfold triSolveFn
+  have h := List.foldl_hom (fun acc : Fin n → α => fun k => f (acc k))
+    (g₁ := fun acc j => Function.update acc (triSolveIndex upper j)
+      ((b (triSolveIndex upper j) - dotFn (T (triSolveIndex upper j)) acc) /
+        T (triSolveIndex upper j) (triSolveIndex upper j)))
+    (g₂ := fun acc j => Function.update acc (triSolveIndex upper j)
+      ((f (b (triSolveIndex upper j)) - dotFn (fun k => f (T (triSolveIndex upper j) k)) acc) /
+        f (T (triSolveIndex upper j) (triSolveIndex upper j))))
+    (l := List.finRange n) (init := fun _ => 0) (fun acc j => by
+      funext k
+      by_cases hk : k = triSolveIndex upper j
+      · subst hk
+        simp only [Function.update_self, hdiv, hsub, dotFn_map f hadd hmul h0]
+      · simp only [Function.update_of_ne hk])
+  have h' := congrFun h i
+  simp only [h0] at h'
+  exact h'.symm
+
+end Map
 
 end TorchLean.Factorization
 

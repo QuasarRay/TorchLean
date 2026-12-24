@@ -30,7 +30,7 @@ namespace TorchLean
 
 /-- The host tensor of the device buffer `buffer` of a parameter of shape `sh`; `what` begins the
 error of a buffer of another shape. -/
-private def Param.download {α : Type} [Storage α] [TensorTransfer α] (sh : Shape)
+private def Param.download {α : Type} [Storage α] [Context α] [TensorTransfer α] (sh : Shape)
     (buffer : LibTorch.SomeBuffer) (what : String) : IO (Tensor α sh) := do
   let value ← TensorTransfer.ofSomeBuffer (α := α) buffer
   if h : value.shape = sh then pure (value.cast h)
@@ -46,7 +46,7 @@ copy. Unconverted initial values (`Param.Residency.source`) are converted
 downloaded and the host copy cached. A buffer of the wrong shape is an error; a parameter with no
 value stays without one.
 -/
-def Param.syncToHost {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
+def Param.syncToHost {α : Type} [Storage α] [Context α] [TensorTransfer α] {sh : Shape}
     (p : Param α sh) : IO Unit := do
   let r ← p.residency.get
   if r.host?.isSome then return
@@ -104,7 +104,7 @@ value of a leaf of a mixed-precision session in its compute dtype (`Session.use`
 of the entries rounded once to `dtype` when the value has another dtype, and the shared buffer
 itself when it has `dtype`. The parameter's buffer keeps its dtype either way.
 -/
-def Param.getCUDAValue {α : Type} [Storage α] [TensorTransfer α] {sh : Shape}
+def Param.getCUDAValue {α : Type} [Storage α] [Context α] [TensorTransfer α] {sh : Shape}
     (p : Param α sh) (dtype? : Option LibTorch.DType := none) : IO LibTorch.SomeBuffer := do
   let rounded (value : LibTorch.SomeBuffer) : LibTorch.SomeBuffer := match dtype? with
     | some dtype => { value with buffer := LibTorch.Buffer.cast value.buffer dtype }

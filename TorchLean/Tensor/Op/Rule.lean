@@ -190,6 +190,27 @@ theorem ext_forward {forward forward' : Port.Values α ins → Port.Values α ou
   subst hforward hjvp
   rfl
 
+/-- Two rules with the same pullback and emission order are equal when their forward maps, their
+prepared nodes and their forward-mode rules are, the other recorder fields at their defaults. -/
+theorem ext_prepare {forward forward' : Port.Values α ins → Port.Values α outs}
+    {backward : Port.Values α ins → Port.Tangents α outs → Port.Tangents α ins}
+    {prepare prepare' : Port.Values α ins → Port.Flags ins → Op.Prepared α ins outs}
+    {hvalue : ∀ xs flags, (prepare xs flags).value = forward xs}
+    {hvalue' : ∀ xs flags, (prepare' xs flags).value = forward' xs}
+    {heq : ∀ xs flags g,
+      (prepare xs flags).pullback g = Port.Tangents.select ins flags (backward xs g)}
+    {heq' : ∀ xs flags g,
+      (prepare' xs flags).pullback g = Port.Tangents.select ins flags (backward xs g)}
+    {order : List (Fin ins.length)} {horder : order.Perm (List.finRange ins.length)}
+    {jvp jvp' : Option (Port.Values α ins → Port.Tangents α ins → Port.Tangents α outs)}
+    (hforward : forward = forward') (hprepare : prepare = prepare') (hjvp : jvp = jvp') :
+    ({ forward, backward, prepare, prepare_value := hvalue, prepare_eq := heq, order,
+        order_perm := horder, jvp? := jvp } : Op.Rule α ins outs) =
+      { forward := forward', backward, prepare := prepare', prepare_value := hvalue',
+        prepare_eq := heq', order, order_perm := horder, jvp? := jvp' } := by
+  subst hforward hprepare hjvp
+  rfl
+
 end Op.Rule
 
 end TorchLean

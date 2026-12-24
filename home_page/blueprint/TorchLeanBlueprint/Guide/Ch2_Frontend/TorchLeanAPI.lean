@@ -1,19 +1,20 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.Tensor.Einops.Elab.Transform
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,14 +22,14 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 import TorchLean.NN.Data.Image
-import TorchLean.NN.Models.KNN
+import TorchLeanExamples.Zoo.KNN
 import TorchLeanExamples.Models.Classical.KNN
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
@@ -38,7 +39,8 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Arithmetic
+open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: the namespaces, operations and interfaces of the TorchLean API. -/
@@ -115,16 +117,21 @@ declaration when it needs it.
 
 Dot syntax is used when the value before the dot is the subject of the operation:
 `tensor.reshape`, `module.forward`, `trainer.train`, `trained.predict` and `result.printSummary`.
-A choice such as a device or a loss is a constructor of its own type. Where Lean expects that type,
-a leading dot names it, as in `device := .cpu`, and opening the type's namespace allows the plain
-name. The choices are the devices `cpu` and `cuda` in `Backend.Device`, the arithmetic modes
-`native`, `ieee` and `complex` in `Arithmetic`, the losses `mse` and `crossEntropy` in
-`autograd.Model.Loss`, activations such as `relu` in `Activation.Kind`, the verifier's `ibp` and
-`crown` in `Verification.Algorithm`, and its `outputBounds` and `topLabel` in
-`Verification.Property`. We open `Arithmetic` here. Losses and verifier choices are written with
-a leading dot, as in `objective := .mse`, `(algorithm := .ibp)` and `(property := .topLabel 0)`. A
-choice whose name is a generic word is written with its type, as in `nn.Mode.eval` or
-`Loss.Reduction.sum`, so that it can't capture a variable of the same name.
+A choice such as a device or a mode is written plainly, as a word of the namespace
+`TorchLean.Options.Words`, which configuration code opens and proofs never use: the devices `cpu`
+and `cuda`, the arithmetic modes `native`, `ieee` and `complex`, the mode `eval`, the loss `mse`,
+as in `device := cpu`, `mode := eval` or `(algorithm := ibp)`. A word coerces to the value of its
+name of the option type that the setting takes, and the elaborated term is that value. A format is
+FloatLib's name of it and has no word, as in `precision := binary64` or `mixed := some bfloat16`,
+with the names opened from FloatLib's `FloatLib.Floats.Formats.BinaryInterchange.FloatFormat`;
+Lean's `Float32` stays Lean's type. An activation is its operator, as in
+`activation := Op.relu`. A choice whose name is no word keeps its type's name, as in
+`Loss.Reduction.sum` or `nn.Mode.train`: `sum` and `train` are also functions in namespaces that
+configuration code opens (`Tensor.sum`, `Trainer.train`), so a word would make them ambiguous
+there. A word written where another type is expected is a type error that names the word's type:
+`precision := cuda` reports that `cuda` has the type `Options.Word` of the name `cuda` where a
+`Precision` is expected. `Options.Word c` is the type of the word `c`, and `#print Precision` lists
+the values a precision can take.
 
 Application code writes shapes as `[]`, `[width]` or `[batch, width]`, never through the list
 constructors, and reads results through named fields rather than positional tuple projections.
@@ -410,14 +417,16 @@ The signature extends the operation from a batch of rows to any leading dimensio
                 Tensor α shape →
                   Tensor α [outputWidth, inputWidth] →
                     optParam (Option (Tensor α [outputWidth])) none →
-                      Tensor α (shape.replaceLast outputWidth)
+                      optParam Tensor.ReduceOrder Tensor.ReduceOrder.leftFold →
+                        Tensor α (shape.replaceLast outputWidth)
 ```
 
 Any input shape whose last dimension is `inputWidth` is accepted, and the result replaces that
-dimension by `outputWidth`. The `EndsWith` instance checks the trailing width and carries the
-leading dimensions along, so one declaration covers an unbatched vector, a batch of rows and a
-batch of sequences without a reshape. Runtime implementations may still specialize how they
-execute the batched case.
+dimension by `outputWidth`. The last argument is the order in which each output entry adds its
+products, left to right unless another is given. The `EndsWith` instance checks the trailing width
+and carries the leading dimensions along, so one declaration covers an unbatched vector, a batch of
+rows and a batch of sequences without a reshape. Runtime implementations may still specialize how
+they execute the batched case.
 
 # A Complete Training Program
 
@@ -431,7 +440,7 @@ def apiModel :
     nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -445,7 +454,7 @@ def apiData := Data.fromTensors apiXs apiYs
 
 def apiTrainer :=
   Trainer.create apiModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       arithmetic := native
       seed := 2026 }
@@ -596,7 +605,7 @@ def apiTypo :
     nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 7 1
   ]
 ```
@@ -682,10 +691,10 @@ def nativeCpu : Trainer.RunConfig :=
 def ieeeCpu : Trainer.RunConfig :=
   { nativeCpu with
     arithmetic := ieee
-    backend := .maintained .cpu }
+    backend := cpu }
 
 def configuredTrainer :=
-  Trainer.create model { ieeeCpu with objective := .mse, seed := 2026 }
+  Trainer.create model { ieeeCpu with objective := mse, seed := 2026 }
 ```
 
 `RunConfig` extends `Session.Config`, whose fields include the backend (which determines the
@@ -740,10 +749,10 @@ objective.
 # Runtime Arithmetic
 
 `Arithmetic` is not a storage dtype. It selects the arithmetic of an executable run, and every
-tensor in the run uses it. At the default `precision := .binary32`, `native` uses Lean's native
-`Float32`, `ieee` uses FloatLib's software binary32 `ExecFloat.Binary 8 23`, and `complex` uses
-complex numbers over FloatLib binary32. The `precision` field also offers `binary64`, `binary16`
-and `bfloat16`: with `binary64`, `native` uses Lean's `Float` on the CPU and `ieee` uses
+tensor in the run uses it. At the default `precision := binary32`, `native` uses Lean's
+native `Float32`, `ieee` uses FloatLib's software binary32 `ExecFloat.Binary 8 23`, and `complex`
+uses complex numbers over FloatLib binary32. The `precision` field also offers `binary64`,
+`binary16` and `bfloat16`: with `binary64`, `native` uses Lean's `Float` on the CPU and `ieee` uses
 `ExecFloat.Binary 11 52`, and with the two 16-bit formats `native` uses `Half` or `BFloat16` and
 `ieee` uses `ExecFloat.Binary 5 10` or `ExecFloat.Binary 8 7`
 ({src "TorchLean/NN/Trainer.lean"}[`NN/Trainer.lean`],
@@ -751,7 +760,7 @@ and `bfloat16`: with `binary64`, `native` uses Lean's `Float` on the CPU and `ie
 the arithmetic operations rather than labeling an untyped buffer, and the `Scratch.lean` run
 reports `arithmetic=native scalar=Float32` because a run states its own semantics.
 
-Mixed precision is the separate `Session.Config` field `mixed`. With `mixed := some .bfloat16`
+Mixed precision is the separate `Session.Config` field `mixed`. With `mixed := some bfloat16`
 over a binary32 run, every operation of the forward and backward passes computes in bfloat16,
 while the parameters, the optimizer state, the sum of the sample gradients and the update stay in
 the run's own format. The compute format must be narrower than the run's format, and mixed
@@ -764,7 +773,7 @@ does not mean that training uses binary64.
 
 Other formats, such as binary128 or a custom valid binary width, are chosen directly as the scalar
 type of typed tensors, states and graphs. On the CPU, `nn.sgdStep` and a supervised
-`trainer.open (.cpu α)` session support them, and typed sessions keep samples, state, losses,
+`trainer.open α` session support them, and typed sessions keep samples, state, losses,
 predictions and checkpoint encodings in `α`. A typed `initialState?` is needed when the parameters
 must carry digits beyond the model's seeded `Float` values.
 
@@ -923,9 +932,9 @@ whose derivative lowering it doesn't support.
 # Classical Models
 
 TorchLean's k-nearest-neighbor classifier stores labeled points and lets nearby ones vote, with no
-layers to initialize. Its definition is in `TorchLean/NN/Models`, together with other classical
-models over the same shape-indexed tensors. The opening imports don't include these models, so a
-file that uses one adds a focused import.
+layers to initialize. Its definition is in the model zoo, `TorchLeanExamples/Zoo`, together with
+other classical models over the same shape-indexed tensors. The opening imports don't include
+these models, so a file that uses one adds a focused import.
 
 The example module
 {src "TorchLeanExamples/Models/Classical/KNN.lean"}[`TorchLeanExamples.Models.Classical.KNN`],
@@ -1086,8 +1095,8 @@ import TorchLean.Verify.CROWN.Arithmetic
 ```
 
 The narrowest stable import that matches the file's purpose is the right one. The KNN example
-module, for instance, imports `TorchLean.NN.Models.KNN` and the tensor literals and nothing else. A
-numerical theorem should not import the executable example catalog for convenience, and a
+module, for instance, imports `TorchLeanExamples.Zoo.KNN` and the tensor literals and nothing
+else. A numerical theorem should not import the executable example catalog for convenience, and a
 training script should not depend on the internal tape API.
 
 # API Objects And Their Semantics

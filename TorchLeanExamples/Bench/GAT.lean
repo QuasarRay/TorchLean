@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.GAT
+public import TorchLeanExamples.Zoo.GAT
 public import TorchLean.NN.Trainer.Train
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.CLI.Training.Command
@@ -30,14 +30,19 @@ nodes). The graph has each edge both ways and one self-loop per node
 (`GATConv.Config.addSelfLoops`).
 
 The protocol flags are those of `CLI.Training.ReplayOptions` but `--batch-order`, which is not
-accepted: the batch is the whole graph. `log.jsonl` holds the loss of every update and the
-validation loss, validation accuracy and test accuracy after it.
+accepted: the batch is the whole graph. The graph is the one sample of a bound dataset
+(`Trainer.Session.bind`), so on CUDA its features go to the device once, and each epoch's update and
+evaluation read them there. `log.jsonl` holds the loss of every update and the validation loss,
+validation accuracy and test accuracy after it.
 -/
 
 @[expose] public section
 
 namespace TorchLeanExamples.Bench.GAT
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The command's name. -/
 def exeName : String := "bench_gat"
@@ -53,11 +58,12 @@ def config : nn.GAT.Config := { outChannels := classes, dropout := some 0.6 }
 /-- The mean cross-entropy over the nodes whose target row is one-hot (the 140 training nodes):
 the summed cross-entropy against the masked one-hot targets, divided by `count`. -/
 def maskedCrossEntropy (count : Nat) :
-    autograd.Model.Loss [nodes, classes] (.value [nodes, classes]) :=
-  .custom s!"cross-entropy over {count} labeled nodes" fun {α} _ _ => fun {m} _ _ logits target =>
+    autograd.Model.Loss [nodes, classes] (value [nodes, classes]) :=
+  custom s!"cross-entropy over {count} labeled nodes" fun {α} _ _ => fun {m} _ _ logits target =>
     (show m (Ops.Ref (m := m) (α := α) []) from do
-      let total ← TorchLean.Loss.crossEntropy (m := m) (α := α) 1 logits (.weights target)
-        (reduction := .sum)
+      let total ← TorchLean.Loss.crossEntropy (m := m) (α := α) 1 logits
+        (Loss.ClassTarget.weights target)
+        (reduction := Loss.Reduction.sum)
       nn.functional.affine (m := m) (α := α) total (Algebraic.divNat 1 count) 0)
 
 /-- The command's flags. -/
@@ -130,10 +136,13 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
       objective := maskedCrossEntropy 140 }
   let session ← trainer.open
   if let some path := flags.protocol.saveInit? then session.save path
+  let bound ← session.bind (.float (pure (Data.SampleStream.fromArray #[{ input, target }])))
+  let some graphSample := (if h : 0 < bound.size then some (⟨0, h⟩ : Fin bound.size) else none)
+    | throw <| IO.userError s!"{exeName}: the bound graph is empty"
   let metrics ← flags.protocol.openLog "bench-out"
   let testNodes : Array Nat := Array.range' 1708 1000
   let evaluate : IO (Float × Float × Float) := do
-    let logits := (← session.predict input).toArray
+    let logits := (← bound.predict graphSample).toArray
     let predicted (r : Nat) : Nat := argmaxAt logits (r * classes) classes
     let mut loss := 0.0
     let mut correct := 0
@@ -146,7 +155,6 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
     let testCorrect :=
       testNodes.foldl (fun acc r => if predicted r == label r then acc + 1 else acc) 0
     pure (loss / 500, 100 * correct.toFloat / 500, 100 * testCorrect.toFloat / 1000)
-  let sample : Sample.Supervised Float [nodes, features] [nodes, classes] := { input, target }
   let mut bestAcc := 0.0
   let mut bestLoss := Float.inf
   let mut waited := 0
@@ -155,7 +163,7 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
   let mut epochs := 0
   let budget := min flags.maxEpochs (flags.protocol.steps?.getD flags.maxEpochs)
   for epoch in [0:budget] do
-    let _ ← metrics.update epoch (session.step sample (loss := true))
+    let _ ← metrics.update epoch (bound.step #[graphSample] (loss := true))
     epochs := epoch + 1
     let (valLoss, valAcc, testAcc) ← evaluate
     metrics.eval (epoch + 1) [("val_loss", valLoss), ("val_accuracy", valAcc),

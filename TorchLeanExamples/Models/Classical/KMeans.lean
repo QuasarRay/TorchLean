@@ -8,7 +8,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.KMeans
+public import TorchLeanExamples.Zoo.KMeans
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -24,6 +24,8 @@ start from the same k-means++ seeding.
 
 namespace TorchLeanExamples.Models.Classical.KMeans
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The cluster centres. -/
 def centers : Array (Float × Float) := #[(-2, 0), (2, 0), (0, 3)]
@@ -41,7 +43,7 @@ def points : Tensor Float [18, 2] :=
 
 /-- The points as training samples against no target (`Loss.kmeans` reads the distances alone):
 each carries a scalar that no loss reads. -/
-def samples : Array (autograd.Model.Target.Sample Float [2] .none) :=
+def samples : Array (Target.Sample Float [2] Target.none) :=
   (Array.finRange 18).map fun i => { input := points.unstack i, target := Tensor.scalar 0 }
 
 /-- k-means++ and ten Lloyd steps on the points, and the inertia of the result. -/
@@ -50,14 +52,14 @@ def fitLloyd (seed : UInt64 := 0) : Tensor Float [3, 2] × Float :=
   (centroids, TorchLean.KMeans.inertia (by decide) centroids points)
 
 /-- The mean distortion as the trainer objective. -/
-def objective : autograd.Model.Loss [3] .none :=
-  .custom "k-means distortion" fun {_} _ _ => fun {_} _ _ => fun distances =>
+def objective : autograd.Model.Loss [3] Target.none :=
+  custom "k-means distortion" fun {_} _ _ => fun {_} _ _ => fun distances =>
     Loss.kmeans (batch := []) distances
 
 /-- The trainer: `nn.kmeans 3 2` from the k-means++ centroids of the points. -/
-def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [2] [3] .none :=
+def trainer (runtime : Trainer.RunConfig) : TorchLean.Trainer [2] [3] Target.none :=
   Trainer.create (nn.kmeans 3 2 (centroids := some (TorchLean.KMeans.plusPlus (by decide) points)))
-    { runtime with target := .none, objective }
+    { runtime with target := Target.none, objective }
 
 /-- Default run settings: Adam at rate `0.1`. -/
 def runConfig : Trainer.RunConfig := { optimizer := optim.adam { lr := 0.1 } }

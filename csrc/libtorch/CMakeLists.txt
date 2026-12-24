@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.22)
 project(TorchLeanLibTorch LANGUAGES CXX)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "TorchLean's LibTorch CUDA backend currently requires Linux.")
+  message(FATAL_ERROR "TorchLean's LibTorch backend currently requires Linux.")
 endif()
 if(NOT EXISTS "${TORCHLEAN_LEAN_INCLUDE}/lean/lean.h")
   message(FATAL_ERROR "TORCHLEAN_LEAN_INCLUDE must name the pinned Lean include directory.")
@@ -14,6 +14,9 @@ endif()
 # (gpu.h, compiler.h) in place of the CUDA driver and NVRTC. Torch's configuration then needs a ROCm
 # installation for its CMake packages and headers (ROCM_PATH) and PYTORCH_ROCM_ARCH.
 option(TORCHLEAN_ROCM "Build the bridge for a ROCm torch" OFF)
+# `-K libtorch=true`: the bridge for the CPU alone, from any torch, with no GPU runtime. A bridge
+# for a GPU serves the CPU too.
+option(TORCHLEAN_CPU "Build the bridge for the CPU alone" OFF)
 
 # Use the selected SDK exclusively. Torch's exported targets carry its ABI flags and dependencies.
 set(Torch_DIR "${TORCHLEAN_LIBTORCH_HOME}/share/cmake/Torch")
@@ -28,6 +31,9 @@ if(TORCHLEAN_ROCM)
   find_package(hiprtc REQUIRED CONFIG)
   set(torchlean_gpu_definition USE_ROCM)
   set(torchlean_runtime_compiler hiprtc.cpp)
+elseif(TORCHLEAN_CPU)
+  set(torchlean_gpu_definition TORCHLEAN_CPU)
+  set(torchlean_runtime_compiler "")
 else()
   find_package(CUDAToolkit REQUIRED)
   if(NOT TARGET torch_cuda)
@@ -164,6 +170,11 @@ if(TORCHLEAN_ROCM)
   # A ROCm torch keeps the names of `c10::cuda` in its HIP headers.
   string(REPLACE "c10/cuda/CUDAFunctions.h" "c10/hip/HIPFunctions.h" torchlean_sdk_link_check
     "${torchlean_sdk_link_check}")
+elseif(TORCHLEAN_CPU)
+  string(REPLACE "#include <c10/cuda/CUDAFunctions.h>" "" torchlean_sdk_link_check
+    "${torchlean_sdk_link_check}")
+  string(REPLACE " && c10::cuda::device_count() >= 0" "" torchlean_sdk_link_check
+    "${torchlean_sdk_link_check}")
 endif()
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/sdk_link_check.cpp" "${torchlean_sdk_link_check}")
 add_executable(torchlean_sdk_link_check EXCLUDE_FROM_ALL
@@ -180,10 +191,12 @@ endif()
 set(torchlean_stable_sources
   buffer.cpp
   controls.cpp
+  host.cpp
   kernels.cpp
   torchlean.cpp
   matmul.cpp
   exact.cpp
+  scan.cpp
   losses.cpp
   conv_pool.cpp
   tree.cpp
@@ -204,7 +217,12 @@ add_dependencies(torchlean_libtorch torchlean_sdk_link_check)
 target_compile_definitions(torchlean_libtorch PRIVATE TORCHLEAN_LIBTORCH)
 if(TORCHLEAN_ROCM)
   target_compile_definitions(torchlean_libtorch PRIVATE TORCHLEAN_ROCM)
+elseif(TORCHLEAN_CPU)
+  target_compile_definitions(torchlean_libtorch PRIVATE TORCHLEAN_CPU)
 endif()
+# The compiler of the kernels the CPU runs (host.cpp): its path and version.
+set_source_files_properties(host.cpp PROPERTIES COMPILE_OPTIONS
+  "-DTORCHLEAN_CXX=\"${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_VERSION}\"")
 target_compile_options(torchlean_libtorch PRIVATE ${torch_sdk_cxx_flags})
 target_include_directories(torchlean_libtorch PRIVATE
   "${TORCHLEAN_LEAN_INCLUDE}"
@@ -220,6 +238,8 @@ if(TORCHLEAN_ROCM)
     target_link_libraries(torchlean_libtorch PRIVATE
       "$<LINK_LIBRARY:torchlean_needed,${torchlean_rocm_providers}>")
   endif()
+elseif(TORCHLEAN_CPU)
+  target_link_libraries(torchlean_libtorch PRIVATE ${TORCH_LIBRARIES})
 else()
   target_link_libraries(torchlean_libtorch PRIVATE ${TORCH_LIBRARIES}
     CUDA::nvrtc CUDA::cuda_driver)
@@ -255,6 +275,7 @@ TORCH_COMPILE_OPTIONS=${torch_compile_options}
 TORCH_COMPILE_DEFINITIONS=${torch_compile_definitions}
 TORCH_LIBRARIES=${TORCH_LIBRARIES}
 TORCHLEAN_ROCM=${TORCHLEAN_ROCM}
+TORCHLEAN_CPU=${TORCHLEAN_CPU}
 CXX_STANDARD=${CMAKE_CXX_STANDARD}
 CXX_COMPILER=${CMAKE_CXX_COMPILER}
 CXX_COMPILER_ID=${CMAKE_CXX_COMPILER_ID}

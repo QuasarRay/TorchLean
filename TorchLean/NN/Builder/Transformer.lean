@@ -72,8 +72,8 @@ structure TransformerEncoderLayer.Config where
   rmsNorm : Bool := false
   /--
   Gate the feed-forward network (Shazeer 2020): `W₂ (activation(W₁ x) ⊙ W₃ x)` instead of
-  `W₂ activation(W₁ x)`, with a third affine map `W₃`. With `activation := .silu` it is SwiGLU, the
-  feed-forward network of LLaMA.
+  `W₂ activation(W₁ x)`, with a third affine map `W₃`. With `activation := Op.silu` it is SwiGLU,
+  the feed-forward network of LLaMA.
   -/
   gatedFeedForward : Bool := false
   /-- The epsilon of both normalizations of the block, added to the variance of LayerNorm or to the

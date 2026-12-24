@@ -13,7 +13,14 @@ public import FloatLib.Floats.Formats.IEEE754.Native.Representation
 public import FloatLib.Floats.Formats.BinaryInterchange.Configured.Value.CoreProof
 public import FloatLib.Floats.Formats.IEEE754.Native.Roundoff
 public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.StandardModel
+public import TorchLean.Tensor.Bytes
 public import TorchLean.Tensor.Numeric.Widening -- shake: keep
+import FloatLib.Floats.ExecFloat.Backends.Compiled.WideLimb.Core.Proof
+import FloatLib.Floats.Formats.Block.Binary
+import FloatLib.Floats.Formats.IEEE754.Native.Extrema
+import FloatLib.Floats.Formats.IEEE754.Native.Literal
+import FloatLib.Floats.Formats.IEEE754.Native.Width
+import FloatLib.Kernels.LimbArray.Core.Proof
 
 /-!
 # Interchange words, host formats and arithmetic for nested quotient rules
@@ -25,10 +32,12 @@ payload, so a native NaN word need not be the word of its value.
 
 `HostFloat α` interprets the bit representations of `Float` and `Float32` as FloatLib models of
 binary64 and binary32 values and adds C's `round`, `floor` and `ceil`, so one definition of each
-host operation serves both types. The word operations `Word.ofNatBits`, `Word.succ` and `Word.pred`
-and the sign operations `HostFloat.signBit` and `HostFloat.copysign` are class fields that default
-to their `BitVec` and FloatLib definitions. The `Float` and `Float32` instances compute them with
-native integer operations and prove them equal to the defaults.
+host operation serves both types. The word operations `Word.ofNatBits`, `Word.succ` and `Word.pred`,
+the little-endian bytes of a word (`Word.pushLE`, `Word.readLE` and `Word.readLE?`) and the sign
+operations `HostFloat.signBit` and `HostFloat.copysign` are class fields that default to their
+`BitVec`, `TorchLean.Bytes` and FloatLib definitions. The `Float` and `Float32` instances compute
+them with native integer operations and prove them equal to the defaults, and `Word.stored` moves
+the bytes of a configured value from and to the storage of its plan (`pushCode`, `readCode`).
 
 A quotient rule such as `seed / (2 * root)` first runs in floating point through checked operations,
 which record range loss until the complete quotient has been evaluated. If a flag is raised, the
@@ -61,15 +70,39 @@ lost before the quotient's inputs were formed.
 
 - `Numeric.bits_copySign`: in a format with signed zeros, the word of
   `Model.copySign a b` is the word of `a` with the sign bit of `b`.
+- `Numeric.HostFloat.ofNat_eq_ofNatFloat32` and `Numeric.HostFloat.ofNat_eq_ofNatFloat`: the
+  machine's integer conversion is core's conversion of a natural number, which compiled code runs
+  as it.
+- `Numeric.HostFloat.unitDraw_float32` and `Numeric.HostFloat.unitDraw_float`: a 32-bit draw divided
+  by `2^32` in the format is the exact fraction rounded once.
 -/
 
 @[expose] public section
 
 namespace TorchLean.Numeric
 
+/-- A natural number fits `width` bits exactly when shifting it right by `width` leaves zero. -/
+theorem shiftRight_eq_zero_iff {word width : Nat} : word >>> width = 0 ↔ word < 2 ^ width := by
+  rw [Nat.shiftRight_eq_div_pow, Nat.div_eq_zero_iff_lt (Nat.two_pow_pos width)]
+
+/-- The word of `width` bits of the natural number `n`, taken modulo `2 ^ width`
+(`wordOfNat_eq`). A number that fits, as its shift by the width tells, is its own word, so compiled
+code forms `2 ^ width` only for a number that does not. -/
+def wordOfNat (width n : Nat) : BitVec width :=
+  if h : n >>> width = 0 then BitVec.ofNatLT n (shiftRight_eq_zero_iff.1 h)
+  else BitVec.ofNat width n
+
+/-- `wordOfNat width n` is `BitVec.ofNat width n`. -/
+theorem wordOfNat_eq (width n : Nat) : wordOfNat width n = BitVec.ofNat width n := by
+  unfold wordOfNat
+  split
+  · next h => exact BitVec.ofNatLT_eq_ofNat (shiftRight_eq_zero_iff.1 h)
+  · rfl
+
 /-- The interchange word of a binary scalar type (IEEE 754-2019 3.4): one word of `width` bits per
-value, from which the value is recovered. `ofNatBits`, `succ` and `pred` default to their `BitVec`
-formulas, and an instance that computes them otherwise proves its version equal. -/
+value, from which the value is recovered. `ofNatBits`, `succ`, `pred` and the byte forms `pushLE`,
+`readLE` and `readLE?` default to their formulas in `BitVec` and `Nat`, and an instance that
+computes them otherwise proves its version equal. A word takes `(width + 7) / 8` bytes. -/
 class Word (α : Type) where
   /-- The width of a word. -/
   width : Nat
@@ -80,9 +113,10 @@ class Word (α : Type) where
   /-- A value is the value of its word. -/
   ofBits_toBits : ∀ x, ofBits (toBits x) = x
   /-- The value of the word of the natural number `n`, taken modulo `2 ^ width`. -/
-  ofNatBits (n : Nat) : α := ofBits (BitVec.ofNat width n)
+  ofNatBits (n : Nat) : α := ofBits (wordOfNat width n)
   /-- `ofNatBits n` is `ofBits (BitVec.ofNat width n)`. -/
-  ofNatBits_eq : ∀ n, ofNatBits n = ofBits (BitVec.ofNat width n) := by intros; rfl
+  ofNatBits_eq : ∀ n, ofNatBits n = ofBits (BitVec.ofNat width n) := by
+    intros; simp only [TorchLean.Numeric.wordOfNat_eq]
   /-- The value of the next word: the word of `x` plus one, modulo `2 ^ width`. -/
   succ (x : α) : α := ofBits (toBits x + 1)
   /-- `succ x` is `ofBits (toBits x + 1)`. -/
@@ -91,8 +125,32 @@ class Word (α : Type) where
   pred (x : α) : α := ofBits (toBits x - 1)
   /-- `pred x` is `ofBits (toBits x - 1)`. -/
   pred_eq : ∀ x, pred x = ofBits (toBits x - 1) := by intros; rfl
+  /-- Append the little-endian bytes of the word of `x` to `out`. -/
+  pushLE (out : ByteArray) (x : α) : ByteArray :=
+    Bytes.pushWordLE out ((width + 7) / 8) (toBits x).toNat
+  /-- `pushLE` appends the word with `Bytes.pushWordLE`. -/
+  pushLE_eq : ∀ out x, pushLE out x =
+    Bytes.pushWordLE out ((width + 7) / 8) (toBits x).toNat := by intros; rfl
+  /-- The value of the little-endian word at byte `offset`, taken modulo `2 ^ width`. -/
+  readLE (bytes : ByteArray) (offset : Nat) : α :=
+    ofNatBits (Bytes.wordFromLE bytes offset ((width + 7) / 8))
+  /-- `readLE` is `ofNatBits` of the word `Bytes.wordFromLE` reads. -/
+  readLE_eq : ∀ bytes offset, readLE bytes offset =
+    ofNatBits (Bytes.wordFromLE bytes offset ((width + 7) / 8)) := by intros; rfl
+  /-- The value of the little-endian word at byte `offset` when that word is the word of its value,
+  and `none` otherwise: for a word with a bit above the width, and for a native NaN word that Lean
+  would change. -/
+  readLE? (bytes : ByteArray) (offset : Nat) : Option α :=
+    let word := Bytes.wordFromLE bytes offset ((width + 7) / 8)
+    let value := ofNatBits word
+    if (toBits value).toNat = word then some value else none
+  /-- `readLE?` compares the word `Bytes.wordFromLE` reads with the word of its value. -/
+  readLE?_eq : ∀ bytes offset, readLE? bytes offset =
+    let word := Bytes.wordFromLE bytes offset ((width + 7) / 8)
+    let value := ofNatBits word
+    if (toBits value).toNat = word then some value else none := by intros; rfl
 
-/-- The word of a `Float` is its binary64 encoding, with `ofNatBits`, `succ` and `pred` in `UInt64`
+/-- The word of a `Float` is its binary64 encoding, with every operation on it in `UInt64`
 arithmetic. -/
 @[inline] instance : Word Float where
   width := 64
@@ -105,9 +163,24 @@ arithmetic. -/
   succ_eq _ := rfl
   pred x := Float.ofBits (x.toBits - 1)
   pred_eq _ := rfl
+  pushLE out x := Bytes.pushUInt64LE out x.toBits
+  pushLE_eq out x := Bytes.pushUInt64LE_eq out x.toBits
+  readLE bytes offset := Float.ofBits (Bytes.uint64LE bytes offset)
+  readLE_eq bytes offset := by
+    show _ = Float.ofBits (Bytes.wordFromLE bytes offset 8).toUInt64
+    rw [← Bytes.toNat_uint64LE, Nat.toUInt64, UInt64.ofNat_toNat]
+  readLE? bytes offset :=
+    let word := Bytes.uint64LE bytes offset
+    let value := Float.ofBits word
+    if value.toBits = word then some value else none
+  readLE?_eq bytes offset := by
+    show _ = if (Float.ofBits (Bytes.wordFromLE bytes offset 8).toUInt64).toBits.toNat =
+      Bytes.wordFromLE bytes offset 8 then
+        some (Float.ofBits (Bytes.wordFromLE bytes offset 8).toUInt64) else none
+    simp only [← Bytes.toNat_uint64LE, Nat.toUInt64, UInt64.ofNat_toNat, UInt64.toNat_inj]
 
-/-- The word of a `Float32` is its binary32 encoding, with `ofNatBits`, `succ` and `pred` in
-`UInt32` arithmetic. -/
+/-- The word of a `Float32` is its binary32 encoding, with every operation on it in `UInt32`
+arithmetic. -/
 @[inline] instance : Word Float32 where
   width := 32
   toBits x := x.toBits.toBitVec
@@ -119,21 +192,217 @@ arithmetic. -/
   succ_eq _ := rfl
   pred x := Float32.ofBits (x.toBits - 1)
   pred_eq _ := rfl
+  pushLE out x := Bytes.pushUInt32LE out x.toBits
+  pushLE_eq out x := Bytes.pushUInt32LE_eq out x.toBits
+  readLE bytes offset := Float32.ofBits (Bytes.uint32LE bytes offset)
+  readLE_eq bytes offset := by
+    show _ = Float32.ofBits (Bytes.wordFromLE bytes offset 4).toUInt32
+    rw [← Bytes.toNat_uint32LE, Nat.toUInt32, UInt32.ofNat_toNat]
+  readLE? bytes offset :=
+    let word := Bytes.uint32LE bytes offset
+    let value := Float32.ofBits word
+    if value.toBits = word then some value else none
+  readLE?_eq bytes offset := by
+    show _ = if (Float32.ofBits (Bytes.wordFromLE bytes offset 4).toUInt32).toBits.toNat =
+      Bytes.wordFromLE bytes offset 4 then
+        some (Float32.ofBits (Bytes.wordFromLE bytes offset 4).toUInt32) else none
+    simp only [← Bytes.toNat_uint32LE, Nat.toUInt32, UInt32.ofNat_toNat, UInt32.toNat_inj]
 
 section ConfiguredWord
 
 open FloatLib.Floats.Formats.BinaryInterchange
 open FloatLib.Floats (ExecFloat)
+open FloatLib.Numerics (LimbArray)
+open FloatLib.Numerics.FixedWord (UInt128)
+open Configured (StoragePlan Code)
 
-variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : Type}
-    [ExecFloat.ModelCodec plan (Model format) code]
+variable {format : FloatFormat} {plan : StoragePlan format}
 
 /-- The word of a configured FloatLib value is its complete encoding of `format.bitWidth` bits. -/
-instance Word.configured : Word (ExecFloat (Configured.Family format code plan)) where
+instance Word.configured {code : Type} [ExecFloat.ModelCodec plan (Model format) code] :
+    Word (ExecFloat (Configured.Family format code plan)) where
   width := format.bitWidth
   toBits x := (ExecFloat.Binary.toModel x).bits
   ofBits b := ExecFloat.Binary.ofModel ⟨b⟩
   ofBits_toBits := ExecFloat.Binary.ofModel_toModel
+
+/-- Append the little-endian bytes of the word of a stored value, from the storage of its plan: the
+bytes of one machine word, two machine words or 32-bit limbs, and those of a natural number only
+for a value stored as one. -/
+@[inline] def pushCode (out : ByteArray) : (plan : StoragePlan format) → Code plan → ByteArray
+  | .byte _, c => Bytes.pushLow out ((format.bitWidth + 7) / 8) c.val.toUInt64
+  | .word16 _, c => Bytes.pushLow out ((format.bitWidth + 7) / 8) c.val.toUInt64
+  | .word32 _, c => Bytes.pushLow out ((format.bitWidth + 7) / 8) c.val.toUInt64
+  | .word64 _, c => Bytes.pushLow out ((format.bitWidth + 7) / 8) c.val
+  | .pair .., c =>
+    Bytes.pushLow (Bytes.pushUInt64LE out c.val.lo) ((format.bitWidth - 64 + 7) / 8) c.val.hi
+  | .wide, c => Bytes.pushWordLE out ((format.bitWidth + 7) / 8) c.toNatBits
+  | .limbs _, c => ((format.bitWidth + 7) / 8).fold
+      (fun j _ out => out.push (c.val.bitsAt32 (8 * j)).toUInt8) out
+
+/-- `pushCode` appends the word of the value with `Bytes.pushWordLE`. -/
+theorem pushCode_eq (out : ByteArray) : (plan : StoragePlan format) → (c : Code plan) →
+    pushCode out plan c =
+      Bytes.pushWordLE out ((format.bitWidth + 7) / 8) (Code.toModel c).toNatBits
+  | .byte _, c => by
+    rw [pushCode, Bytes.pushLow_eq]
+    exact congrArg _ (Nat.mod_eq_of_lt c.property).symm
+  | .word16 _, c => Bytes.pushLow_eq ..
+  | .word32 _, c => Bytes.pushLow_eq ..
+  | .word64 _, c => Bytes.pushLow_eq ..
+  | .pair hgt _, c => by
+    have hlo := c.val.lo.toNat_lt
+    show _ = Bytes.pushWordLE out _ c.val.toNat
+    rw [pushCode, Bytes.pushLow_eq, Bytes.pushUInt64LE_eq,
+      show (format.bitWidth + 7) / 8 = 8 + (format.bitWidth - 64 + 7) / 8 by omega,
+      Bytes.pushWordLE_add, UInt128.toNat]
+    congr 1
+    · exact Bytes.pushWordLE_congr out (by omega)
+    · omega
+  | .wide, _ => rfl
+  | .limbs _, c => by
+    refine Bytes.fold_push_eq out fun j _ => UInt8.toNat_inj.1 ?_
+    show _ = (UInt8.ofNat (c.val.toNat % 2 ^ format.bitWidth / _ % 256)).toNat
+    rw [Nat.mod_eq_of_lt c.toNat_lt, UInt32.toNat_toUInt8, LimbArray.bitsAt32_toNat, Nat.pow_mul,
+      Nat.mod_mod_of_dvd _ (by decide)]
+    simp
+
+/-- The low bits of a word of `bits ≤ width` bits are kept in a machine word of `width` bits. -/
+private theorem lowBitsLE_mod (bytes : ByteArray) (offset : Nat) {width : Nat}
+    (h : format.bitWidth ≤ width) (hwidth : width ≤ 64) :
+    (Bytes.lowBitsLE bytes offset format.bitWidth).toNat % 2 ^ width =
+      Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) % 2 ^ format.bitWidth := by
+  rw [Bytes.toNat_lowBitsLE bytes offset (by unfold FloatFormat.bitWidth; omega) (h.trans hwidth)]
+  exact Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.two_pow_pos _))
+    (Nat.pow_le_pow_right (by decide) h))
+
+/-- Two machine words, the high one of the low `bitWidth - 64` bits, hold the word. -/
+private theorem toNat_pair (bytes : ByteArray) (offset : Nat) (hgt : 64 < format.bitWidth)
+    (hle : format.bitWidth ≤ 128) :
+    UInt128.toNat ⟨Bytes.lowBitsLE bytes (offset + 8) (format.bitWidth - 64),
+      Bytes.uint64LE bytes offset⟩ =
+      Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) % 2 ^ format.bitWidth := by
+  have hlow := Bytes.wordFromLE_lt bytes offset 8
+  rw [UInt128.toNat, Bytes.toNat_uint64LE, Bytes.toNat_lowBitsLE _ _ (by omega) (by omega),
+    show (format.bitWidth + 7) / 8 = 8 + (format.bitWidth - 64 + 7) / 8 by omega,
+    Bytes.wordFromLE_add, show 2 ^ format.bitWidth = 2 ^ 64 * 2 ^ (format.bitWidth - 64) by
+      rw [← Nat.pow_add, Nat.add_sub_cancel' (Nat.le_of_lt hgt)], Nat.mod_mul]
+  simp only [show (256 : Nat) ^ 8 = 2 ^ 64 from rfl] at hlow ⊢
+  rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlow, Nat.add_mul_div_left _ _ (by decide),
+    Nat.div_eq_of_lt hlow, Nat.zero_add, Nat.mul_comm]
+
+/-- 32-bit limbs read one after another are the word of all their bytes. -/
+private theorem toNat_limbs (bytes : ByteArray) (offset n : Nat) :
+    (⟨Array.ofFn fun i : Fin n => Bytes.uint32LE bytes (offset + 4 * i)⟩ : LimbArray).toNat =
+      Bytes.wordFromLE bytes offset (4 * n) := by
+  have h : ∀ c ≤ n, LimbArray.segment
+      ⟨Array.ofFn fun i : Fin n => Bytes.uint32LE bytes (offset + 4 * i)⟩ 0 c =
+        Bytes.wordFromLE bytes offset (4 * c) := by
+    intro c hc
+    induction c with
+    | zero => simp
+    | succ c ih =>
+      rw [LimbArray.segment_succ_back, ih (by omega), LimbArray.limb_ofFn, Nat.zero_add,
+        dite_eq_left (by omega : c < n), Bytes.toNat_uint32LE, Nat.mul_succ, Bytes.wordFromLE_add,
+        Nat.pow_mul, Nat.mul_comm (_ ^ _)]
+  simpa [LimbArray.toNat, LimbArray.size] using h n le_rfl
+
+/-- The stored value of the little-endian word at byte `offset`, taken modulo `2 ^ bitWidth`, read
+into the storage of its plan as `pushCode` writes it. -/
+@[inline] def readCode (bytes : ByteArray) (offset : Nat) : (plan : StoragePlan format) → Code plan
+  | .byte h => ⟨(Bytes.lowBitsLE bytes offset format.bitWidth).toUInt8, by
+      rw [UInt64.toNat_toUInt8, lowBitsLE_mod bytes offset h (by decide)]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+  | .word16 h => ⟨(Bytes.lowBitsLE bytes offset format.bitWidth).toUInt16, by
+      rw [UInt64.toNat_toUInt16, lowBitsLE_mod bytes offset h (by decide)]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+  | .word32 h => ⟨(Bytes.lowBitsLE bytes offset format.bitWidth).toUInt32, by
+      rw [UInt64.toNat_toUInt32, lowBitsLE_mod bytes offset h (by decide)]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+  | .word64 h => ⟨Bytes.lowBitsLE bytes offset format.bitWidth, by
+      rw [← Nat.mod_eq_of_lt (UInt64.toNat_lt _), lowBitsLE_mod bytes offset h (by decide)]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+  | .pair hgt hle =>
+    ⟨⟨Bytes.lowBitsLE bytes (offset + 8) (format.bitWidth - 64), Bytes.uint64LE bytes offset⟩, by
+      rw [toNat_pair bytes offset hgt hle]
+      exact Nat.mod_lt _ (Nat.two_pow_pos _)⟩
+  | .wide => Model.ofNatBits (Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8))
+  | .limbs _ => Model.WideLimb.ofLimbs format (LimbArray.lowBits
+      ⟨Array.ofFn fun i : Fin (Model.WideLimb.limbCount format) =>
+        Bytes.uint32LE bytes (offset + 4 * i)⟩ format.bitWidth)
+
+/-- `readCode` reads the word `Bytes.wordFromLE` reads, modulo `2 ^ bitWidth`. -/
+theorem toModel_readCode (bytes : ByteArray) (offset : Nat) : (plan : StoragePlan format) →
+    (Code.toModel (readCode bytes offset plan)).toNatBits =
+      Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) % 2 ^ format.bitWidth
+  | .byte h => by
+    show (UInt64.toUInt8 _).toNat % 2 ^ format.bitWidth = _
+    rw [UInt64.toNat_toUInt8, lowBitsLE_mod bytes offset h (by decide), Nat.mod_mod]
+  | .word16 h => (UInt64.toNat_toUInt16 _).trans (lowBitsLE_mod bytes offset h (by decide))
+  | .word32 h => (UInt64.toNat_toUInt32 _).trans (lowBitsLE_mod bytes offset h (by decide))
+  | .word64 h => (Nat.mod_eq_of_lt (UInt64.toNat_lt _)).symm.trans
+      (lowBitsLE_mod bytes offset h (by decide))
+  | .pair hgt hle => toNat_pair bytes offset hgt hle
+  | .wide => rfl
+  | .limbs _ => by
+    have hbits := Model.WideLimb.bitWidth_le_limbBits format
+    have hv : (LimbArray.lowBits ⟨Array.ofFn fun i : Fin (Model.WideLimb.limbCount format) =>
+        Bytes.uint32LE bytes (offset + 4 * i)⟩ format.bitWidth).toNat =
+          Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) % 2 ^ format.bitWidth := by
+      rw [LimbArray.toNat_lowBits, toNat_limbs,
+        Bytes.wordFromLE_mod_two_pow bytes offset (by omega)
+          (by omega : (format.bitWidth + 7) / 8 ≤ _)]
+    show (Model.WideLimb.ofLimbs format _).val.toNat % 2 ^ format.bitWidth = _
+    rw [Model.WideLimb.ofLimbs_val _ (by simp [LimbArray.lowBits, LimbArray.size])
+      (hv ▸ Nat.mod_lt _ (Nat.two_pow_pos _)), hv, Nat.mod_mod]
+
+/-- The word of a stored value is that of the model FloatLib's codec of its plan gives. -/
+private theorem toNat_toBits_stored (x : ExecFloat (Configured.Family format (Code plan) plan)) :
+    (Word.toBits x).toNat = (Code.toModel (plan := plan) x.raw).toNatBits := by
+  cases plan <;> rfl
+
+/-- The word of a value read by `readCode`. -/
+private theorem toNat_toBits_readCode (bytes : ByteArray) (offset : Nat) :
+    (Word.toBits (.ofRaw (readCode bytes offset plan) :
+      ExecFloat (Configured.Family format (Code plan) plan))).toNat =
+        Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) % 2 ^ format.bitWidth :=
+  (toNat_toBits_stored _).trans (toModel_readCode bytes offset plan)
+
+/-- `readCode` reads the word of a value. -/
+private theorem ofRaw_readCode (bytes : ByteArray) (offset : Nat) :
+    (.ofRaw (readCode bytes offset plan) : ExecFloat (Configured.Family format (Code plan) plan)) =
+      Word.ofNatBits (Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8)) :=
+  (Word.ofBits_toBits _).symm.trans <| (congrArg Word.ofBits <| BitVec.eq_of_toNat_eq <|
+    (toNat_toBits_readCode bytes offset).trans (BitVec.toNat_ofNat ..).symm).trans
+      (Word.ofNatBits_eq _).symm
+
+/-- `Word.configured` for a value stored as FloatLib's `Configured.Code` of its plan, with the byte
+forms on that storage (`pushCode`, `readCode`). -/
+@[inline] instance Word.stored :
+    Word (ExecFloat (Configured.Family format (Code plan) plan)) :=
+  { Word.configured with
+    pushLE out x := pushCode out plan x.raw
+    pushLE_eq out x := by rw [toNat_toBits_stored]; exact pushCode_eq out plan x.raw
+    readLE bytes offset := .ofRaw (readCode bytes offset plan)
+    readLE_eq := by exact ofRaw_readCode
+    readLE? bytes offset :=
+      if Bytes.fits bytes offset format.bitWidth then some (.ofRaw (readCode bytes offset plan))
+      else none
+    readLE?_eq bytes offset := by
+      change _ = if (Word.toBits (Word.ofNatBits
+        (Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8)))).toNat =
+          Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8) then some (Word.ofNatBits
+            (Bytes.wordFromLE bytes offset ((format.bitWidth + 7) / 8))) else none
+      rw [← ofRaw_readCode, toNat_toBits_readCode]
+      by_cases h : Bytes.fits bytes offset format.bitWidth = true
+      · rw [ite_eq_left h, ite_eq_left (Nat.mod_eq_of_lt (Bytes.fits_iff.1 h))]
+      · rw [ite_eq_right h, ite_eq_right fun hw =>
+          h (Bytes.fits_iff.2 (hw.symm.trans_lt (Nat.mod_lt _ (Nat.two_pow_pos _))))] }
+
+/-- `Word.stored` at the limb plan, whose storage instance search sees as `Model.WideLimb.Value`. -/
+@[inline] instance Word.limbs (h : 128 < format.bitWidth) :
+    Word (ExecFloat (Configured.Family format (Model.WideLimb.Value format) (.limbs h))) :=
+  Word.stored (plan := .limbs h)
 
 end ConfiguredWord
 
@@ -376,6 +645,21 @@ theorem primal_map {α β : Type} (function : α → β) {n : Nat}
   | zero => cases coefficients; rfl
   | succ n ih =>
       cases coefficients with | dual coefficients direction => exact ih coefficients
+
+/-- Adding the zero tree keeps a tree, at every depth. -/
+theorem add_ofScalar_zero : ∀ {n : Nat} (coefficients : CoefficientTree n),
+    add coefficients (ofScalar n 0) = coefficients
+  | _, .scalar x => by simp [add, ofScalar]
+  | _, .dual x dx => by simp only [ofScalar, add, add_ofScalar_zero]
+
+/-- **A term whose factor is exactly zero contributes exactly zero**: a product with the zero tree
+on either side is the zero tree, at every depth, derivative coefficients included. -/
+theorem mul_ofScalar_zero : ∀ {n : Nat} (coefficients : CoefficientTree n),
+    mul coefficients (ofScalar n 0) = ofScalar n 0 ∧ mul (ofScalar n 0) coefficients = ofScalar n 0
+  | _, .scalar x => by simp [mul, ofScalar]
+  | _, .dual x dx => by
+      simp only [ofScalar, mul, (mul_ofScalar_zero x).1, (mul_ofScalar_zero x).2,
+        (mul_ofScalar_zero dx).1, (mul_ofScalar_zero dx).2, add_ofScalar_zero, and_self]
 
 /-- The tree in `n` variables whose coefficient at the monomial of the variables of the set bits of
 `j` is `f j`, bit `i` for variable `i + 1`: the last variable is the high bit. -/
@@ -743,6 +1027,44 @@ end TorchLean.Numeric
 
 namespace TorchLean
 
+section OfNat
+
+open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
+
+native_width_pair
+  /-- `Float32.ofNat` by the machine's conversion of a 64-bit integer for a number below `2^62`.
+  Core converts so only below `2^23` and evaluates its model of the format from there on. -/
+  Numeric.HostFloat.ofNatFloat32 and
+  /-- `Float.ofNat` by the machine's conversion of a 64-bit integer for a number below `2^62`.
+  Core converts so only below `2^53` and evaluates its model of the format from there on. -/
+  Numeric.HostFloat.ofNatFloat where
+def nativeLaw (n : Nat) : NativeFloat :=
+  if n < 0x4000000000000000 then n.toUInt64.toNativeFloat else NativeFloat.ofNat n
+
+native_width_pair
+  /-- Compiled code computes `Float32.ofNat` as `ofNatFloat32`: both round the number once. -/
+  Numeric.HostFloat.ofNat_eq_ofNatFloat32 and
+  /-- Compiled code computes `Float.ofNat` as `ofNatFloat`: both round the number once. -/
+  Numeric.HostFloat.ofNat_eq_ofNatFloat where
+@[csimp] theorem nativeLaw : @NativeFloat.ofNat = @Numeric.HostFloat.ofNatNativeFloat := by
+  funext n
+  rw [Numeric.HostFloat.ofNatNativeFloat]
+  split
+  · next h =>
+    have hn : n.toUInt64.toNat = n := by
+      simp only [Nat.toUInt64, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by omega : n < 2 ^ 64)]
+    have hmodel : ExecFloat.Binary.toModel
+        (ExecFloat.Binary.ofNativeFloat (NativeFloat.ofNat n) : ConfiguredBinary) =
+          ExecFloat.Binary.toModel
+            (ExecFloat.Binary.ofNativeFloat n.toUInt64.toNativeFloat : ConfiguredBinary) := by
+      rw [ExecFloat.Binary.toModel_ofNativeFloat_ofUInt64, hn,
+        ExecFloat.Binary.ofNativeFloat_ofNat]
+      exact ExecFloat.Binary.toModel_ofRat _ .nearest
+    simpa using congrArg ExecFloat.Binary.toNativeFloat (Configured.Family.toModel_injective hmodel)
+  · rfl
+
+end OfNat
+
 /-- Round a natural once to binary64. -/
 instance instNatCastFloat : NatCast Float where
   natCast := Float.ofNat
@@ -769,163 +1091,171 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 every draw. -/
 @[noinline] def Numeric.HostFloat.drawCount : Nat := 2 ^ 32
 
-/-- The unit of a 32-bit draw `d` in binary64: `d` divided by `2^32` in binary64, which is the
-fraction `d / 2^32` rounded once for every `d < 2^32` (`unitDraw_eq`). -/
-@[inline] def Numeric.HostFloat.unitDraw (d : Nat) : Float :=
-  Float.ofNat d / Float.ofNat Numeric.HostFloat.drawCount
+/-- The unit of a 32-bit draw `d` in a native format: `d` divided by `2^32`, which is the fraction
+`d / 2^32` rounded once for every `d < 2^32` (`unitDraw_float32`, `unitDraw_float`). -/
+@[inline] def Numeric.HostFloat.unitDraw {α : Type} [NatCast α] [Div α] (d : Nat) : α :=
+  (d : α) / (Numeric.HostFloat.drawCount : α)
 
-/-- The binary64 quotient of two natural numbers in `(0, 2^53]` is their exact quotient rounded
-once: both are binary64 numbers. -/
-private theorem Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat {a b : Nat}
-    (ha : 0 < a) (ha' : a ≤ 2 ^ 53) (hb : 0 < b) (hb' : b ≤ 2 ^ 53) :
-    ExecFloat.Binary.toModel
-        (ExecFloat.Binary.ofFloat (Float.ofNat a / Float.ofNat b) : Binary64) =
-      Model.ofRat .binary64 ((a : ℚ) / b) := by
-  have hfmt : FloatFormat.binary64.isIEEE = true := by decide
-  have hmax : (2 : ℝ) ^ 53 ≤ Model.toReal (Model.posMaxFinite .binary64) := by
-    rw [Model.toReal_posMaxFinite_ieee _ hfmt]
-    norm_num [FloatFormat.ieeeMaxNormalExponent, FloatLib.Floats.Formats.Flocq.bpow,
-      Model.pow2_eq_two_pow, FloatLib.Numerics.binaryRadix, FloatLib.Numerics.Radix.toReal,
-      show FloatFormat.binary64.fracWidth = 52 from rfl,
-      show FloatFormat.binary64.bias = 1023 from rfl]
-    have h2 : (2 : ℝ) ≤ 2 ^ 971 := le_self_pow₀ (by norm_num) (by norm_num)
-    exact le_trans (by norm_num) (mul_le_mul_of_nonneg_left h2 (by norm_num))
-  -- A natural number `n ≤ 2^53` converts to a finite model of value `n`.
-  have hnat : ∀ n : Nat, n ≤ 2 ^ 53 →
-      Model.isFinite (Model.ofRat .binary64 (n : ℚ)) = true ∧
-        Model.toReal (Model.ofRat .binary64 (n : ℚ)) = n := by
-    intro n hn
-    have hfin := Model.isFinite_ofRat (format := .binary64) (n : ℚ) hfmt (by
-      rw [Rat.cast_natCast, Nat.abs_cast]
-      exact le_trans (by exact_mod_cast hn) hmax)
-    refine ⟨hfin, ?_⟩
-    rw [Model.toReal_ofRat_eq_roundAt _ hfmt hfin, Rat.cast_natCast]
-    have := Model.roundAt_intCast_of_abs_le .binary64 (n := (n : ℤ)) (by
-      rw [Int.cast_natCast, Nat.abs_cast]
-      exact_mod_cast hn)
-    simpa using this
-  have hofNat : ∀ n : Nat,
-      ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64) =
-        Model.ofRat .binary64 (n : ℚ) := by
-    intro n
-    rw [ExecFloat.Binary.toModel_ofFloat_ofNat]
-    change _ = Model.roundRat FloatFormat.binary64 (decide ((n : ℚ).num < 0)) (n : ℚ).num.natAbs
-      (n : ℚ).den
-    simp [show ¬((n : ℤ) < 0) from not_lt.mpr (Int.natCast_nonneg n)]
-  have hnative : ∀ n : Nat, n ≤ 2 ^ 53 → (Float.ofNat n).isFinite = true := by
-    intro n hn
-    rw [← ExecFloat.Binary.isFinite_ofFloat]
-    change Model.isFinite
-      (ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat (Float.ofNat n) : Binary64)) = true
-    rw [hofNat]
-    exact (hnat n hn).1
-  obtain ⟨hxfin, hx⟩ := hnat a ha'
-  obtain ⟨hyfin, hy⟩ := hnat b hb'
-  have hy0 : Model.isZero (Model.ofRat .binary64 (b : ℚ)) = false := by
-    cases h : Model.isZero (Model.ofRat .binary64 (b : ℚ)) with
-    | false => rfl
-    | true =>
-        have := (Model.isZero_eq_true_iff_toReal_eq_zero _ hyfin).mp h
-        rw [hy] at this
-        exact absurd this (by positivity)
-  have hquot : (0 : ℝ) < (a : ℝ) / b := by positivity
-  have hbound : |(a : ℝ) / b| ≤ Model.toReal (Model.posMaxFinite .binary64) := by
-    rw [abs_of_pos hquot]
-    refine le_trans (div_le_self (by positivity) (by exact_mod_cast hb)) (le_trans ?_ hmax)
-    exact_mod_cast ha'
-  have hdivfin := Model.isFinite_div_of_abs_div_le_posMaxFinite _ _ hfmt hxfin hyfin hy0
-    (by rwa [hx, hy])
-  have hqfin := Model.isFinite_ofRat (format := .binary64) ((a : ℚ) / b) hfmt
-    (by rwa [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast])
-  rw [ExecFloat.Binary.toModel_ofFloat_div_of_isFinite _ _ (hnative a ha') (hnative b hb'),
-    hofNat, hofNat]
+/-- Rounding a natural number divided by a power of two is dividing the rounded number, as long as
+the quotient `1 / 2^k` is a normal number of the format. -/
+private theorem Numeric.roundAt_natCast_div_two_pow (fmt : FloatFormat) {a k : Nat}
+    (hk : (k : ℤ) + fmt.minSubnormalExponent + fmt.fracWidth ≤ 0) :
+    Model.roundAt fmt ((a : ℝ) / 2 ^ k) = Model.roundAt fmt a / 2 ^ k := by
+  have ht : max ((a.log2 : ℤ) + 0 - fmt.fracWidth) fmt.minSubnormalExponent =
+      (a.log2 : ℤ) - fmt.fracWidth := by omega
+  have ht' : max ((a.log2 : ℤ) + -(k : ℤ) - fmt.fracWidth) fmt.minSubnormalExponent =
+      (a.log2 : ℤ) - fmt.fracWidth - k := by omega
+  have h := Formats.Block.Rounding.roundAt_natCast_mul_zpow fmt a 0 ht rfl
+  have h' := Formats.Block.Rounding.roundAt_natCast_mul_zpow fmt a (-(k : ℤ)) ht' rfl
+  have hr : Model.roundMantissaAtExponentEven a (-(k : ℤ)) ((a.log2 : ℤ) - fmt.fracWidth - k) =
+      Model.roundMantissaAtExponentEven a 0 ((a.log2 : ℤ) - fmt.fracWidth) := by
+    unfold Model.roundMantissaAtExponentEven
+    rw [show ((a.log2 : ℤ) - fmt.fracWidth - k) - -(k : ℤ) = (a.log2 : ℤ) - fmt.fracWidth - 0 by
+        ring,
+      show -(k : ℤ) - ((a.log2 : ℤ) - fmt.fracWidth - k) = 0 - ((a.log2 : ℤ) - fmt.fracWidth) by
+        ring]
+    simp only [show (-(k : ℤ) ≤ (a.log2 : ℤ) - fmt.fracWidth - k) ↔
+      (0 ≤ (a.log2 : ℤ) - fmt.fracWidth) by omega]
+  rw [zpow_zero, mul_one] at h
+  rw [zpow_neg, zpow_natCast, ← div_eq_mul_inv, hr, zpow_sub₀ two_ne_zero, zpow_natCast] at h'
+  rw [h, h', mul_div_assoc]
+
+/-- The quotient of the roundings of a natural number `a` and of `2^k` is `a / 2^k` rounded once,
+when the format holds them and `1 / 2^k` is a normal number: the divisor is exact, and the
+division only moves the exponent of the rounded numerator. -/
+private theorem Numeric.div_ofRat_two_pow (fmt : FloatFormat) (hfmt : fmt.isIEEE = true)
+    {a k n : Nat} (hpos : 0 < a) (ha : a ≤ 2 ^ n) (hkn : k ≤ n)
+    (hk : (k : ℤ) + fmt.minSubnormalExponent + fmt.fracWidth ≤ 0)
+    (hn : (2 : ℝ) ^ n ≤ Model.toReal (Model.posMaxFinite fmt)) :
+    Model.div (Model.ofRat fmt (a : ℚ)) (Model.ofRat fmt ((2 ^ k : ℕ) : ℚ)) =
+      Model.ofRat fmt ((a : ℚ) / ((2 ^ k : ℕ) : ℚ)) := by
+  have hround (q : ℚ) (hq : |(q : ℝ)| ≤ 2 ^ n) : Model.isFinite (Model.ofRat fmt q) = true ∧
+      Model.toReal (Model.ofRat fmt q) = Model.roundAt fmt q := by
+    have hfin := Model.isFinite_ofRat q hfmt (hq.trans hn)
+    exact ⟨hfin, Model.toReal_ofRat_eq_roundAt _ hfmt hfin⟩
+  have hpow : ∀ b : ℕ, b ≤ 2 ^ n → |((b : ℚ) : ℝ)| ≤ 2 ^ n := fun b hb => by
+    rw [Rat.cast_natCast, Nat.abs_cast]
+    exact_mod_cast hb
+  have h2k : (2 : ℝ) ^ k ≤ 2 ^ n := pow_le_pow_right₀ one_le_two hkn
+  obtain ⟨hxfin, hx⟩ := hround a (hpow a ha)
+  obtain ⟨hyfin, hy⟩ := hround (2 ^ k : ℕ) (hpow _ (Nat.pow_le_pow_right two_pos hkn))
+  have hq : |(((a : ℚ) / ((2 ^ k : ℕ) : ℚ) : ℚ) : ℝ)| ≤ 2 ^ n := by
+    push_cast
+    rw [abs_of_nonneg (by positivity)]
+    exact (div_le_self (by positivity) (one_le_pow₀ one_le_two)).trans (by exact_mod_cast ha)
+  obtain ⟨hqfin, hqr⟩ := hround _ hq
+  have hone := Numeric.roundAt_natCast_div_two_pow fmt (a := 2 ^ k) hk
+  have hy' : Model.toReal (Model.ofRat fmt ((2 ^ k : ℕ) : ℚ)) = 2 ^ k := by
+    rw [hy, Rat.cast_natCast, Nat.cast_pow, Nat.cast_ofNat]
+    rw [Nat.cast_pow, Nat.cast_ofNat, div_self (by positivity), Model.roundAt_one] at hone
+    exact ((eq_div_iff (by positivity)).mp hone).symm.trans (one_mul _)
+  have hqr' : Model.toReal (Model.ofRat fmt ((a : ℚ) / ((2 ^ k : ℕ) : ℚ))) =
+      Model.toReal (Model.ofRat fmt (a : ℚ)) / 2 ^ k := by
+    rw [hqr, hx, Rat.cast_natCast, ← Numeric.roundAt_natCast_div_two_pow fmt hk]
+    push_cast
+    rfl
+  have hy0 : Model.isZero (Model.ofRat fmt ((2 ^ k : ℕ) : ℚ)) = false := by
+    rw [← Bool.not_eq_true, Model.isZero_eq_true_iff_toReal_eq_zero _ hyfin, hy']
+    positivity
+  have hdivfin := Model.isFinite_div_of_abs_div_le_posMaxFinite _ _ hfmt hxfin hyfin hy0 (by
+    rw [hy', ← hqr']
+    exact Model.abs_toReal_le_posMaxFinite_of_isFinite _ hqfin)
   have hdiv := Model.toReal_div_eq_roundAt _ _ hfmt hyfin hdivfin
-  rw [hx, hy] at hdiv
-  have hq := Model.toReal_ofRat_eq_roundAt _ hfmt hqfin
-  rw [Rat.cast_div, Rat.cast_natCast, Rat.cast_natCast] at hq
-  have hpos : Model.underflowErrorAt .binary64 < (a : ℝ) / b := by
-    rw [Model.underflowErrorAt_eq,
-      show FloatFormat.binary64.minSubnormalExponent - 1 = -((1075 : ℕ) : ℤ) from rfl, zpow_neg,
-      zpow_natCast]
-    refine lt_of_lt_of_le (b := 1 / 2 ^ 53) ?_ ?_
-    · rw [one_div]
-      exact inv_strictAnti₀ (by positivity) (pow_lt_pow_right₀ one_lt_two (by norm_num))
-    rw [div_le_div_iff₀ (by positivity) (by positivity), one_mul]
-    exact le_trans (by exact_mod_cast hb')
-      (le_mul_of_one_le_left (by positivity) (by exact_mod_cast ha))
-  apply Model.eq_of_toReal_eq_of_nonzero
-  · exact hdiv.trans hq.symm
-  · intro h0
-    exact (Model.roundAt_pos _ hpos).ne' (hdiv.symm.trans h0)
+  rw [hy', ← hqr', Model.roundAt_toReal_eq _ hqfin] at hdiv
+  refine Model.eq_of_toReal_eq_of_nonzero hdiv ?_
+  rw [hdiv, hqr', hx, Rat.cast_natCast]
+  have h1 := Model.roundAt_mono fmt (Nat.one_le_cast (α := ℝ).mpr hpos)
+  rw [Model.roundAt_one] at h1
+  positivity
 
-/-- The binary64 unit of a draw `d < 2^32` is the rational cast of the fraction `d / 2^32`, rounded
-once: the cast divides the numerator and the denominator of the fraction in lowest terms, which
-are at most `2^32`, and both quotients round the same fraction once. -/
-theorem Numeric.HostFloat.unitDraw_eq {d : Nat} (hd : d < 2 ^ 32) :
-    Numeric.HostFloat.unitDraw d = (Rat.cast ((d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)) : Float) := by
+native_width_pair
+  /-- The binary32 unit of a draw `d < 2^32` is the rational cast of the fraction `d / 2^32`,
+  rounded once: the draw is rounded once, `2^32` is exact, and dividing by it only moves the
+  exponent. The cast divides the fraction in lowest terms, whose denominator is a power of two
+  again, or rounds it on the model. -/
+  Numeric.HostFloat.unitDraw_float32 and
+  /-- The binary64 unit of a draw `d < 2^32` is the rational cast of the fraction `d / 2^32`,
+  rounded once, as `unitDraw_float32` states for binary32. -/
+  Numeric.HostFloat.unitDraw_float where
+theorem nativeLaw {d : ℕ} (hd : d < 2 ^ 32) :
+    Numeric.HostFloat.unitDraw d =
+      (Rat.cast ((d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)) : NativeFloat) := by
+  have hfmt : FloatFormat.nativeFormat.isIEEE = true := by decide
+  have hlarge : (2 : ℝ) ^ 32 ≤ Model.toReal (Model.posMaxFinite .nativeFormat) := by
+    rw [Model.toReal_posMaxFinite_ieee _ hfmt, show ∀ e, Model.bpow e = (2 : ℝ) ^ e from fun e => by
+      simp [Model.bpow, Formats.Flocq.bpow, FloatLib.Numerics.binaryRadix,
+        FloatLib.Numerics.Radix.toReal]]
+    calc (2 : ℝ) ^ 32 = ((1 : ℕ) : ℝ) * 2 ^ (32 : ℤ) := by norm_num
+      _ ≤ _ := mul_le_mul (Nat.cast_le.mpr (by decide))
+        (zpow_le_zpow_right₀ one_le_two (by decide)) (by positivity) (by positivity)
+  let toModel (x : NativeFloat) : Model .nativeFormat :=
+    ExecFloat.Binary.toModel (ExecFloat.Binary.ofNativeFloat x : ConfiguredBinary)
+  have hinj : Function.Injective toModel := fun x y h => by
+    simpa using congrArg ExecFloat.Binary.toNativeFloat (Configured.Family.toModel_injective h)
+  have hnat (n : ℕ) : toModel (n : NativeFloat) = Model.ofRat .nativeFormat (n : ℚ) :=
+    (congrArg ExecFloat.Binary.toModel (ExecFloat.Binary.ofNativeFloat_ofNat n)).trans
+      (ExecFloat.Binary.toModel_ofRat _ .nearest)
+  have hmodel (m : Model .nativeFormat) (hm : Model.isFinite m = true) :
+      toModel (Numeric.HostFloat.ofModel m) = m := by
+    refine (congrArg ExecFloat.Binary.toModel (ExecFloat.Binary.ofNativeFloat_toNativeFloat
+      (ExecFloat.Binary.ofNativeBits ⟨m.bits⟩))).trans ?_
+    change ExecFloat.Binary.toModel (ExecFloat.Binary.ofNativeBits
+      (Model.NativeConfiguredBinary.toStoredWord (Model.canonicalizeModel m))) = m
+    rw [Model.canonicalizeModel_eq_self _ (Model.isModelCanonical_of_isNaN_eq_false hfmt
+      (Model.isNaN_eq_false_of_isFinite_eq_true m hm))]
+    rfl
+  have hquot {a k : ℕ} (hpos : 0 < a) (ha : a ≤ 2 ^ 32) (hk : k ≤ 32) :
+      toModel ((a : NativeFloat) / ((2 ^ k : ℕ) : NativeFloat)) =
+        Model.ofRat .nativeFormat ((a : ℚ) / ((2 ^ k : ℕ) : ℚ)) := by
+    have hfin {n : ℕ} (hn : n ≤ 2 ^ 32) : (n : NativeFloat).isFinite = true := by
+      rw [← ExecFloat.Binary.isFinite_ofNativeFloat]
+      change Model.isFinite (toModel (n : NativeFloat)) = true
+      rw [hnat]
+      refine Model.isFinite_ofRat _ hfmt (le_trans ?_ hlarge)
+      rw [Rat.cast_natCast, Nat.abs_cast]
+      exact_mod_cast hn
+    refine (ExecFloat.Binary.toModel_ofNativeFloat_div_of_isFinite _ _ (hfin ha)
+      (hfin (Nat.pow_le_pow_right two_pos hk))).trans ?_
+    refine (congrArg₂ Model.div (hnat a) (hnat (2 ^ k))).trans ?_
+    have hsmall : (32 : ℤ) + FloatFormat.nativeFormat.minSubnormalExponent +
+      FloatFormat.nativeFormat.fracWidth ≤ 0 := by decide
+    exact Numeric.div_ofRat_two_pow _ hfmt hpos ha hk (by omega) hlarge
+  rcases Nat.eq_zero_or_pos d with rfl | hpos
+  · have h : Numeric.Word.toBits (NativeFloat.ofNat 0 / NativeFloat.ofNat (2 ^ 32)) =
+        Numeric.Word.toBits (NativeFloat.ofNat 0 / NativeFloat.ofNat 1) := by decide
+    refine (Numeric.Word.ofBits_toBits _).symm.trans
+      ((congrArg Numeric.Word.ofBits h).trans ((Numeric.Word.ofBits_toBits _).trans ?_))
+    change _ = Numeric.HostFloat.ofRat _
+    simp [Numeric.HostFloat.ofRat]
+    rfl
   set q : ℚ := (d : ℚ) / ((2 ^ 32 : ℕ) : ℚ)
   have hqdiv : q = Rat.divInt d (2 ^ 32 : ℕ) := Rat.natCast_div_eq_divInt _ _
-  have hden : q.den ≤ 2 ^ 32 := by
+  obtain ⟨k, hk, hden⟩ : ∃ k ≤ 32, q.den = 2 ^ k := by
     have h := Rat.den_dvd (d : ℤ) ((2 ^ 32 : ℕ) : ℤ)
     rw [← hqdiv] at h
-    exact_mod_cast Int.le_of_dvd (by positivity) h
+    exact (Nat.dvd_prime_pow Nat.prime_two).mp (by exact_mod_cast h)
+  have hqpos : 0 < q := by positivity
+  have hneg : ¬ q.num < 0 := not_lt.mpr (Rat.num_nonneg.mpr hqpos.le)
   have hnum : q.num.natAbs ≤ d := by
-    rcases Nat.eq_zero_or_pos d with h0 | hpos
-    · subst h0
-      simp [q]
-    · have h := Rat.num_dvd (d : ℤ) (b := ((2 ^ 32 : ℕ) : ℤ)) (by positivity)
-      rw [← hqdiv] at h
-      exact Nat.le_of_dvd hpos (by simpa using Int.natAbs_dvd_natAbs.mpr h)
-  have hnonneg : ¬ q.num < 0 := not_lt.mpr (Rat.num_nonneg.mpr (by positivity))
-  have hbound : q.num.natAbs ≤ 2 ^ 53 ∧ q.den ≤ 2 ^ 53 :=
-    ⟨le_trans hnum (le_trans hd.le (by norm_num)), le_trans hden (by norm_num)⟩
-  -- The cast takes the fast path of `HostFloat.ofRat`.
-  have hrhs : (Rat.cast q : Float) = Float.ofNat q.num.natAbs / Float.ofNat q.den := by
-    change Numeric.HostFloat.ofRat q = _
-    unfold Numeric.HostFloat.ofRat
-    simp only [show (Numeric.HostFloat.format Float).fracWidth + 1 = 53 from rfl, hbound.1,
-      hbound.2, decide_true, Bool.and_self, ↓reduceIte, hnonneg]
-    rfl
-  rw [hrhs]
-  rcases Nat.eq_zero_or_pos d with h0 | hpos
-  · subst h0
-    have hq0 : q = 0 := by simp [q]
-    rw [hq0]
-    change Numeric.HostFloat.unitDraw 0 = Float.ofNat 0 / Float.ofNat 1
-    have h : (Numeric.HostFloat.unitDraw 0).toBits = (Float.ofNat 0 / Float.ofNat 1).toBits := by
-      decide
-    calc Numeric.HostFloat.unitDraw 0
-        = Numeric.Word.ofBits (Numeric.Word.toBits (Numeric.HostFloat.unitDraw 0)) :=
-          (Numeric.Word.ofBits_toBits _).symm
-      _ = Numeric.Word.ofBits (Numeric.Word.toBits (Float.ofNat 0 / Float.ofNat 1)) :=
-          congrArg Numeric.Word.ofBits (congrArg UInt64.toBitVec h)
-      _ = _ := Numeric.Word.ofBits_toBits _
-  · have hnumpos : 0 < q.num.natAbs :=
-      Int.natAbs_pos.mpr (Rat.num_ne_zero.mpr (by positivity))
-    have hcast : ((q.num.natAbs : ℕ) : ℚ) = q.num := by
-      rw [← Int.cast_natCast, Int.natAbs_of_nonneg (le_of_not_gt hnonneg)]
-    have hval : ((q.num.natAbs : ℕ) : ℚ) / (q.den : ℚ) = q := by
-      rw [hcast]
-      exact Rat.num_div_den q
-    have hl := Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat hpos
-      (le_trans hd.le (by norm_num)) (by positivity : 0 < 2 ^ 32) (by norm_num)
-    have hr := Numeric.HostFloat.toModel_ofFloat_ofNat_div_ofNat hnumpos hbound.1
-      q.den_pos hbound.2
-    have heq :
-        ExecFloat.Binary.toModel
-            (ExecFloat.Binary.ofFloat (Numeric.HostFloat.unitDraw d) : Binary64) =
-          ExecFloat.Binary.toModel (ExecFloat.Binary.ofFloat
-            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) := by
-      rw [hr, hval]
-      exact hl
-    calc Numeric.HostFloat.unitDraw d
-        = ExecFloat.Binary.toFloat
-            (ExecFloat.Binary.ofFloat (Numeric.HostFloat.unitDraw d) : Binary64) :=
-          (ExecFloat.Binary.toFloat_ofFloat _).symm
-      _ = ExecFloat.Binary.toFloat (ExecFloat.Binary.ofFloat
-            (Float.ofNat q.num.natAbs / Float.ofNat q.den) : Binary64) :=
-          by rw [Configured.Family.toModel_injective heq]
-      _ = _ := ExecFloat.Binary.toFloat_ofFloat _
+    have h := Rat.num_dvd (d : ℤ) (b := ((2 ^ 32 : ℕ) : ℤ)) (by positivity)
+    rw [← hqdiv] at h
+    exact Nat.le_of_dvd hpos (by simpa using Int.natAbs_dvd_natAbs.mpr h)
+  have hval : ((q.num.natAbs : ℕ) : ℚ) / ((2 ^ k : ℕ) : ℚ) = q := by
+    rw [← hden, ← Int.cast_natCast, Int.natAbs_of_nonneg (le_of_not_gt hneg)]
+    exact Rat.num_div_den q
+  apply hinj
+  refine (hquot hpos hd.le le_rfl).trans ?_
+  change _ = toModel (Numeric.HostFloat.ofRat q)
+  unfold Numeric.HostFloat.ofRat
+  dsimp only
+  split
+  · rw [hden, hquot (Int.natAbs_pos.mpr (Rat.num_ne_zero.mpr hqpos.ne'))
+      (hnum.trans hd.le) hk, hval]
+  · refine (hmodel _ (Model.isFinite_ofRat _ hfmt (le_trans ?_ hlarge))).symm
+    rw [abs_of_nonneg (by exact_mod_cast hqpos.le)]
+    change (((d : ℚ) / ((2 ^ 32 : ℕ) : ℚ) : ℚ) : ℝ) ≤ 2 ^ 32
+    push_cast
+    exact (div_le_self (by positivity) (by norm_num)).trans (by exact_mod_cast hd.le)
 
 end Unit
 

@@ -1,7 +1,7 @@
 import VersoManual
 import TorchLean.NN.Models.Diffusion.ForwardProcess.Gaussian
-import TorchLean.NN.Gradients.Linear
-import TorchLean.NN.Gradients.Activation
+import TorchLean.NN.FDeriv.Linear
+import TorchLean.NN.FDeriv.Activation
 import TorchLean.NN.FDeriv
 import TorchLean.Tensor.Einops.Elab.Einsum
 import TorchLean.Tensor.Einops.Elab.Pack
@@ -407,7 +407,7 @@ $$`\bar x=W^\top\bar y,\qquad
 \bar W=\bar y\,x^\top,\qquad
 \bar b=\bar y.`
 
-{src "TorchLean/NN/Gradients/Linear.lean"}[`TorchLean.NN.Gradients.Linear`] states these three
+{src "TorchLean/NN/FDeriv/Linear.lean"}[`TorchLean.NN.FDeriv.Linear`] states these three
 equations for tensors over $`\mathbb R`. The weight rule:
 
 ```lean (name := wRule)
@@ -648,7 +648,7 @@ argument, and none of these equations concerns a tape or a CUDA kernel.
 
 # Scalar Activation Calculus
 
-{src "TorchLean/NN/Gradients/Activation.lean"}[`TorchLean.NN.Gradients.Activation`] proves Mathlib
+{src "TorchLean/NN/FDeriv/Activation.lean"}[`TorchLean.NN.FDeriv.Activation`] proves Mathlib
 `HasDerivAt` statements for the real activation functions. `HasDerivAt f d x` asserts that `f` is
 differentiable at `x` with derivative `d`, a limit statement that is stronger than an equation
 unfolding a derivative helper. Placing TorchLean's executable derivative formula in the `d` slot

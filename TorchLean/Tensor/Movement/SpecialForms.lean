@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import Mathlib.Data.Fin.VecNotation
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 public import TorchLean.Tensor.Movement
 public import TorchLean.Tensor.Scatter
 

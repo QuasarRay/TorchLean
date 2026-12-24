@@ -1,5 +1,5 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
@@ -7,14 +7,14 @@ import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.Tensor.Operations
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -22,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -37,7 +37,8 @@ import TorchLean.Verify.Trainer
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Arithmetic Backend.Device
+open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 /-! Guide page: the runtime configuration of a model run, its defaults and its flags. -/
@@ -90,9 +91,23 @@ supported, and the runtime validates the combination when a session opens.
   * which implementation of each operation is selected, and what evidence backs it
 *
   * train or evaluation mode
-  * `nn.Mode.train`, `nn.Mode.eval`
+  * `nn.Mode.train`, `eval`
   * how mode-sensitive layers such as dropout behave
 :::
+
+A configuration writes each value plainly. Configuration code opens the words, the namespace
+`TorchLean.Options.Words`, which library modules never open and proofs never use. A value with a
+word is the word (`backend := cuda`, `arithmetic := ieee`, `mode := eval`, `objective := mse`), a
+format is FloatLib's name of it, opened by name (`precision := binary64` after
+`open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)`), an activation is its
+operator (`activation := Op.relu`), and a value whose name is no word keeps its type's name, as
+`mode := nn.Mode.train`: `train` is also a function that configuration code opens
+(`Trainer.train`), and a word would make it ambiguous. Each option type has one table
+(`plain_options`), which coerces the words and FloatLib's formats to its values. The lint refuses a
+value written with a leading dot in the examples, a leading dot before a word anywhere in the guide
+and the documentation, and before another value where a setting or a builder shows its type, a
+value with a word or a format written with its type's name, a format given by another name than
+FloatLib's, and a proof (a theorem or an example) that uses a word.
 
 Changing the device selects other implementations of the same operations. Changing the mode can
 change the operations themselves, as the dropout experiment under *Train And Evaluation Mode*
@@ -119,7 +134,7 @@ instead uses a hand-written real loss with `autograd.Complex.grad`, followed by 
 complex state; the `complex_regression` command follows this path and keeps both components in its
 predictions and checkpoints.
 
-The device type has two constructors:
+The device type has three constructors:
 
 ```lean (name := runDevices)
 -- A device names a target; it doesn't assert that an
@@ -133,12 +148,14 @@ number of parameters: 0
 constructors:
 TorchLean.Backend.Device.cpu : Backend.Device
 TorchLean.Backend.Device.cuda : Backend.Device
+TorchLean.Backend.Device.libTorch : Backend.Device
 ```
 
-Their maintained runtime profiles are `checked_cpu` and `libtorch_cuda`. A CPU-only build can still
-name `cuda`, so naming a device doesn't mean that a provider for it is linked. On AMD GPUs, a ROCm
-build of torch presents the GPUs as `cuda` devices, and TorchLean keeps the device name `cuda`
-there too.
+`libTorch` is LibTorch on the CPU, through the same entries as `cuda`. The maintained runtime
+profiles of the three are `checked_cpu`, `libtorch_cuda` and `libtorch_cpu`. The default build can
+still name `cuda` or `libTorch`, so naming a device doesn't mean that a provider for it is linked.
+On AMD GPUs, a ROCm build of torch presents the GPUs as `cuda` devices, and TorchLean keeps the
+device name `cuda` there too.
 
 A configuration's `backend` holds either the maintained profile of a device or a profile supplied
 by the caller, and the configuration's device is that profile's device. `validateForExecution`
@@ -169,10 +186,10 @@ running anything:
 -- maintained profiles.
 #eval do
   let devices : List Backend.Device :=
-    [.cpu, .cuda]
+    [cpu, cuda, libTorch]
   devices.forM fun d => do
     let config : Session.Config :=
-      { backend := .maintained d }
+      { backend := d }
     IO.println s!"{d.cliName}: \
       {config.effectiveBackendProfile.name}"
 ```
@@ -180,6 +197,7 @@ running anything:
 ```leanOutput runProfiles (whitespace := lax)
 cpu: checked_cpu
 cuda: libtorch_cuda
+libtorch: libtorch_cpu
 ```
 
 Selecting a profile can't fail. Execution validation then checks the linked runtime, the profile's
@@ -202,8 +220,8 @@ with the optimizer, the arithmetic and the precision. The defaults below are tho
   * Meaning
 *
   * `backend`
-  * `.maintained .cpu`
-  * the device's maintained profile, or a supplied profile
+  * `cpu`
+  * a device, for its maintained profile, or a profile
 *
   * `seed`
   * `0`
@@ -239,22 +257,22 @@ with the optimizer, the arithmetic and the precision. The defaults below are tho
 *
   * `mixed`
   * `none`
-  * the compute format of mixed precision on CUDA, for example `some .bfloat16`
+  * the compute format of mixed precision on CUDA, for example `some bfloat16`
 *
   * `lossScale`
   * `1`
-  * static loss scaling on CUDA, typically with `mixed := some .binary16`
+  * static loss scaling on CUDA, typically with `mixed := some binary16`
 *
   * `optimizer`
   * `optim.sgd { lr := 0.01 }`
   * the optimizer of the run
 *
   * `arithmetic`
-  * `.native`
+  * `native`
   * native floats or FloatLib's bit-level IEEE implementation
 *
   * `precision`
-  * `.binary32`
+  * `binary32`
   * the floating-point format of the run
 :::
 
@@ -281,7 +299,7 @@ After the list of examples it prints:
 ```
 Runtime flags:
   --choose                         ask for a device when the example supports --device
-  --device auto|cpu|gpu|cuda
+  --device auto|cpu|gpu|cuda|libtorch
   --arithmetic native|ieee|complex
       arithmetic availability depends on the example; check its --help
   --seed N
@@ -304,11 +322,11 @@ TorchLean simple MLP quickstart
 
 Usage:
   scripts/lake.sh exe torchlean quickstart_mlp [--steps N] [--seed S]
-    [--arithmetic native|ieee] [--device cpu|cuda]
+    [--arithmetic native|ieee] [--device cpu|cuda|libtorch]
     [--show-backend]
 ```
 
-This example supports `native|ieee` and `cpu|cuda`. It parses its runtime flags with
+This example supports `native|ieee` and `cpu|cuda|libtorch`. It parses its runtime flags with
 `Trainer.RunConfig.parseCommandLine`, which also reads `--precision` (`binary32`, `binary64`,
 `binary16` or `bfloat16`) and `--mixed`. The opt-in interactive chooser `--choose` can also select
 the device ({ref "cli"}[Command-Line Reference] shows its prompt). The chooser and the flags only
@@ -439,7 +457,8 @@ the quickstart model, target, dataset, optimizer and seed:
 -- device are arguments.
 /-- The `2 -> 8 -> 1` regression MLP from the quickstart. -/
 def runModel : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
+  nn.Sequential![
+    nn.linear 2 8, nn.op Op.relu, nn.linear 8 1]
 
 /-- Target `0.8 relu(x₁+x₂) - 0.4 relu(x₂-x₁) + 0.2`. -/
 def runTarget (x : Tensor Float [2]) : Tensor Float [1] :=
@@ -464,10 +483,10 @@ def runPoint : Tensor Float [2] := [0.25, -0.75]
 def trainerOn (arithmetic : Arithmetic)
     (device : Backend.Device) : Trainer [2] [1] :=
   Trainer.create runModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       arithmetic := arithmetic
-      backend := .maintained device
+      backend := device
       seed := 2026 }
 ```
 
@@ -537,7 +556,7 @@ behavior on other inputs.
 
 The module and the CUDA buffer both hold binary32 values, but the upload isn't free of conversion:
 the bridge widens host `Float32` elements to `Float` staging values before packing them into a CUDA
-float32 buffer. This preserves finite binary32 values and costs transfer work. A capsule identifies
+binary32 buffer. This preserves finite binary32 values and costs transfer work. A capsule identifies
 the trusted native provider; it doesn't prove the kernel, compiler, driver or device correct.
 
 A build without CUDA support rejects the request. Without a GPU, the default CPU profile supports
@@ -574,7 +593,7 @@ format and arithmetic used here. The `precision` field selects binary64, binary1
 instead of binary32; for other FloatLib formats, such as binary128, use typed CPU sessions, tensors
 and graphs.
 
-For typed training, `trainer.open (.cpu α)` keeps inputs, state, predictions and losses in the
+For typed training, `trainer.open α` keeps inputs, state, predictions and losses in the
 scalar type `α` on the CPU. It rejects GPU devices and custom backend profiles. Supply
 `initialState?` when the parameters need more precision than the seeded `Float` initializers,
 since converting those initializers into a wider format doesn't add precision. Optimizer and
@@ -589,7 +608,8 @@ fixed, and checks whether the predictions are equal:
 #eval do
   let opts : Trainer.TrainOptions :=
     { steps := 200, logEvery := 0 }
-  let native ← (trainerOn native cpu).train runData opts
+  let native ←
+    (trainerOn Arithmetic.native cpu).train runData opts
   let ieee ← (trainerOn ieee cpu).train runData opts
   IO.println s!"native = {native.summary}"
   IO.println s!"ieee   = {ieee.summary}"
@@ -650,20 +670,21 @@ input type doesn't imply matching internal arithmetic.
 -- optimizer.
 def runCpu : Trainer.RunConfig :=
   { arithmetic := native
-    backend := .maintained cpu
+    backend := cpu
     optimizer := optim.adam { lr := 0.03 } }
 
 def runIeeeCpu : Trainer.RunConfig :=
   { runCpu with arithmetic := ieee }
 
 def runCuda : Trainer.RunConfig :=
-  { runCpu with backend := .maintained cuda }
+  { runCpu with backend := cuda }
 
 /-- Bind a run configuration to an objective and a seed. -/
 def trainerFromRun (run : Trainer.RunConfig) :
     Trainer [2] [1] :=
   Trainer.create runModel
-    { run with objective := .mse, seed := 2026 }
+    { run with
+      objective := mse, seed := 2026 }
 
 #eval do
   let runs := [runCpu, runIeeeCpu, runCuda]
@@ -681,9 +702,9 @@ cuda native
 `runIeeeCpu` and `runCuda` each differ from `runCpu` in exactly one field. `RunConfig` extends
 `Session.Config` with the optimizer, the arithmetic and the precision, and `Trainer.Config` extends
 `RunConfig` with the target and the objective, so one record update such as
-`{ run with objective := .mse, seed := 2026 }` produces a full `Trainer.Config`, and one runtime
-configuration can be reused across several objectives. `run.toConfig` is the `Session.Config` that
-the session layer validates, the value `validateForExecution` inspects.
+`{ run with objective := mse, seed := 2026 }` produces a full `Trainer.Config`,
+and one runtime configuration can be reused across several objectives. `run.toConfig` is the
+`Session.Config` that the session layer validates, the value `validateForExecution` inspects.
 
 Record updates also go the other way: `{ runtime with optimizer := ... }` builds a `RunConfig` from
 a `Session.Config` parsed from the command line. A sweep can therefore declare the model once, keep
@@ -784,8 +805,8 @@ though the printed initial prediction is the same.
 
 # Supplied Profiles
 
-Ordinary code selects a device, `backend := .maintained cuda`, and runs the maintained profile for
-it. Advanced code supplies a complete profile, `backend := .supplied profile`, which fixes provider
+Ordinary code selects a device, `backend := cuda`, and runs the maintained profile for
+it. Advanced code supplies a complete profile, `backend := profile`, which fixes provider
 preference, assurance policy, VJP ownership, target availability and implementation tables
 together; the run's device is then the one named by the profile's policy. A configuration holds
 exactly one of the two. {ref "backend-selection"}[Backend Selection] follows an operation request
@@ -837,12 +858,12 @@ dataset through both session paths:
 /-- The same MLP with one dropout layer. -/
 def runDropoutModel (p : Float) :
     nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.dropout p,
+  nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.dropout p,
     nn.linear 8 1]
 
 def runDropoutTrainer (p : Float) : Trainer [2] [1] :=
   Trainer.create (runDropoutModel p)
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.03 }
       seed := 2026 }
 
@@ -867,8 +888,8 @@ p = 0.000000
   gap * 1e9 = -57.220459
 p = 0.500000
   evaluation mode 0.360462
-  training mode   0.451462
-  gap * 1e9 = 90999656.468630
+  training mode   0.589344
+  gap * 1e9 = 228882127.553225
 ```
 
 The gaps carry the information here. At `p = 0.0` the layer is the identity in both modes and the
@@ -1022,7 +1043,7 @@ An unknown device:
 $ # A device name the parser doesn't know.
 $ scripts/lake.sh exe torchlean quickstart_mlp --device metal --steps 1
 error: quickstart_mlp: unknown device metal (known devices:
-cpu|gpu|cuda)
+cpu|gpu|cuda|libtorch)
 ```
 
 An arithmetic the lower dispatcher can execute but the supervised trainer can't use,
@@ -1054,8 +1075,8 @@ session opens:
 #eval do
   try
     let trainer := Trainer.create runModel
-      { objective := .mse, arithmetic := complex,
-        seed := 2026 }
+      { objective := mse,
+        arithmetic := complex, seed := 2026 }
     let _ ← trainer.train runData
       { steps := 1, logEvery := 0 }
     IO.println "the run was accepted"
@@ -1124,7 +1145,7 @@ train or evaluation mode
 checkpoint and code revision
 ```
 
-Without these, two loss curves can be incomparable even when both are labeled "TorchLean float32".
+Without these, two loss curves can be incomparable even when both are labeled "TorchLean binary32".
 The `p = 0` dropout comparison above, for instance, has a nonzero gap that a six-decimal summary
 hides. Provider and reduction-policy metadata help to investigate such differences, but explaining
 them takes exact buffer comparisons and controlled experiments.

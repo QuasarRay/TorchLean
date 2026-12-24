@@ -15,7 +15,7 @@ public import TorchLean.NN.Builder
 public import TorchLean.NN.Module
 public import TorchLean.NN.Module.Auxiliary
 public import TorchLean.NN.Random
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 public import TorchLean.Tensor.Random
 
 /-!
@@ -98,6 +98,19 @@ def Config.epsilon (config : Config) (step : Nat) : Float :=
   else config.initialEpsilon + (config.finalEpsilon - config.initialEpsilon) *
     step.toFloat / config.explorationSteps.toFloat
 
+/-- Reject settings under which no update could run or no batch could be drawn: every count that
+divides or bounds the updates is positive, and the buffer can hold the `learningStarts`
+transitions the first update waits for. -/
+def Config.validate (config : Config) : Except String Unit := do
+  for (name, value) in [("batchSize", config.batchSize), ("trainFrequency", config.trainFrequency),
+      ("targetUpdateInterval", config.targetUpdateInterval),
+      ("bufferCapacity", config.bufferCapacity)] do
+    if value = 0 then
+      throw s!"DQN: {name} must be positive"
+  if config.bufferCapacity < config.learningStarts then
+    throw s!"DQN: a buffer of {config.bufferCapacity} transitions never holds the \
+      {config.learningStarts} of learningStarts"
+
 /-- An environment with observations of `observationWidth` features, `n` discrete actions and
 `Float` rewards. -/
 abbrev Environment (State : Type) (observationWidth n : Nat) :=
@@ -161,10 +174,7 @@ def ofNetwork (observationWidth n : Nat) (config : Config) (runtime : Session.Co
       nn.Sequential.stateShapes (nn.build seed (network config.batchSize)) =
         nn.Sequential.stateShapes (nn.build seed (network 1))) :
     IO (Agent observationWidth n) := do
-  if config.batchSize = 0 then
-    throw <| IO.userError "DQN: batchSize must be positive"
-  if config.targetUpdateInterval = 0 then
-    throw <| IO.userError "DQN: targetUpdateInterval must be positive"
+  IO.ofExcept config.validate
   let batch := config.batchSize
   let seed ← Random.nextSeedGlobal
   let q := nn.build seed (network batch)
@@ -253,6 +263,7 @@ def train {State : Type} {observationWidth n : Nat} [NeZero n]
     (env : Environment State observationWidth n) (steps maxEpisodeSteps evaluationEvery : Nat)
     (maxEvaluationSteps : Nat) (onEvaluation : Nat → Float → IO Unit := fun _ _ => pure ()) :
     IO Trainer.MetricHistory := do
+  IO.ofExcept config.validate
   let seed ← Random.nextSeedGlobal
   let actionSeed := Random.streamOf seed 0
   let replaySeed := Random.streamOf seed 1

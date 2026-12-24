@@ -6,6 +6,7 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.Tensor.Op.Schedule
 public import TorchLean.Tensor.Op.Table.Rule
 
 /-!
@@ -204,7 +205,9 @@ this order, and the first that fails gives the error: the attribute check and th
 their ports (`Port.Tangents.ofErased`), the rule's value-domain check (`validate`), then the dense
 pullback of the rule (`backward`), one value per input at its shape, zero at a frozen, detached,
 index, Boolean or integer input. The list of a frozen, detached, index, Boolean or integer output
-is not read (`Port.cotangent`), so a value of the wrong shape there is no error. -/
+is not read (`Port.cotangent`), so a value of the wrong shape there is no error. It is neither
+inlined nor specialized, so its caller passes the scalar's instances as values. -/
+@[noinline, nospecialize]
 def Op.pullback {ins outs : List Port} (op : Op ins outs) (inputs : List (ErasedValue α))
     (cotangents : List (List (ErasedValue α))) : Except String (List (ErasedValue α)) := do
   let rule ← op.checkedRule Op.noRule

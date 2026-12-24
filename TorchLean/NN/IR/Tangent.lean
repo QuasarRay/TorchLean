@@ -21,8 +21,11 @@ the table below on the node's inputs and their tangents, written with registered
 rules are separate from the op table's forward-mode rules (`Op.Rule.jvp?`).
 `TorchLean.NN.IR.TangentEval` proves that the nodes appended at `add`, `sub`, `neg`, `mul`, `log`,
 `sin`, `cos`, `reciprocal` and `mulDivJet k`, and at `mulDivTangent` with `(jets := true)` and
-checked arithmetic, evaluate to those rules (`Tangent.rule_add`, ...). No theorem relates a whole
-tangent graph to them or to a derivative. A tangent that is zero is not built: its entry is `none`.
+checked arithmetic, evaluate to those rules (`Tangent.rule_add`, ...), and
+`TorchLean.NN.IR.Typed.Tangent` that a whole tangent graph computes the forward mode of the graph's
+typed view where every operator's rule agrees with its forward-mode rule (`Graph.tangent_jvp`), so
+over `ℝ` the derivative of its output (`Graph.tangent_eq_fderiv`). A tangent that is zero is not
+built: its entry is `none`.
 The graph's outputs are `G`'s outputs followed by their tangents (a zero tangent as zeros,
 `State.fill`).
 
@@ -55,6 +58,8 @@ The rules, `x` the input, `y` the node's value and `dx` the input's tangent:
 | `cumsum`, `reduce` (sums), `mean`, `scale`, `cat` | the same operator on the tangents |
 | `detach` | zero |
 | `straightThrough` | the tangent of the first input, a surrogate |
+
+The `linear` and `conv` rules add in the operator's order.
 
 The `abs` rule is the op table's JVP. The `softplus` rule differs from it at `beta = 0`, where it
 is `dx / 2` and the op table's JVP `0`. The `gelu` rule, with `u = β (x + κ x³)` and
@@ -105,10 +110,10 @@ op table's JVP term `-(Context.mulDivSquare dx₂ x₁ 1 x₂)` but for the sign
 zero. There a product of a zero tangent, `0 * 1 / x₂` or `x₁ * 0 / x₂`, is a NaN, and so is the
 term, where the op table's JVP can be infinite: at `(x₁, x₂, dx₂) = (∞, 1, 1)` and `(1, 0, 1)` it
 is `-∞`. `abs`, `gt` and `select` nodes can take the factors in `Context.mulDivSquare`'s order, as
-`TorchLean.CUDA.LibTorch.Buffer.mulDivSquare` does in binary16 (the CUDA tape runs `Op.gt` on the
+`TorchLean.LibTorch.Buffer.mulDivSquare` does in binary16 (the CUDA tape runs `Op.gt` on the
 device and keeps its mask as a node); the term is one `mulDivTangent` node, which the LibTorch
 backend computes on the device for a native dtype and on the host for a configured format
-(`TorchLean.CUDA.LibTorch.Buffer.mulDivTangent`).
+(`TorchLean.LibTorch.Buffer.mulDivTangent`).
 
 A rule reads only its node's inputs, its value and its inputs' tangents. An input at a port that is
 not a value port (frozen, detached, Boolean, index, integer) carries no tangent, and a node whose
@@ -125,18 +130,24 @@ namespace Tangent
 
 variable {α : Type} [Storage α] [Context α]
 
-/-- The extended graph so far: its builder, its payload, and the tangent of each node of the
-source graph so far (`none`: zero). -/
+/-- The extended graph so far: its builder, the source graph's payload and the constants added
+so far, and the tangent of each node of the source graph so far (`none`: zero). -/
 structure State (α : Type) [Storage α] where
   /-- The nodes so far. -/
   builder : Graph.Builder
-  /-- The constants so far. -/
-  payload : Payload α
+  /-- The source graph's payload. -/
+  base : Payload α
+  /-- The constants added so far, by node id (`Graph.Builder.constValue`). -/
+  consts : Array (Option (ErasedValue α)) := #[]
   /-- The tangent of each source node so far. -/
   tangents : Array (Option Ref) := #[]
   /-- Whether the tangent of a `mulDivTangent` node is one `mulDivJet 2` node at a scalar with
   checked arithmetic, not the expansion in `mulDivTangent` and `mulDiv` terms. -/
   jets : Bool := false
+
+/-- The payload of the extended graph: the added constants in front of the source graph's payload
+(`Payload.withConsts`). -/
+def State.payload (st : State α) : Payload α := st.base.withConsts st.consts
 
 /-- Append operator `o` on `refs` and return its first output. -/
 def State.op {ins outs : List Port} (st : State α) (o : Op ins outs)
@@ -149,8 +160,8 @@ def State.op {ins outs : List Port} (st : State α) (o : Op ins outs)
 constant nodes (`CROWN.Op.intervalRule`, `consts := 2`), and they have the size of the layer's
 parameters, not of its activations. -/
 def State.constant (st : State α) (s : Shape) (x : α) : State α × Ref :=
-  let (b, P, r) := st.builder.constValue st.payload ⟨.value s, Tensor.full s x⟩
-  ({ st with builder := b, payload := P }, r)
+  let (b, C, r) := st.builder.constValue st.consts ⟨.value s, Tensor.full s x⟩
+  ({ st with builder := b, consts := C }, r)
 
 /-- Append `x` at value port `s` as the scalar constant `x` broadcast to `s` (`Op.broadcast`), as
 `nn.functional.full` builds it. Its value is `Tensor.full s x`, but only one entry enters the
@@ -159,9 +170,9 @@ building and uploading `s.size` host entries at every application of a rule (`Du
 Interval propagation gives the broadcast the point box of `x` at every entry, as it gives the
 constant `Tensor.full s x`. -/
 def State.fill (st : State α) (s : Shape) (x : α) : State α × Ref :=
-  let (b, P, r) :=
-    st.builder.constValue st.payload ⟨.value Shape.scalar, Tensor.full Shape.scalar x⟩
-  ({ st with builder := b, payload := P }).op
+  let (b, C, r) :=
+    st.builder.constValue st.consts ⟨.value Shape.scalar, Tensor.full Shape.scalar x⟩
+  ({ st with builder := b, consts := C }).op
     (Op.broadcast (s := Shape.scalar) (t := s) (Shape.scalar_canBroadcastTo s).dims
       (Shape.scalar_canBroadcastTo s).broadcastDims) [r]
 
@@ -224,14 +235,14 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
   else
     let some1 (p : State α × Ref) : State α × Option Ref := (p.1, some p.2)
     match o, xs, dxs with
-    | ⟨_, _, .add (s := s)⟩, _, [d₁, d₂] => pure (st.add s d₁ d₂)
-    | ⟨_, _, .sub (s := s)⟩, _, [d₁, d₂] => pure <| match d₁, d₂ with
+    | ⟨_, _, .add (s := s) .scalar⟩, _, [d₁, d₂] => pure (st.add s d₁ d₂)
+    | ⟨_, _, .sub (s := s) .scalar⟩, _, [d₁, d₂] => pure <| match d₁, d₂ with
         | some a, some b => some1 (st.op (Op.sub (s := s)) [a, b])
         | some a, none => (st, some a)
         | none, some b => some1 (st.op (Op.neg (s := s)) [b])
         | none, none => (st, none)
-    | ⟨_, _, .neg (s := s)⟩, _, [some d] => pure (some1 (st.op (Op.neg (s := s)) [d]))
-    | ⟨_, _, .mul (s := s)⟩, [x₁, x₂], [d₁, d₂] =>
+    | ⟨_, _, .neg (s := s) .scalar⟩, _, [some d] => pure (some1 (st.op (Op.neg (s := s)) [d]))
+    | ⟨_, _, .mul (s := s) .scalar⟩, [x₁, x₂], [d₁, d₂] =>
         let (st, t₁) := match d₁ with
           | some a => some1 (st.op (Op.mul (s := s)) [a, x₂])
           | none => (st, none)
@@ -239,7 +250,7 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
           | some b => some1 (st.op (Op.mul (s := s)) [x₁, b])
           | none => (st, none)
         pure (st.add s t₁ t₂)
-    | ⟨_, _, .div (s := s) .none⟩, [x₁, x₂], [d₁, d₂] =>
+    | ⟨_, _, .div (s := s) .none .scalar⟩, [x₁, x₂], [d₁, d₂] =>
         let (st, q₁) := match d₁ with
           | some a => some1 (st.op (Op.div (s := s) .none) [a, x₂])
           | none => (st, none)
@@ -329,21 +340,21 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
         let (st, one) := st.fill s 1
         let (st, slope) := st.op (Op.select (s := s)) [positive, one, zeros]
         pure (st.scaleBy s slope d)
-    | ⟨_, _, .select (s := s)⟩, [c, _, _], [_, d₁, d₂] =>
+    | ⟨_, _, .select (s := s) .scalar⟩, [c, _, _], [_, d₁, d₂] =>
         let (st, a) := st.orZero s d₁
         let (st, b) := st.orZero s d₂
         pure (some1 (st.op (Op.select (s := s)) [c, a, b]))
-    | ⟨_, _, @Op.linear lead n m⟩, [w, _, x], [dw, dc, dx] =>
+    | ⟨_, _, @Op.linear lead n m order⟩, [w, _, x], [dw, dc, dx] =>
         let (st, t₁) := match dw, dc with
           | none, none => (st, none)
           | _, _ =>
             let (st, a) := st.orZeroConstant [m, n] dw
             let (st, b) := st.orZeroConstant [m] dc
-            some1 (st.op (Op.linear (lead := lead) (inDim := n) (outDim := m)) [a, b, x])
+            some1 (st.op (@Op.linear lead n m order) [a, b, x])
         let (st, t₂) := match dx with
           | some d =>
             let (st, zero) := st.constant [m] 0
-            some1 (st.op (Op.linear (lead := lead) (inDim := n) (outDim := m)) [w, zero, d])
+            some1 (st.op (@Op.linear lead n m order) [w, zero, d])
           | none => (st, none)
         pure (st.add (lead ++ [m]) t₁ t₂)
     | ⟨_, _, .conv ..⟩, [w, _, x], [dw, dc, dx] =>
@@ -401,9 +412,9 @@ def rule (st : State α) (y : Ref) (o : Operator) (xs : List Ref) (dxs : List (O
           | none => (st, none)
         pure (st.add out t₁ t₂)
     | ⟨_, _, .reduce .sum ..⟩, _, [some d] | ⟨_, _, .mean ..⟩, _, [some d]
-    | ⟨_, _, .reshape _⟩, _, [some d] | ⟨_, _, .permute ..⟩, _, [some d]
+    | ⟨_, _, .reshape _ .scalar⟩, _, [some d] | ⟨_, _, .permute ..⟩, _, [some d]
     | ⟨_, _, .broadcast ..⟩, _, [some d] | ⟨_, _, .slice ..⟩, _, [some d]
-    | ⟨_, _, .flip _⟩, _, [some d] | ⟨_, _, .cumsum ..⟩, _, [some d]
+    | ⟨_, _, .flip _ .scalar⟩, _, [some d] | ⟨_, _, .cumsum ..⟩, _, [some d]
     | ⟨_, _, .indexAt ..⟩, _, [some d] =>
         pure (some1 (st.apply o [d]))
     | ⟨_, _, .scale⟩, [_, k], [some d, _] => pure (some1 (st.apply o [d, k]))
@@ -443,26 +454,33 @@ def step (G : Graph) (seed : Nat → Option Ref) (st : State α) (j : Nat) :
     | none, _ => pure (st, none)
   pure { st with tangents := st.tangents.push t }
 
+/-- Append to `st` the tangent of the graph output `r` of `G` and add its reference to `acc`: the
+tangent of its node, or zeros at its port for a zero tangent (`State.fill`). An error at an output
+that is not a node's first output at a value port. -/
+def output (G : Graph) (p : State α × Array Ref) (r : Ref) :
+    Except String (State α × Array Ref) := do
+  let (st, acc) := p
+  let some q := (G.nodes[r.node]?).bind (·.outs[r.out]?)
+    | throw s!"tangent: no output {r.out} of node {r.node}"
+  unless r.out = 0 ∧ q.kind = .value do
+    throw s!"tangent: output {r.out} of node {r.node} is not a value output with a tangent"
+  let (st, t) := st.orZero q.shape (st.tangents[r.node]?).join
+  pure (st, acc.push t)
+
 end Tangent
 
 /-- The tangent graph of `G` with payload `P` along `seed`: `G`'s nodes, then the nodes of each
-node's tangent (`Tangent.step`), with `G`'s outputs followed by their tangents (a zero tangent as
-zeros, `Tangent.State.fill`). It also returns the extended payload and the tangent of each node of
-`G` (`none`: zero). It fails where `Tangent.step` does and at a graph output that is not a node's
-first output at a value port. With `(jets := true)` the tangent of a `mulDivTangent` node is one
+node's tangent (`Tangent.step`), with `G`'s outputs followed by their tangents (`Tangent.output`, a
+zero tangent as zeros). It also returns the extended payload and the tangent of each node of `G`
+(`none`: zero). It fails where `Tangent.step` does and at a graph output that is not a node's first
+output at a value port. With `(jets := true)` the tangent of a `mulDivTangent` node is one
 `mulDivJet 2` node at a scalar with checked arithmetic (`Tangent.State.jets`). -/
 def Graph.tangent {α : Type} [Storage α] [Context α] (G : Graph) (P : Payload α)
     (seed : Nat → Option Ref) (jets : Bool := false) :
     Except String (Graph × Payload α × Array (Option Ref)) := do
   let st ← (List.range G.nodes.size).foldlM (Tangent.step G seed)
-    ({ builder := ⟨G.nodes⟩, payload := P, jets } : Tangent.State α)
-  let (st, outs) ← G.outputs.foldlM (init := (st, (#[] : Array Ref))) fun (st, acc) r => do
-    let some p := (G.nodes[r.node]?).bind (·.outs[r.out]?)
-      | throw s!"tangent: no output {r.out} of node {r.node}"
-    unless r.out = 0 ∧ p.kind = .value do
-      throw s!"tangent: output {r.out} of node {r.node} is not a value output with a tangent"
-    let (st, t) := st.orZero p.shape (st.tangents[r.node]?).join
-    pure (st, acc.push t)
+    ({ builder := ⟨G.nodes⟩, base := P, jets } : Tangent.State α)
+  let (st, outs) ← G.outputs.foldlM (Tangent.output G) (st, #[])
   let g ← st.builder.build (G.outputs ++ outs)
   pure (g, st.payload, st.tangents)
 

@@ -1,0 +1,40 @@
+name = "TorchLeanRust"
+packagesDir = "../../.lake/packages"
+defaultTargets = ["TorchLeanRust"]
+
+[[require]]
+name = "aeneas"
+# Aeneas's Lean library on Lean 4.37: Aeneas ab0f2177, whose binaries translated `fixture/`, with
+# the toolchain bump b1c188c1 on top, from the fork's branch `lean-4.37`. The bump is open upstream
+# as https://github.com/AeneasVerif/aeneas/pull/1670. Once Aeneas main is on Lean 4.37, require
+# AeneasVerif/aeneas at the nightly tag whose binaries translate the fixture.
+git = "https://github.com/Robertboy18/aeneas"
+rev = "b1c188c119d20b47e388515f7d2ccb32cbef5e4f"
+subDir = "backends/lean"
+
+# TorchLean comes last, so that its pins of the packages this package shares with it (its
+# `packagesDir`) win over Aeneas's.
+[[require]]
+name = "TorchLean"
+path = "../.."
+options = { cuda = "false", torchleanBuildDir = ".lake/build-cpu" }
+
+[[lean_lib]]
+name = "TorchLeanRust"
+roots = []
+globs = ["TorchLeanRust.+"]
+leanOptions = [
+  { name = "autoImplicit", value = false },
+  { name = "relaxedAutoImplicit", value = false },
+  { name = "warningAsError", value = true }
+]
+
+[[lean_lib]]
+name = "TorchLeanRustTest"
+roots = []
+globs = ["TorchLeanRustTest.+"]
+leanOptions = [
+  { name = "autoImplicit", value = false },
+  { name = "relaxedAutoImplicit", value = false },
+  { name = "warningAsError", value = true }
+]

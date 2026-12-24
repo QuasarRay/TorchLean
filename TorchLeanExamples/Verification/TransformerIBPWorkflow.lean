@@ -82,7 +82,7 @@ def modelLoss {α : Type} [Storage α] [Context α] :
           (hN := by decide) wq wk wv wo x (mask := none)
         let yLn ← nn.functional.layerNorm (m := m) (α := α)
           (leading := [batchSize, seqLen]) (normalized := [dModel]) y gamma beta
-        Ops.apply (m := m) (α := α) (.mseLoss (s := xShape) .mean)
+        Ops.apply (m := m) (α := α) (Op.mseLoss (s := xShape) Loss.Reduction.mean)
           (yLn, target, ())
         : m (Ops.Ref (m := m) (α := α) []))
 

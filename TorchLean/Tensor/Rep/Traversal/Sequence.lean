@@ -13,7 +13,8 @@ public import TorchLean.Tensor.Rep.Pointwise
 
 A successful finite traversal returns, at every coordinate, the value produced by that
 coordinate's action, including over an empty index type. An `Except` traversal fails when any one
-of its actions fails, and so does a tensor built by `generateFlatM` from such actions. Public
+of its actions fails, and so does a tensor built by `generateFlatM` from such actions; it succeeds
+when every action succeeds (`generateFlatM_isOk_of_forall`). Public
 statements use only the returned function or tensor, and the intermediate `Vector` stays inside
 private lemmas.
 -/
@@ -106,5 +107,42 @@ theorem generateFlatM_isOk {ε : Type v} {β : Type u} [Storage β] {s : Shape}
   cases hf : sequenceFinM f with
   | error e => rfl
   | ok values => rw [hf] at hv; cases hv
+
+/-- A finite `Except` traversal into a `Vector` succeeds when the action at every index
+succeeds. -/
+private theorem vector_ofFnM_isOk {ε : Type v} {β : Type u} {n : Nat}
+    {f : Fin n → Except ε β} (h : ∀ i, (f i).isOk = true) : (Vector.ofFnM f).isOk = true := by
+  induction n with
+  | zero => rw [Vector.ofFnM_zero]; rfl
+  | succ n ih =>
+      rw [Vector.ofFnM_succ]
+      have hp := ih (f := fun j => f j.castSucc) (fun j => h _)
+      cases hc : Vector.ofFnM fun j => f j.castSucc with
+      | error e => rw [hc] at hp; cases hp
+      | ok collected =>
+          have hl := h (Fin.last n)
+          cases hf : f (Fin.last n) with
+          | error e => rw [hf] at hl; cases hl
+          | ok last => simp [bind, Except.bind, pure, Except.pure, Except.isOk, Except.toBool]
+
+/-- `Tensor.sequenceFinM f` over `Except` succeeds when `f i` succeeds at every index `i`. -/
+theorem sequenceFinM_isOk_of_forall {ε : Type v} {β : Type u} {n : Nat}
+    {f : Fin n → Except ε β} (h : ∀ i, (f i).isOk = true) : (sequenceFinM f).isOk = true := by
+  unfold sequenceFinM
+  have hv := vector_ofFnM_isOk h
+  cases hf : Vector.ofFnM f with
+  | error e => rw [hf] at hv; cases hv
+  | ok values => rfl
+
+/-- A tensor built by `Tensor.generateFlatM` over `Except` is built when the action at every flat
+index succeeds. -/
+theorem generateFlatM_isOk_of_forall {ε : Type v} {β : Type u} [Storage β] {s : Shape}
+    {f : Fin s.size → Except ε β} (h : ∀ j, (f j).isOk = true) :
+    (generateFlatM s f).isOk = true := by
+  unfold generateFlatM
+  have hv := sequenceFinM_isOk_of_forall h
+  cases hf : sequenceFinM f with
+  | error e => rw [hf] at hv; cases hv
+  | ok values => rfl
 
 end TorchLean.Tensor

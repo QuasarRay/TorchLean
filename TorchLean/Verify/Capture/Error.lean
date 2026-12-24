@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.IR.Loaded
 public import FloatLib.Floats.Formats.BinaryInterchange.Analysis.Error
+public import FloatLib.Numerics.Refine.Certificate
 
 /-!
 # Concrete numerical certificates for captured programs
@@ -22,6 +23,9 @@ A certificate bounds the two executions at the supplied arguments. Other inputs,
 of the frontend capture and external CPU/GPU kernels lie outside it, and a bound over an input
 region needs an operation-level roundoff analysis. A closed acceptance proof can be checked by
 kernel reduction, which is practical only for small artifacts.
+
+`Capture.errorBound` and `Capture.predictionStable` are the two checks as FloatLib's `Certificate`,
+the one notion of a checked claim that `certify` (`TorchLean.Verify.Witness`) instantiates too.
 -/
 
 @[expose] public section
@@ -201,65 +205,70 @@ theorem OutputsErrorLe.at {bound : Rat} {left right : Array (Value Machine.refer
   | some value => exact ⟨value, rfl, by simpa [hr] using hi⟩
 
 /-- Execute a capture document's own flow (`IR.loadFlow`) and arguments on the reference runtime,
-as a program that runs on the CPU, whatever platform computed the document's reference outputs.
-No saved output is accepted as its result. -/
-def execute (document : Json) : Except String (Array (Value Machine.reference)) := do
-  let (flow, fuel) ← IR.loadFlow document
-  let arguments ← IR.loadArguments Machine.reference document
+as a program that runs on the CPU, whatever platform computed the document's reference outputs, with
+the tensors named by entries of `tensors` read from it. No saved output is accepted as its
+result. -/
+def execute (document : Json) (tensors : IR.Tensors := ∅) :
+    Except String (Array (Value Machine.reference)) := do
+  let (flow, fuel) ← IR.loadFlow document (tensors := tensors)
+  let arguments ← IR.loadArguments Machine.reference document tensors
   let (outputs, _) ← (flow.eval (IR.Flow.programs Machine.reference) fuel arguments.toList).run {}
   pure outputs.toArray
 
 /-- An artifact without a `"flow"` field executes as its one program does: `IR.load`, then
-`Program.eval` on the document's arguments, which is `execute` before flows. -/
-theorem execute_of_flat {document artifact : Json}
-    (ha : (document.getObjVal? "artifact").toOption = some artifact)
+`Program.eval` on the document's arguments. -/
+theorem execute_of_flat {document artifact : Json} {tensors : IR.Tensors}
+    (ha : IR.documentArtifact document = .ok artifact)
     (hf : (artifact.getObjVal? "flow").toOption = none) :
-    execute document = (do
-      let (program, payload) ← IR.load document
-      let arguments ← IR.loadArguments Machine.reference document
+    execute document tensors = (do
+      let (program, payload) ← IR.load document (tensors := tensors)
+      let arguments ← IR.loadArguments Machine.reference document tensors
       let (outputs, _) ← program.eval Machine.reference payload arguments
       pure outputs.toArray) := by
   unfold execute IR.loadFlow
-  simp only [ha, hf, Option.isNone_none, ite_true]
-  cases IR.load document with
-  | error => rfl
+  simp only [ha]
+  cases hl : IR.load document (tensors := tensors) with
+  | error => simp [hf, bind, Except.bind]
   | ok loaded =>
       obtain ⟨p, P⟩ := loaded
-      cases IR.loadArguments Machine.reference document with
-      | error => rfl
+      cases ha : IR.loadArguments Machine.reference document tensors with
+      | error => simp [hf, bind, Except.bind, pure, Except.pure]
       | ok arguments =>
           cases hp : p.eval Machine.reference P arguments <;>
-            simp [IR.Flow.eval, IR.Flow.programs, hp, StateT.run, StateT.lift, StateT.bind,
+            simp [hf, IR.Flow.eval, IR.Flow.programs, hp, StateT.run, StateT.lift, StateT.bind,
               StateT.pure, bind, pure, Except.bind, Except.pure, modify, modifyGet,
               MonadStateOf.modifyGet, StateT.modifyGet]
 
-/-- Check a concrete execution-error budget, rejecting failed execution and nonfinite outputs. -/
-def checkErrorBound (left right : Json) (bound : Rat) : Bool :=
-  match execute left, execute right with
+/-- Check a concrete execution-error budget of two capture documents, each with its tensors as
+`IR.readDocument` reads them, rejecting failed execution and nonfinite outputs. -/
+def checkErrorBound (left right : Json × IR.Tensors) (bound : Rat) : Bool :=
+  match execute left.1 left.2, execute right.1 right.2 with
   | .ok xs, .ok ys => decide (OutputsErrorLe bound xs ys)
   | _, _ => false
 
 /-- A bound on the finite outputs of the two artifacts at their supplied arguments. -/
-def ErrorBound (left right : Json) (bound : Rat) : Prop :=
-  ∃ xs ys, execute left = .ok xs ∧ execute right = .ok ys ∧ OutputsErrorLe bound xs ys
+def ErrorBound (left right : Json × IR.Tensors) (bound : Rat) : Prop :=
+  ∃ xs ys, execute left.1 left.2 = .ok xs ∧ execute right.1 right.2 = .ok ys ∧ OutputsErrorLe bound
+  xs ys
 
 /-- An accepted budget bounds the actual finite outputs of the two imported programs. -/
-theorem checkErrorBound_sound (left right : Json) (bound : Rat)
+theorem checkErrorBound_sound (left right : Json × IR.Tensors) (bound : Rat)
     (h : checkErrorBound left right bound = true) : ErrorBound left right bound := by
   unfold ErrorBound
   unfold checkErrorBound at h
-  cases hl : execute left with
+  cases hl : execute left.1 left.2 with
   | error message => simp [hl] at h
   | ok xs =>
-      cases hr : execute right with
+      cases hr : execute right.1 right.2 with
       | error message => simp [hl, hr] at h
       | ok ys =>
           exact ⟨xs, ys, rfl, rfl, of_decide_eq_true (by simpa only [hl, hr] using h)⟩
 
 /-- Check that the error budget preserves a chosen winner in one returned tensor.
 `winner` is a row-major coordinate of the whole tensor and competes with every other coordinate. -/
-def checkPredictionStable (left right : Json) (bound : Rat) (output winner : Nat) : Bool :=
-  match execute left, execute right with
+def checkPredictionStable (left right : Json × IR.Tensors) (bound : Rat) (output winner : Nat) :
+Bool :=
+  match execute left.1 left.2, execute right.1 right.2 with
   | .ok xs, .ok ys =>
       if h : output < xs.size then
         decide (OutputsErrorLe bound xs ys) &&
@@ -269,24 +278,25 @@ def checkPredictionStable (left right : Json) (bound : Rat) (output winner : Nat
 
 /-- Both artifact executions are within budget, and their selected tensor has the same strict
 winner. The reference margin is retained as part of the conclusion. -/
-def PredictionStable (left right : Json) (bound : Rat) (output winner : Nat) : Prop :=
+def PredictionStable (left right : Json × IR.Tensors) (bound : Rat) (output winner : Nat) : Prop :=
   ∃ xs ys reference candidate,
-    execute left = .ok xs ∧ execute right = .ok ys ∧
+    execute left.1 left.2 = .ok xs ∧ execute right.1 right.2 = .ok ys ∧
     xs[output]? = some reference ∧ ys[output]? = some candidate ∧
     OutputsErrorLe bound xs ys ∧ Value.MarginAbove reference winner (2 * bound) ∧
       Value.MarginAbove candidate winner 0
 
 /-- A successful stability check supplies actual executions and a strictly winning candidate
 coordinate. The comparison follows from the error budget and reference margin. -/
-theorem checkPredictionStable_sound (left right : Json) (bound : Rat) (output winner : Nat)
+theorem checkPredictionStable_sound (left right : Json × IR.Tensors) (bound : Rat) (output winner :
+Nat)
     (h : checkPredictionStable left right bound output winner = true) :
     PredictionStable left right bound output winner := by
   unfold PredictionStable
   unfold checkPredictionStable at h
-  cases hl : execute left with
+  cases hl : execute left.1 left.2 with
   | error message => simp [hl] at h
   | ok xs =>
-      cases hr : execute right with
+      cases hr : execute right.1 right.2 with
       | error message => simp [hl, hr] at h
       | ok ys =>
           simp only [hl, hr] at h
@@ -298,5 +308,24 @@ theorem checkPredictionStable_sound (left right : Json) (bound : Rat) (output wi
             exact ⟨xs, ys, xs[output], candidate, rfl, rfl,
               by simp, hc, he, hm, related.preserves_winner hm⟩
           next => simp at h
+
+/-- **The error budget as a certificate**: `checkErrorBound` as FloatLib's `Certificate` of the
+pairs of documents whose executions are within `bound`, with no witness. -/
+def errorBound (bound : Rat) :
+    FloatLib.Numerics.Refine.Certificate Unit
+      (fun (lr : (Json × IR.Tensors) × (Json × IR.Tensors)) (_ : Unit) => ErrorBound lr.1 lr.2
+      bound) :=
+  ⟨fun lr _ _ => checkErrorBound lr.1 lr.2 bound,
+    fun lr _ _ h => checkErrorBound_sound lr.1 lr.2 bound h⟩
+
+/-- **The stable prediction as a certificate**: `checkPredictionStable` as FloatLib's
+`Certificate` of the pairs of documents within `bound` whose output `output` keeps the winner
+`winner`, with no witness. -/
+def predictionStable (bound : Rat) (output winner : Nat) :
+    FloatLib.Numerics.Refine.Certificate Unit
+      (fun (lr : (Json × IR.Tensors) × (Json × IR.Tensors)) (_ : Unit) => PredictionStable lr.1 lr.2
+      bound output winner) :=
+  ⟨fun lr _ _ => checkPredictionStable lr.1 lr.2 bound output winner,
+    fun lr _ _ h => checkPredictionStable_sound lr.1 lr.2 bound output winner h⟩
 
 end TorchLean.Capture

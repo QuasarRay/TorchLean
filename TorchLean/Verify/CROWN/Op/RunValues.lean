@@ -167,8 +167,8 @@ theorem invoke_ok {α : Type} [Storage α] [Context α] [Op.Capabilities α]
   exact ⟨xs, readsAs_of_ofErased hin hx, rfl⟩
 
 /-- The flat value of a value at a value port. -/
-theorem flatOf_value {s : Shape} (x : Tensor ℝ s) :
-    flatOf (⟨.value s, x⟩ : ErasedValue ℝ) = some (flatOfSome ⟨s, x⟩) := rfl
+theorem flatOf_value {α : Type} [Storage α] {s : Shape} (x : Tensor α s) :
+    flatOf (⟨.value s, x⟩ : ErasedValue α) = some (flatOfSome ⟨s, x⟩) := rfl
 
 end
 end TorchLean.CROWN.Op
@@ -190,6 +190,29 @@ namespace TorchLean.CROWN.Op
 open Tensor
 open Graph
 noncomputable section
+
+/-- Flattening a vector keeps its entries: the flat value of `x` reads `x` at every index. -/
+theorem getAtOrZero_flatOfSome_vector {n : Nat} (x : Tensor ℝ [n]) (i : Nat) :
+    getAtOrZero (flatOfSome ⟨[n], x⟩).tensor [i] = getAtOrZero x [i] := by
+  by_cases hi : i < n
+  · have h := Tensor.getAtOrZero_reshape_linearize x ((⟨i, hi⟩, ()) : Shape.Coord [n])
+    have hl : (Shape.Coord.linearize (s := [n]) ((⟨i, hi⟩, ()) : Shape.Coord [n])).val = i := by
+      simp [Shape.Coord.linearize, Shape.Coord.equivFin, finProdFinEquiv]
+      rfl
+    rw [hl] at h
+    show getAtOrZero (Tensor.reshape x [_] (Shape.size_vector _).symm) [i] = getAtOrZero x [i]
+    rw [h, getAtOrZero_eq_getScalar _ ⟨i, hi⟩]
+    rfl
+  · simp [getAtOrZero, flatOfSome, hi]
+
+/-- The flat value of a vector, cast back along `[n].size = n`, is the vector. -/
+theorem castDim_flatOfSome_vector {n : Nat} (x : Tensor ℝ [n])
+    (h : (flatOfSome ⟨[n], x⟩).shape = n) :
+    Tensor.castDim (α := ℝ) h (flatOfSome ⟨[n], x⟩).tensor = x := by
+  apply Tensor.ext_vector
+  intro i
+  rw [← getAtOrZero_eq_getScalar, ← getAtOrZero_eq_getScalar, getAtOrZero_castDim,
+    getAtOrZero_flatOfSome_vector]
 
 /-- The flat value of the registered matrix product of two operands is the flat contraction over
 the operator's layout (`matmulLayout`) of their flat values. -/

@@ -18,6 +18,7 @@
 //   int[], int[N], SymInt[]         ints
 //   int[N]?, SymInt[]?              const optional_ints&
 //   bool                            flag: bool only
+//   bool?                           optional_flag: std::nullopt or a bool
 //   bool[N]                         const std::array<bool, N>&
 //   ScalarType, ScalarType?         ScalarType, std::optional<ScalarType>
 //   Device                          Device
@@ -31,7 +32,8 @@
 // `str`, which the torch 2.13 runtime leaks. The rest of this header is what the bridge needs
 // besides operators: the CPU 0-dim tensors that stand for Scalar arguments, addition and
 // subtraction (whose schemas have a Scalar `alpha`), zero padding (whose schema has a Scalar
-// `value`), constants, items, host views, grad mode, and the CUDA device guard and stream. Errors
+// `value`), constants, items, host views, grad mode, the CUDA device guard and stream, and the
+// counter of ATen calls that the cost model reads (`dispatch::count`, off by default). Errors
 // throw without printing anything. An operator's error, and a failure to pass its arguments,
 // carries torch's message without its backtrace. csrc/libtorch/README.md explains the design,
 // and "LibTorch Stable ABI" in docs/TRUST_BOUNDARIES.md lists each schema and C shim the bridge
@@ -39,6 +41,8 @@
 #pragma once
 
 #include "schemas.h"
+
+#include "host.h"
 
 #include <torch/csrc/inductor/aoti_torch/c/shim.h>
 #include <torch/csrc/inductor/aoti_torch/generated/c_shim_aten.h>
@@ -53,6 +57,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <concepts>
 #include <cstddef>
@@ -67,8 +72,8 @@
 #include <utility>
 #include <vector>
 
-#if !defined(USE_CUDA) && !defined(USE_ROCM)
-#error "stable.h needs USE_CUDA or USE_ROCM: the bridge uses torch's device guard and stream shims"
+#if !defined(USE_CUDA) && !defined(USE_ROCM) && !defined(TORCHLEAN_CPU)
+#error "stable.h needs USE_CUDA or USE_ROCM for torch's device guard and stream, or TORCHLEAN_CPU"
 #endif
 static_assert(TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0,
               "the LibTorch bridge targets the Stable ABI of torch 2.13 or later");
@@ -225,6 +230,14 @@ struct flag {
   constexpr flag(T v) : value(v) {}
 };
 
+/// A `bool?` argument: `std::nullopt` or a `bool`, as for `flag`.
+struct optional_flag {
+  std::optional<bool> value;
+  constexpr optional_flag(std::nullopt_t) {}
+  template <std::same_as<bool> T>
+  constexpr optional_flag(T v) : value(v) {}
+};
+
 /// An `int` or `SymInt` argument: any integral type except `bool` converts.
 struct integer {
   std::int64_t value;
@@ -270,8 +283,8 @@ struct fixed_string {
 
 enum class kind : unsigned char {
   tensor, optional_tensor, tensors, integer, optional_integer, integers, optional_integers,
-  boolean, booleans, dtype, optional_dtype, device, memory_format, optional_memory_format,
-  options, none
+  boolean, optional_boolean, booleans, dtype, optional_dtype, device, memory_format,
+  optional_memory_format, options, none
 };
 
 /// What a call that leaves a parameter out passes for it.
@@ -294,6 +307,7 @@ struct signature {
   std::size_t accepted = 0;  // the leading parameters a call may pass
   std::size_t slots = 0;     // the stack entries of all parameters
   std::size_t returns = 0;
+  bool view = false;  // every return is annotated `(a)`: a view of a parameter, no kernel
 };
 
 /// Called only while parsing a schema the helper does not support. It is not `constexpr`, so the
@@ -409,9 +423,9 @@ consteval parameter typed(const declaration& item) {
   } else if (type == "int" || type == "SymInt") {
     result.type = list ? (optional ? kind::optional_integers : kind::integers)
                        : (optional ? kind::optional_integer : kind::integer);
-  } else if (type == "bool" && !optional) {
+  } else if (type == "bool" && !(list && optional)) {
     if (list && length == 0) unsupported("bool[] without a length");
-    result.type = list ? kind::booleans : kind::boolean;
+    result.type = list ? kind::booleans : optional ? kind::optional_boolean : kind::boolean;
   } else if (type == "ScalarType" && !list) {
     result.type = optional ? kind::optional_dtype : kind::dtype;
   } else if (type == "Device" && !list && !optional) {
@@ -431,6 +445,7 @@ consteval parameter typed(const declaration& item) {
   const bool nullable = result.type == kind::optional_tensor ||
                         result.type == kind::optional_integer ||
                         result.type == kind::optional_integers ||
+                        result.type == kind::optional_boolean ||
                         result.type == kind::optional_dtype ||
                         result.type == kind::optional_memory_format || result.type == kind::none;
   if (value == "None") {
@@ -475,6 +490,20 @@ consteval std::size_t tensor_returns(std::string_view text) {
   return items.size;
 }
 
+/// Whether every return of `text` (what follows ` -> `) carries an alias annotation without `!`:
+/// the operator returns views of its parameters and writes none of them.
+consteval bool returns_view(std::string_view text) {
+  if (text.starts_with('(')) text = text.substr(1, text.size() - 2);
+  const pieces items = split(text);
+  for (std::size_t i = 0; i < items.size; ++i) {
+    const auto type = items.items[i].substr(0, items.items[i].find(' '));
+    if (type.find('(') == std::string_view::npos || type.find('!') != std::string_view::npos) {
+      return false;
+    }
+  }
+  return items.size > 0;
+}
+
 consteval signature parse(std::string_view schema) {
   const auto open = schema.find('(');
   std::size_t depth = 0, close = open;
@@ -491,6 +520,7 @@ consteval signature parse(std::string_view schema) {
 
   signature result;
   result.returns = tensor_returns(schema.substr(close + 1 + arrow.size()));
+  result.view = returns_view(schema.substr(close + 1 + arrow.size()));
   const pieces items = split(schema.substr(open + 1, close - open - 1));
   bool open_ended = false;
   for (std::size_t i = 0; i < items.size; ++i) {
@@ -588,6 +618,8 @@ template <std::size_t N> struct argument<kind::integers, N> { using type = ints;
 template <std::size_t N>
 struct argument<kind::optional_integers, N> { using type = const optional_ints&; };
 template <std::size_t N> struct argument<kind::boolean, N> { using type = flag; };
+template <std::size_t N>
+struct argument<kind::optional_boolean, N> { using type = optional_flag; };
 template <std::size_t N>
 struct argument<kind::booleans, N> { using type = const std::array<bool, N>&; };
 template <std::size_t N> struct argument<kind::dtype, N> { using type = ScalarType; };
@@ -740,6 +772,7 @@ class stack {
   void push(flag value) { push(value.value); }
   void push(integer value) { push(value.value); }
   void push(const optional_integer& value) { push(value.value); }
+  void push(const optional_flag& value) { push(value.value); }
   void push(const optional_ints& value) { push(value.value); }
   template <std::size_t M>
   void push(const std::array<bool, M>& value) {
@@ -773,6 +806,36 @@ class stack {
   std::size_t size_ = 0;
 };
 
+}  // namespace detail
+
+// ---------------------------------------------------------------------------------------------
+// Counting ATen calls
+
+/// The counter of ATen calls for the cost model (`LibTorch.setDispatchCounting`,
+/// `LibTorch.NativeCounter.atenCalls`). Off by default, when a call pays one relaxed load. While
+/// it is on, every operator call of this header counts on the calling thread, through the
+/// dispatcher (`call`) or through the C shims of addition, subtraction and padding, and so does
+/// every one that launches a kernel: all but views (every return annotated `(a)`) and the
+/// allocations `empty*`. That a counted call launches exactly one kernel is an estimate; the
+/// device's tracer counts the kernels themselves.
+namespace dispatch {
+
+inline std::atomic<bool> counting{false};
+inline thread_local std::uint64_t calls = 0;
+inline thread_local std::uint64_t launching = 0;
+
+/// Count one ATen call, one that launches a kernel when `launches`.
+inline void count(bool launches) {
+  if (counting.load(std::memory_order_relaxed)) [[unlikely]] {
+    ++calls;
+    if (launches) ++launching;
+  }
+}
+
+}  // namespace dispatch
+
+namespace detail {
+
 /// Pushes the default of parameter `I` of `Key`.
 template <fixed_string Key, std::size_t I, std::size_t N>
 void push_default(stack<N>& top) {
@@ -802,6 +865,7 @@ auto call(const Arguments&... arguments) {
   }(std::make_index_sequence<schema_of<Key>.size - sizeof...(Arguments)>{});
   check(torch_call_dispatcher(names<Key>::op, names<Key>::overload, top.hand_over(),
                               TORCH_ABI_VERSION));
+  dispatch::count(!schema_of<Key>.view && !Key.view().starts_with("empty"));
   top.returned(returns);
   if constexpr (returns == 1) {
     return top.take(0);
@@ -999,6 +1063,7 @@ inline Tensor add(const Tensor& a, const Tensor& b) {
   }
   AtenTensorHandle result = nullptr;
   check(aoti_torch_aten_subtract_Tensor(a.get(), b.get(), -1.0, &result));
+  dispatch::count(true);
   return Tensor(result);
 }
 inline Tensor sub(const Tensor& a, const Tensor& b) {
@@ -1007,6 +1072,7 @@ inline Tensor sub(const Tensor& a, const Tensor& b) {
   }
   AtenTensorHandle result = nullptr;
   check(aoti_torch_aten_subtract_Tensor(a.get(), b.get(), 1.0, &result));
+  dispatch::count(true);
   return Tensor(result);
 }
 inline Tensor add(const Tensor& a, const scalar_operand& b) { return add(a, b.tensor); }
@@ -1092,6 +1158,7 @@ inline Tensor zero_pad(const Tensor& x, ints pad) {
   AtenTensorHandle result = nullptr;
   check(aoti_torch_aten_pad(x.get(), pad.data(), static_cast<std::int64_t>(pad.size()), "constant",
                             &value, &result));
+  dispatch::count(true);
   return Tensor(result);
 }
 
@@ -1174,6 +1241,19 @@ class no_grad {
   bool previous_;
 };
 
+#if defined(TORCHLEAN_CPU)
+// The CUDA shims in a build for the CPU alone, whose torch may lack them: each fails.
+using CUDAGuardHandle = void*;
+using CUDAStreamGuardHandle = void*;
+template <typename... T> AOTITorchError aoti_torch_create_cuda_guard(T&&...) { return 1; }
+template <typename... T> AOTITorchError aoti_torch_delete_cuda_guard(T&&...) { return 1; }
+template <typename... T> AOTITorchError aoti_torch_cuda_guard_set_index(T&&...) { return 1; }
+template <typename... T> AOTITorchError aoti_torch_create_cuda_stream_guard(T&&...) { return 1; }
+template <typename... T> AOTITorchError aoti_torch_delete_cuda_stream_guard(T&&...) { return 1; }
+template <typename... T> AOTITorchError aoti_torch_get_current_cuda_stream(T&&...) { return 1; }
+template <typename... T> AOTITorchError torch_get_current_cuda_blas_handle(T&&...) { return 1; }
+#endif
+
 /// `c10::cuda::CUDAGuard`: CUDA device `index` is current while it lives, then the previous one.
 class cuda_guard {
  public:
@@ -1201,9 +1281,10 @@ class cuda_stream_guard {
   CUDAStreamGuardHandle guard_ = nullptr;
 };
 
-/// The current CUDA stream of device `index` (a `cudaStream_t`).
+/// The current CUDA stream of device `index` (a `cudaStream_t`), null for the CPU, which has none.
 inline void* current_stream(std::int32_t index) {
   void* stream = nullptr;
+  if (index == host_index) return stream;
   check(aoti_torch_get_current_cuda_stream(index, &stream));
   return stream;
 }

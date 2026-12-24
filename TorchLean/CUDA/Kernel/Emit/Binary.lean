@@ -27,7 +27,7 @@ open Kernel
 
 /-- The dialect of a configured binary format: literals as exact little-endian bytes and the four
 operations as the template's round-to-nearest-even arithmetic. The template has no fused
-multiply-add, so `fused` is an error. -/
+multiply-add, function or test of one scalar, so each of them is an error. -/
 @[no_expose] def Dialect.configured {α : Type} (format : FloatFormat) (encode : α → Nat) :
     Dialect α :=
   let bytes := (format.bitWidth + 7) / 8
@@ -42,7 +42,11 @@ multiply-add, so `fused` is an error. -/
     binary := fun op => match op with
       | .add => "tl_add" | .sub => "tl_sub" | .mul => "tl_mul" | .div => "tl_div"
     fma := throw "custom computation: configured binary formats have no GPU fused \
-      multiply-add; use CPU" }
+      multiply-add; use CPU"
+    unary := fun _ => throw "custom computation: configured binary formats have no GPU \
+      functions of one scalar; use CPU"
+    test := fun _ => throw "custom computation: configured binary formats have no GPU tests of \
+      one scalar; use CPU" }
 
 /-- The include, the template instance and the four operations that precede a kernel of a
 configured binary format. Formats over 30 exponent bits or 4096 fraction bits are rejected. -/

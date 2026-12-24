@@ -8,7 +8,7 @@ module
 
 public import TorchLean.Tensor.ArgMax
 public import TorchLean.Tensor.Fiber
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 
 /-!
 # Activation Specifications
@@ -532,24 +532,40 @@ theorem Softmax.pivot_eq_argmax {n : Nat} (t : Tensor α [n]) (h : 0 < n)
   simp only [hself, Bool.not_true, Bool.false_or, Bool.true_and, decide_eq_true_eq]
   rw [pivot, pivot?_none_eq_foldl t h, Option.getD_some]
 
+/-- One step of the checked sum of `Softmax.normalizeWeights` in an order: the sum of two partial
+sums, stalled where either is or where the right operand is nonzero and the sum is the left
+operand. Folded over the entries in index order from `(0, false)` it is the left fold's sum and
+stall flag (`Softmax.checkedSum_leftFold`). -/
+def Softmax.checkedStep (l r : α × Bool) : α × Bool :=
+  let next := l.1 + r.1
+  (next, l.2 || r.2 || (r.1 != 0 && next == l.1))
+
 /-- Normalize finite weights without requiring their sum to fit in the output format.
 
-We keep the ordinary left fold unless it loses range or swallows a nonzero term. In that case the
-whole sum and the quotients are replayed over finite rational coefficient trees before each output
-is rounded, which also keeps the derivatives that nested scalars carry. At `Dual α` an output keeps
-its ordinary primal where only the tangent of the sum loses range
-(`Numeric.QuotientArithmetic.merge`). Nonfinite inputs and carriers without coefficient conversion
-use the ordinary formula, and a sum that is exactly zero is not repaired. Information lost in
-forming the weights cannot be recovered here.
+We keep the ordinary sum, added from zero in the order `order`, unless it loses range or swallows a
+nonzero term. In that case the whole sum and the quotients are replayed over finite rational
+coefficient trees before each output is rounded, which also keeps the derivatives that nested
+scalars carry. At `Dual α` an output keeps its ordinary primal where only the tangent of the sum
+loses range (`Numeric.QuotientArithmetic.merge`). Nonfinite inputs and carriers without coefficient
+conversion use the ordinary formula, and a sum that is exactly zero is not repaired. Information
+lost in forming the weights cannot be recovered here.
+
+In the left fold, the default, the sum is one pass over the storage. In another order each step of
+`order.fold` adds two partial sums and is stalled where its right operand is nonzero and the sum is
+its left operand, as a step of the left fold is stalled where the incoming entry is
+(`Softmax.checkedStep`). The replay does not depend on the order.
 -/
-def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n]) : Tensor α [n] :=
+def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n])
+    (order : ReduceOrder := .leftFold) : Tensor α [n] :=
   let ops := (inferInstance : Numeric.QuotientArithmetic α)
   if !ops.supported then
-    values / Tensor.full _ (Tensor.sum values)
+    values / Tensor.full _ (Tensor.sum values order)
   else
-    let (denominator, stalled) := Tensor.foldl (fun (accumulator, stalled) value =>
-      let next := accumulator + value
-      (next, stalled || (value != 0 && next == accumulator))) (0, false) values
+    let (denominator, stalled) := match order with
+      | .leftFold => Tensor.foldl (fun (accumulator, stalled) value =>
+          let next := accumulator + value
+          (next, stalled || (value != 0 && next == accumulator))) (0, false) values
+      | order => order.fold n Softmax.checkedStep (0, false) fun i => (values.getScalar i, false)
     let ordinary := values / Tensor.full _ denominator
     let (_, flags) := ops.addWithFlags denominator 0
     if !stalled && flags == 0 && denominator != 0 then ordinary
@@ -575,6 +591,23 @@ def Softmax.normalizeWeights {n : Nat} (values : Tensor α [n]) : Tensor α [n] 
                   else candidate))
       repaired.getD ordinary
 
+/-- The checked sum of `Softmax.normalizeWeights` in the left fold is `Softmax.checkedStep` folded
+over the entries in index order, so its loop over the storage is the order's fold at
+`ReduceOrder.leftFold`, and `normalizeWeights` reads its denominator through one fold in every
+order. -/
+theorem Softmax.checkedSum_leftFold {n : Nat} (values : Tensor α [n]) :
+    Tensor.foldl (fun (accumulator, stalled) value =>
+        let next := accumulator + value
+        (next, stalled || (value != 0 && next == accumulator))) ((0 : α), false) values =
+      ReduceOrder.leftFold.fold n Softmax.checkedStep (0, false)
+        fun i => (values.getScalar i, false) := by
+  conv_lhs => rw [← Tensor.ofFn_getScalar values, Tensor.foldl_ofFn]
+  rw [ReduceOrder.fold_leftFold]
+  congr 1
+  funext state i
+  obtain ⟨total, stalled⟩ := state
+  simp only [Softmax.checkedStep, Bool.or_false]
+
 /-- The numerators that `Softmax.vec` normalizes: the exponential of every allowed entry shifted by
 the entry at `p`, and zero at a blocked entry, the `exp (-∞)` of PyTorch's
 `masked_fill(~mask, -inf)`. -/
@@ -592,7 +625,8 @@ The definition is the standard stabilized form
 $\operatorname{softmax}(x)_i=\exp(x_i-m)/\sum_j\exp(x_j-m)$, where $m$ is the largest allowed
 entry, read at `Softmax.pivot?`. Subtracting it bounds the exponentials by one, but in low precision
 their sum can overflow or stop growing. When finite coefficient conversion is available, the shared
-normalizer `Softmax.normalizeWeights` repairs that denominator too. In a binary format a NaN or a
+normalizer `Softmax.normalizeWeights` repairs that denominator too. The denominator adds the
+exponentials from zero in the order `order`, the left fold by default. In a binary format a NaN or a
 `+∞` among the allowed entries makes every output NaN, as the maximum fold of PyTorch does, and a
 `-∞` beside a finite allowed entry gets weight zero.
 
@@ -600,11 +634,11 @@ A blocked entry has a zero numerator, so weight zero where the allowed entries a
 vector without an allowed entry gives zeros, matching PyTorch SDPA and the LibTorch CUDA attention
 bridge (`TorchLean/NN/Backend/LibTorch.lean`).
 -/
-def Softmax.vec {n : Nat} (t : Tensor α [n]) (mask : Option (Tensor Bool [n]) := none) :
-    Tensor α [n] :=
+def Softmax.vec {n : Nat} (t : Tensor α [n]) (mask : Option (Tensor Bool [n]) := none)
+    (order : ReduceOrder := .leftFold) : Tensor α [n] :=
   match pivot? t mask with
   | none => Tensor.full _ 0
-  | some p => normalizeWeights (shiftedExp t mask p)
+  | some p => normalizeWeights (shiftedExp t mask p) order
 
 /-- Softmax along the last axis (recurses over outer dimensions), over the coordinates that
 `mask` allows.
@@ -614,23 +648,24 @@ without an allowed entry.
 
 For `s = .scalar` we return `1` (there is only one coordinate) where the mask allows it and `0`
 otherwise. For higher-rank tensors we keep the outer structure and apply `Softmax.vec` to every
-last-axis row and the row of the mask.
+last-axis row and the row of the mask, each denominator added in the order `order`.
 -/
 def Softmax.innermost :
-    {s : Shape} → Tensor α s → (mask : Option (Tensor Bool s) := none) → Tensor α s
-  | .scalar, _x, mask => Tensor.scalar (if mask.all Tensor.item then 1 else 0)
-  | .dim _ .scalar, x, mask => vec x mask
-  | .dim n inner, x, mask =>
+    {s : Shape} → Tensor α s → (mask : Option (Tensor Bool s) := none) →
+      (order : ReduceOrder := .leftFold) → Tensor α s
+  | .scalar, _x, mask, _ => Tensor.scalar (if mask.all Tensor.item then 1 else 0)
+  | .dim _ .scalar, x, mask, order => vec x mask order
+  | .dim n inner, x, mask, order =>
       Tensor.stackLeading fun i : Fin n =>
-        innermost (s := inner) (Tensor.unstack x i) (mask.map (Tensor.unstack · i))
+        innermost (s := inner) (Tensor.unstack x i) (mask.map (Tensor.unstack · i)) order
 
-/-- Last-axis softmax at a coordinate: the softmax of the row through it with the row of the mask,
-on a scalar `1` where the mask allows it and `0` otherwise. -/
+/-- Last-axis softmax at a coordinate, in every order: the softmax of the row through it with the
+row of the mask, on a scalar `1` where the mask allows it and `0` otherwise. -/
 theorem Softmax.innermost_apply {s : Shape} (x : Tensor α s) (mask : Option (Tensor Bool s))
-    (p : s.Coord) :
-    innermost x mask p =
+    (p : s.Coord) (order : ReduceOrder := .leftFold) :
+    innermost x mask order p =
       if s = .scalar then (if mask.all (· p) then 1 else 0)
-      else (vec (x.row p) (mask.map (·.row p))).getScalar (Shape.Coord.getLast p) := by
+      else (vec (x.row p) (mask.map (·.row p)) order).getScalar (Shape.Coord.getLast p) := by
   induction s with
   | scalar => exact Tensor.scalar_apply _
   | dim m s ih =>
@@ -647,19 +682,19 @@ theorem Softmax.innermost_apply {s : Shape} (x : Tensor α s) (mask : Option (Te
           | succ m =>
               obtain ⟨i, q⟩ := p
               show (Tensor.stackLeading fun i => innermost (Tensor.unstack x i)
-                (mask.map (Tensor.unstack · i))) (i, q) = _
+                (mask.map (Tensor.unstack · i)) order) (i, q) = _
               rw [Tensor.stackLeading_apply, ih _ _ _, ite_eq_right (List.cons_ne_nil _ _)]
               cases mask <;> simp only [Option.map_none, Option.map_some] <;>
                 (repeat rw [Tensor.row_mk]) <;> rfl
 
-/-- Last-axis softmax on a matrix acts independently on each row. -/
+/-- Last-axis softmax on a matrix acts independently on each row, in every order. -/
 @[simp] theorem Softmax.unstack_innermost_matrix {rows columns : Nat}
     (tensor : Tensor α [rows, columns]) (mask : Option (Tensor Bool [rows, columns]))
-    (row : Fin rows) :
-    Tensor.unstack (innermost tensor mask) row =
-      vec (Tensor.unstack tensor row) (mask.map (Tensor.unstack · row)) := by
-  rw [show innermost tensor mask = Tensor.stackLeading
-    (fun i => vec (Tensor.unstack tensor i) (mask.map (Tensor.unstack · i))) by rfl]
+    (row : Fin rows) (order : ReduceOrder := .leftFold) :
+    Tensor.unstack (innermost tensor mask order) row =
+      vec (Tensor.unstack tensor row) (mask.map (Tensor.unstack · row)) order := by
+  rw [show innermost tensor mask order = Tensor.stackLeading
+    (fun i => vec (Tensor.unstack tensor i) (mask.map (Tensor.unstack · i)) order) by rfl]
   simp
 
 /-- Form a centered softmax pullback from finite, unrounded gradient coefficients.
@@ -818,9 +853,11 @@ One maximal entry, the pivot, supplies the unit term of the normalizer. We sum t
 of the other shifted entries and apply `Context.log1p`, so a small tail is not lost in an addition
 to one, and exactly one entry is left out even when several tie for the maximum. An infinite pivot
 makes the normalizer the pivot's own shift `∞ - ∞`, a NaN in a binary format, so every entry is a
-NaN, as in PyTorch. Otherwise the normalizer is the `log1p` of the tail.
+NaN, as in PyTorch. Otherwise the normalizer is the `log1p` of the tail, whose exponentials are
+added from zero in the order `order`, the left fold by default.
 -/
-def LogSoftmax.vec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
+def LogSoftmax.vec {n : Nat} (t : Tensor α [n]) (order : ReduceOrder := .leftFold) :
+    Tensor α [n] :=
   match n with
   | 0 => t
   | Nat.succ n' =>
@@ -829,7 +866,7 @@ def LogSoftmax.vec {n : Nat} (t : Tensor α [n]) : Tensor α [n] :=
       let tail : Tensor α [Nat.succ n'] := Tensor.ofFn fun i =>
         if i = pivot then 0 else MathFunctions.exp (shifted.getScalar i)
       let logDenom := if Algebraic.isInf (t.getScalar pivot) then shifted.getScalar pivot
-        else Context.log1p (Tensor.sum tail)
+        else Context.log1p (Tensor.sum tail order)
       shifted - Tensor.full _ logDenom
 
 /-- Forward-mode JVP for last-axis log-softmax.

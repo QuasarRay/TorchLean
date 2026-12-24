@@ -85,20 +85,21 @@ def Param.Cells.canonicalIndices {α : Type} [Storage α]
 /--
 The tape a session records on. Its values follow the session's device: erased port values on the
 CPU (`Tape.Value`: tensors of the scalar and the data of index, Boolean or integer outputs),
-device buffers on CUDA (a Boolean output as a buffer of `1` and `0`). A session has exactly one,
+LibTorch buffers on CUDA and under `libTorch` (a Boolean output as a buffer of `1` and `0`). A
+session has exactly one,
 made empty for `options.device` when the session opens and again at every reset.
 -/
 inductive Session.DeviceTape (α : Type) [Storage α] where
   /-- The tape of a CPU session. -/
   | cpu (tape : Tape (Tape.Value α))
-  /-- The tape of a CUDA session. -/
+  /-- The tape of LibTorch's buffers, on CUDA or on the CPU. -/
   | cuda (tape : Tape LibTorch.SomeBuffer)
 
 namespace Session.DeviceTape
 
 /-- An empty tape for a session on `device`. -/
 def empty {α : Type} [Storage α] (device : Backend.Device) : DeviceTape α :=
-  if device == .cuda then .cuda Tape.empty else .cpu Tape.empty
+  if device == .cpu then .cpu Tape.empty else .cuda Tape.empty
 
 /-- Number of recorded nodes. -/
 def size {α : Type} [Storage α] : DeviceTape α → Nat
@@ -255,8 +256,8 @@ structure Session.Overrides (α : Type) [Storage α] where
   record, which in a mixed-precision session is the mirror rounded to the compute dtype:
   `Param.getCUDAValue p (dtype? := if compute then s.options.computeDType? else none)` for the
   state `s`. -/
-  use? : {sh : Shape} → [TensorTransfer α] → Session.State α → Param α sh → (compute : Bool) →
-    IO (Option (TensorRef α sh)) := fun _ _ _ => pure none
+  use? : {sh : Shape} → [Context α] → [TensorTransfer α] → Session.State α → Param α sh →
+    (compute : Bool) → IO (Option (TensorRef α sh)) := fun _ _ _ => pure none
   /-- Asked first by `Session.apply`, once the references of `args` are validated, with the node
   label and the operator. `some outs` means the owner recorded the operator itself and `outs` are
   its outputs (`Port.Outs`): with nodes of its own (`Session.recordCUDA`, `Tape.addNode`), or with
@@ -272,7 +273,7 @@ structure Session.Overrides (α : Type) [Storage α] where
   the reference they read. `some node` is a reference to a tape node holding the same value: an
   owner whose `use?` or `apply?` hands out references that are not tape nodes resolves them here.
   `none` uses the reference unchanged. -/
-  node? : {sh : Shape} → [TensorTransfer α] → Session.State α → TensorRef α sh →
+  node? : {sh : Shape} → [Context α] → [TensorTransfer α] → Session.State α → TensorRef α sh →
     IO (Option (TensorRef α sh)) := fun _ _ => pure none
 
 /-- An eager session: its tape and side tables (`Session.State`) and, optionally, the overrides
@@ -290,7 +291,7 @@ def Session.State.toSession {α : Type} [Storage α] (state : Session.State α) 
 
 /-- Resolve `x` to a reference of a tape node: the result of the owner's `Overrides.node?` when
 the session has overrides and it returns `some`, else `x` itself. -/
-def Session.node {α : Type} [Storage α] [TensorTransfer α] (s : Session α) {sh : Shape}
+def Session.node {α : Type} [Storage α] [Context α] [TensorTransfer α] (s : Session α) {sh : Shape}
     (x : TensorRef α sh) : IO (TensorRef α sh) :=
   match s.operators? with
   | none => pure x

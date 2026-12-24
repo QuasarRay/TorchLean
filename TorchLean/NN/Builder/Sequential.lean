@@ -196,7 +196,7 @@ def Sequential.lstm (sequenceLength inputWidth hiddenWidth : Nat)
 /-- Reduce-sum the axes `dims`, every axis when `dims` is `none`, to a scalar at the defaults
 (`Layer.sum`). PyTorch analogue: `torch.sum`. -/
 def Sequential.sum {s : Shape} (dims : Option (List (Fin s.rank)) := none)
-    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .leftFold) :
+    (keepdim : Bool := false) (order : Tensor.ReduceOrder := .cudaTree) :
     Sequential s (functional.reductionShape s dims keepdim) :=
   Sequential.fromLayer <| Layer.sum (s := s) dims keepdim order
 

@@ -12,7 +12,7 @@ public import TorchLean.Verify.CROWN.Arithmetic
 public import TorchLean.NN.PyTorch.Export.IR
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 
 /-!
 # TorchLean IR to PyTorch
@@ -45,7 +45,6 @@ TorchLean's, and neither it nor the script checks that PyTorch reproduces TorchL
 namespace TorchLeanExamples.DeepDives.TorchIRPyTorch
 open TorchLean
 
-open Activation.Kind
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "torch_ir_pytorch"
@@ -60,7 +59,7 @@ def linear : nn.Builder (nn.Sequential [2] [1]) :=
 def mlp : nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 3,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 3 1
   ]
 
@@ -73,7 +72,7 @@ def sum : nn.Builder (nn.Sequential [4] []) :=
 def autoencoder : nn.Builder (nn.Sequential [3] [3]) :=
   nn.Sequential![
     nn.linear 3 2,
-    nn.op .tanh,
+    nn.op Op.tanh,
     nn.linear 2 3
   ]
 
@@ -96,7 +95,7 @@ def transformer :
     { headCount := 1
     , headWidth := 2
     , feedForwardWidth := 2
-    , activation := relu }
+    , activation := Op.relu }
     (batchShape := [1]) (sequenceLength := 2) (modelWidth := 2)
 
 /-! ## CLI parsing -/

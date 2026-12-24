@@ -38,6 +38,7 @@ open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLeanExamples.BugZoo.BatchNorm
 open TorchLean
+open TorchLean.Options.Words
 
 noncomputable section
 
@@ -84,7 +85,7 @@ Its entry is `(x - mean) / sqrt (variance + epsilon) * gamma + beta`. -/
 theorem normalize_scalar {s : Shape} (dim : Fin s.rank)
     (x mean variance gamma beta epsilon : ℝ) :
     Tensor.batchNorm (Tensor.full s x) dim (Tensor.full _ gamma) (Tensor.full _ beta)
-        (.running (Tensor.full _ mean) (Tensor.full _ variance)) epsilon =
+        (BatchNorm.Stats.running (Tensor.full _ mean) (Tensor.full _ variance)) epsilon =
       Tensor.full s
         ((x - mean) / MathFunctions.sqrt (variance + epsilon) * gamma + beta) := by
   apply Tensor.ext
@@ -119,7 +120,8 @@ theorem RunningStats.batchNorm_affine {s : Shape} (dim : Fin s.rank)
     (epsilon : ℝ := normalizationEpsilon) :
     ∃ scale bias : Tensor ℝ s,
       ∀ x : Tensor ℝ s,
-        Tensor.batchNorm x dim gamma beta (.running stats.mean stats.variance) epsilon =
+        Tensor.batchNorm x dim gamma beta (BatchNorm.Stats.running stats.mean stats.variance)
+          epsilon =
           (x * scale) + bias := by
   let spread := fun t : Tensor ℝ [s.extent dim] =>
     Tensor.broadcast t s _ (s.broadcastDims_axis dim)

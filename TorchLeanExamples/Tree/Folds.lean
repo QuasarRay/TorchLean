@@ -30,6 +30,7 @@ functions at every node: the table is computed once, and the kernel only searche
 
 namespace TorchLeanExamples.Tree.Folds
 open TorchLean
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 open TorchLeanExamples.Tree.Types
 open TorchLeanExamples.Tree.Types.BTree
 
@@ -124,7 +125,7 @@ level from the results of the next level, failed reads included. -/
 theorem denotes_sumFold {text : String} (hSource : (sumFold (0.0 : Float)).source = .ok text)
     (read : Reader Float) (level : Tree.Arena.Level Float) (below : Array Float)
     (hBelow : below.size < UInt64.size) :
-    Tree.Row.Denotes .binary64 (sumFold (0.0 : Float)).arithmetic 1
+    Tree.Row.Denotes binary64 (sumFold (0.0 : Float)).arithmetic 1
       (fun op => if op = 0 then below.size.toUInt64 else 0)
       (fun op i => if op = 0 then below[i.toNat]?.getD default else 0)
       (fun index => level.env BTree.sig.indexSlots BTree.sig.scalarSlots index.toNat) text
@@ -135,7 +136,7 @@ theorem denotes_sumFold {text : String} (hSource : (sumFold (0.0 : Float)).sourc
         else some (((sumFold (0.0 : Float)).expr.eval (sumFold (0.0 : Float)).arithmetic
           (Tree.Step.reader read 0 (below.map .ok))
           (level.env BTree.sig.indexSlots BTree.sig.scalarSlots index.toNat)).map some)) :=
-  Tree.Step.denotes_source (format := .binary64) (sumFold (0.0 : Float)).toStep
+  Tree.Step.denotes_source (format := binary64) (sumFold (0.0 : Float)).toStep
       rfl Scalar.bits_float rfl
     hSource read (fun _ => 0) (fun _ _ => 0) (fun _ h => absurd h (Nat.not_lt_zero _)) level
     below hBelow

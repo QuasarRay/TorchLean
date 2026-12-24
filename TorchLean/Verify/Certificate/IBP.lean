@@ -10,6 +10,7 @@ public import TorchLean.NN.Json
 public import TorchLean.Verify.Tensor
 public import TorchLean.Verify.Certificate.DecimalJSON
 public import TorchLean.Verify.DecimalRounding
+public import TorchLean.NN.IR.Order
 public import TorchLean.Verify.CROWN.Op.Exec
 public import TorchLean.Verify.Certificate.Report
 
@@ -33,8 +34,12 @@ certificate this way.
 Certificate shape:
 
 ```json
-{ "result": { "lo": [...], "hi": [...] } }
+{ "format": "torchlean.ibp", "version": 1, "result": { "lo": [...], "hi": [...] } }
 ```
+
+A file without this `"format"` and `"version"`, or with a field other than these, is refused
+(`DecimalJson.readCertificateFile`). A producer may record its problem in `"graph"` and
+`"input_box"` and the output in `"dim"` and `"node_id"` of the result, which nothing here reads.
 
 Notes on trust boundaries:
 - The JSON is an *untrusted* artifact and is accepted only if it agrees with Lean's recomputation.
@@ -75,11 +80,14 @@ endpoint that rounds to an infinity raise an error.
 
 `refinement := some (k, budget)` bounds the output with `Graph.Refinement.bound`, which splits the
 box of graph input `k` at most `budget` times and keeps every branch. With `none`, IBP runs once.
+IBP runs on the graph in the left fold (`IR.Graph.withLeftFold`), which runs over `ℝ` as the graph
+does in its own orders (`IR.Graph.run_withLeftFold_real`).
 -/
 def check (G : IR.Graph) (P : IR.Payload Float) (inputs : List (FlatBox Float))
     (output : Nat) (path : String) (refinement : Option (Nat × Nat) := none) : IO Report := do
   if let .error e := G.check then
     throw <| IO.userError s!"Lean IBP graph rejected: {e}"
+  let G := G.withLeftFold
   unless BoundRun.isValidInputList G inputs do
     throw <| IO.userError "Lean IBP received missing, malformed, or invalid input bounds"
   let some port := G.outputs[output]?.bind fun r => (G.nodes[r.node]?).bind (·.outs[r.out]?)
@@ -109,8 +117,10 @@ def check (G : IR.Graph) (P : IR.Payload Float) (inputs : List (FlatBox Float))
     throw <| IO.userError
       "Lean IBP produced invalid output bounds (unordered or reversed endpoints)"
 
-  let top ← DecimalJson.readObjectFile path
+  let top ← DecimalJson.readCertificateFile path "torchlean.ibp"
+    ["graph", "input_box", "result"]
   let resultV ← IO.ofExcept <| top.field "result" "top-level"
+  IO.ofExcept <| resultV.checkKeys ["node_id", "dim", "lo", "hi"] "result"
   let loJ ← IO.ofExcept <| resultV.field "lo" "result"
   let hiJ ← IO.ofExcept <| resultV.field "hi" "result"
 

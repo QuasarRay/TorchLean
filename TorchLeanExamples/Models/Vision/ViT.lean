@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.ViT
+public import TorchLeanExamples.Zoo.ViT
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -31,10 +31,10 @@ The command is a small runtime check. Larger image-token runs belong to runtime 
 
 @[expose] public section
 
-open TorchLean.nn.ViT.Pooling
 
 namespace TorchLeanExamples.Models.Vision.ViT
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and parser errors. -/

@@ -5,22 +5,19 @@ Authors: TorchLean Team
 -/
 module
 
-public import TorchLean.Tensor.Einops.Lowering.Reduce.Index
+public import TorchLean.Tensor.Einops.Ops.Transform
 public import TorchLean.Tensor.Reduce
-public import TorchLean.Tensor.Tactic.Einops.Attr
 
 /-!
 # The einops mean at a scalar with a `Context`
 
-Where the elaborator finds a `Context` but no division ring of characteristic zero, as at `Float32`
-or at a scalar variable `α` with `[Context α]`, `reduce x "..." by mean` elaborates to
-`Lowering.reduceFold (· + ·) 0 (fun total n => TorchLean.Algebraic.divNat total n)`, or to a native
-kernel with that as reference (`TorchLean.Native.tensorKernel_eq_reference`,
-`TorchLean.Native.certifiedTensor_eq`). `Lowering.reduceFold_eq_denoteOrderedReduce` rewrites it,
-at every flat reader, to `Semantics.denoteOrderedReduce` with the same three arguments: the
+Where the elaborator finds a `Context`, as at `Float32` or at a scalar variable `α` with
+`[Context α]`, `reduce x "..." by mean` elaborates to the mean on the operator table
+(`OpTable.mean`). On nonempty fibers `OpTable.mean_eq_denoteOrderedReduce_of_pos` rewrites it to
+`Semantics.denoteOrderedReduce (· + ·) 0 (fun total n => TorchLean.Algebraic.divNat total n)`: the
 row-major sum of each fiber, divided once by the fiber size as `Tensor.mean` divides. The two
 theorems of this module assume a nonempty fiber, which the elaborator certifies for `mean`. On an
-empty fiber the fold divides `0` by `0`, where `Tensor.mean` divides by one.
+empty fiber that denotation divides `0` by `0`, where `Tensor.mean` divides by one.
 
 * `Semantics.denoteOrderedReduce_divNat_eq_mean`: under `LawfulContext` this mean is
   `Reduction.mean`.
@@ -53,9 +50,43 @@ fibers. -/
       denoteReduceNonempty Reduction.mean checked hPositive inputTensor := by
   rw [LawfulContext.toAdd_eq (context := context), LawfulContext.toZero_eq (context := context)]
   simp only [LawfulContext.divNat_eq]
-  rw [← Lowering.reduceFold_eq_denoteOrderedReduce (read := inputTensor.getFlat)
-    (hRead := fun _ => rfl)]
-  exact Lowering.reduceFold_mean checked hPositive inputTensor _ _
+  exact denoteOrderedReduce_mean checked hPositive inputTensor
+
+/-- With no output axis, entry `j` of the fiber of a reduction is the input entry of row-major
+index `j`. -/
+theorem fiberEntry_of_outputAxes_nil {α : Type} [Storage α] (checked : Transform .reduce)
+    (hAll : checked.plan.normalized.outputAxes = [])
+    (hSizes : Shape.size checked.reductionShape = Shape.size checked.plan.normalized.inputShape)
+    (inputTensor : checked.InputTensor α) (outputCoordinate : Coord checked.plan.outputShape)
+    (j : Fin (Shape.size checked.reductionShape)) :
+    OpTable.fiberEntry checked inputTensor outputCoordinate j =
+      inputTensor.getFlat (Fin.cast hSizes j) := by
+  have hReduced : checked.reductionShape =
+      checked.plan.normalized.inputAxes.map checked.plan.axisLength := by
+    simp [Transform.reductionShape, Transform.reducedAxes, hAll]
+  have hMerged : OpTable.merged checked.plan.axisLength
+      (Coord.reshapeEquiv checked.elementary_output_size_eq outputCoordinate)
+      (Coord.unlinearize j) = Coord.reindexEq hReduced (Coord.unlinearize j) := by
+    apply Coord.ext_index
+    intro k hk
+    have hk' : k < checked.plan.normalized.inputAxes.length :=
+      lt_of_lt_of_eq hk (OpTable.rank_map _ _)
+    have hIdx : (OpTable.dropped checked.plan.normalized.inputAxes
+        checked.plan.normalized.outputAxes).idxOf checked.plan.normalized.inputAxes[k] = k := by
+      simp only [OpTable.dropped, hAll, List.contains_nil, Bool.not_false, List.filter_true]
+      exact checked.plan.valid_normalized.inputAxes_nodup.idxOf_getElem k hk'
+    have hNot : checked.plan.normalized.inputAxes[k] ∉ checked.plan.normalized.outputAxes := by
+      rw [hAll]
+      exact List.not_mem_nil
+    rw [OpTable.index_merged _ _ _ hk', ite_eq_right hNot, hIdx, Coord.index_reindexEq]
+    rfl
+  rw [OpTable.fiberEntry, hMerged, ← OpTable.unlinearize_cast,
+    Tensor.reshape_apply_reshapeEquiv]
+  change inputTensor.getFlat (Coord.linearize _) = _
+  congr 1
+  apply Fin.ext
+  rw [Coord.linearize_reshapeEquiv_val, Coord.linearize_unlinearize]
+  rfl
 
 /-- An ordered reduction of every axis with a nonempty fiber that adds from `0` and divides once
 with `Algebraic.divNat` is `Tensor.mean` over every axis, cast to the checked output shape. -/
@@ -79,40 +110,18 @@ theorem denoteOrderedReduce_divNat_eq_castShape_mean {α : Type} [Storage α] [C
   have hSizes : Shape.size checked.reductionShape =
       Shape.size checked.plan.normalized.inputShape := by
     rw [Transform.reductionShape_size, hFiber]
-  have hOutput : Shape.size checked.plan.outputShape = 1 := by
-    rw [← hShape, Shape.size_reduce_finRange]
-  rw [← Lowering.reduceFold_eq_denoteOrderedReduce (read := inputTensor.getFlat)
-    (hRead := fun _ => rfl)]
+  rw [← OpTable.reduceFold_eq_denoteOrderedReduce]
   apply Tensor.ext
   intro outputCoordinate
   rw [Tensor.castShape_apply]
-  simp only [Lowering.reduceFold, Tensor.get_ofFlatFn, Tensor.mean, Tensor.map_apply,
+  simp only [OpTable.reduceFold, Tensor.get_ofCoordFn, Tensor.mean, Tensor.map_apply,
     Tensor.reduce_sum_finRange_apply, Shape.selectAxes_finRange]
   congr 1
-  · -- With no output axis, the reduction reads the input in its own row-major order.
-    have hIndex : ∀ r, (Lowering.Reduction.inputFlatIndex checked
-        (Coord.unlinearize (Coord.linearize outputCoordinate)) r).val = r.val := by
-      intro r
-      rw [Lowering.Reduction.inputFlatIndex_val,
-        Lowering.Reduction.linearIndex]
-      have hZero : (Coord.linearize outputCoordinate).val = 0 := by
-        have := (Coord.linearize outputCoordinate).isLt
-        omega
-      rw [hZero, Nat.mul_zero, Nat.add_zero]
-      have hr := r.isLt
-      generalize r.val = i at hr ⊢
-      rw [hSizes, checked.input_size_eq_elementary] at hr
-      rw [hAll, List.nil_append, hReduced]
-      have h := Rearrangement.linearize_select checked.plan.axisLength
-        checked.plan.normalized.inputAxes checked.plan.normalized.inputAxes
-        (fun _ h => h) ⟨i, hr⟩
-      rw [AxisTuple.select_self checked.plan.valid_normalized.inputAxes_nodup,
-        Equiv.symm_apply_apply, Coord.linearize_unlinearize] at h
-      exact h.symm
-    rw [Lowering.Reduction.foldl, Tensor.foldl_eq_fin_foldl, Fin.foldl_congr hSizes]
+  · rw [← Fin.foldl_eq_foldl_finRange, Tensor.foldl_eq_fin_foldl, Fin.foldl_congr hSizes]
     congr 1
-    funext total r
-    exact congrArg (total + ·) (congrArg inputTensor.getFlat (Fin.ext (hIndex _)))
+    funext total j
+    rw [fiberEntry_of_outputAxes_nil checked hAll hSizes]
+    rfl
   · rw [ite_eq_right (by omega), hFiber]
 
 end Semantics

@@ -8,8 +8,8 @@ module
 
 public import Lean.Data.Json.Parser
 public import TorchLean.NN.PyTorch.Import.Conventions
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
-public import TorchLean.NN.Models.BERT
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.BERT
 public import TorchLean.NN.Module
 
 /-!
@@ -29,7 +29,7 @@ with its metadata (derived buffers such as causal masks are not written), or thr
 rows only). Over the file, a tensor the save starts from the file's tensor of that name (one of a
 shape the map reads the model's from) is saved in that file tensor's dtype when it holds the
 state's elements exactly, so an unchanged state saves the tensors it writes bit for bit; every
-other tensor is saved in the state's dtype (`F32` at `binary32`, `F64` at `binary64`), a position
+other tensor is saved in the state's dtype (`F32` at `binary32`, say), a position
 table the file holds fewer rows of than the model included. `--save-dtype` names one dtype for
 every tensor, to which the elements are converted exactly. An element no dtype holds exactly is an
 error that names it.
@@ -65,6 +65,8 @@ namespace TorchLeanExamples.Interop.Safetensors
 
 open Lean
 open TorchLean
+open FloatLib.Floats.Native (Half BFloat16)
+open TorchLean.Options.Words
 open TorchLean.Checkpoint.Safetensors
 
 /-- The options of a run. -/
@@ -92,8 +94,8 @@ structure Options where
   /-- The convention the state is saved in, by default the one it was read in. -/
   saveConvention? : Option String := none
   /-- The device. -/
-  device : Backend.Device := .cpu
-  /-- `binary32` (`Float32`) or `binary64` (`Float`). -/
+  device : Backend.Device := cpu
+  /-- `binary32` (`Float32`), `binary64` (`Float`), `binary16` (`Half`) or `bfloat16`. -/
   precision : String := "binary32"
   /-- Run TorchLean's architecture on a configuration it does not have. -/
   approximate : Bool := false
@@ -174,7 +176,7 @@ def llamaConfig (config : Json) (length : Nat) :
   let tied := (config.getObjValAs? Bool "tie_word_embeddings").toOption.getD false
   pure ({ sequenceLength := length, vocabularySize := ← natField config "vocab_size",
           headCount := heads, headWidth, feedForwardWidth := ← natField config "intermediate_size",
-          layerCount := ← natField config "num_hidden_layers", activation := .silu,
+          layerCount := ← natField config "num_hidden_layers", activation := Op.silu,
           attentionOutputBias := false, learnedPositions := false,
           rope? := some { base := ← ratField config "rope_theta" 10000 },
           keyValueHeadCount? := some keyValueHeads, rmsNorm := true, gatedFeedForward := true,
@@ -253,10 +255,10 @@ def runCausal (o : Options) (cfg : nn.CausalTransformer.Config) (tied : Bool) (f
   let state : TensorPack α model.stateShapes ←
     IO.ofExcept (m.read model.stateShapes file (initial := some initial))
   saveState α o m facts file state
-  let module ← nn.Module.create model { backend := .maintained o.device } α
+  let module ← nn.Module.create model { backend := o.device } α
     (initialState? := some state)
   let tokens ← IO.ofExcept (tokenTensor cfg.vocabularySize (cfg.tokenShape []) o.tokens)
-  let logits ← module.run .nil (.cons tokens .nil) (mode := some .eval)
+  let logits ← module.run .nil (.cons tokens .nil) (mode := some eval)
   writeTensors α o.out [("logits", ⟨_, logits⟩)]
   IO.println s!"  {o.family}: {cfg.layerCount} blocks of width {cfg.modelWidth}, \
     {o.tokens.size} tokens, logits {cfg.vocabularyShape []} written to {o.out}"
@@ -267,15 +269,15 @@ def runBERT (o : Options) (cfg : nn.BERT.Config) (file : File) (m : NameMap)
   let bert := nn.build 0 (nn.bert cfg [])
   let state : TensorPack α bert.stateShapes ← IO.ofExcept (m.read bert.stateShapes file)
   saveState α o m facts file state
-  let runtime : Session.Config := { backend := .maintained o.device }
-  let mlm ← nn.Module.create (bert.mlm .ids) runtime α (initialState? := some state)
-  let nsp ← nn.Module.create (bert.nsp .ids) runtime α (initialState? := some state)
+  let runtime : Session.Config := { backend := o.device }
+  let mlm ← nn.Module.create (bert.mlm ids) runtime α (initialState? := some state)
+  let nsp ← nn.Module.create (bert.nsp ids) runtime α (initialState? := some state)
   let tokens ← IO.ofExcept (tokenTensor cfg.vocabularySize (cfg.tokenShape []) o.tokens)
   let segments : Tensor α (cfg.segmentShape []) ← IO.ofExcept
     (segmentTensor cfg.segmentCount cfg.sequenceLength
       (o.segments?.getD (Array.replicate o.tokens.size 0)))
-  let mlmLogits ← mlm.run (.cons segments .nil) (.cons tokens .nil) (mode := some .eval)
-  let nspLogits ← nsp.run (.cons segments .nil) (.cons tokens .nil) (mode := some .eval)
+  let mlmLogits ← mlm.run (.cons segments .nil) (.cons tokens .nil) (mode := some eval)
+  let nspLogits ← nsp.run (.cons segments .nil) (.cons tokens .nil) (mode := some eval)
   writeTensors α o.out [("mlm", ⟨_, mlmLogits⟩), ("nsp", ⟨_, nspLogits⟩)]
   IO.println s!"  bert: {cfg.layerCount} layers of width {cfg.modelWidth}, {o.tokens.size} \
     tokens, MLM logits {cfg.vocabularyShape []} and NSP logits written to {o.out}"
@@ -289,7 +291,7 @@ def run (o : Options) : IO Unit := do
   let file ← read (o.weights?.getD (o.dir / "model.safetensors"))
   let lookup (facts : NameMap.Facts) := IO.ofExcept (NameMap.lookup o.convention o.family facts)
   let wrongPrecision := IO.userError s!"safetensors: no precision {o.precision} \
-    (binary32|binary64)"
+    (binary32|binary64|binary16|bfloat16)"
   if o.family == "bert" then
     let cfg ← IO.ofExcept (bertConfig config o.tokens.size o.approximate)
     let facts : NameMap.Facts := { blocks := cfg.layerCount }
@@ -297,6 +299,8 @@ def run (o : Options) : IO Unit := do
     match o.precision with
     | "binary32" => runBERT Float32 o cfg file m facts
     | "binary64" => runBERT Float o cfg file m facts
+    | "binary16" => runBERT Half o cfg file m facts
+    | "bfloat16" => runBERT BFloat16 o cfg file m facts
     | _ => throw wrongPrecision
   else
     let (c, tied) ← IO.ofExcept <| match o.family with
@@ -309,6 +313,8 @@ def run (o : Options) : IO Unit := do
     match o.precision with
     | "binary32" => runCausal Float32 o c tied file m facts
     | "binary64" => runCausal Float o c tied file m facts
+    | "binary16" => runCausal Half o c tied file m facts
+    | "bfloat16" => runCausal BFloat16 o c tied file m facts
     | _ => throw wrongPrecision
 
 /-- The 64-bit FNV-1a hash of some bytes. -/
@@ -346,7 +352,7 @@ def main (args : List String) : IO Unit := do
     run (← IO.ofExcept (parse rest { family, dir }))
   | _ => throw <| IO.userError "usage: torchlean safetensors gpt2|bert|llama DIR --tokens IDS \
       [--segments IDS] [--weights FILE] [--convention huggingface|flax|mlx] [--out FILE] \
-      [--save FILE] [--save-dtype DTYPE] [--save-convention NAME] [--device cpu|cuda] \
-      [--precision binary32|binary64] [--approximate]"
+      [--save FILE] [--save-dtype DTYPE] [--save-convention NAME] [--device cpu|cuda|libtorch] \
+      [--precision binary32|binary64|binary16|bfloat16] [--approximate]"
 
 end TorchLeanExamples.Interop.Safetensors

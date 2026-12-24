@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import Mathlib.Logic.Function.Iterate
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 public import TorchLean.Tensor.Contract
 public import TorchLean.Tensor.Factorization
 public import TorchLean.Tensor.Layers.Normalization.RMSNorm
@@ -93,12 +93,6 @@ def inverseEntry : {n : Nat} → (Fin n → Fin n → R) → R → Fin n → Fin
     let minor ← determinant ops n fun r c => a (j.succAbove r) (i.succAbove c)
     let cofactor ← if (i.val + j.val) % 2 = 0 then pure minor else ops.neg minor
     ops.div cofactor det
-
-/-- The rows of the inverse of the `n × n` matrix with entries `a`, given its determinant `det`:
-`inverseEntry` at each row and column, in row-major order. -/
-def inverseEntries (n : Nat) (a : Fin n → Fin n → R) (det : R) : m (Array (Array R)) :=
-  (List.finRange n).toArray.mapM fun i =>
-    (List.finRange n).toArray.mapM fun j => inverseEntry ops a det i j
 
 /-- Gaussian elimination without pivoting on the first `n` columns of `rows`, a matrix given as an
 array of rows of entries, with `zero` read for a missing entry. Step `k`, for `k` from `0` to

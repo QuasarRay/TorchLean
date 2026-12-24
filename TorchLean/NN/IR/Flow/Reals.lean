@@ -177,7 +177,7 @@ theorem Term.near (hD : List.Forall₂ (Near θ₀) vs t) :
       ∃ f : E → ℝ, (∀ᶠ θ in 𝓝 θ₀, e.eval (vs.map (· θ)) = .ok (f θ)) ∧ f θ₀ = x ∧
         HasFDerivAt f d θ₀
   | .var i, x, d, h => by
-      have hi := forall₂_getElem? hD i
+      have hi := List.forall₂_getElem? hD i
       cases ht : t[i]? with
       | none => simp [Term.dual, ht, throw, throwThe, MonadExceptOf.throw] at h
       | some w =>
@@ -322,7 +322,7 @@ theorem Term.within (h : ∀ z, |rnd z - z| ≤ err z) (hD : List.Forall₂ With
     ∀ (e : Term) {x b : ℝ}, e.round rnd err t = .ok (x, b) →
       ∃ f : ι → ℝ, (∀ θ, e.eval (vs.map (· θ)) = .ok (f θ)) ∧ ∀ θ, |f θ - x| ≤ b
   | .var i, x, b, he => by
-      have hi := forall₂_getElem? hD i
+      have hi := List.forall₂_getElem? hD i
       cases ht : t[i]? with
       | none => simp [Term.round, ht, throw, throwThe, MonadExceptOf.throw] at he
       | some w =>

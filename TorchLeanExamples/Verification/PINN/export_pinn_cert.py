@@ -203,6 +203,8 @@ def run_ibp() -> Dict[str, Any]:
         })
 
     cert = {
+        "format": "torchlean.pinn",
+        "version": 1,
         # The network as a PyTorch-style state dict. The Lean checker replays this model.
         "model": {
             "layers.0.weight": first_weight, "layers.0.bias": first_bias,

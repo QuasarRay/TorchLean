@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 
 /-!
 # Softplus envelope over the reals

@@ -10,14 +10,15 @@ and the GPU runs CUDA generated from it. The compiler from Lean to CUDA is in
 ```lean
 import TorchLean.NN.Kernel.Function
 open TorchLean
+open TorchLean.Options.Words
 
 def square := fun (x : Float32) => x * x
 def input : Tensor Float32 [3] := Tensor.ofFn fun i => Float32.ofNat (i.val + 1)
 
-def onCpu : IO (Tensor Float32 [3]) := square.run input (device := .cpu)
-def onGpu : IO (Tensor Float32 [3]) := square.run input (device := .cuda)
+def onCpu : IO (Tensor Float32 [3]) := square.run input (device := cpu)
+def onGpu : IO (Tensor Float32 [3]) := square.run input (device := cuda)
 
-#eval square.run input (device := .cpu)
+#eval square.run input (device := cpu)
 -- [1.000000, 4.000000, 9.000000]
 ```
 

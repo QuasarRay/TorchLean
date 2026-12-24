@@ -10,6 +10,8 @@ public import FloatLib.Floats.Formats.BinaryInterchange.Format.Catalog
 public import FloatLib.Floats.Formats.DecimalInterchange.Format
 public import Lean.Data.Json.FromToJson.Basic
 public import Lean.Data.Name
+public import TorchLean.Tensor.Options.Words
+public meta import TorchLean.Tensor.Patterns
 import all Init.Data.Ord.String
 import all Lean.Data.Json.Basic
 import all Lean.Data.Json.FromToJson.Basic
@@ -26,6 +28,13 @@ descriptor with no IR constructor of its own.
 `context` keeps Lean graphs scalar-polymorphic: the caller chooses their element type through the
 `Storage` and `Context` instances. Captured mixed-dtype programs name each element type with a
 descriptor.
+
+A binary dtype is written by FloatLib's name of its format: `dtype := binary32` is
+`DType.binary FloatFormat.binary32`, through the table's coercion from every FloatLib binary format
+(and every decimal one), with `binary32` opened by name
+(`open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary32)`); code writes
+`.binary .binary32`. `describe` and the JSON keep the wire strings `float16`, `bfloat16`,
+`float32` and `float64` for the four common formats.
 
 Named types are the extension point for a frontend or backend with another representation. A
 descriptor carries no arithmetic, so an interpreter registers the semantics of a named type or
@@ -63,18 +72,6 @@ inductive DType where
 namespace DType
 
 open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat)
-
-/-- IEEE binary16. -/
-def float16 : DType := .binary FloatFormat.binary16
-
-/-- Brain floating point with eight exponent bits and seven fraction bits. -/
-def bfloat16 : DType := .binary FloatFormat.bfloat16
-
-/-- IEEE binary32. -/
-def float32 : DType := .binary FloatFormat.binary32
-
-/-- IEEE binary64. -/
-def float64 : DType := .binary FloatFormat.binary64
 
 /-- Whether parameters not already validated by FloatLib form a usable descriptor. -/
 def isValid : DType → Bool
@@ -124,6 +121,15 @@ instance : ToString DType where
   toString := describe
 
 end DType
+
+open FloatLib.Floats.Formats in
+/-- The dtypes, written as their words where a configuration file opens `TorchLean.Options.Words`
+(`rational`, `real`, `context`), and a binary or decimal dtype as FloatLib's format itself
+(`dtype := binary32`). -/
+plain_options DType where
+  | ↑BinaryInterchange.FloatFormat => .binary
+  | ↑DecimalInterchange.Format => .decimal
+
 end TorchLean.IR
 
 namespace TorchLean.Json
@@ -252,10 +258,10 @@ def ofJsonFuel : Nat → Json → Except String DType
   | fuel + 1, value => do
       match value with
       | .str "context" => pure .context
-      | .str "float16" => pure float16
-      | .str "bfloat16" => pure bfloat16
-      | .str "float32" => pure float32
-      | .str "float64" => pure float64
+      | .str "float16" => pure (binary FloatFormat.binary16)
+      | .str "bfloat16" => pure (binary FloatFormat.bfloat16)
+      | .str "float32" => pure (binary FloatFormat.binary32)
+      | .str "float64" => pure (binary FloatFormat.binary64)
       | .str "bool" => pure .bool
       | .str "rational" => pure .rational
       | .str "real" => pure .real

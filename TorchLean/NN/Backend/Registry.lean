@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Backend.Reference
+public import TorchLean.NN.Backend.Host
 public import TorchLean.NN.LibTorch.Generated
 
 /-!
@@ -23,7 +24,7 @@ the reference table one for each operator with a reference contract.
 The registry is the front end that lists the backends, so it imports each backend's table.
 
 Model architectures never appear here. They lower to registered operators, and the planner chooses
-a capsule for each one. Build availability removes the LibTorch CUDA table from CPU-only profiles,
+a capsule for each one. Build availability removes LibTorch's tables from CPU-only profiles,
 and implementations a caller supplies pass the same availability and assurance checks.
 -/
 
@@ -53,9 +54,12 @@ def validate (impls : Array Implementation) : Except String Unit := do
     throw s!"duplicate backend implementation `{name}`"
 
 /-- The maintained implementation tables. Adding an architecture leaves this list unchanged, and
-only adding a provider extends it. -/
+only adding a provider extends it. The host CPU table comes before the reference one, so the
+planner selects a host capsule where one is offered (`Host.contract?`). -/
 def maintained : Array Implementation :=
-  #[LibTorch.implementation, LibTorch.generatedImplementation, Reference.implementation]
+  #[LibTorch.implementation .cuda, LibTorch.generatedImplementation .cuda,
+    LibTorch.implementation .libTorch, LibTorch.generatedImplementation .libTorch,
+    Host.implementation, Reference.implementation]
 
 end Registry
 end Backend

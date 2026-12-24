@@ -24,7 +24,9 @@ over `List.finRange n` in a commutative monoid that sum is the `Finset` sum. A f
 indices `i + 1` for `i : Fin (n - 1)`.
 
 An optional `mapM` over a list `l` keeps the length when it succeeds, and it returns `l'` when `l'`
-has the length of `l` and the mapped function gives each entry of `l'` at its position. A successful
+has the length of `l` and the mapped function gives each entry of `l'` at its position. Lists
+related entrywise (`List.Forall₂`) have related entries at every index (`forall₂_getElem?`) and stay
+related when one index of each is set to related values (`forall₂_set`). A successful
 `mapM` in `Except` gives a successful optional `mapM`, with the converted results, for every reader
 that agrees with it after the conversion. An array whose list is a prefix of another array's list
 has the same entries at its indices, and `x` is entry `a.size` of every array whose list has the
@@ -225,6 +227,28 @@ theorem mapM_some_of_getElem {β : Type v} {γ : Type w} {f : β → Option γ} 
         (fun m hm => h (m + 1) (by simp; omega))
       rw [List.mapM_cons, h0, hrest]
       rfl
+
+/-- Entrywise related lists have related entries at every index, and both are out of bounds
+together. -/
+theorem forall₂_getElem? {α : Type u} {β : Type v} {R : α → β → Prop} {l : List α} {l' : List β}
+    (h : List.Forall₂ R l l') (i : Nat) : Option.Rel R l[i]? l'[i]? := by
+  induction h generalizing i with
+  | nil => exact Option.Rel.none
+  | cons hx _ ih =>
+    cases i with
+    | zero => exact Option.Rel.some hx
+    | succ i => simpa using ih i
+
+/-- Writing related entries at one index of entrywise related lists keeps them related. -/
+theorem forall₂_set {α : Type u} {β : Type v} {R : α → β → Prop} {l : List α} {l' : List β}
+    (h : List.Forall₂ R l l') (i : Nat) {x : α} {x' : β} (hx : R x x') :
+    List.Forall₂ R (l.set i x) (l'.set i x') := by
+  induction h generalizing i with
+  | nil => exact List.Forall₂.nil
+  | cons hy hl ih =>
+    cases i with
+    | zero => exact List.Forall₂.cons hx hl
+    | succ i => exact List.Forall₂.cons hy (ih i)
 
 /-- The loop of `toChunks n` with the chunk `acc₁` in progress and the finished chunks `acc₂` fills
 `acc₁` up to `n` entries and continues with the chunks of the rest. -/

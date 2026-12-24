@@ -83,6 +83,7 @@ noncomputable instance : Context (NF β fexp rnd) where
     (NF.checkedRealPow (β := β) (fexp := fexp) (rnd := rnd) a b).getD
       (ofReal (β := β) (fexp := fexp) (rnd := rnd) 0)
   decidableGT := Classical.decRel _
+  unitBelow d x := @decide (((d : ℝ) / 2 ^ 32) < x.val) (Classical.propDecidable _)
 
 omit [ValidRnd rnd] in
 /-- A rounded real is never a NaN, so the IEEE maximum `Context.maximum` is `max`. -/

@@ -37,10 +37,13 @@ The protocol (`Protocol`), the same in every framework of a comparison:
   steps);
 * one more step that reads the loss back (`lossLast`).
 
-With `--replay` the trainer's configuration turns CUDA-graph replay on (`Session.Config.replay`,
-set by the caller from `Protocol.replay`), and the session runs the trainer's standard step through
-`stashStep`, which keeps a handle on the trainer's replays so that their counts can be read after
-the timed steps; `--replay-check` checks every replay's first launch against its calls.
+`peakBytes` is the most memory that LibTorch's allocator held at once on the device, from the start
+of the process to the last timed step.
+
+The trainer replays its step on CUDA graphs by default (`Session.Config.replay`, set by the caller
+from `Protocol.replay`; `--no-replay` turns it off), and the session runs the trainer's standard
+step through `stashStep`, which keeps a handle on the trainer's replays so that their counts can be
+read after the timed steps.
 
 The record is one JSON object, written to `--out` (standard output without it), with every number
 as `Trainer.jsonFloat` writes it (a display that reads back as the same binary64 bits) and
@@ -50,6 +53,7 @@ the losses' bits as naturals.
 @[expose] public section
 
 open TorchLean
+open TorchLean.Options.Words
 
 namespace TorchLeanExamples.Bench.Step
 
@@ -69,10 +73,9 @@ structure Protocol where
   minSeconds : Float := 5
   /-- The timed steps stop after this many seconds (with at least five steps). -/
   maxSeconds : Float := 30
-  /-- CUDA-graph replay of the trainer's step. -/
-  replay : Bool := false
-  /-- Check every replay's first launch against its calls. -/
-  replayCheck : Bool := false
+  /-- CUDA-graph replay of the trainer's step, on by default as in `Session.Config`; `--no-replay`
+  turns it off. -/
+  replay : Bool := true
   /-- Where to write the trainer's initial state. -/
   saveInit? : Option System.FilePath := none
   /-- Where to write the record; standard output without it. -/
@@ -82,9 +85,8 @@ deriving Repr
 namespace Protocol
 
 /-- Parse the protocol flags over `base`, whose fields are the defaults, and return the other
-arguments. `--replay` and `--replay-check` can only switch an option on. `--loss-steps 0` is an
-error (the first step's loss is part of the record), and so is `--replay-check` without
-`--replay`. -/
+arguments. `--replay` switches the replay on and `--no-replay` off. `--loss-steps 0` is an error
+(the first step's loss is part of the record), and so is `--replay` with `--no-replay`. -/
 def parse (exeName : String) (base : Protocol) (args : List String) :
     Except String (Protocol × List String) := do
   let (lossSteps, args) ← CLI.takeNatFlag args "loss-steps" (default := base.lossSteps)
@@ -98,16 +100,16 @@ def parse (exeName : String) (base : Protocol) (args : List String) :
   let (maxSeconds, args) ← CLI.takeNonnegativeFloatFlag args exeName "max-seconds"
     (default := base.maxSeconds)
   let (replay, args) ← CLI.takeBoolFlag args "replay"
-  let (replayCheck, args) ← CLI.takeBoolFlag args "replay-check"
+  let (eager, args) ← CLI.takeBoolFlag args "no-replay"
   let (saveInit?, args) ← CLI.takePathFlag? args "save-init"
   let (out?, args) ← CLI.takePathFlag? args "out"
   if lossSteps == 0 then
     throw s!"{exeName}: --loss-steps must be > 0"
-  let (replay, replayCheck) := (base.replay || replay, base.replayCheck || replayCheck)
-  if replayCheck && !replay then
-    throw s!"{exeName}: --replay-check checks the replays of --replay; give both"
+  if replay && eager then
+    throw s!"{exeName}: --replay and --no-replay contradict each other"
+  let replay := (base.replay || replay) && !eager
   pure ({ lossSteps, warmupSteps, warmupSeconds, minSteps, maxSteps, minSeconds, maxSeconds
-          replay, replayCheck
+          replay
           saveInit? := saveInit?.orElse fun _ => base.saveInit?
           out? := out?.orElse fun _ => base.out? }, args)
 
@@ -136,7 +138,7 @@ def jsonFloats (xs : Array Float) : String :=
 /-- The trainer's standard CUDA batch step (`ScalarTrainer.step`, which `BatchStep.standard` runs),
 which also keeps the trainer's replays in `stash` so that their counts can be read later. -/
 def stashStep (stash : IO.Ref (Option ScalarTrainer.Replays)) : ScalarTrainer.BatchStep :=
-  .stateless fun context batch streamBase wantLoss => do
+  stateless fun context batch streamBase wantLoss => do
     stash.set context.replays?
     ScalarTrainer.step context batch streamBase wantLoss
 
@@ -178,11 +180,10 @@ def runWorkload {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
     (trainer : TorchLean.Trainer σ τ target indices)
     (data : Data.Dataset σ target.shape target.classes indices) : IO Unit := do
   let precisionBefore ← LibTorch.getMatmulPrecision
-  if protocol.replayCheck then
-    LibTorch.Replay.setCheck true
   let stash ← IO.mkRef (none : Option ScalarTrainer.Replays)
   let openStart ← IO.monoNanosNow
-  let session ← trainer.open (step := if protocol.replay then stashStep stash else .standard)
+  let session ← trainer.open
+    (step := if protocol.replay then stashStep stash else standard)
   if let some path := protocol.saveInit? then session.save path
   let bound ← session.bind data
   let openStop ← IO.monoNanosNow
@@ -223,6 +224,7 @@ def runWorkload {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
     let t1 ← IO.monoNanosNow
     stepNs := stepNs.push (t1 - t0)
   let launchesTimed ← LibTorch.Replay.launches
+  let (_, _, peakBytes) ← LibTorch.MemoryStats.readAllocator
   let lossLast : Float ← bound.step batch (loss := true)
   let missesEnd ← LibTorch.Replay.misses
   let statsEnd ← replayStats stash
@@ -253,7 +255,7 @@ def runWorkload {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
     Trainer.jsonNumber "lossFirst" lossFirst, Trainer.jsonNumber "lossLast" lossLast,
     field "lossFirstBits" (toString lossFirst.toBits.toNat),
     field "lossLastBits" (toString lossLast.toBits.toNat),
-    field "replay" (toString protocol.replay), field "replayCheck" (toString protocol.replayCheck),
+    field "replay" (toString protocol.replay),
     field "graphLaunches" ("{" ++ field "warmup" (toString (launchesWarmup - launches0)) ++ "," ++
       field "timed" (toString (launchesTimed - launchesWarmup)) ++ "}"),
     field "replayMisses" (toString (missesEnd - misses0)), field "replayStats" statsEnd,
@@ -262,6 +264,7 @@ def runWorkload {σ τ : Shape} {target : autograd.Model.Target} {indices : Opti
     field "deterministic" (toString deterministic),
     field "torch" (Trainer.jsonString (← LibTorch.version)),
     field "platform" (Trainer.jsonString (← LibTorch.platform)),
+    field "peakBytes" (toString peakBytes),
     field "stepNs" (jsonNats stepNs.toList)]) ++ "}"
   match protocol.out? with
   | some path => IO.FS.writeFile path (record ++ "\n")

@@ -6,9 +6,9 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.CNN
-public import TorchLean.NN.Models.ViT
-public import TorchLean.NN.Models.Generative
+public import TorchLeanExamples.Zoo.CNN
+public import TorchLeanExamples.Zoo.ViT
+public import TorchLeanExamples.Zoo.Generative
 public import TorchLean.NN.Trainer.Train
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.CLI.Training.Command
@@ -58,6 +58,8 @@ accuracy, or the test mean squared error for the autoencoder) is logged after ev
 
 namespace TorchLeanExamples.Bench.Image
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model.Loss (crossEntropy)
 
 /-- A split of images of `pixels` values each, and their class ids. -/
 structure Split where
@@ -192,7 +194,7 @@ def runCIFAR (exeName : String) (model : Classifier) (runtime : Session.Config) 
     | none => pure none
   let perEpoch := trainRows / batch
   let trainer := Trainer.create (model batch)
-    { runtime with optimizer := flags.recipe.optimizerConfig, objective := .crossEntropy 1 }
+    { runtime with optimizer := flags.recipe.optimizerConfig, objective := crossEntropy 1 }
   -- The schedule spans the recipe's updates (the order file), not a smoke run's `--steps`.
   let session ← trainer.open (scheduler := flags.recipe.schedule order.size)
   if let some path := flags.protocol.saveInit? then session.save path
@@ -310,7 +312,7 @@ def mainViT (args : List String) : IO UInt32 :=
 /-- The 3072-1024-1024-10 ReLU MLP on CIFAR-10: a `nn.cnn` with no convolution stage. -/
 abbrev cifarMLPConfig : nn.CNN.Config 2 :=
   { inChannels := 3, spatial := [32, 32], classCount := 10, stages := []
-    head := { hiddenWidths := [1024, 1024], activation := .relu } }
+    head := { hiddenWidths := [1024, 1024], activation := Op.relu } }
 
 /-- Three stages of a 3 × 3 convolution with padding 1, ReLU and 2 × 2 max pooling, into 32, 64 and
 128 channels, and a linear head. -/
@@ -342,7 +344,7 @@ abbrev aeConfig : nn.Generative.Config :=
 
 /-- The autoencoder with its sigmoid output, at the minibatch size `batch`. -/
 def autoencoder (batch : Nat) : nn.Builder (nn.Sequential [batch, 784] [batch, 784]) :=
-  nn.Sequential![nn.Generative.autoencoder aeConfig [batch], nn.op .sigmoid]
+  nn.Sequential![nn.Generative.autoencoder aeConfig [batch], nn.op Op.sigmoid]
 
 /-- Train the autoencoder on MNIST under the protocol of the module docstring. -/
 def runAutoencoder (runtime : Session.Config) (flags : Flags) : IO Unit := do
@@ -355,7 +357,7 @@ def runAutoencoder (runtime : Session.Config) (flags : Flags) : IO Unit := do
   let steps := flags.protocol.budget order.size
   let perEpoch := train.rows / batch
   let trainer := Trainer.create (autoencoder batch)
-    { runtime with optimizer := flags.recipe.optimizerConfig, objective := .mse }
+    { runtime with optimizer := flags.recipe.optimizerConfig, objective := mse }
   let session ← trainer.open (scheduler := flags.recipe.schedule order.size)
   if let some path := flags.protocol.saveInit? then session.save path
   let metrics ← flags.protocol.openLog "bench-out"

@@ -171,9 +171,9 @@ model's `forward` applies them.
 -/
 private def layerTorchLeanTerm? : Layer → Option String
   | .linear i o => some s!"nn.linear {i} {o}"
-  | .relu => some "nn.op .relu"
-  | .sigmoid => some "nn.op .sigmoid"
-  | .tanh => some "nn.op .tanh"
+  | .relu => some "nn.op Op.relu"
+  | .sigmoid => some "nn.op Op.sigmoid"
+  | .tanh => some "nn.op Op.tanh"
   | _ => none
 
 /--
@@ -185,11 +185,12 @@ shape, a dropout probability and seed, or the GELU approximation.
 -/
 private def layerBoundaryComment? : Layer → Option String
   | .flatten =>
-      some "-- Flatten detected: add `nn.op (.reshape h)` after checking the source axis range \
+      some "-- Flatten detected: add `nn.op (Op.reshape h)` after checking the source axis range \
         and batch shape."
   | .gelu =>
-      some "-- GELU detected: add `nn.op (.gelu .tanh)` for approximate='tanh'; PyTorch's \
-        default exact form needs `Erf`, which a layer's scalar interface does not provide."
+      some "-- GELU detected: add `nn.op (Op.gelu GELUApproximation.tanh)` for \
+        approximate='tanh'; PyTorch's default exact form needs `Erf`, which a layer's scalar \
+        interface does not provide."
   | .conv d i o k s p =>
       some <| s!"-- Conv(rank={d}, in={i}, out={o}, kernel={k}, stride={s}, padding={p}) " ++
         "detected: add `nn.conv` after choosing the input spatial vector."
@@ -323,9 +324,10 @@ def analyze (snippet : String) : Report :=
         "Flatten needs an explicit axis range and batch shape; it is left as a boundary note."
     if layers.any (fun l => match l with | .gelu => true | _ => false) then
       warnings := warnings.push
-        "GELU needs an explicit approximation: `nn.op (.gelu .tanh)` is approximate='tanh'; \
-        PyTorch's default exact form has no layer, since `Op.gelu .none` needs `Erf` and a \
-        layer runs at every scalar, Float included."
+        "GELU needs an explicit approximation: `nn.op (Op.gelu GELUApproximation.tanh)` is \
+        approximate='tanh'; PyTorch's default exact form has no layer, since \
+        `Op.gelu GELUApproximation.none` needs `Erf` and a layer runs at every scalar, Float \
+        included."
     pure warnings
   { layers, translated, warnings, unsupported }
 

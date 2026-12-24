@@ -4,6 +4,7 @@
 // `losses.cpp`.
 #include "torchlean_libtorch.h"
 #include "exact.h"
+#include "pointwise_kernels.h"
 #include "replay.h"
 #include "unstable.h"
 
@@ -11,12 +12,16 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace torchlean {
@@ -74,8 +79,15 @@ Tensor divide_by_counts(const Tensor& x, const Tensor& counts, uint64_t bound) {
   return aten<"to.dtype">(aten<"div.Tensor">(aten<"to.dtype">(x, kDouble), n), kFloat);
 }
 
-// `divide_by_counts` with the one count `count` for every entry.
+// `divide_by_counts` with the one count `count` for every entry: where the dtype is binary32 or
+// binary64 and holds the count exactly, one IEEE division an entry in one kernel (`quotientOf` in
+// TorchLean/CUDA/LibTorch/Pointwise.lean).
 Tensor divide_by_count(const Tensor& x, uint64_t count) {
+  const auto dtype = x.scalar_type();
+  if ((dtype == kFloat && count <= (uint64_t{1} << 24)) ||
+      (dtype == kDouble && count < (uint64_t{1} << 53)))
+    return run_pointwise(pointwise::quotient, {x},
+                         {constant_word(static_cast<double>(count), dtype)});
   return divide_by_counts(
       x, scalar_tensor(static_cast<double>(count), torchlean::options(x).dtype(kDouble)), count);
 }
@@ -96,6 +108,115 @@ uint64_t count_bound(const Tensor& counts, uint64_t bound, ScalarType dtype, con
 // Native buffers are real: an ordered magnitude bound rejects both infinities and NaNs.
 Tensor finite(const Tensor& x) {
   return aten<"lt.Tensor">(aten<"abs">(x), scalar_for(x, std::numeric_limits<double>::infinity()));
+}
+
+// A new row-major tensor with the entries of the view `view`, in one copy: `clone` keeps the
+// strides of a dense view, which `box` would then copy again into row-major order.
+Tensor fresh(const Tensor& view) {
+  return view.is_contiguous() ? aten<"clone">(view) : aten<"contiguous">(view);
+}
+
+// The device scalars of `dtype`: its storage type `S`, the type `C` ATen computes it in (binary32
+// for binary16 and bfloat16, its opmath type), `load` and `store` between them, `R`, which rounds a
+// `C` result to the dtype as ATen rounds the result of each operation, `count_quotient`,
+// `divide_by_count`'s exact quotient rounded once, and `A`, the type a kernel's row sums accumulate
+// in before each is rounded to the dtype: binary64 for binary32 and binary64, binary32 (`C`) for
+// the 16-bit dtypes. A host constant arrives as a value of the dtype (`rounded`), which `C` holds.
+std::string kernel_scalars(ScalarType dtype) {
+  // Binary64 and binary32 compute in their own type; the quotient of binary32 is the binary64
+  // quotient rounded once, and of binary64 the binary64 quotient itself.
+  if (dtype == kDouble || dtype == kFloat) {
+    return std::string("typedef ") + (dtype == kDouble ? "double" : "float") + R"CUDA( S;
+typedef S C;
+typedef double A;
+__device__ __forceinline__ C load(S x) { return x; }
+__device__ __forceinline__ S store(C x) { return x; }
+__device__ __forceinline__ C R(C x) { return x; }
+__device__ __forceinline__ C count_quotient(C s, double n) { return (C)((double)s / n); }
+)CUDA";
+  }
+  // Round to nearest, ties to even, from binary32; a NaN stays a quiet NaN with its sign.
+  const std::string conversions = dtype == kHalf ? R"CUDA(
+__device__ __forceinline__ unsigned short to16(float f) {
+  const unsigned int x = __float_as_uint(f), sign = (x >> 16) & 0x8000u, a = x & 0x7fffffffu;
+  if (a > 0x7f800000u) return (unsigned short)(sign | 0x7e00u | ((a >> 13) & 0x3ffu));
+  if (a >= 0x477ff000u) return (unsigned short)(sign | 0x7c00u);
+  if (a < 0x38800000u)
+    return (unsigned short)(sign | (unsigned int)rintf(__uint_as_float(a) * 16777216.0f));
+  const unsigned int r = a + 0xfffu + ((a >> 13) & 1u) - 0x38000000u;
+  return (unsigned short)(sign | (r >> 13));
+}
+__device__ __forceinline__ float from16(unsigned short h) {
+  const unsigned int sign = ((unsigned int)h & 0x8000u) << 16, e = (h >> 10) & 0x1fu,
+                     m = h & 0x3ffu;
+  if (e == 0) {
+    const float v = (float)m * 5.9604644775390625e-8f;
+    return sign ? -v : v;
+  }
+  if (e == 31) return __uint_as_float(sign | 0x7f800000u | (m << 13));
+  return __uint_as_float(sign | ((e + 112u) << 23) | (m << 13));
+}
+)CUDA"
+                                                   : R"CUDA(
+__device__ __forceinline__ unsigned short to16(float f) {
+  const unsigned int x = __float_as_uint(f);
+  if ((x & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((x >> 16) | 0x40u);
+  return (unsigned short)((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
+}
+__device__ __forceinline__ float from16(unsigned short h) {
+  return __uint_as_float((unsigned int)h << 16);
+}
+)CUDA";
+  return conversions + R"CUDA(
+typedef unsigned short S;
+typedef float C;
+typedef float A;
+__device__ __forceinline__ C load(S x) { return from16(x); }
+__device__ __forceinline__ S store(C x) { return to16(x); }
+__device__ __forceinline__ C R(C x) { return from16(to16(x)); }
+__device__ __forceinline__ C count_quotient(C s, double n) {
+  const double wide = (double)s;
+  float r = (float)(wide / n);
+  const double residual = wide - (double)r * n;
+  if (isfinite(residual) && residual != 0.0 && (__float_as_uint(r) & 1u) == 0u)
+    r = nextafterf(r, residual > 0.0 ? __int_as_float(0x7f800000) : __int_as_float(0xff800000));
+  return R(r);
+}
+)CUDA";
+}
+
+std::string math_source(std::string_view name, size_t arity, ScalarType dtype) {
+  std::string parameters, arguments;
+  for (size_t i = 0; i < arity; ++i) {
+    const auto x = "x" + std::to_string(i);
+    parameters += "const S* " + x + ", ";
+    arguments += (i == 0 ? "load(" : ", load(") + x + "[i])";
+  }
+  return kernel_scalars(dtype) + "extern \"C\" __global__ void torchlean_kernel(" + parameters +
+         "S* y, unsigned long long count) {\n"
+         "  const unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;"
+         "\n  if (i < count) y[i] = store(" + std::string(name) + (dtype == kDouble ? "" : "f") +
+         "(" + arguments + "));\n}\n";
+}
+
+Tensor run_math(const KernelText& source, const std::vector<Tensor>& inputs) {
+  std::vector<Tensor> tensors;
+  std::vector<uint64_t> arguments;
+  for (const auto& input : inputs) {
+    require(input.numel() == inputs.front().numel() &&
+                input.scalar_type() == inputs.front().scalar_type(),
+            "LibTorch math function: operands of one size and dtype expected");
+    tensors.push_back(readable(input));
+    arguments.push_back(address(tensors.back()));
+  }
+  const auto result = aten<"empty_like">(tensors.front());
+  const auto n = static_cast<uint64_t>(result.numel());
+  if (n == 0) return result;
+  tensors.push_back(result);
+  arguments.insert(arguments.end(), {address(result), n});
+  std::vector<launch> launches{{n, std::move(arguments)}};
+  enqueue_rows(source, launches, tensors);
+  return result;
 }
 
 }  // namespace torchlean
@@ -122,101 +243,55 @@ void same_size(const Tensor& a, const Tensor& b, const char* message) {
   require(a.scalar_type() == b.scalar_type(), "LibTorch buffer operation: dtype mismatch");
 }
 
-Tensor selected_sqrt(const Tensor& x) {
-  // Ordered comparison preserves NaN and selects positive zero for both signed zeros.
-  return aten<"sqrt">(
-      where(aten<"le.Tensor">(x, scalar_for(x, 0.0)), scalar_for(x, 0.0), x));
+// The kernel of the pointwise formula `formula` (`TorchLean.LibTorch.Pointwise`) on `inputs` with
+// the constants `values` rounded to the inputs' dtype: one launch in every dtype.
+Tensor formula_of(const pointwise::Formula& formula, std::vector<Tensor> inputs,
+                  std::initializer_list<double> values = {}) {
+  const auto dtype = inputs.front().scalar_type();
+  std::vector<uint64_t> words;
+  for (const double value : values) words.push_back(constant_word(rounded(value, dtype), dtype));
+  return run_pointwise(formula, std::move(inputs), words);
 }
 
-Tensor selected_relu(const Tensor& x) {
-  // Match Activation.relu's ordered maximum: preserve NaN, but normalize both zeros to +0.
-  return where(aten<"le.Tensor">(x, scalar_for(x, 0.0)), scalar_for(x, 0.0), x);
-}
+// Ordered comparison preserves NaN and selects positive zero for both signed zeros.
+Tensor selected_sqrt(const Tensor& x) { return formula_of(pointwise::sqrt_clamp_negative, {x}); }
+
+// Match Activation.relu's ordered maximum: preserve NaN, but normalize both zeros to +0.
+Tensor selected_relu(const Tensor& x) { return formula_of(pointwise::relu, {x}); }
 
 // a + b c with c rounded to the dtype, as fma(b, c, a): one rounding. CUDA addcmul evaluates this
 // std::fma when its value is exactly one (DeviceAddCmulCdiv.cuh), but that value is a Scalar, which
 // the stable dispatcher does not pass, and add with alpha fuses only if the SDK's compiler
-// contracted it, so a generated kernel calls the fma. TorchLeanTest/CUDA/Numerics.lean checks it.
+// contracted it, so the generated kernel of `TorchLean.LibTorch.Pointwise.axpyOf` calls the fma.
+// TorchLeanTest.CUDA.Numerics checks it.
 // With c first rounded to the dtype, binary32 and binary64 results are rounded once. binary16 and
 // bfloat16 operands are computed in binary32, where they and c are exact, and the fused result,
 // rounded to binary32, is then rounded to the dtype, as ATen's addcmul rounds through its binary32
 // opmath type; that can differ from one rounding in the last place. The launch does not wait, so
-// a replay region captures it. On the host (the host optimizer steps) each entry is the C library's
-// `fma` of the same operands, the same single rounding.
+// a replay region captures it.
 Tensor axpy(const Tensor& a, const Tensor& b, double c) {
   const auto dtype = a.scalar_type();
   TORCHLEAN_CHECK(native_real(dtype) && b.scalar_type() == dtype && b.numel() == a.numel(),
                   "axpy: operands of one size and real dtype expected");
-  if (sixteen_bit(dtype)) {
-    return aten<"to.dtype">(
-        axpy(aten<"to.dtype">(a, kFloat), aten<"to.dtype">(b, kFloat), rounded(c, dtype)), dtype);
-  }
-  const auto x = aten<"contiguous">(a);
-  const auto y = aten<"contiguous">(b);
-  const auto result = aten<"empty_like">(x);
-  if (!x.is_cuda()) {
-    const auto n = x.numel();
-    if (dtype == kFloat) {
-      const auto coefficient = static_cast<float>(rounded(c, dtype));
-      const auto* xs = static_cast<const float*>(x.const_data_ptr());
-      const auto* ys = static_cast<const float*>(y.const_data_ptr());
-      auto* out = static_cast<float*>(result.mutable_data_ptr());
-      for (int64_t i = 0; i < n; ++i) out[i] = std::fma(ys[i], coefficient, xs[i]);
-    } else {
-      const double coefficient = rounded(c, dtype);
-      const auto* xs = static_cast<const double*>(x.const_data_ptr());
-      const auto* ys = static_cast<const double*>(y.const_data_ptr());
-      auto* out = static_cast<double*>(result.mutable_data_ptr());
-      for (int64_t i = 0; i < n; ++i) out[i] = std::fma(ys[i], coefficient, xs[i]);
-    }
-    return result;
-  }
-  const std::string type = dtype == kFloat ? "float" : "double";
-  const auto& source = kernel_text_of<2>(dtype == kFloat ? 0 : 1, [&]() -> std::string {
-    return "extern \"C\" __global__ void torchlean_kernel(const " + type + "* a, const " + type +
-      "* b, " + type + "* out, double c, unsigned long long n) {\n"
-      "  unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
-      "  if (index < n) out[index] = " + (dtype == kFloat ? "fmaf" : "fma") + "(b[index], (" +
-      type + ")c, a[index]);\n"
-      "}\n";
-  });
-  // The coefficient travels as the bits of a binary64 argument.
-  const double coefficient = rounded(c, dtype);
-  uint64_t bits = 0;
-  std::memcpy(&bits, &coefficient, sizeof bits);
-  const auto n = static_cast<uint64_t>(x.numel());
-  std::vector<launch> launches{{n, {reinterpret_cast<uint64_t>(x.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(y.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(result.mutable_data_ptr()),
-                                    bits, n}}};
-  enqueue_rows(source, launches, {x, y, result});
-  return result;
+  return formula_of(pointwise::axpy, {a, b}, {c});
 }
 
-Tensor mean_update(const Tensor& mean, const Tensor& sample, double weight) {
+void require_weight(double weight) {
   require(std::isfinite(weight) && weight > 0.0 && weight <= 1.0,
           "LibTorch running mean: weight must be finite and in (0, 1]");
-  const double previous_weight = rounded(1.0 - weight, mean.scalar_type());
-  const auto weighted = aten<"mul.Tensor">(mean, scalar_for(mean, previous_weight));
-  add_(weighted, aten<"mul.Tensor">(sample, scalar_for(sample, weight)));
-  // Subtraction is safe for same-sign finite values; opposite-sign weighted terms cannot
-  // overflow their sum. Bound the finite result by its operands to contain rounding overshoot.
-  const auto candidate = [&] {
-    const auto shifted = sub(sample, mean);
-    add_(aten<"mul_.Tensor">(shifted, scalar_for(shifted, weight)), mean);
-    return where(
-        aten<"eq.Tensor">(aten<"signbit">(mean), aten<"signbit">(sample)), shifted, weighted);
-  }();
-  // Only fresh workspaces are mutated; keep peak storage bounded for large parameter tensors.
-  const auto inf = std::numeric_limits<double>::infinity();
-  const auto bound = aten<"minimum">(mean, sample);
-  aten<"maximum.out">(candidate, bound, candidate);
-  // Both operands are finite exactly when their minimum and maximum are: both propagate NaN.
-  const auto both_finite = aten<"gt.Tensor">(bound, scalar_for(bound, -inf));
-  aten<"maximum.out">(mean, sample, bound);
-  aten<"minimum.out">(candidate, bound, candidate);
-  aten<"logical_and_">(both_finite, aten<"lt.Tensor">(bound, scalar_for(bound, inf)));
-  return where(both_finite, candidate, weighted);
+}
+
+// The constants of the running mean's kernel at `weight`, a value of `dtype`: `1 - weight`
+// rounded to the dtype, then `weight` (`TorchLean.LibTorch.Pointwise.meanUpdate`).
+std::vector<uint64_t> mean_constants(double weight, ScalarType dtype) {
+  return {constant_word(rounded(1.0 - weight, dtype), dtype), constant_word(weight, dtype)};
+}
+
+// `Buffer.meanUpdate`: one launch of the kernel of `TorchLean.LibTorch.Pointwise.meanUpdate`.
+Tensor mean_update(const Tensor& mean, const Tensor& sample, double weight) {
+  require_weight(weight);
+  return run_pointwise(pointwise::mean_update, {mean, sample},
+                       mean_constants(weight, mean.scalar_type()));
 }
 
 // The constants of `Activation.geluTanh`: `0.044715`, rounded to the dtype by `rounded`
@@ -226,38 +301,31 @@ Tensor mean_update(const Tensor& mean, const Tensor& sample, double weight) {
 constexpr double kGeluKappa = 0.044715;
 
 double gelu_beta(ScalarType dtype) {
-  if (dtype == kFloat) {
-    const float pi = static_cast<float>(M_PI);
-    return static_cast<double>(std::sqrt(2.0f / pi));
-  }
-  require(dtype == kDouble, "gelu: the LibTorch buffers compute binary32 or binary64 only");
-  return std::sqrt(2.0 / M_PI);
+  if (dtype == kDouble) return std::sqrt(2.0 / M_PI);
+  const auto quotient = static_cast<float>(2.0 / rounded(M_PI, dtype));
+  return rounded(std::sqrt(static_cast<float>(rounded(quotient, dtype))), dtype);
 }
 
-// The kernel of `fused_activation` for one scalar `T`, binary32 (`TL_WIDE` 1, whose repaired
-// slope is replayed in binary64) or binary64: each thread runs, on its entry, the operations of
-// `stable_sigmoid` (`TL_VALUE` 1) or of `activation_backward` (sigmoid, or tanh with `TL_TANH` 1)
-// below for that format, in their order and with their selections, as ATen's kernels evaluate
-// each of them on one entry, so it writes the words the composition writes, in one launch where
-// the composition queues about forty kernels and as many host dispatches.
+// The slope of sigmoid, or of tanh with `TL_TANH` 1, at `x` times `g` for one scalar `T`, each
+// operation rounded once in the dtype. Where the slope or its product lost range, the product is
+// repaired. In binary32 (`TL_WIDE` 1) the repair replays TorchLean.Numeric.sigmoidTanhSlope,
+// q^2 g / (1 + q^2)^2 or 4 q^4 g / (1 + q^4)^2, in binary64, rounded once to binary32: its binary64
+// error, below 8 units of 2^-53 relative, decides that rounding only next to a midpoint, and a
+// binary32 q below the least normal sends the rule to its enclosure of the exact slope, for which
+// the binary64 exp stands in. In binary64, which has no wider device type, and in the 16-bit dtypes
+// it shares the incoming magnitude between the exponential factors before squaring, so the weighted
+// gradient fits where a rounded slope is zero. The programs of `TorchLean.LibTorch.Pointwise`, of
+// one format each, do not express the binary64 replay.
 constexpr char activation_kernel[] = R"CUDA(
 #if TL_WIDE
 #define TL_EXP expf
 #define TL_ABS fabsf
-#define TL_LEAST __int_as_float(0x00800000)
 #define TL_INF __int_as_float(0x7f800000)
 #else
 #define TL_EXP exp
 #define TL_ABS fabs
-#define TL_LEAST __longlong_as_double(0x0010000000000000LL)
 #define TL_INF __longlong_as_double(0x7ff0000000000000LL)
 #endif
-
-__device__ inline T value(T x) {
-  const T z = TL_EXP(-TL_ABS(x));
-  const T denominator = z + (T)1;
-  return x > (T)0 ? (T)1 / denominator : z / denominator;
-}
 
 __device__ inline T slope(T x, T g) {
   const T magnitude = TL_ABS(x);
@@ -284,11 +352,15 @@ __device__ inline T slope(T x, T g) {
   if (TL_TANH) {
     weighted = weighted * 4.0;
   } else if (magnitude > (T)0 && halfArgument > -least) {
+    // At a nonzero x whose half argument rounds below the least normal, the rule encloses the
+    // exact slope, which lies below the replay's 1/4 by a relative x^2/4 < 2^-250. One binary64
+    // step toward zero rounds as the exact value does: both lie below g/4 and above every
+    // binary32 number or midpoint below it. weighted * 0 keeps the sign of a zero.
     weighted = nextafter(weighted, weighted * 0.0);
   }
   const T repaired = (T)weighted;
 #else
-  T amplitude = sqrt(gradientMagnitude) * q;
+  T amplitude = (T)sqrt(gradientMagnitude) * q;
   if (TL_TANH) amplitude = (amplitude * q) * (T)2;
   amplitude = amplitude / denominator;
   const T repaired = copysign(amplitude * amplitude, g);
@@ -301,28 +373,23 @@ __device__ inline T slope(T x, T g) {
 extern "C" __global__ void torchlean_kernel(const T* x, const T* g, T* out,
                                             unsigned long long n) {
   const unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (index < n) out[index] = TL_VALUE ? value(x[index]) : slope(x[index], g[index]);
+  if (index < n) out[index] = slope(x[index], g[index]);
 }
 )CUDA";
 
-// Sigmoid's value (`kind` 2), or the slope of sigmoid (0) or tanh (1) at `x` times `g`, by the
-// kernel `activation_kernel` on binary32 or binary64 CUDA tensors of one shape; `nullopt` for any
-// other operands, which take the composition. The launch does not wait, so a replay region
-// captures it.
-std::optional<Tensor> fused_activation(int kind, const Tensor& x, const Tensor& g) {
+// The slope of sigmoid or tanh at `x` times `g`, two tensors of one dtype and size, in one launch of
+// `activation_kernel`, which does not wait, so a replay region captures it.
+Tensor activation_backward(const Tensor& x, const Tensor& g, bool is_tanh) {
   const auto dtype = x.scalar_type();
-  if (!x.is_cuda() || (dtype != kFloat && dtype != kDouble) || !g.is_cuda() ||
-      g.scalar_type() != dtype || g.dim() != x.dim()) {
-    return std::nullopt;
-  }
-  for (int64_t axis = 0; axis < x.dim(); ++axis) {
-    if (g.size(axis) != x.size(axis)) return std::nullopt;
-  }
-  const auto& source = kernel_text_of<6>((dtype == kFloat ? 0 : 3) + kind, [&] {
-    return std::string("typedef ") + (dtype == kFloat ? "float" : "double") + " T;\n" +
-           "#define TL_WIDE " + (dtype == kFloat ? "1" : "0") + "\n#define TL_TANH " +
-           (kind == 1 ? "1" : "0") + "\n#define TL_VALUE " + (kind == 2 ? "1" : "0") + "\n" +
-           activation_kernel;
+  const size_t format = dtype == kFloat ? 0 : dtype == kDouble ? 1 : dtype == kHalf ? 2 : 3;
+  const auto& source = kernel_text_of<8>(2 * format + is_tanh, [&] {
+    char least[32];
+    std::snprintf(least, sizeof least, "%a", torchlean::min_normal(dtype));
+    const std::string text =
+        std::string("typedef ") + (dtype == kDouble ? "double" : "float") + " T;\n#define TL_WIDE " +
+        (dtype == kFloat ? "1" : "0") + "\n#define TL_TANH " + (is_tanh ? "1" : "0") +
+        "\n#define TL_LEAST ((T)" + least + ")\n" + activation_kernel;
+    return sixteen_bit(dtype) ? exact::sixteen_source(dtype, text) : text;
   });
   const auto input = aten<"contiguous">(x);
   const auto upstream = aten<"contiguous">(g);
@@ -335,198 +402,81 @@ std::optional<Tensor> fused_activation(int kind, const Tensor& x, const Tensor& 
   return result;
 }
 
-Tensor stable_sigmoid(const Tensor& x) {
-  if (auto fused = fused_activation(2, x, x)) return *fused;
-  const auto z = aten<"exp">(aten<"neg">(aten<"abs">(x)));
-  const auto denominator = add(z, scalar_for(z, 1.0));
-  return where(aten<"gt.Tensor">(x, scalar_for(x, 0.0)),
-                            aten<"reciprocal">(denominator), aten<"div.Tensor">(z, denominator));
-}
-
-Tensor activation_backward(const Tensor& x, const Tensor& g, bool is_tanh) {
-  if (auto fused = fused_activation(is_tanh ? 1 : 0, x, g)) return *fused;
-  const auto magnitude = aten<"abs">(x);
-  const auto z = aten<"exp">(aten<"neg">(magnitude));
-  const auto denominator = add(is_tanh ? aten<"mul.Tensor">(z, z) : z, scalar_for(z, 1.0));
-  std::optional<Tensor> slope;
-  if (is_tanh) {
-    const auto reciprocal_cosh = aten<"div.Tensor">(add(z, z), denominator);
-    slope = aten<"mul.Tensor">(reciprocal_cosh, reciprocal_cosh);
-  } else {
-    slope = aten<"div.Tensor">(z, aten<"mul.Tensor">(denominator, denominator));
-  }
-  const auto ordinary = aten<"mul.Tensor">(*slope, g);
-
-  const auto half_argument = aten<"mul.Tensor">(magnitude, scalar_for(magnitude, -0.5));
-  const auto q = aten<"exp">(half_argument);
-  const auto gradient_magnitude = aten<"abs">(g);
-  const double least = torchlean::min_normal(x.scalar_type());
-  std::optional<Tensor> repaired;
-  if (x.scalar_type() == kFloat) {
-    // The replay of TorchLean.Numeric.sigmoidTanhSlope, q^2 g / (1 + q^2)^2 or
-    // 4 q^4 g / (1 + q^4)^2, evaluated in binary64 and rounded once to binary32. Its binary64
-    // error, below 8 units of 2^-53 relative, decides that rounding only next to a midpoint.
-    // A binary32 q below the least normal sends the rule to its enclosure of the exact slope,
-    // for which the binary64 exp stands in.
-    const auto wide_magnitude = aten<"to.dtype">(magnitude, kDouble);
-    const auto wide_q = where(
-        aten<"lt.Tensor">(q, scalar_for(q, least)),
-        aten<"exp">(aten<"mul.Tensor">(wide_magnitude, scalar_for(wide_magnitude, -0.5))),
-        aten<"to.dtype">(q, kDouble));
-    auto power = aten<"mul.Tensor">(wide_q, wide_q);
-    if (is_tanh) power = aten<"mul.Tensor">(power, power);
-    const auto wide_denominator = add(power, scalar_for(power, 1.0));
-    auto weighted = aten<"div.Tensor">(aten<"mul.Tensor">(power, aten<"to.dtype">(g, kDouble)),
-                                       aten<"mul.Tensor">(wide_denominator, wide_denominator));
-    if (is_tanh) {
-      weighted = aten<"mul.Tensor">(weighted, scalar_for(weighted, 4.0));
-    } else {
-      // At a nonzero x whose half argument rounds below the least normal, the rule encloses the
-      // exact slope, which lies below the replay's 1/4 by a relative x^2/4 < 2^-250. One binary64
-      // step toward zero rounds as the exact value does: both lie below g/4 and above every
-      // binary32 number or midpoint below it. weighted * 0 keeps the sign of a zero.
-      const auto enclosed = aten<"logical_and">(
-          aten<"gt.Tensor">(magnitude, scalar_for(magnitude, 0.0)),
-          aten<"gt.Tensor">(half_argument, scalar_for(half_argument, -least)));
-      weighted = where(
-          enclosed,
-          aten<"nextafter">(weighted, aten<"mul.Tensor">(weighted, scalar_for(weighted, 0.0))),
-          weighted);
-    }
-    repaired = aten<"to.dtype">(weighted, kFloat);
-  } else {
-    // For binary64, which has no wider device type, and for binary16 and bfloat16, share the
-    // incoming magnitude between the exponential factors before squaring, so the weighted gradient
-    // fits where a rounded slope is zero.
-    auto amplitude = aten<"mul.Tensor">(aten<"sqrt">(gradient_magnitude), q);
-    if (is_tanh) {
-      amplitude = aten<"mul.Tensor">(aten<"mul.Tensor">(amplitude, q), scalar_for(amplitude, 2.0));
-    }
-    amplitude = aten<"div.Tensor">(amplitude, denominator);
-    repaired = aten<"copysign.Tensor">(aten<"mul.Tensor">(amplitude, amplitude), g);
-  }
-  const auto lost_range = aten<"logical_or">(
-      aten<"lt.Tensor">(aten<"abs">(*slope), scalar_for(*slope, least)),
-      aten<"lt.Tensor">(aten<"abs">(ordinary), scalar_for(ordinary, least)));
-  const auto finite_gradient = aten<"lt.Tensor">(
-      gradient_magnitude,
-      scalar_for(gradient_magnitude, std::numeric_limits<double>::infinity()));
-  const auto repair =
-      aten<"logical_and">(lost_range, aten<"logical_and">(finite(x), finite_gradient));
-  return where(repair, *repaired, ordinary);
-}
-
 // SiLU, GELU and their slopes take their formulas at every input, as the Lean definitions do:
 // at an infinity a formula that computes `inf * 0` gives that NaN.
-Tensor staged_silu(const Tensor& x) {
-  // Bound the inactive exponential before evaluating either ATen branch.
-  const auto negative = aten<"minimum">(x, aten<"zeros_like">(x));
-  const auto r = aten<"exp">(aten<"mul.Tensor">(negative, scalar_for(negative, 0.5)));
-  const auto denominator = add(aten<"mul.Tensor">(r, r), scalar_for(r, 1.0));
-  const auto tail =
-      aten<"div.Tensor">(aten<"mul.Tensor">(aten<"mul.Tensor">(x, r), r), denominator);
-  return where(aten<"gt.Tensor">(x, scalar_for(x, 0.0)), aten<"mul.Tensor">(x, stable_sigmoid(x)),
-               tail);
-}
+// Each is one launch of the kernel of its formula (`TorchLean.LibTorch.Pointwise.siluOf` and the
+// others), one rounded stage per operation.
+Tensor staged_silu(const Tensor& x) { return formula_of(pointwise::silu, {x}); }
 
 Tensor staged_silu_backward(const Tensor& x, const Tensor& g) {
-  const auto negative = aten<"minimum">(x, aten<"zeros_like">(x));
-  const auto r = aten<"exp">(aten<"mul.Tensor">(negative, scalar_for(negative, 0.5)));
-  const auto denominator = add(aten<"mul.Tensor">(r, r), scalar_for(r, 1.0));
-  const auto tail = aten<"div.Tensor">(
-      aten<"mul.Tensor">(aten<"mul.Tensor">(add(x, denominator), r), r),
-      aten<"mul.Tensor">(denominator, denominator));
-  const auto z = aten<"exp">(aten<"neg">(aten<"abs">(x)));
-  const auto positive_denominator = add(z, scalar_for(z, 1.0));
-  const auto positive_slope =
-      aten<"div.Tensor">(z, aten<"mul.Tensor">(positive_denominator, positive_denominator));
-  const auto positive =
-      add(aten<"reciprocal">(positive_denominator), aten<"mul.Tensor">(x, positive_slope));
-  return aten<"mul.Tensor">(where(aten<"gt.Tensor">(x, scalar_for(x, 0.0)), positive, tail), g);
+  return formula_of(pointwise::silu_bwd, {x, g});
 }
 
-Tensor gelu_inner(const Tensor& x) {
-  // Each ATen call materializes one rounded stage in the input dtype: beta (x + kappa x^3).
-  const auto cube = aten<"mul.Tensor">(aten<"mul.Tensor">(x, x), x);
-  const auto inner =
-      add(x, aten<"mul.Tensor">(cube, scalar_for(cube, rounded(kGeluKappa, x.scalar_type()))));
-  return aten<"mul.Tensor">(inner, scalar_for(inner, gelu_beta(x.scalar_type())));
+// The constants of the GELU formulas (`TorchLean.LibTorch.Pointwise.geluOf` and
+// `geluBackwardOf`) in `dtype`: kappa and beta, and for the pullback 3 kappa rounded from the
+// rounded kappa.
+std::vector<uint64_t> gelu_constants(ScalarType dtype, bool pullback) {
+  const double beta = gelu_beta(dtype);
+  const double kappa = rounded(kGeluKappa, dtype);
+  std::vector<uint64_t> words{constant_word(kappa, dtype), constant_word(beta, dtype)};
+  if (pullback) words.push_back(constant_word(rounded(3.0 * kappa, dtype), dtype));
+  return words;
 }
 
-// `Activation.geluTanh` in its order, `(0.5 x) (1 + tanh (beta (x + kappa x^3)))`, one rounded
-// ATen stage per operation; the device's `tanh` is its own approximation.
+// `Activation.geluTanh` in its order, `(0.5 x) (1 + tanh (beta (x + kappa x^3)))`, each operation
+// rounded once in the dtype, in one launch; the device's `tanh` is its own approximation.
 Tensor staged_gelu(const Tensor& x) {
-  const auto gate = aten<"tanh">(gelu_inner(x));
-  return aten<"mul.Tensor">(aten<"mul.Tensor">(x, scalar_for(x, 0.5)),
-                            add(gate, scalar_for(gate, 1.0)));
+  return run_pointwise(pointwise::gelu, {x}, gelu_constants(x.scalar_type(), false));
 }
 
 Tensor staged_gelu_backward(const Tensor& x, const Tensor& g) {
-  const auto inner = gelu_inner(x);
-  const auto gate = stable_sigmoid(add(inner, inner));
-  const auto z = aten<"exp">(aten<"neg">(aten<"abs">(inner)));
-  const auto reciprocal_cosh =
-      aten<"div.Tensor">(add(z, z), add(aten<"mul.Tensor">(z, z), scalar_for(z, 1.0)));
-  const auto sech_term = aten<"mul.Tensor">(reciprocal_cosh, reciprocal_cosh);
-  const double scaled_coeff = rounded(3.0 * rounded(kGeluKappa, x.scalar_type()), x.scalar_type());
-  const auto quadratic0 = aten<"mul.Tensor">(x, scalar_for(x, scaled_coeff));
-  const auto quadratic = aten<"mul.Tensor">(quadratic0, x);
-  const auto inner_deriv = aten<"mul.Tensor">(add(quadratic, scalar_for(quadratic, 1.0)),
-                                              scalar_for(quadratic, gelu_beta(x.scalar_type())));
-  const auto derivative_term = where(
-      aten<"eq.Tensor">(sech_term, scalar_for(sech_term, 0.0)), aten<"zeros_like">(x),
-      aten<"mul.Tensor">(aten<"mul.Tensor">(x, sech_term), inner_deriv));
-  const auto numerator = add(add(gate, gate), derivative_term);
-  return aten<"mul.Tensor">(aten<"mul.Tensor">(numerator, scalar_for(numerator, 0.5)), g);
+  return run_pointwise(pointwise::gelu_bwd, {x, g}, gelu_constants(x.scalar_type(), true));
 }
 
-// Where a and b are equal zeros, of either sign.
-Tensor equal_zeros(const Tensor& a, const Tensor& b) {
-  return aten<"logical_and">(aten<"eq.Tensor">(a, b),
-                             aten<"eq.Tensor">(a, scalar_for(a, std::int64_t{0})));
+// IEEE 754-2019 9.6 `maximum` and `minimum`: a NaN where an operand is one, and at equal zeros the
+// larger zero, `+0` unless both are `-0`, and the smaller, `-0` unless both are `+0`.
+Tensor buffer_maximum(const Tensor& a, const Tensor& b) {
+  return formula_of(pointwise::max, {a, b});
 }
 
-// IEEE 754-2019 9.6 `maximum` from ATen pieces: `aten::maximum` returns a NaN when an operand is
-// one, and at equal zeros `a + b` is the larger zero in round to nearest, `+0` unless both are
-// `-0`.
-Tensor ieee_maximum(const Tensor& a, const Tensor& b) {
-  return where(equal_zeros(a, b), add(a, b), aten<"maximum">(a, b));
+Tensor buffer_minimum(const Tensor& a, const Tensor& b) {
+  return formula_of(pointwise::min, {a, b});
 }
 
-// 9.6 `minimum`: at equal zeros `-((-a) + (-b))` is the smaller zero, `-0` unless both are `+0`.
-Tensor ieee_minimum(const Tensor& a, const Tensor& b) {
-  return where(equal_zeros(a, b), aten<"neg">(add(aten<"neg">(a), aten<"neg">(b))),
-                            aten<"minimum">(a, b));
+// Context.fmax and fmin at Float32 and Float: IEEE 754-2019 9.6 maximumNumber and minimumNumber,
+// the number against a NaN, except that where both are NaNs the result is `a` unchanged, a
+// signaling NaN included, since the quietNaN of those scalars is the identity. Not aten's fmax and
+// fmin, which on CPU tensors return the first of two zeros.
+Tensor number_maximum(const Tensor& a, const Tensor& b) {
+  return formula_of(pointwise::fmax, {a, b});
+}
+
+Tensor number_minimum(const Tensor& a, const Tensor& b) {
+  return formula_of(pointwise::fmin, {a, b});
 }
 
 // The gradients of the first (bit 0 of `need`) and second (bit 1) operand; an unrequested one is
 // an empty buffer.
 lean_obj_res minmax_backward(const Tensor& a, const Tensor& b, const Tensor& g, bool maximum,
                              uint32_t need) {
-  const auto a_wins = maximum ? aten<"gt.Tensor">(a, b) : aten<"gt.Tensor">(b, a);
-  const auto b_wins = maximum ? aten<"gt.Tensor">(b, a) : aten<"gt.Tensor">(a, b);
   // The CPU rule, by selection: the strict winner receives g bit for bit, the strict loser +0 at
-  // every g, and a tie or an unordered pair (a NaN operand) half of g each.
-  const auto zero = aten<"zeros_like">(g);
-  const auto half = aten<"mul.Tensor">(full_like(g, 0.5), g);
-  auto da = (need & 1u) ? where(a_wins, g, where(b_wins, zero, half)) : no_entries(g);
-  auto db = (need & 2u) ? where(b_wins, g, where(a_wins, zero, half)) : no_entries(g);
+  // every g, and a tie or an unordered pair (a NaN operand) half of g each. The share of `a` wins
+  // where it is the larger for `maximum` and the smaller otherwise, and the share of `b` the other
+  // way round.
+  const auto& first = maximum ? pointwise::larger_share : pointwise::smaller_share;
+  const auto& second = maximum ? pointwise::smaller_share : pointwise::larger_share;
+  auto da = (need & 1u) ? formula_of(first, {a, b, g}) : no_entries(g);
+  auto db = (need & 2u) ? formula_of(second, {a, b, g}) : no_entries(g);
   return product(std::move(da), std::move(db));
 }
 
-// The deterministic flat sum, `LibTorch.reduceSumTree`: passes of the 256-lane tree with capped
-// grid-stride accumulation (`exact::tree_pass`, one launch each) until one value remains; a single
-// value also takes one pass, and no values sum to `+0`. A different reduction tree can change
-// finite results even when it is itself deterministic.
+// The deterministic flat sum, `LibTorch.reduceSumTree`: the order `ReduceOrder.cudaTree`, the grid of
+// 256 lanes a block and at most 65535 blocks a pass (`exact::grid`); a single
+// value also takes one pass, and no values sum to `+0`. A different reduction tree can change finite
+// results even when it is itself deterministic.
 Tensor deterministic_sum(const Tensor& input) {
-  if (input.numel() == 0) {
-    return aten<"zeros">({1}, options(input));
-  }
-  auto current = torchlean::reshape(input, {-1});
-  do {
-    current = exact::tree_pass(current);
-  } while (current.numel() > 1);
-  return current;
+  const auto n = static_cast<uint64_t>(input.numel());
+  return exact::grid(torchlean::reshape(input, {-1}), 1, n, 1, 8, 65535);
 }
 
 Tensor reduce_sum(const Tensor& x) {
@@ -534,12 +484,6 @@ Tensor reduce_sum(const Tensor& x) {
     return deterministic_sum(x);
   }
   return torchlean::reshape(aten<"sum">(x), {1});
-}
-
-Tensor reduce_mean(const Tensor& x) {
-  // Op.mean over every axis: the sum divided once by the element count, by one for an empty
-  // buffer, whose sum is zero.
-  return divide_by_count(reduce_sum(x), std::max<uint64_t>(static_cast<uint64_t>(x.numel()), 1));
 }
 
 // Tensor.mseLoss at .mean of the differences d: the sum of the squares divided once by the
@@ -568,34 +512,13 @@ Tensor mse_slope(const Tensor& d, uint64_t count) {
 // 2), or |delta p - delta t| - (delta / 2) delta where d = p - t is not finite, delta > 0 and that
 // weighted difference is finite.
 Tensor huber_terms(const Tensor& p, const Tensor& t, double delta) {
-  const auto threshold = scalar_tensor(delta, options(p));
-  const auto half = aten<"mul.Tensor">(threshold, scalar_for(threshold, 0.5));
-  const auto difference = sub(p, t);
-  const auto x = aten<"abs">(difference);
-  const auto direct = aten<"mul.Tensor">(threshold, sub(x, half));
-  const auto weighted =
-      aten<"abs">(sub(aten<"mul.Tensor">(threshold, p), aten<"mul.Tensor">(threshold, t)));
-  const auto positive = aten<"gt.Tensor">(threshold, scalar_for(threshold, 0.0));
-  const auto keep = aten<"logical_or">(
-      aten<"logical_or">(finite(difference), aten<"logical_not">(positive)),
-      aten<"logical_not">(finite(weighted)));
-  const auto linear =
-      where(keep, direct, sub(weighted, aten<"mul.Tensor">(half, threshold)));
-  return where(aten<"lt.Tensor">(x, threshold),
-                            aten<"mul.Tensor">(aten<"mul.Tensor">(x, scalar_for(x, 0.5)), x),
-                            linear);
+  return formula_of(pointwise::huber_terms, {p, t}, {delta});
 }
 
 // Tensor.huberLossBackward's slope at each difference d before the mean's division: d
 // where |d| < delta, else delta, -delta or +0 by the sign of d (+0 at a NaN).
 Tensor huber_slope(const Tensor& d, double delta) {
-  const auto threshold = scalar_tensor(delta, options(d));
-  const auto positive = aten<"gt.Tensor">(d, scalar_for(d, 0.0));
-  const auto magnitude = where(positive, d, aten<"neg">(d));
-  const auto outer = where(positive, threshold,
-      where(aten<"lt.Tensor">(d, scalar_for(d, 0.0)), aten<"neg">(threshold),
-                         aten<"zeros_like">(d)));
-  return where(aten<"lt.Tensor">(magnitude, threshold), d, outer);
+  return formula_of(pointwise::huber_slope, {d}, {delta});
 }
 
 // Numeric.mulDiv a b c without its recovery: the product x * y in two roundings of the factors
@@ -776,11 +699,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_abs_bwd(
     const auto x = flat(XObj);
     const auto g = flat(GObj);
     same_size(x, g, "torchlean_cuda_buffer_abs_bwd: size mismatch");
-    const auto sign = where(
-        aten<"gt.Tensor">(x, scalar_for(x, 0.0)), scalar_for(x, 1.0),
-        where(aten<"lt.Tensor">(x, scalar_for(x, 0.0)), scalar_for(x, -1.0), x));
     // Context.sign: x itself at a zero or NaN, so a NaN propagates and a zero keeps its sign.
-    return box(aten<"mul.Tensor">(sign, g));
+    return box(formula_of(pointwise::abs_bwd, {x, g}));
   });
 }
 
@@ -791,13 +711,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_sqrt_clamp_negative_bw
     const auto x = flat(XObj);
     const auto g = flat(GObj);
     same_size(x, g, "torchlean_cuda_buffer_sqrt_clamp_negative_bwd: size mismatch");
-    const auto positive = aten<"gt.Tensor">(x, scalar_for(x, 0.0));
-    const auto root = aten<"sqrt">(where(positive, x, scalar_for(x, 1.0)));
     // The rule of Op.sqrt .clampNegative rounds g / (2 root) once and multiplies a zero factor
     // where x > 0 fails, which gives -0 at a negative g and a NaN at a nonfinite one.
-    return box(where(
-        positive, aten<"div.Tensor">(g, aten<"mul.Tensor">(root, scalar_for(root, 2.0))),
-        aten<"mul.Tensor">(aten<"zeros_like">(g), g)));
+    return box(formula_of(pointwise::sqrt_clamp_negative_bwd, {x, g}));
   });
 }
 
@@ -806,11 +722,9 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_clamp(
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_clamp, BObj, lo, hi);
   return invoke([&]() {
     const auto x = flat(BObj);
-    const auto lower = scalar_tensor(rounded(lo, x.scalar_type()), options(x));
-    const auto upper = scalar_tensor(rounded(hi, x.scalar_type()), options(x));
     // `Context.clamp`: minimum (maximum x lo) hi with 9.6's operations, so a NaN operand or bound
     // gives a NaN and, for a number x, lo > hi gives hi.
-    return box(ieee_minimum(ieee_maximum(x, lower), upper));
+    return box(formula_of(pointwise::clamp, {x}, {lo, hi}));
   });
 }
 
@@ -821,12 +735,8 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_clamp_bwd(
     const auto x = flat(XObj);
     const auto g = flat(GObj);
     same_size(x, g, "torchlean_cuda_buffer_clamp_bwd: size mismatch");
-    const auto interior = aten<"logical_and">(
-        aten<"gt.Tensor">(x, scalar_for(x, rounded(lo, x.scalar_type()))),
-        aten<"lt.Tensor">(x, scalar_for(x, rounded(hi, x.scalar_type()))));
     // `clampDerivative x lo hi * g`: the coefficient 1 or 0 times the cotangent.
-    return box(aten<"mul.Tensor">(
-        where(interior, aten<"ones_like">(g), aten<"zeros_like">(g)), g));
+    return box(formula_of(pointwise::clamp_bwd, {x, g}, {lo, hi}));
   });
 }
 
@@ -837,13 +747,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_nan_to_num(
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_nan_to_num, BObj, nan, posinf, neginf);
   return invoke([&]() {
     const auto x = flat(BObj);
-    const auto dtype = x.scalar_type();
-    const auto if_nan = scalar_tensor(rounded(nan, dtype), options(x));
-    const auto if_positive = scalar_tensor(rounded(posinf, dtype), options(x));
-    const auto if_negative = scalar_tensor(rounded(neginf, dtype), options(x));
-    const auto infinite =
-        where(aten<"gt.Tensor">(x, scalar_for(x, 0.0)), if_positive, if_negative);
-    return box(where(aten<"isnan">(x), if_nan, where(aten<"isinf">(x), infinite, x)));
+    return box(formula_of(pointwise::nan_to_num, {x}, {nan, posinf, neginf}));
   });
 }
 
@@ -855,7 +759,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_nan_to_num_bwd(
     const auto x = flat(XObj);
     const auto g = flat(GObj);
     same_size(x, g, "torchlean_cuda_buffer_nan_to_num_bwd: size mismatch");
-    return box(where(aten<"isfinite">(x), g, aten<"zeros_like">(g)));
+    return box(formula_of(pointwise::nan_to_num_bwd, {x, g}));
   });
 }
 
@@ -874,11 +778,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_dropout(
     same_size(x, u, "torchlean_cuda_buffer_dropout: size mismatch");
     const auto dtype = x.scalar_type();
     const double p = rounded(probability, dtype);
-    if (p >= 1.0) return box(aten<"zeros_like">(x));
-    const auto divisor = scalar_tensor(rounded(1.0 - p, dtype), options(x));
-    return box(where(aten<"ge.Tensor">(u, scalar_for(u, p)),
-                                  aten<"div.Tensor">(x, divisor),
-                                  aten<"mul.Tensor">(x, scalar_for(x, 0.0))));
+    return box(formula_of(pointwise::dropout, {x, u}, {p, 1.0 - p}));
   });
 }
 
@@ -910,32 +810,11 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_min_bwd(
 
 namespace {
 
-// The square root of every entry, rounded once. On a device this is ATen's `sqrt`. ATen's CPU
-// kernel of `sqrt` need not round correctly (torch 2.13 gives the binary32 word 943659720 where the
-// correctly rounded root, and CUDA's, is 943659721), so on the host every entry takes the C
-// library's `sqrt`, which IEEE 754 rounds once; binary16 and bfloat16 through binary32, as ATen's
-// kernels compute them.
-Tensor rounded_sqrt(const Tensor& x) {
-  if (x.is_cuda()) return aten<"sqrt">(x);
-  const auto dtype = x.scalar_type();
-  if (sixteen_bit(dtype)) return aten<"to.dtype">(rounded_sqrt(aten<"to.dtype">(x, kFloat)), dtype);
-  const auto c = aten<"contiguous">(x);
-  auto out = aten<"empty_like">(c);
-  const auto n = c.numel();
-  if (dtype == kFloat) {
-    const auto* xs = static_cast<const float*>(c.const_data_ptr());
-    auto* ys = static_cast<float*>(out.mutable_data_ptr());
-    for (int64_t i = 0; i < n; ++i) ys[i] = std::sqrt(xs[i]);
-  } else {
-    const auto* xs = static_cast<const double*>(c.const_data_ptr());
-    auto* ys = static_cast<double*>(out.mutable_data_ptr());
-    for (int64_t i = 0; i < n; ++i) ys[i] = std::sqrt(xs[i]);
-  }
-  return out;
-}
-
-// One Adam-family update (`torchlean_cuda_buffer_adam_step`, and `torchlean_host_adam_step` on
-// host tensors): the updated parameters and the two moments. `decay` is none for Adam.
+// One Adam-family update by ATen's operations, for the 16-bit dtypes and for the tensors of
+// `torchlean_host_adam_step`: the updated parameters and the two moments. It is the composition
+// whose words the formulas `TorchLean.LibTorch.Pointwise.adamFirstMomentOf`, `adamSecondMomentOf`
+// and `adamParameterOf` give, which the CUDA step runs in binary32 and binary64 (`adam_batch`).
+// `decay` is none for Adam.
 std::tuple<Tensor, Tensor, Tensor> adam_update(const Tensor& parameters, const Tensor& gradient,
     const Tensor& first_moment, const Tensor& second_moment, double beta1, double oneMinusBeta1,
     double beta2, double oneMinusBeta2, double firstMomentDenominator,
@@ -978,11 +857,11 @@ std::tuple<Tensor, Tensor, Tensor> adam_update(const Tensor& parameters, const T
     const auto v_hat = correct_moment(v, second_correction, secondMomentDenominator);
     // The IEEE root of Buffer.sqrt (.unclamped), not Buffer.sqrt .clampNegative: a negative
     // v_hat stays NaN, where the CPU's Optimizer.correctedRMS clamps it to zero.
-    auto corrected_root = rounded_sqrt(v_hat);
+    auto corrected_root = math_function<"sqrt">(v_hat);
     const double second_divisor = rounded(secondMomentDenominator, dtype);
     if (second_divisor > 0) {
-      const auto correction_root = rounded_sqrt(full({}, second_divisor, options(v)));
-      const auto scaled_root = aten<"div.Tensor">(rounded_sqrt(v),
+      const auto correction_root = math_function<"sqrt">(full({}, second_divisor, options(v)));
+      const auto scaled_root = aten<"div.Tensor">(math_function<"sqrt">(v),
           correction_root);
       corrected_root = where(finite(v_hat), corrected_root, scaled_root);
     }
@@ -995,66 +874,55 @@ std::tuple<Tensor, Tensor, Tensor> adam_update(const Tensor& parameters, const T
   const auto decayed_parameters =
       decay ? axpy(parameters, parameters, rounded(*decay, dtype)) : parameters;
   auto updated = axpy(decayed_parameters, normalized_update, update_scale);
-  // A finite weighted update can survive an unrepresentable unscaled quotient.
-  // Keep the ordinary FMA above; rescale exceptional entries by exact powers of two.
+  // The update can be in range where the finite quotient alone is not: there it is computed again
+  // through whichever of `m_hat * update_scale` and `update_scale / denominator` is normal, and
+  // added to the parameters, both at a quarter of their size where the update alone overflows
+  // (`TorchLean.LibTorch.Pointwise.weightedQuotient`). A 16-bit dtype does so in binary32, where
+  // the product of two binary16 values is normal.
   if (std::isfinite(update_scale)) {
-    const double least = torchlean::min_normal(dtype);
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    const auto both = [](const Tensor& a, const Tensor& b) { return aten<"logical_and">(a, b); };
+    const auto negated = [](const Tensor& a) { return aten<"logical_not">(a); };
     const auto nonzero = [](const Tensor& t) {
       return aten<"ne.Tensor">(t, scalar_for(t, std::int64_t{0}));
     };
+    const auto below = [](const Tensor& t, double bound) {
+      return aten<"lt.Tensor">(aten<"abs">(t), scalar_for(t, bound));
+    };
     const auto repair = [&] {
-      const auto range_loss = [&] {
-        const auto quotient_magnitude = aten<"abs">(normalized_update);
-        const auto quotient_finite = aten<"lt.Tensor">(
-            quotient_magnitude,
-            scalar_for(quotient_magnitude, std::numeric_limits<double>::infinity()));
-        return aten<"logical_or">(aten<"logical_not">(quotient_finite),
-            aten<"logical_and">(
-                aten<"lt.Tensor">(quotient_magnitude, scalar_for(quotient_magnitude, least)),
-                nonzero(m_hat)));
-      }();
-      const auto finite_inputs = [&] {
-        const auto largest_input = aten<"maximum">(
-            aten<"maximum">(aten<"abs">(decayed_parameters), aten<"abs">(m_hat)),
-            aten<"abs">(denominator));
-        return aten<"logical_and">(
-            aten<"lt.Tensor">(largest_input,
-                              scalar_for(largest_input, std::numeric_limits<double>::infinity())),
-            nonzero(denominator));
-      }();
-      return aten<"logical_and">(range_loss, finite_inputs);
+      const auto lost = aten<"logical_or">(
+          negated(below(normalized_update, inf)),
+          both(below(normalized_update, torchlean::min_normal(dtype)), nonzero(m_hat)));
+      const auto given = both(below(decayed_parameters, inf), below(m_hat, inf));
+      return both(lost, both(given, both(below(denominator, inf), nonzero(denominator))));
     }();
-    if (update_scale == 0) {
-      // Multiplying finite inputs first also preserves the sign of a zero update.
-      const auto zero_update = aten<"div.Tensor">(
-          aten<"mul.Tensor">(m_hat, scalar_for(m_hat, update_scale)), denominator);
-      updated = where(repair, add(decayed_parameters, zero_update), updated);
-    } else {
-      int scale_exponent = 0;
-      const double scale_fraction = std::frexp(update_scale, &scale_exponent);
-      const auto recovered = [&] {
-        const auto m_parts = aten<"frexp.Tensor">(m_hat);
-        const auto d_parts = aten<"frexp.Tensor">(denominator);
-        const auto& m_fraction = std::get<0>(m_parts);
-        const auto& m_exponent = std::get<1>(m_parts);
-        const auto& d_fraction = std::get<0>(d_parts);
-        const auto& d_exponent = std::get<1>(d_parts);
-        const auto fraction = [&] {
-          const auto quotient = aten<"div.Tensor">(m_fraction, d_fraction);
-          return aten<"mul.Tensor">(quotient, scalar_for(quotient, scale_fraction));
-        }();
-        const auto exponent = [&] {
-          const auto difference = sub(m_exponent, d_exponent);
-          return add(difference, scalar_for(difference, std::int64_t{scale_exponent}));
-        }();
-        const auto scaled_parameters =
-            aten<"ldexp.Tensor">(decayed_parameters, aten<"neg">(exponent));
-        const auto rescaled = aten<"ldexp.Tensor">(add(scaled_parameters, fraction), exponent);
-        // If this scaling overflows, the parameter dwarfs the update at its own precision.
-        return where(finite(scaled_parameters), rescaled, decayed_parameters);
-      }();
-      updated = where(repair, recovered, updated);
-    }
+    const auto recovered = [&] {
+      const auto wide = sixteen_bit(dtype) ? kFloat : dtype;
+      const auto in = [](const Tensor& t, ScalarType type) {
+        return t.scalar_type() == type ? t : aten<"to.dtype">(t, type);
+      };
+      const auto times = [](const Tensor& t, double c) {
+        return aten<"mul.Tensor">(t, scalar_for(t, c));
+      };
+      const auto start = in(decayed_parameters, wide);
+      const auto momentum = in(m_hat, wide);
+      const auto divisor = in(denominator, wide);
+      const auto product = times(momentum, update_scale);
+      const auto ratio = aten<"div.Tensor">(full_like(divisor, update_scale), divisor);
+      const auto normal = [&](const Tensor& t) {
+        return both(below(t, inf), negated(below(t, torchlean::min_normal(wide))));
+      };
+      const auto through_ratio = both(negated(normal(product)), normal(ratio));
+      const auto update = [&](double c) {
+        return where(through_ratio, aten<"mul.Tensor">(momentum, times(ratio, c)),
+                     aten<"div.Tensor">(times(product, c), divisor));
+      };
+      const auto whole = update(1.0);
+      return in(where(below(whole, inf), add(start, whole),
+                      times(add(times(start, 0.25), update(0.25)), 4.0)),
+                dtype);
+    }();
+    updated = where(repair, recovered, updated);
   }
   return {std::move(updated), std::move(m), std::move(v)};
 }
@@ -1183,10 +1051,65 @@ Tensor flat_of(const std::vector<Tensor>& parts, const FlatGroup& group) {
 
 }  // namespace
 
-// `mean_update` of `means[i]` and `samples[i]` for every `i`, with one weight. The buffers of one
-// dtype, up to 2^24 bytes together, are updated at once on one flat buffer (`flat_groups`): one
-// sequence of launches instead of one per buffer; a larger buffer is updated alone. The results
-// are parts of that buffer. The operations are elementwise, so every result has the bits of its
+// The entries `start` to `start + length - 1` of the contiguous one-dimensional `flat`, as a view
+// made without a call of the dispatcher (`aoti_torch__reinterpret_tensor`, which adds `start` to the
+// offset of `flat`).
+Tensor part_of(const Tensor& flat, int64_t start, int64_t length) {
+  const int64_t stride = 1;
+  AtenTensorHandle result = nullptr;
+  check(aoti_torch__reinterpret_tensor(flat.get(), 1, &length, &stride, start, &result));
+  return Tensor(result);
+}
+
+namespace {
+
+// The formula on its tensor inputs `input(0, i)`, `input(1, i)`, ... for every `i` in `members`,
+// all of one dtype, by one launch of its kernel over parts, which reads each
+// buffer where it is: `results[i]` for every such `i`. With `shared` the results of up to 2^24
+// bytes together are parts of one new buffer (`flat_groups`), each at a multiple of 512 bytes with
+// zeros between them, and a larger one has a buffer of its own; without, every result does.
+template <typename Input>
+void run_batch(const pointwise::Formula& formula, const std::vector<size_t>& members,
+               const Input& input,
+               const std::vector<uint64_t>& constants, bool shared,
+               std::vector<std::optional<Tensor>>& results) {
+  if (members.empty()) return;
+  std::vector<PointwisePart> parts;
+  uint64_t total = 0;
+  // The copies `readable` makes of a lazily negated or strided operand, held until the launch is
+  // queued.
+  std::vector<Tensor> held;
+  std::vector<Tensor> first;
+  for (const auto i : members) first.push_back(input(0, i));
+  const auto dtype = first[0].scalar_type();
+  const auto element = static_cast<int64_t>(first[0].element_size());
+  for (const auto& group : flat_groups(first, [&](size_t, size_t) { return shared; })) {
+    // A buffer alone gets a result of its own size; a group, one buffer with its padding.
+    const bool alone = group.members.size() == 1;
+    const auto& like = first[group.members[0]];
+    const auto output = alone ? aten<"empty_like">(like)
+                              : aten<"empty.memory_format">({group.total}, options(like));
+    for (size_t k = 0; k < group.members.size(); ++k) {
+      const auto i = members[group.members[k]];
+      const int64_t n = first[group.members[k]].numel();
+      std::vector<const void*> addresses;
+      for (size_t j = 0; j < formula.tensors; ++j)
+        addresses.push_back(held.emplace_back(readable(input(j, i))).const_data_ptr());
+      parts.push_back({total + static_cast<uint64_t>(group.offsets[k]), static_cast<uint64_t>(n),
+                       static_cast<char*>(output.mutable_data_ptr()) + group.offsets[k] * element,
+                       std::move(addresses)});
+      results[i] = alone ? output : part_of(output, group.offsets[k], n);
+    }
+    total += static_cast<uint64_t>(alone ? like.numel() : group.total);
+  }
+  run_pointwise_parts(formula, dtype, parts, total, constants);
+}
+
+}  // namespace
+
+// `mean_update` of `means[i]` and `samples[i]` for every `i`, with one weight: one launch of the
+// kernel of `TorchLean.LibTorch.Pointwise.meanUpdate` per dtype computes every result (`run_batch`,
+// whose results share buffers). The operations are elementwise, so every result has the bits of its
 // own update.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_mean_updates(
     b_lean_obj_arg MeansObj, b_lean_obj_arg SamplesObj, double weight) {
@@ -1196,32 +1119,156 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_mean_updates(
     require(lean_array_size(SamplesObj) == count, "LibTorch running means: count mismatch");
     std::vector<Tensor> means, samples;
     std::vector<std::optional<Tensor>> results(count);
+    std::map<ScalarType, std::vector<size_t>> groups;
     for (size_t i = 0; i < count; ++i) {
       means.push_back(flat(lean_array_get_core(MeansObj, i)));
       samples.push_back(flat(lean_array_get_core(SamplesObj, i)));
       same_size(means[i], samples[i], "LibTorch running means: size mismatch");
+      const auto dtype = means[i].scalar_type();
+      // As for one update, the weight is first rounded to the buffers' dtype.
+      require_weight(rounded(weight, dtype));
+      groups[dtype].push_back(i);
     }
-    // As for one update, the weight is first rounded to the buffers' dtype.
-    const auto update = [weight](const Tensor& mean, const Tensor& sample) {
-      return mean_update(mean, sample, rounded(weight, mean.scalar_type()));
-    };
-    for (const auto& group : flat_groups(means, [](size_t, size_t) { return true; })) {
-      if (group.members.size() == 1) {
-        const auto i = group.members[0];
-        results[i] = update(means[i], samples[i]);
-        continue;
-      }
-      const auto updated = update(flat_of(means, group), flat_of(samples, group));
-      for (size_t k = 0; k < group.members.size(); ++k) {
-        const auto i = group.members[k];
-        results[i] = aten<"narrow">(updated, 0, group.offsets[k], means[i].numel());
-      }
+    for (const auto& [dtype, members] : groups) {
+      run_batch(pointwise::mean_update, members,
+                [&](size_t j, size_t i) -> const Tensor& { return j == 0 ? means[i] : samples[i]; },
+                mean_constants(rounded(weight, dtype), dtype), true, results);
     }
     lean_object* array = lean_alloc_array(count, count);
     for (size_t i = 0; i < count; ++i) lean_array_set_core(array, i, box(std::move(*results[i])));
     return array;
   });
 }
+
+namespace {
+
+// The formula of `pointwise_kernels.h` named `name`, found in a table made on first use.
+const pointwise::Formula& pointwise_named(std::string_view name) {
+  static const auto* const table = [] {
+    auto* made = new std::unordered_map<std::string_view, const pointwise::Formula*>();
+    for (const auto* formula : pointwise::formulas) made->emplace(formula->name, formula);
+    return made;  // never destroyed
+  }();
+  const auto found = table->find(name);
+  TORCHLEAN_CHECK(found != table->end(), "pointwise kernel: no formula named ", name);
+  return *found->second;
+}
+
+}  // namespace
+
+// `Buffer.pointwise`: the formula `NameObj` on the buffers `InputsObj` of one dtype, size and
+// device, with the binary64 values of `ConstantsObj` rounded to that dtype as
+// its constants, by one launch of its kernel (`run_pointwise`).
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_pointwise(
+    b_lean_obj_arg NameObj, b_lean_obj_arg InputsObj, b_lean_obj_arg ConstantsObj) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_pointwise, NameObj, InputsObj, ConstantsObj);
+  return invoke([&]() {
+    const auto& formula = pointwise_named(
+        std::string_view(lean_string_cstr(NameObj), lean_string_size(NameObj) - 1));
+    std::vector<Tensor> inputs;
+    inputs.reserve(lean_array_size(InputsObj));
+    for (size_t i = 0; i < lean_array_size(InputsObj); ++i)
+      inputs.push_back(flat(lean_array_get_core(InputsObj, i)));
+    require(!inputs.empty(), "pointwise kernel: no input");
+    const auto dtype = inputs.front().scalar_type();
+    const auto* values = lean_float_array_cptr(ConstantsObj);
+    std::vector<uint64_t> words;
+    for (size_t k = 0; k < lean_sarray_size(ConstantsObj); ++k)
+      words.push_back(constant_word(rounded(values[k], dtype), dtype));
+    return box(run_pointwise(formula, std::move(inputs), words));
+  });
+}
+
+namespace {
+
+// The arguments that every buffer of one call of an Adam step shares.
+struct AdamConstants {
+  double beta1, one_minus_beta1, beta2, one_minus_beta2, epsilon;
+  std::optional<double> decay;  // none for Adam
+  double update_scale;
+};
+
+using AdamResult = std::tuple<Tensor, Tensor, Tensor>;
+
+// The Adam step of the buffers at every `i`, with the bias-correction denominators
+// `first_denominators[i]` and `second_denominators[i]`: the updated parameters and moments. In
+// binary32 and binary64 the buffers of one dtype and one pair of denominators, bit for bit, take
+// one launch of each of the kernels `adam_first_moment`, `adam_second_moment` and
+// `adam_parameter` of `TorchLean.LibTorch.Pointwise` (`run_batch`). In the 16-bit dtypes the
+// buffers that would share one are updated by `adam_update` on their flat buffer (`flat_of`).
+// Either way the new moments are parts of flat buffers and each updated parameter has a storage of
+// its own, as a replay region needs of the buffers it reads from outside.
+std::vector<AdamResult> adam_batch(const std::vector<Tensor>& parameters,
+    const std::vector<Tensor>& gradients, const std::vector<Tensor>& first_moments,
+    const std::vector<Tensor>& second_moments, const double* first_denominators,
+    const double* second_denominators, const AdamConstants& c) {
+  const size_t count = parameters.size();
+  const auto same_denominators = [&](size_t i, size_t j) {
+    return std::bit_cast<uint64_t>(first_denominators[i]) ==
+               std::bit_cast<uint64_t>(first_denominators[j]) &&
+           std::bit_cast<uint64_t>(second_denominators[i]) ==
+               std::bit_cast<uint64_t>(second_denominators[j]);
+  };
+  std::vector<std::optional<Tensor>> updated(count), m(count), v(count);
+  std::vector<std::vector<size_t>> classes;
+  for (size_t i = 0; i < count; ++i) {
+    const auto dtype = parameters[i].scalar_type();
+    if (sixteen_bit(dtype)) continue;
+    const auto found = std::find_if(classes.begin(), classes.end(), [&](const auto& members) {
+      return parameters[members[0]].scalar_type() == dtype && same_denominators(members[0], i);
+    });
+    (found == classes.end() ? classes.emplace_back() : *found).push_back(i);
+  }
+  for (const auto& members : classes) {
+    const auto dtype = parameters[members[0]].scalar_type();
+    const double d1 = first_denominators[members[0]], d2 = second_denominators[members[0]];
+    // Each constant is rounded once to the dtype; a reciprocal is first formed in binary64.
+    const auto words = [&](std::initializer_list<double> values) {
+      std::vector<uint64_t> out;
+      for (const double value : values) out.push_back(constant_word(rounded(value, dtype), dtype));
+      return out;
+    };
+    const auto with_gradient = [&](const std::vector<Tensor>& moments) {
+      return [&](size_t j, size_t i) -> const Tensor& { return j == 0 ? gradients[i] : moments[i]; };
+    };
+    run_batch(pointwise::adam_first_moment, members, with_gradient(first_moments),
+              words({c.beta1, c.one_minus_beta1}), true, m);
+    run_batch(pointwise::adam_second_moment, members, with_gradient(second_moments),
+              words({c.beta2, c.one_minus_beta2}), true, v);
+    run_batch(pointwise::adam_parameter, members,
+              [&](size_t j, size_t i) -> const Tensor& {
+                return j == 0 ? parameters[i] : j == 1 ? *m[i] : *v[i];
+              },
+              words({1.0 / d1, d1, 1.0 / d2, d2, c.epsilon, c.decay ? 1.0 : 0.0,
+                     c.decay.value_or(0.0), c.update_scale}),
+              false, updated);
+  }
+  for (const auto& group : flat_groups(parameters, same_denominators)) {
+    const auto first = group.members[0];
+    if (!sixteen_bit(parameters[first].scalar_type())) continue;
+    const bool alone = group.members.size() == 1;
+    const auto whole = [&](const std::vector<Tensor>& xs) {
+      return alone ? xs[first] : flat_of(xs, group);
+    };
+    const auto [p, m_flat, v_flat] = adam_update_parts(whole(parameters), whole(gradients),
+        whole(first_moments), whole(second_moments), c.beta1, c.one_minus_beta1, c.beta2,
+        c.one_minus_beta2, first_denominators[first], second_denominators[first], c.epsilon,
+        c.decay, c.update_scale);
+    for (size_t k = 0; k < group.members.size(); ++k) {
+      const auto i = group.members[k];
+      const int64_t n = parameters[i].numel();
+      updated[i] = alone ? p : aten<"clone">(part_of(p, group.offsets[k], n));
+      m[i] = alone ? m_flat : part_of(m_flat, group.offsets[k], n);
+      v[i] = alone ? v_flat : part_of(v_flat, group.offsets[k], n);
+    }
+  }
+  std::vector<AdamResult> results;
+  for (size_t i = 0; i < count; ++i)
+    results.emplace_back(std::move(*updated[i]), std::move(*m[i]), std::move(*v[i]));
+  return results;
+}
+
+}  // namespace
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_adam_step(
     b_lean_obj_arg ParametersObj,
@@ -1242,23 +1289,18 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_adam_step(
     const auto gradient = flat(GradientObj);
     const auto first_moment = flat(FirstMomentObj);
     const auto second_moment = flat(SecondMomentObj);
-    same_size(parameters, gradient, "torchlean_cuda_buffer_adam_step: size mismatch");
-    same_size(parameters, first_moment, "torchlean_cuda_buffer_adam_step: size mismatch");
-    same_size(parameters, second_moment, "torchlean_cuda_buffer_adam_step: size mismatch");
-    auto [updated, m, v] = adam_update_parts(parameters, gradient, first_moment, second_moment,
-        beta1, oneMinusBeta1, beta2, oneMinusBeta2, firstMomentDenominator, secondMomentDenominator,
-        epsilon, decay_of(DecayObj), updateScale);
+    for (const auto* other : {&gradient, &first_moment, &second_moment})
+      same_size(parameters, *other, "torchlean_cuda_buffer_adam_step: size mismatch");
+    auto results = adam_batch({parameters}, {gradient}, {first_moment}, {second_moment},
+        &firstMomentDenominator, &secondMomentDenominator,
+        {beta1, oneMinusBeta1, beta2, oneMinusBeta2, epsilon, decay_of(DecayObj), updateScale});
+    auto& [updated, m, v] = results[0];
     return product(std::move(updated), std::move(m), std::move(v));
   });
 }
 
-// `adam_step` of the buffers at every index `i`, with the two denominators at `i`. The buffers of
-// one dtype and the same denominators, up to 2^24 bytes together, are updated at once on one flat
-// buffer (`flat_groups`), as by `mean_updates`; a larger buffer is updated alone. The moments of
-// the results are parts of the flat moments, which the next step reads where they are; each
-// updated parameter is copied out to a storage of its own, as a replay region needs of the
-// buffers it reads from outside. The operations are elementwise, so every result has the bits of
-// its own update.
+// `adam_step` of the buffers at every index `i`, with the two denominators at `i` (`adam_batch`).
+// The operations are elementwise, so every result has the bits of its own update.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_adam_steps(
     b_lean_obj_arg ParametersObj, b_lean_obj_arg GradientsObj, b_lean_obj_arg FirstMomentsObj,
     b_lean_obj_arg SecondMomentsObj, double beta1, double oneMinusBeta1, double beta2,
@@ -1272,8 +1314,6 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_adam_steps(
                 lean_sarray_size(FirstMomentDenominatorsObj) == count &&
                 lean_sarray_size(SecondMomentDenominatorsObj) == count,
             "torchlean_cuda_buffer_adam_steps: count mismatch");
-    const double* first_denominators = lean_float_array_cptr(FirstMomentDenominatorsObj);
-    const double* second_denominators = lean_float_array_cptr(SecondMomentDenominatorsObj);
     std::vector<Tensor> parameters, gradients, first_moments, second_moments;
     for (size_t i = 0; i < count; ++i) {
       parameters.push_back(flat(lean_array_get_core(ParametersObj, i)));
@@ -1283,43 +1323,13 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_adam_steps(
       for (const auto* other : {&gradients[i], &first_moments[i], &second_moments[i]})
         same_size(parameters[i], *other, "torchlean_cuda_buffer_adam_steps: size mismatch");
     }
-    const auto decay = decay_of(DecayObj);
-    const auto update = [&](const Tensor& p, const Tensor& g, const Tensor& m, const Tensor& v,
-                            size_t i) {
-      return adam_update_parts(p, g, m, v, beta1, oneMinusBeta1, beta2, oneMinusBeta2,
-                         first_denominators[i], second_denominators[i], epsilon, decay,
-                         updateScale);
-    };
-    // Buffers join with the same denominators, bit for bit.
-    const auto same_denominators = [&](size_t i, size_t j) {
-      return std::bit_cast<uint64_t>(first_denominators[i]) ==
-                 std::bit_cast<uint64_t>(first_denominators[j]) &&
-             std::bit_cast<uint64_t>(second_denominators[i]) ==
-                 std::bit_cast<uint64_t>(second_denominators[j]);
-    };
-    std::vector<std::optional<std::tuple<Tensor, Tensor, Tensor>>> results(count);
-    for (const auto& group : flat_groups(parameters, same_denominators)) {
-      const auto first = group.members[0];
-      if (group.members.size() == 1) {
-        results[first] =
-            update(parameters[first], gradients[first], first_moments[first],
-                   second_moments[first], first);
-        continue;
-      }
-      const auto [updated, m, v] =
-          update(flat_of(parameters, group), flat_of(gradients, group),
-                 flat_of(first_moments, group), flat_of(second_moments, group), first);
-      for (size_t k = 0; k < group.members.size(); ++k) {
-        const auto i = group.members[k];
-        const auto part = [&](const Tensor& x) {
-          return aten<"narrow">(x, 0, group.offsets[k], parameters[i].numel());
-        };
-        results[i] = std::make_tuple(aten<"clone">(part(updated)), part(m), part(v));
-      }
-    }
+    auto results = adam_batch(parameters, gradients, first_moments, second_moments,
+        lean_float_array_cptr(FirstMomentDenominatorsObj),
+        lean_float_array_cptr(SecondMomentDenominatorsObj),
+        {beta1, oneMinusBeta1, beta2, oneMinusBeta2, epsilon, decay_of(DecayObj), updateScale});
     lean_object* array = lean_alloc_array(count, count);
     for (size_t i = 0; i < count; ++i) {
-      auto& [updated, m, v] = *results[i];
+      auto& [updated, m, v] = results[i];
       lean_array_set_core(array, i, product(std::move(updated), std::move(m), std::move(v)));
     }
     return array;
@@ -1341,7 +1351,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_flatten(b_lean_obj_arg
       parts.push_back(flat(lean_array_get_core(PartsObj, i)));
       require(parts[i].scalar_type() == parts[0].scalar_type(),
               "torchlean_cuda_buffer_flatten: parts of two dtypes");
-      require(parts[i].get_device_index() == parts[0].get_device_index(),
+      require(parts[i].device() == parts[0].device(),
               "torchlean_cuda_buffer_flatten: parts on two devices");
       group.members.push_back(i);
       group.offsets.push_back(group.total);
@@ -1380,11 +1390,12 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_unflatten(
 
 // The optimizer steps on the host (`Buffer.axpyHost`, `Buffer.adamStepHost`): values held in host
 // memory as the little-endian words of a dtype, the layout of `Buffer.toBytesIO`, updated by the
-// code of `axpy` and of the CUDA Adam step on host tensors. A malformed operand, or the encoded
+// code of `axpy` and of the Adam step on the CPU's tensors. A malformed operand, or the encoded
 // dtype (`scalar_type` rejects it), is an IO error.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_host_axpy(
     b_lean_obj_arg A, b_lean_obj_arg B, uint8_t dtype, double c) {
   return io([&] {
+    on(host_index);
     const auto type = scalar_type(dtype);
     const auto a = host_words(A, type, "host axpy: the bytes are not whole words of the dtype");
     const auto b = host_words(B, type, "host axpy: the bytes are not whole words of the dtype");
@@ -1400,6 +1411,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_host_adam_step(
     double secondMomentDenominator, double epsilon, b_lean_obj_arg DecayObj,
     double updateScale) {
   return io([&] {
+    on(host_index);
     const auto type = scalar_type(dtype);
     const auto words = [&](b_lean_obj_arg bytes) {
       return host_words(bytes, type, "host Adam step: the bytes are not whole words of the dtype");
@@ -1449,7 +1461,12 @@ Tensor device_indices(const std::vector<int64_t>& values, const Tensor& like) {
   return aten<"to.dtype_layout">(host, options(like).dtype(kLong), true, true);
 }
 
-// How a scatter folds its updates into an entry (`ordered_scatter`, `scatter_add_outer`): adds, or
+// The number of a native dtype among the kernels generated for each: 0 to 3.
+size_t format_code(ScalarType dtype) {
+  return dtype == kFloat ? 0 : dtype == kDouble ? 1 : dtype == kHalf ? 2 : 3;
+}
+
+// How a scatter folds its updates into an entry (`scatter_outer`): adds, or
 // takes IEEE 754-2019's maximum or minimum of the running value and the update
 // (`Context.maximum`/`Context.minimum`: a NaN operand gives that NaN quieted, the running value's
 // first, and `+0` is above `-0`).
@@ -1482,7 +1499,7 @@ std::string extremum_source(Fold fold, const std::string& type) {
 // with a CUB reduction at rank one), but its `str reduce` and `Scalar? initial` cannot
 // pass the stable dispatcher, and ATen does not promise the order. A generated kernel therefore
 // folds each column of a segment in one thread, in each of the four native dtypes
-// (`exact::segments`). TorchLeanTest/CUDA/Numerics.lean checks the order.
+// (`exact::segments`). TorchLeanTest.CUDA.Numerics checks the order.
 // The launch does not wait, so a replay region captures it.
 Tensor ordered_segments(const Tensor& data, const std::vector<int64_t>& lengths,
                         double initial = 0.0) {
@@ -1518,8 +1535,10 @@ struct BroadcastShape {
   std::vector<int64_t> input;
   std::vector<int64_t> output;
   std::vector<int64_t> map;
-  std::vector<int64_t> input_permutation;
-  std::vector<int64_t> expanded_input;
+  // The stride with which each output axis reads the row-major input, `0` where it repeats it.
+  std::vector<int64_t> strides;
+  // Whether the output axes read the input's axes in the input's order.
+  bool ordered = true;
 };
 
 BroadcastShape broadcast_shape(b_lean_obj_arg input, b_lean_obj_arg output,
@@ -1533,12 +1552,16 @@ BroadcastShape broadcast_shape(b_lean_obj_arg input, b_lean_obj_arg output,
   require(result.map.size() == result.output.size(),
           "LibTorch kernels: axis map rank mismatch");
   std::vector<bool> seen(result.input.size(), false);
+  std::vector<int64_t> strides(result.input.size(), 1);
+  for (size_t axis = strides.size(); axis-- > 1;)
+    strides[axis - 1] = strides[axis] * result.input[axis];
+  int64_t last = -1;
   for (size_t axis = 0; axis < result.output.size(); ++axis) {
     const int64_t mapped = result.map[axis];
     require(mapped <= static_cast<int64_t>(result.input.size()),
             "LibTorch kernels: broadcast axis out of range");
     if (mapped == 0) {
-      result.expanded_input.push_back(1);
+      result.strides.push_back(0);
       continue;
     }
     const int64_t source = mapped - 1;
@@ -1547,61 +1570,13 @@ BroadcastShape broadcast_shape(b_lean_obj_arg input, b_lean_obj_arg output,
     const int64_t dim = result.input[source];
     require(dim == 1 || dim == result.output[axis],
             "LibTorch kernels: incompatible broadcast dimension");
-    result.input_permutation.push_back(source);
-    result.expanded_input.push_back(dim);
+    result.strides.push_back(dim == 1 ? 0 : strides[source]);
+    result.ordered = result.ordered && last < source;
+    last = source;
   }
   require(std::all_of(seen.begin(), seen.end(), [](bool value) { return value; }),
           "LibTorch kernels: broadcast omits an input axis");
   return result;
-}
-
-// The ordered sum of whole rows with the row indices on the host: row `i` of `values` is added
-// into row `indices[i]` of `base`, the updates of one row in increasing `i` from its base row, one
-// rounding per update (`-0 + x` first, which keeps either zero's sign; a binary16 or bfloat16 sum
-// adds with ATen in the dtype, `ordered_segments`); rows at or past the end are ignored.
-Tensor scatter_rows(const Tensor& base, const Tensor& values,
-                    const std::vector<int64_t>& indices) {
-  auto out = aten<"clone">(base);
-  if (base.numel() == 0 || indices.empty()) return out;
-  std::vector<int64_t> source;
-  source.reserve(indices.size());
-  for (size_t i = 0; i < indices.size(); ++i) {
-    if (indices[i] < base.size(0)) source.push_back(static_cast<int64_t>(i));
-  }
-  if (source.empty()) return out;
-
-  // The indices already live on the host. A stable sort groups updates while
-  // preserving their original order; only touched rows enter the reduction.
-  std::stable_sort(source.begin(), source.end(),
-                   [&](int64_t a, int64_t b) { return indices[a] < indices[b]; });
-  std::vector<int64_t> touched;
-  std::vector<int64_t> lengths;
-  for (int64_t i : source) {
-    if (touched.empty() || touched.back() != indices[i]) {
-      touched.push_back(indices[i]);
-      lengths.push_back(1);  // Each segment begins with its base value.
-    }
-    ++lengths.back();
-  }
-  std::vector<int64_t> order;
-  order.reserve(source.size() + touched.size());
-  int64_t offset = 0;
-  for (size_t group = 0; group < touched.size(); ++group) {
-    order.push_back(static_cast<int64_t>(group));
-    for (int64_t j = 1; j < lengths[group]; ++j) {
-      order.push_back(static_cast<int64_t>(touched.size()) + offset++);
-    }
-  }
-  auto destination = device_indices(touched, base);
-  auto grouped = aten<"cat">(
-      {aten<"index_select">(base, 0, destination),
-       aten<"index_select">(values, 0, device_indices(source, values))}, 0);
-  grouped = aten<"index_select">(grouped, 0, device_indices(order, base));
-  // -0 + base preserves either sign of zero. Starting from +0 would change a
-  // negative-zero base before the first update. Untouched rows remain cloned.
-  auto reduced = ordered_segments(grouped, lengths, -0.0);
-  aten<"index_copy_">(out, 0, destination, reduced);
-  return out;
 }
 
 // The positions `base[i] + rest[j]` of an outer sum, in row-major order of `(i, j)`, on the
@@ -1663,22 +1638,83 @@ Tensor gather_at(const Tensor& input, const Tensor& positions) {
                                     scalar_for(gathered, std::int64_t{0}));
 }
 
-// The entries of the flat `input` at the positions `base[i] + rest[j]`, row-major in `(i, j)`; a
-// position at or past the end reads zero. Every position is formed and checked on the device, so
-// the result is a function of the arrays' sizes and the device values alone.
-Tensor gather_outer(const Tensor& input, b_lean_obj_arg base, b_lean_obj_arg rest) {
-  const int64_t entries = outer_count(base, rest);
-  if (input.numel() == 0 || entries == 0) return aten<"zeros">({entries}, options(input));
-  return gather_at(input, outer_positions(base, rest));
+// The C type of the words of a native dtype of `width` bytes, which a copy moves unchanged.
+std::string word_type(size_t width) {
+  return width == 2 ? "unsigned short" : width == 4 ? "unsigned int" : "unsigned long long";
 }
 
-// The ordered fold on the device: `input` with `values[k]` folded in at `positions[k]` by `fold`,
-// each position folded from its entry of `input` through its updates in increasing `k`, one rounding
-// per update, as `scatter_rows`'s fold of one-entry rows does (`-0 + x` is `x` for every `x`, and an
-// extremum's identity combined with the entry is the entry, a NaN quieted as the first update
-// quiets it anyway, so starting from the entry itself gives the same bits). A stable sort of the
-// positions groups each position's updates in update order, and one thread folds each group.
-// Positions at or past the end are ignored. Binary32 and binary64 only.
+// The entries of the flat `input` at the positions `base[i] + rest[j]`, row-major in `(i, j)`; a
+// position at or past the end reads zero. `index` holds the bases in binary64 (`resident_naturals`)
+// and `rest` goes up through the device cache of constants, each piece clamped to 2^62 - 1 as
+// `outer_positions` clamps it. One generated kernel forms, checks and reads every position on the
+// device, thread `k` the position of entry `k`, and copies the word there (zero bits, `+0`, past the
+// end), so the result is a function of the arrays' sizes and the device values alone.
+Tensor gather_outer(const Tensor& input, const Tensor& index, b_lean_obj_arg rest) {
+  const auto entries = static_cast<int64_t>(element_count(
+      {index.numel(), static_cast<int64_t>(lean_array_size(rest))}));
+  if (input.numel() == 0 || entries == 0) return aten<"zeros">({entries}, options(input));
+  const auto b = aten<"contiguous">(index);
+  const auto r = cached_naturals(rest, kLong);
+  const auto x = aten<"contiguous">(torchlean::reshape(input, {input.numel()}));
+  auto out = aten<"empty.memory_format">({entries}, options(input));
+  const size_t width = x.element_size();
+  const auto& source = kernel_text_of<9>(width, [&]() -> std::string {
+    const auto word = word_type(width);
+    return "extern \"C\" __global__ void torchlean_kernel(const " + word +
+      "* x, const double* base, const long long* rest, " + word +
+      "* out, unsigned long long count, unsigned long long r, unsigned long long n) {\n"
+      "  const unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
+      "  if (k >= n) return;\n"
+      "  const unsigned long long top = (1ULL << 62) - 1, i = r == 1 ? k : k / r;\n"
+      "  const unsigned long long a = (unsigned long long)base[i];\n"
+      "  const unsigned long long c = (unsigned long long)rest[k - i * r];\n"
+      "  const unsigned long long p = (a < top ? a : top) + (c < top ? c : top);\n"
+      "  out[k] = p < count ? x[p] : (" + word + ")0;\n"
+      "}\n";
+  });
+  const auto n = static_cast<uint64_t>(entries);
+  std::vector<launch> launches{{n, {address(x), address(b), address(r),
+                                    reinterpret_cast<uint64_t>(out.mutable_data_ptr()),
+                                    static_cast<uint64_t>(x.numel()),
+                                    static_cast<uint64_t>(r.numel()), n}}};
+  enqueue_rows(source, launches, {x, b, r, out});
+  return out;
+}
+
+// Whether no two of the positions `base[i] + rest[j]` with other `(base[i], j)` are equal, by a
+// condition the arrays show in one reading: the offsets increase and span less than the greatest
+// common divisor of the bases' differences, so the positions of two unequal bases lie in disjoint
+// ranges. The whole slices of a gather along the leading axes, and a single offset, meet it.
+bool ranges_disjoint(b_lean_obj_arg base, b_lean_obj_arg rest) {
+  const auto b = clamped_naturals(base), r = clamped_naturals(rest);
+  for (size_t j = 1; j < r.size(); ++j)
+    if (r[j] <= r[j - 1]) return false;
+  if (r.size() <= 1) return true;
+  const int64_t reach = r.back() - r.front();
+  int64_t divisor = 0;
+  for (const int64_t p : b) {
+    divisor = std::gcd(divisor, p - b.front());
+    if (divisor != 0 && divisor <= reach) return false;
+  }
+  return true;
+}
+
+// The plan of the scatters at the positions `base[i] + rest[j]`: a `[2, m]` tensor in binary64 with
+// the scattered runs' positions in increasing order and the update run each came from, equal
+// positions in update order (a stable sort). A run is the `R` updates of a base where the bases'
+// ranges are disjoint (`ranges_disjoint`), so `m` is the number of bases, and else one update, `m`
+// the number of positions. It depends on the arrays alone, so it is made once for index data that
+// do not change (`resident_derived`).
+Tensor scatter_plan(b_lean_obj_arg base, b_lean_obj_arg rest) {
+  return resident_derived(base, rest, [&] {
+    const auto positions = ranges_disjoint(base, rest) ? upload_naturals(base, kLong)
+                                                       : outer_positions(base, rest);
+    const auto [sorted, order] = aten<"sort.stable">(positions, true, 0, false);
+    return aten<"to.dtype">(
+        aten<"cat">({aten<"unsqueeze">(sorted, 0), aten<"unsqueeze">(order, 0)}, 0), kDouble);
+  });
+}
+
 // A kernel that reads the updates `values` with the C type of `input` needs both of one dtype on
 // one device; a raw call with other buffers is an error, not a misread.
 void require_companion(const Tensor& input, const Tensor& values, const char* what) {
@@ -1686,143 +1722,76 @@ void require_companion(const Tensor& input, const Tensor& values, const char* wh
           what);
 }
 
-Tensor ordered_scatter(const Tensor& input, const Tensor& values, const Tensor& positions,
-                       Fold fold = Fold::sum) {
-  require(native_real(input.scalar_type()) && !sixteen_bit(input.scalar_type()),
-          "LibTorch kernels: the ordered scatter needs a binary32 or binary64 input");
-  require_companion(input, values,
-                    "LibTorch kernels: a scatter's updates need the dtype and device of its input");
-  const int64_t count = input.numel();
-  const auto x = aten<"contiguous">(torchlean::reshape(input, {count}));
-  const auto v = aten<"contiguous">(torchlean::reshape(values, {values.numel()}));
-  const auto order = aten<"argsort.stable">(positions, true, 0, false);
-  const auto sorted = aten<"contiguous">(aten<"index_select">(positions, 0, order));
-  auto out = aten<"clone">(x);
-  const std::string type = x.scalar_type() == kFloat ? "float" : "double";
-  const std::string step =
-      fold == Fold::sum ? "sum + values[order[j]]" : "combine(sum, values[order[j]])";
-  const size_t source_key = static_cast<size_t>(fold) * 2 + (x.scalar_type() == kFloat ? 0 : 1);
-  const auto& source = kernel_text_of<6>(source_key, [&]() -> std::string {
-    return (fold == Fold::sum ? std::string() : extremum_source(fold, type)) +
-      "extern \"C\" __global__ void torchlean_kernel(const " + type +
-      "* base, const " + type + "* values, const long long* sorted, const long long* order, " +
-      type + "* out, unsigned long long count, unsigned long long n) {\n"
-      "  unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
-      "  if (k >= n) return;\n"
-      "  long long p = sorted[k];\n"
-      "  if (p < 0 || (unsigned long long)p >= count || (k > 0 && sorted[k - 1] == p)) return;\n"
-      "  " + type + " sum = base[p];\n"
-      "  for (unsigned long long j = k; j < n && sorted[j] == p; ++j)\n"
-      "    sum = " + step + ";\n"
-      "  out[p] = sum;\n"
-      "}\n";
-  });
-  const auto n = static_cast<uint64_t>(positions.numel());
-  std::vector<launch> launches{{n, {reinterpret_cast<uint64_t>(x.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(v.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(sorted.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(order.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(out.mutable_data_ptr()),
-                                    static_cast<uint64_t>(count), n}}};
-  enqueue_rows(source, launches, {x, v, sorted, order, out});
-  return out;
-}
-
 // The flat `input` with update `values[i * R + j]` folded in at position `base[i] + rest[j]` by
-// `fold` (`Fold::sum` adding), in that order; positions at or past the end are ignored. The device
-// forms the positions. A sum without deterministic reductions adds with atomics; with them, and for
-// every other fold, each position folds its updates in update order (`ordered_scatter`). A binary16
-// or bfloat16 ordered sum reads the positions on the host for `scatter_rows`'s sum of one-entry
-// rows, each piece clamped as `outer_positions` clamps it (`clamped_naturals`), which no replay can
-// capture, so it refuses a replay region; a binary16 or bfloat16 extremum
-// never reaches it (`scatter_extremum_outer` runs those in binary32).
-Tensor scatter_add_outer(const Tensor& input, const Tensor& values, b_lean_obj_arg base,
-                         b_lean_obj_arg rest, Fold fold = Fold::sum) {
-  const int64_t count = input.numel();
-  const int64_t entries = outer_count(base, rest);
-  if (count == 0 || entries == 0) return aten<"clone">(torchlean::reshape(input, {count}));
-  if (fold != Fold::sum || unstable::deterministic()) {
-    if (!sixteen_bit(input.scalar_type()))
-      return ordered_scatter(input, values, outer_positions(base, rest), fold);
-    require(fold == Fold::sum, "scatter_add_outer: a binary16 or bfloat16 extremum");
-    if (replay::region)
-      replay::unreplayable("scatter_add_outer: an ordered binary16 or bfloat16 scatter");
-    const auto b = clamped_naturals(base);
-    const auto r = clamped_naturals(rest);
-    std::vector<int64_t> positions;
-    positions.reserve(static_cast<size_t>(entries));
-    for (const int64_t i : b)
-      for (const int64_t j : r) positions.push_back(i + j);
-    return torchlean::reshape(scatter_rows(torchlean::reshape(input, {count, 1}),
-                                        torchlean::reshape(values, {entries, 1}), positions),
-                           {count});
-  }
-  // One slot past the end takes the updates of the positions out of range.
-  auto out = aten<"cat">({torchlean::reshape(input, {count}), aten<"zeros">({1}, options(input))}, 0);
-  const auto positions = outer_positions(base, rest);
-  aten<"scatter_add_">(out, 0, aten<"minimum">(positions, scalar_for(positions, count)),
-                       torchlean::reshape(values, {entries}));
-  return aten<"clone">(aten<"narrow">(out, 0, 0, count));
-}
-
-// The flat `input` with each update `values[i * R + j]` folded into the entry at position
-// `base[i] + rest[j]` by IEEE maximum (`fold` `Fold::maximum`) or minimum (`Fold::minimum`), as
-// `Context.maximum`/`Context.minimum` (`extremum_source`); positions at or past the end are ignored.
-// The device forms the positions, so no position is read on the host. With deterministic
-// reductions each entry folds its updates in update order from its base entry
-// (`scatter_add_outer`'s ordered path), the order of `Tensor.scatter`. Without them each update
-// thread folds itself in with a compare-and-swap loop: the extremum of the entry and its updates is
-// then the same value in every order, and only the payload of a NaN result can depend on the
-// order. A 16-bit input runs in binary32 (exact, since each result is an operand).
-Tensor scatter_extremum_outer(const Tensor& input, const Tensor& values, b_lean_obj_arg base,
-                              b_lean_obj_arg rest, Fold fold) {
-  const int64_t count = input.numel();
-  const int64_t entries = outer_count(base, rest);
+// `fold`, IEEE addition in the format or the maximum or minimum of `Context.maximum` and
+// `Context.minimum` (`extremum_source`): each position folds from its entry of `input` through its
+// updates in the row-major order of `(i, j)`, one rounding per update, the order of
+// `Tensor.scatter`, and positions at or past the end are ignored. `plan` is `scatter_plan`'s of the
+// arrays: the updates of a position are one segment of its runs, and one thread folds each segment,
+// with no atomic operation, so the result does not depend on the device's schedule. A 16-bit
+// extremum runs in binary32 (exact, since each result is an operand).
+Tensor scatter_outer(const Tensor& input, const Tensor& values, const Tensor& plan,
+                     b_lean_obj_arg rest, Fold fold) {
   const auto dtype = input.scalar_type();
-  require(native_real(dtype), "LibTorch kernels: a scatter extremum needs a native real input");
+  require(native_real(dtype), "LibTorch kernels: a scatter needs a native real input");
   require_companion(input, values,
                     "LibTorch kernels: a scatter's updates need the dtype and device of its input");
-  if (sixteen_bit(dtype))
-    return aten<"to.dtype">(scatter_extremum_outer(aten<"to.dtype">(input, kFloat),
-                                                   aten<"to.dtype">(values, kFloat), base, rest,
-                                                   fold),
-                            dtype);
-  if (unstable::deterministic()) return scatter_add_outer(input, values, base, rest, fold);
-  auto out = aten<"clone">(torchlean::reshape(input, {count}));
+  if (fold != Fold::sum && sixteen_bit(dtype))
+    return through_binary32(input, [&](const Tensor& x) {
+      return scatter_outer(x, aten<"to.dtype">(values, kFloat), plan, rest, fold);
+    });
+  const int64_t count = input.numel(), entries = values.numel();
+  const auto x = aten<"contiguous">(torchlean::reshape(input, {count}));
+  auto out = aten<"clone">(x);
   if (count == 0 || entries == 0) return out;
-  const auto positions = outer_positions(base, rest);
-  const auto x = aten<"contiguous">(torchlean::reshape(values, {entries}));
-  const bool single = dtype == kFloat;
-  const std::string type = single ? "float" : "double";
-  const std::string word = single ? "unsigned int" : "unsigned long long";
-  const std::string bits = single ? "__float_as_uint" : "(unsigned long long)__double_as_longlong";
-  const std::string back = single ? "__uint_as_float" : "__longlong_as_double";
-  const size_t source_key = static_cast<size_t>(fold) * 2 + (single ? 0 : 1);
-  const auto& source = kernel_text_of<6>(source_key, [&]() -> std::string {
-    return extremum_source(fold, type) +
-      "extern \"C\" __global__ void torchlean_kernel(const " + type +
-      "* values, const long long* positions, " + type +
-      "* out, unsigned long long count, unsigned long long n) {\n"
-      "  unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;\n"
-      "  if (index >= n) return;\n"
-      "  long long p = positions[index];\n"
-      "  if (p < 0 || (unsigned long long)p >= count) return;\n"
-      "  " + word + "* address = (" + word + "*)(out + p);\n"
-      "  " + word + " old = *address, assumed;\n"
-      "  do {\n"
-      "    assumed = old;\n"
-      "    " + word + " next = " + bits + "(combine(" + back + "(assumed), values[index]));\n"
-      "    if (next == assumed) return;\n"
-      "    old = atomicCAS(address, assumed, next);\n"
-      "  } while (assumed != old);\n"
-      "}\n";
+  const auto v = aten<"contiguous">(torchlean::reshape(values, {entries}));
+  const auto runs = aten<"contiguous">(plan);
+  const int64_t m = runs.size(1);
+  // The offsets of a run of more than one update.
+  const bool rows = m != entries;
+  const auto r = cached_naturals(rest, kLong);
+  require(m * (rows ? r.numel() : 1) == entries,
+          "LibTorch kernels: a scatter's plan is not its positions'");
+  const std::string type = dtype == kFloat ? "float" : "double";
+  const auto& source =
+      kernel_text_of<12>(static_cast<size_t>(fold) * 4 + format_code(dtype), [&] {
+    const bool single = dtype == kFloat;
+    const std::string bits = single ? "__float_as_uint" : "(Word)__double_as_longlong";
+    const std::string back = single ? "__uint_as_float" : "__longlong_as_double";
+    return exact::word_source(dtype,
+        (fold == Fold::sum
+             ? std::string("#define TL_FOLD wordPlus\n")
+             : extremum_source(fold, type) + "__device__ Word TL_FOLD(Word a, Word b) { return " +
+                   bits + "(combine(" + back + "(a), " + back + "(b))); }\n") + R"CUDA(
+// Thread `(k, j)` folds the updates of offset `j` of the segment of runs that starts at `k`.
+extern "C" __global__ void torchlean_kernel(
+    const Word* x, const Word* values, const double* positions, const double* order,
+    const long long* rest, Word* out, unsigned long long count, unsigned long long m,
+    unsigned long long r, unsigned long long offsets) {
+  const unsigned long long t = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= m * r) return;
+  const unsigned long long k = r == 1 ? t : t / r, j = t - k * r;
+  const double at = positions[k];
+  if (at >= (double)count || (k > 0 && positions[k - 1] == at)) return;
+  const unsigned long long offset = offsets ? (unsigned long long)rest[j] : 0;
+  if (offset >= count || (unsigned long long)at + offset >= count) return;
+  const unsigned long long p = (unsigned long long)at + offset;
+  Word acc = x[p];
+  for (unsigned long long i = k; i < m && positions[i] == at; ++i)
+    acc = TL_FOLD(acc, values[(unsigned long long)order[i] * r + j]);
+  out[p] = acc;
+}
+)CUDA");
   });
-  const auto n = static_cast<uint64_t>(entries);
-  std::vector<launch> launches{{n, {reinterpret_cast<uint64_t>(x.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(positions.const_data_ptr()),
-                                    reinterpret_cast<uint64_t>(out.mutable_data_ptr()),
-                                    static_cast<uint64_t>(count), n}}};
-  enqueue_rows(source, launches, {x, positions, out});
+  // A plan of one run for each base with one offset still adds that offset.
+  const bool offset = rows || r.numel() == 1;
+  const uint64_t length = rows ? static_cast<uint64_t>(r.numel()) : 1;
+  std::vector<launch> launches{{static_cast<uint64_t>(m) * length,
+      {address(x), address(v), address(runs),
+       address(runs) + static_cast<uint64_t>(m) * sizeof(double), address(r),
+       reinterpret_cast<uint64_t>(out.mutable_data_ptr()), static_cast<uint64_t>(count),
+       static_cast<uint64_t>(m), length, offset ? uint64_t{1} : 0}}};
+  enqueue_rows(source, launches, {x, v, runs, r, out});
   return out;
 }
 
@@ -1883,14 +1852,18 @@ Tensor inverse_real_fft(b_lean_obj_arg input, uint32_t batch, uint32_t n, bool n
   auto packed = checked(input, {batch, n / 2 + 1, 2});
   element_count({batch, n});
   if (batch == 0) return aten<"empty.memory_format">({0}, options(packed));
-  auto spectrum = aten<"clone">(aten<"view_as_complex">(aten<"contiguous">(packed)));
-  real_endpoints(spectrum, n, 1);
-  // Explicit n distinguishes odd/even lengths with the same half-spectrum shape.
-  // The unnormalized transform avoids scaling large spectra up or tiny outputs down.
-  // fft_irfft(spectrum, n, 1, norm) with norm "backward" or "forward", whose `str? norm` the
-  // stable dispatcher cannot pass: on a spectrum of n / 2 + 1 entries it is _fft_c2r with
-  // normalization 2 (divide by n) or 0 (none).
-  return aten<"_fft_c2r">(spectrum, {1}, normalized ? 2 : 0, n);
+  // ATen's complex transform has no bfloat16 and, in binary16, only lengths a power of two on
+  // CUDA and none on the CPU, so a 16-bit spectrum is transformed in binary32.
+  return through_binary32(packed, [&](const Tensor& parts) {
+    auto spectrum = aten<"clone">(aten<"view_as_complex">(aten<"contiguous">(parts)));
+    real_endpoints(spectrum, n, 1);
+    // Explicit n distinguishes odd/even lengths with the same half-spectrum shape.
+    // The unnormalized transform avoids scaling large spectra up or tiny outputs down.
+    // fft_irfft(spectrum, n, 1, norm) with norm "backward" or "forward", whose `str? norm` the
+    // stable dispatcher cannot pass: on a spectrum of n / 2 + 1 entries it is _fft_c2r with
+    // normalization 2 (divide by n) or 0 (none).
+    return aten<"_fft_c2r">(spectrum, {1}, normalized ? 2 : 0, n);
+  });
 }
 
 // Evaluate h[t] = a[t] h[t-1] + b[t] left to right with one rounded product and one rounded sum
@@ -2020,15 +1993,53 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_argmax_mask_by_row(
   });
 }
 
+// The C type `Key` of `order_keys` of `dtype`, 64 bits for binary64 and else 32.
+static std::string key_type(ScalarType dtype) {
+  return std::string("typedef ") + (dtype == kDouble ? "long long" : "int") + " Key;";
+}
+
+// Integers in the order of the entries of `x`: below, equal and above as the entries are, both zeros
+// equal, and every NaN, whatever its sign, equal to the others and above every number, or below
+// every number without `nan_above`. They are the entry's magnitude bits with its sign, 32-bit
+// integers for the formats of up to 32 bits and 64-bit ones for binary64, so a stable sort of them
+// sorts the entries as `Tensor.sort` orders them, in one sort. The launch does not wait.
+static Tensor order_keys(const Tensor& x, bool nan_above) {
+  const auto dtype = x.scalar_type();
+  require(native_real(dtype), "LibTorch kernels: a sort needs a native real input");
+  const auto input = aten<"contiguous">(x);
+  const bool wide = dtype == kDouble;
+  auto keys = aten<"empty.memory_format">(input.sizes(), options(input).dtype(wide ? kLong : kInt));
+  const auto n = static_cast<uint64_t>(input.numel());
+  if (n == 0) return keys;
+  const auto& source = kernel_text_of<4>(format_code(dtype), [&] {
+    return exact::word_source(dtype, key_type(dtype) + R"CUDA(
+extern "C" __global__ void torchlean_kernel(const Word* x, Key* keys, unsigned long long nanAbove,
+                                            unsigned long long n) {
+  const unsigned long long k = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (k >= n) return;
+  // The largest magnitude bits, above the infinity's, are a NaN's.
+  const Key top = (Key)((1ULL << (TL_E + TL_F)) - 1);
+  const Key infinity = (Key)(((1ULL << TL_E) - 1) << TL_F);
+  const Key magnitude = (Key)x[k] & top;
+  const bool negative = (x[k] >> (TL_E + TL_F)) & 1;
+  keys[k] = magnitude > infinity ? (nanAbove ? top : -top) : negative ? -magnitude : magnitude;
+}
+)CUDA");
+  });
+  std::vector<launch> launches{{n, {address(input), reinterpret_cast<uint64_t>(keys.mutable_data_ptr()),
+                                    nan_above ? uint64_t{1} : 0, n}}};
+  enqueue_rows(source, launches, {input, keys});
+  return keys;
+}
+
 // One for the entries of each row that fewer than k entries of the row beat, zero elsewhere
 // (`MoE.isKept`): x_j ranks above x_i when x_j > x_i, or when x_i is NaN and x_j is not
 // (`MoE.above`), and entry j beats entry i when x_j ranks above x_i, or when neither ranks above
 // the other and j < i. That keeps min(k, cols) entries, NaN last. The order of "beats" is the
-// stable ascending sort of -x: -x_j < -x_i exactly when x_j > x_i, a NaN sorts after every number,
-// equal keys (`0` and `-0` among them) and NaNs keep their index order, so the entries the mask
-// keeps are the first k of that sort. One sort per row, O(cols log cols), in place of the cols^2
-// comparisons of each entry with every other. Replayable: device operations only, as
-// `argmax_mask_by_row`.
+// stable descending sort of the entries' keys with every NaN below every number (`order_keys`), so
+// the entries the mask keeps are the first k of that sort: one sort per row, O(cols log cols), in
+// place of the cols^2 comparisons of each entry with every other. Replayable: device operations
+// only, as `argmax_mask_by_row`.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_top_k_mask_by_row(
     b_lean_obj_arg input, uint32_t rows, uint32_t cols, uint32_t k) {
   TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_top_k_mask_by_row, input, rows, cols, k);
@@ -2037,11 +2048,90 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_top_k_mask_by_row(
     auto mask = aten<"zeros_like">(x);
     const int64_t kept = std::min<int64_t>(k, cols);
     if (rows == 0 || kept == 0) return box(std::move(mask));
-    const auto order = aten<"argsort.stable">(aten<"neg">(x), true, 1, false);
-    const auto first = aten<"slice.Tensor">(order, 1, 0, kept, 1);
+    const auto order = aten<"sort.stable">(order_keys(x, false), true, 1, true);
+    const auto first = aten<"slice.Tensor">(std::get<1>(order), 1, 0, kept, 1);
     // scatter_.src with ones, as scatter_.value with 1 (see log_normalizer).
     aten<"scatter_.src">(mask, 1, first, aten<"ones">(first.sizes(), options(x)));
     return box(std::move(mask));
+  });
+}
+
+// The entries of the contiguous `[outer, n, inner]` input that the first `k` positions along the
+// middle axis of a stable sort of its keys name, and those positions in binary64, exact below 2^53:
+// `keys` and `order` are the sort's of `order_keys`. A number other than a zero is its key's bits, so
+// only a zero, whose sign the key does not hold, and a NaN are read from the input.
+static std::tuple<Tensor, Tensor> sorted_entries(const Tensor& input, const Tensor& keys,
+                                                 const Tensor& order, int64_t k) {
+  const auto dtype = input.scalar_type();
+  const int64_t outer = input.size(0), n = input.size(1), inner = input.size(2);
+  auto values = aten<"empty.memory_format">({outer, k, inner}, options(input));
+  auto indices = aten<"empty.memory_format">({outer, k, inner}, options(input).dtype(kDouble));
+  const auto entries = static_cast<uint64_t>(values.numel());
+  if (entries == 0) return {values, indices};
+  const auto from = aten<"contiguous">(keys), at = aten<"contiguous">(order);
+  const auto& source = kernel_text_of<4>(format_code(dtype), [&] {
+    return exact::word_source(dtype, key_type(dtype) + R"CUDA(
+extern "C" __global__ void torchlean_kernel(const Word* x, const Key* keys, const long long* order,
+                                            Word* values, double* indices, unsigned long long n,
+                                            unsigned long long k, unsigned long long inner,
+                                            unsigned long long entries) {
+  const unsigned long long t = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= entries) return;
+  const unsigned long long row = t / inner, i = t - row * inner, o = row / k, j = row - o * k;
+  const unsigned long long from = (o * n + j) * inner + i;
+  const Key top = (Key)((1ULL << (TL_E + TL_F)) - 1), key = keys[from];
+  const Key magnitude = key < 0 ? -key : key;
+  const long long p = order[from];
+  indices[t] = (double)p;
+  values[t] = key == 0 || magnitude == top
+                  ? x[(o * n + (unsigned long long)p) * inner + i]
+                  : (Word)((unsigned long long)magnitude |
+                           (key < 0 ? 1ULL << (TL_E + TL_F) : 0ULL));
+}
+)CUDA");
+  });
+  std::vector<launch> launches{{entries,
+      {address(input), address(from), address(at),
+       reinterpret_cast<uint64_t>(values.mutable_data_ptr()),
+       reinterpret_cast<uint64_t>(indices.mutable_data_ptr()), static_cast<uint64_t>(n),
+       static_cast<uint64_t>(k), static_cast<uint64_t>(inner), entries}}};
+  enqueue_rows(source, launches, {input, from, at, values, indices});
+  return {values, indices};
+}
+
+// `LibTorch.Buffer.sortAxis`: the first `k` positions of the stable sort of the `(outer, n, inner)`
+// fibers of the input along the middle axis in `Tensor.sort`'s order: ascending, the entries that
+// equal themselves increasing and then the NaNs, or descending, the NaNs and then the decreasing
+// entries, equal entries (`-0` and `0` among them) and NaNs in index order: ATen's stable sort of the
+// entries' integer keys (`order_keys`), then the entries and indices of those positions
+// (`sorted_entries`). Replayable: device operations only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_sort_axis(
+    b_lean_obj_arg input, uint32_t outer, uint32_t n, uint32_t inner, uint32_t k,
+    uint8_t descending) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_sort_axis, input, outer, n, inner, k, descending);
+  return invoke([&] {
+    require(k <= n, "sortAxis: more positions than the axis has");
+    const auto x = aten<"contiguous">(checked(input, {outer, n, inner}));
+    const auto [keys, order] = aten<"sort.stable">(order_keys(x, true), true, 1, descending != 0);
+    auto [values, indices] = sorted_entries(x, keys, order, k);
+    return product(std::move(values), std::move(indices));
+  });
+}
+
+// `LibTorch.Buffer.sortAxisBackward`: zeros of the `(outer, n, inner)` layout with each entry of the
+// `(outer, k, inner)` cotangent at the index along the middle axis that `sort_axis` returned for it
+// (`order`, in binary64, distinct along each fiber), a copy. Replayable: device operations only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_sort_axis_bwd(
+    b_lean_obj_arg gradient, b_lean_obj_arg order, uint32_t outer, uint32_t k, uint32_t inner,
+    uint32_t n) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_sort_axis_bwd, gradient, order, outer, k, inner, n);
+  return invoke([&] {
+    require(k <= n, "sortAxisBackward: more kept entries than the axis has");
+    const auto g = checked(gradient, {outer, k, inner});
+    const auto positions = aten<"to.dtype">(checked(order, {outer, k, inner}), kLong);
+    auto result = aten<"zeros">({static_cast<int64_t>(outer), n, inner}, options(g));
+    if (g.numel() != 0) aten<"scatter_.src">(result, 1, positions, g);
+    return box(std::move(result));
   });
 }
 
@@ -2195,78 +2285,6 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_div_count(
 // ATen's composite of the same normalization, in the same dtype, without contraction
 // (`--fmad=false`).
 
-// The device scalars of `dtype`: its storage type `S`, the type `C` ATen computes it in (binary32
-// for binary16 and bfloat16, its opmath type), `load` and `store` between them, `R`, which rounds a
-// `C` result to the dtype as ATen rounds the result of each operation, `of_double`, the rounding of
-// a host binary64 constant (`Buffer.full`, through binary32 for a 16-bit dtype as `c10::Half` and
-// `c10::BFloat16` convert), `count_quotient`, `divide_by_count`'s exact quotient rounded once, and
-// `A`, the type a kernel's row sums accumulate in before each is rounded to the dtype: binary64 for
-// binary32 and binary64, binary32 (`C`) for the 16-bit dtypes.
-static std::string normalization_scalars(ScalarType dtype) {
-  // Binary64 and binary32 compute in their own type; the quotient of binary32 is the binary64
-  // quotient rounded once, and of binary64 the binary64 quotient itself.
-  if (dtype == kDouble || dtype == kFloat) {
-    return std::string("typedef ") + (dtype == kDouble ? "double" : "float") + R"CUDA( S;
-typedef S C;
-typedef double A;
-__device__ __forceinline__ C load(S x) { return x; }
-__device__ __forceinline__ S store(C x) { return x; }
-__device__ __forceinline__ C R(C x) { return x; }
-__device__ __forceinline__ C of_double(double x) { return (C)x; }
-__device__ __forceinline__ C count_quotient(C s, double n) { return (C)((double)s / n); }
-)CUDA";
-  }
-  // Round to nearest, ties to even, from binary32; a NaN stays a quiet NaN with its sign.
-  const std::string conversions = dtype == kHalf ? R"CUDA(
-__device__ __forceinline__ unsigned short to16(float f) {
-  const unsigned int x = __float_as_uint(f), sign = (x >> 16) & 0x8000u, a = x & 0x7fffffffu;
-  if (a > 0x7f800000u) return (unsigned short)(sign | 0x7e00u | ((a >> 13) & 0x3ffu));
-  if (a >= 0x477ff000u) return (unsigned short)(sign | 0x7c00u);
-  if (a < 0x38800000u)
-    return (unsigned short)(sign | (unsigned int)rintf(__uint_as_float(a) * 16777216.0f));
-  const unsigned int r = a + 0xfffu + ((a >> 13) & 1u) - 0x38000000u;
-  return (unsigned short)(sign | (r >> 13));
-}
-__device__ __forceinline__ float from16(unsigned short h) {
-  const unsigned int sign = ((unsigned int)h & 0x8000u) << 16, e = (h >> 10) & 0x1fu,
-                     m = h & 0x3ffu;
-  if (e == 0) {
-    const float v = (float)m * 5.9604644775390625e-8f;
-    return sign ? -v : v;
-  }
-  if (e == 31) return __uint_as_float(sign | 0x7f800000u | (m << 13));
-  return __uint_as_float(sign | ((e + 112u) << 23) | (m << 13));
-}
-)CUDA"
-                                                   : R"CUDA(
-__device__ __forceinline__ unsigned short to16(float f) {
-  const unsigned int x = __float_as_uint(f);
-  if ((x & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((x >> 16) | 0x40u);
-  return (unsigned short)((x + 0x7fffu + ((x >> 16) & 1u)) >> 16);
-}
-__device__ __forceinline__ float from16(unsigned short h) {
-  return __uint_as_float((unsigned int)h << 16);
-}
-)CUDA";
-  return conversions + R"CUDA(
-typedef unsigned short S;
-typedef float C;
-typedef float A;
-__device__ __forceinline__ C load(S x) { return from16(x); }
-__device__ __forceinline__ S store(C x) { return to16(x); }
-__device__ __forceinline__ C R(C x) { return from16(to16(x)); }
-__device__ __forceinline__ C of_double(double x) { return R((float)x); }
-__device__ __forceinline__ C count_quotient(C s, double n) {
-  const double wide = (double)s;
-  float r = (float)(wide / n);
-  const double residual = wide - (double)r * n;
-  if (isfinite(residual) && residual != 0.0 && (__float_as_uint(r) & 1u) == 0u)
-    r = nextafterf(r, residual > 0.0 ? __int_as_float(0x7f800000) : __int_as_float(0xff800000));
-  return R(r);
-}
-)CUDA";
-}
-
 // The block reductions of the row kernels, for blocks of a power-of-two width, in one fixed tree
 // (`block_reduce`, with the combiner `f`): the sum of the threads' values and their largest
 // (`larger`, which the kernels also call per thread), with a NaN skipped (`skip`) or kept. Every
@@ -2330,7 +2348,7 @@ static std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_rows(
   const auto scale = aten<"empty_like">(r);
   const size_t source_key = static_cast<size_t>(x.scalar_type());
   const auto& source = kernel_text_of<32>(source_key, [&]() -> std::string {
-    return normalization_scalars(x.scalar_type()) + normalization_reductions +
+    return kernel_scalars(x.scalar_type()) + normalization_reductions +
       R"CUDA(
 extern "C" __global__ void torchlean_kernel(const S* x, const S* root, S* xhat, S* flag,
     S* inverse, S* scale_out, unsigned long long epsilon_bits, unsigned long long outer, unsigned long long channels, unsigned long long inner) {
@@ -2361,7 +2379,7 @@ extern "C" __global__ void torchlean_kernel(const S* x, const S* root, S* xhat, 
     squares = squares + (A)R(scaled * scaled);
   }
   const C mean_square = count_quotient(R((C)block_sum(squares, sums)), (double)n);
-  const C epsilon = of_double(__longlong_as_double((long long)epsilon_bits));
+  const C epsilon = (C)__longlong_as_double((long long)epsilon_bits);
   const C stabilizer = R(R(epsilon / scale) / scale);
   const C deviation = R(sqrt(R(mean_square + stabilizer)));
   for (unsigned long long j = threadIdx.x; j < n; j += lanes) {
@@ -2379,7 +2397,7 @@ extern "C" __global__ void torchlean_kernel(const S* x, const S* root, S* xhat, 
   std::vector<launch> launches{
       {static_cast<uint64_t>(channels) * thread_lanes,
        {address(x), address(r), address(xhat), address(flag), address(inverse), address(scale),
-        double_bits(epsilon), outer, channels, inner}}};
+        double_bits(rounded(epsilon, x.scalar_type())), outer, channels, inner}}};
   enqueue_rows(source, launches, {x, r, xhat, flag, inverse, scale});
   return {flag, xhat, inverse, scale};
 }
@@ -2433,7 +2451,7 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_batch_norm_rows_bwd(
     const auto dgamma = aten<"empty_like">(weight);
     const auto dbeta = aten<"empty_like">(weight);
     const auto& source = kernel_text_of<32>(static_cast<size_t>(dtype), [&]() -> std::string {
-      return normalization_scalars(dtype) + normalization_reductions + R"CUDA(
+      return kernel_scalars(dtype) + normalization_reductions + R"CUDA(
 extern "C" __global__ void torchlean_kernel(const S* dy, const S* xhat, const S* gamma,
     const S* invstd, S* dx, S* dgamma, S* dbeta, unsigned long long outer,
     unsigned long long channels, unsigned long long inner) {
@@ -2578,17 +2596,17 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_layer_norm_fwd(
     // the place of epsilon in the variance. The variance of the scaled row centers it again, and
     // its root is taken as it stands. The binary64 row keeps the double-centered intermediate that
     // TorchLean's large-common-offset regression needs, which binary32 `native_layer_norm` loses.
-    // A 16-bit row is widened first and its normalized entries are rounded from binary64 by ATen.
+    // A 16-bit row is widened first and its normalized entries are rounded once from binary64.
     const auto x = sixteen_bit(matrix.scalar_type()) ? aten<"to.dtype">(matrix, kDouble) : matrix;
     const auto written = dtype == kFloat ? kFloat : kDouble;
     const auto pass = [&](double p, bool rescaled) {
       auto [scale, normalized, reciprocal] =
           layer_norm_rows(x, written, rows, cols, epsilon, p, rescaled);
-      if (written != dtype) normalized = aten<"to.dtype">(normalized, dtype);
+      if (written != dtype) normalized = narrowed(normalized, dtype);
       return std::tuple{std::move(scale), std::move(normalized), std::move(reciprocal)};
     };
     auto [scale, normalized, reciprocal] = pass(1.0, false);
-    auto inverse = aten<"to.dtype">(aten<"div.Tensor">(reciprocal, scale), dtype);
+    auto inverse = narrowed(aten<"div.Tensor">(reciprocal, scale), dtype);
     // A row's scale is not finite where a centered entry or epsilon is not finite, as where the
     // row's sum overflows binary64. In such a row, a normalized entry or inverse standard
     // deviation that is not finite is that of the rescaled steps of normalizedRows, where that is
@@ -2632,37 +2650,6 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_layer_norm_fwd(
       inverse = replace(inverse, aten<"where.self">(finite(first), first, second));
     }
     return product(add(aten<"mul.Tensor">(normalized, weight), bias), normalized, inverse);
-  });
-}
-
-// The gradients of the input (bit 0 of `need`), the scale (bit 1) and the bias (bit 2); an
-// unrequested one is an empty buffer.
-extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_layer_norm_bwd(
-    b_lean_obj_arg dout, b_lean_obj_arg normalized, b_lean_obj_arg invstd,
-    b_lean_obj_arg gamma, uint32_t rows, uint32_t cols, uint32_t need) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_layer_norm_bwd, dout, normalized, invstd, gamma, rows,
-                       cols, need);
-  return invoke([&] {
-    require(rows > 0 && cols > 0, "layerNormBwd: dimensions must be positive");
-    auto dy = checked(dout, {rows, cols});
-    auto xhat = checked(normalized, {rows, cols});
-    auto inverse = checked(invstd, {rows, 1});
-    auto weight = checked(gamma, {cols});
-    const auto input_gradient = [&] {
-      auto dxhat = aten<"mul.Tensor">(dy, weight);
-      // LayerNorm.backward on the saved xhat and rstd (reconstructing native_layer_norm inputs
-      // would change this VJP): rstd * ((dxhat - mean dxhat) - xhat * mean (dxhat * xhat)), each
-      // mean a row sum divided once by the column count.
-      auto mean = divide_by_count(aten<"sum.dim_IntList">(dxhat, {1}, true), cols);
-      auto mean_xhat = divide_by_count(
-          aten<"sum.dim_IntList">(aten<"mul.Tensor">(dxhat, xhat), {1}, true), cols);
-      return aten<"mul.Tensor">(
-          inverse, sub(sub(dxhat, mean), aten<"mul.Tensor">(xhat, mean_xhat)));
-    };
-    return product((need & 1u) ? input_gradient() : no_entries(dy),
-                   (need & 2u) ? aten<"sum.dim_IntList">(aten<"mul.Tensor">(dy, xhat), {0})
-                               : no_entries(dy),
-                   (need & 4u) ? aten<"sum.dim_IntList">(dy, {0}) : no_entries(dy));
   });
 }
 
@@ -2830,20 +2817,26 @@ extern "C" LEAN_EXPORT uint8_t torchlean_cuda_buffer_largest_nonfinite(b_lean_ob
   });
 }
 
+// The two transforms are replayable: cuFFT runs on the current stream, reads no device value on the
+// host, and finds the plan of a recorded call in ATen's plan cache when the replay captures it.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_rfft1d_packed(
     b_lean_obj_arg input, uint32_t batch, uint32_t n) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_rfft1d_packed, input, batch, n);
   return invoke([&] {
     require(n > 0, "rfft1dPacked: length must be positive");
     auto x = checked(input, {batch, n});
     element_count({batch, n / 2 + 1, 2});
     if (batch == 0) return box(aten<"empty.memory_format">({0}, options(x)));
     // norm "backward" is fft_rfft's default None, the `str? norm` the stable dispatcher passes.
-    return box(aten<"view_as_real">(aten<"fft_rfft">(x, n, 1)));
+    return box(through_binary32(x, [&](const Tensor& values) {
+      return aten<"view_as_real">(aten<"fft_rfft">(values, n, 1));
+    }));
   });
 }
 
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_irfft1d_packed(
     b_lean_obj_arg input, uint32_t batch, uint32_t n, uint8_t normalized) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_irfft1d_packed, input, batch, n, normalized);
   return invoke([&] { return box(inverse_real_fft(input, batch, n, normalized != 0)); });
 }
 
@@ -2885,13 +2878,69 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_broadcast_to(
     // Where nothing expands and the input's axes keep their order, the output's words are the
     // input's in order, and it shares them as a copy does (`share`).
     if (element_count(shape.output) == element_count(shape.input) &&
-        std::is_sorted(shape.input_permutation.begin(), shape.input_permutation.end())) {
+        shape.ordered) {
       return box(torchlean::share(value));
     }
-    auto x = torchlean::reshape(value, shape.input);
-    return box(aten<"clone">(aten<"expand">(
-        torchlean::reshape(aten<"permute">(x, shape.input_permutation), shape.expanded_input),
-        shape.output)));
+    // The output as one strided view of the input's run, copied once into row-major order.
+    AtenTensorHandle view = nullptr;
+    check(aoti_torch__reinterpret_tensor(value.get(), static_cast<int64_t>(shape.output.size()),
+                                         shape.output.data(), shape.strides.data(), 0, &view));
+    return box(fresh(Tensor(view)));
+  });
+}
+
+// The `planes` outputs of the generated direct-read kernel of a kernel family
+// (`TorchLean.LibTorch.Families`): `generate`, a Lean `Unit → TorchLean.Kernel.CUDA.Direct`, gives
+// it when the cache keeps none under `key` (`direct_source`, owner `families`). Its inputs are,
+// with `tables` set, the two index tables of the dtype (`index_tables`), as long as the kernel's
+// extents ask, and then `inputs`, buffers of one dtype on one device; in a 16-bit dtype, which has no
+// such tables, the kernel is the family's binary32 text over the dtype's words.
+// Its output of `count` entries is allocated uninitialized, since its threads store each entry
+// once when its guard passes (`TorchLean.Kernel.Thread.Program.Owns`), so the input extents its
+// guard checks are checked here first. The output is split into `planes` parts of
+// `count / planes` entries each, in order, views of its storage (`part_of`).
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_generated(
+    b_lean_obj_arg generate, b_lean_obj_arg key, b_lean_obj_arg inputs, uint32_t planes,
+    uint8_t tables) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_generated, generate, key, inputs, planes, tables);
+  return invoke([&] {
+    const size_t given = lean_array_size(inputs);
+    require(given > 0 && planes > 0, "generated kernel: no input or no output plane");
+    std::vector<Tensor> given_tensors;
+    given_tensors.reserve(given);
+    for (size_t i = 0; i < given; ++i)
+      given_tensors.push_back(tensor(lean_array_get_core(inputs, i)));
+    const auto dtype = given_tensors.front().scalar_type();
+    for (const auto& operand : given_tensors)
+      require(operand.scalar_type() == dtype &&
+                  operand.device() == given_tensors.front().device(),
+              "generated kernel: inputs of one dtype and device expected");
+    const auto launch = direct_source("families", string_of(key), generate, dtype);
+    TORCHLEAN_CHECK(launch.kernel.text && !launch.kernel.text->empty(),
+                    "generated kernel: the family has no kernel at ", string_of(key));
+    const size_t extra = tables ? 2 : 0;
+    TORCHLEAN_CHECK(launch.need.size() == given + extra && launch.count % planes == 0,
+                    "generated kernel: the kernel's inputs or planes are not the call's at ",
+                    string_of(key));
+    std::vector<Tensor> operands;
+    operands.reserve(given + extra);
+    if (tables) {
+      auto [high, low] = index_tables(dtype, std::max(launch.need[0], launch.need[1]));
+      operands.push_back(std::move(high));
+      operands.push_back(std::move(low));
+    }
+    for (auto& operand : given_tensors) operands.push_back(std::move(operand));
+    for (size_t i = 0; i < operands.size(); ++i)
+      TORCHLEAN_CHECK(static_cast<uint64_t>(operands[i].numel()) >= launch.need[i],
+                      "generated kernel: input ", i,
+                      " holds fewer scalars than the kernel reads at ", string_of(key));
+    const auto output = run_kernel(launch.kernel, operands, dtype, launch.count, 1, false,
+                                   launch.threads, launch.lanes);
+    const auto part = static_cast<int64_t>(launch.count / planes);
+    lean_object* array = lean_alloc_array(planes, planes);
+    for (uint32_t j = 0; j < planes; ++j)
+      lean_array_set_core(array, j, box(torchlean::elementwise::part_of(output, j * part, part)));
+    return array;
   });
 }
 
@@ -2941,9 +2990,90 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_swap_adjacent_at_depth
     const auto value = tensor(input);
     require_size(value, shape);
     if (element_count(shape) == 0) return box(no_entries(value));
-    return box(aten<"clone">(
-        aten<"transpose.int">(torchlean::reshape(value, shape), depth,
-                              static_cast<int64_t>(depth) + 1)));
+    return box(fresh(aten<"transpose.int">(torchlean::reshape(value, shape), depth,
+                                           static_cast<int64_t>(depth) + 1)));
+  });
+}
+
+// `LibTorch.Buffer.concatAxis`: the buffers of `parts`, part `k` viewed as `(outer, extents[k],
+// inner)`, joined along the middle axis by ATen's `cat` in one launch, every word a copy; the
+// parts are of one dtype on one device. Replayable: device work only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_concat_axis(
+    b_lean_obj_arg parts, b_lean_obj_arg extents, uint32_t outer, uint32_t inner) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_concat_axis, parts, extents, outer, inner);
+  return invoke([&] {
+    const auto sizes = dimensions(extents, "concatAxis: an extent exceeds UInt32");
+    const size_t given = lean_array_size(parts);
+    require(given > 0 && given == sizes.size(), "concatAxis: one extent per part expected");
+    std::vector<Tensor> views;
+    views.reserve(given);
+    int64_t total = 0;
+    for (size_t k = 0; k < given; ++k) {
+      auto part = tensor(lean_array_get_core(parts, k));
+      require(k == 0 || (part.scalar_type() == views[0].scalar_type() &&
+                         part.device() == views[0].device()),
+              "concatAxis: parts of one dtype and device expected");
+      views.push_back(checked(part, {static_cast<int64_t>(outer), sizes[k],
+                                     static_cast<int64_t>(inner)}));
+      total += sizes[k];
+    }
+    const auto joined = aten<"cat">(views, 1);
+    return box(torchlean::reshape(joined, {static_cast<int64_t>(outer) * total *
+                                           static_cast<int64_t>(inner)}));
+  });
+}
+
+// `Buffer.cumsumAxis`: the prefix sums of the `(outer, n, inner)` fibers of the input along the middle axis in
+// the order `blocked width` (`exact::scan`). Replayable: device work only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_cumsum_axis(
+    b_lean_obj_arg input, uint32_t outer, uint32_t n, uint32_t inner, uint32_t width,
+    uint8_t reverse) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_cumsum_axis, input, outer, n, inner, width, reverse);
+  return invoke([&] {
+    return box(exact::scan(checked(input, {outer, n, inner}), outer, n, inner, width,
+                           reverse != 0));
+  });
+}
+
+// `LibTorch.Buffer.reducePairwise`: the sums of the `(outer, extent, inner)` fibers along the
+// middle axis in the order `ReduceOrder.pairwise` (`exact::pairwise`). Replayable: device work only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_reduce_pairwise(
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_reduce_pairwise, input, outer, extent, inner);
+  return invoke([&] {
+    const auto x = checked(input, {outer, extent, inner});
+    return box(exact::pairwise(x, outer, extent, inner));
+  });
+}
+
+// The sums of the `[outer, extent, inner]` view of `input` along its middle axis by the reduction
+// tree whose post-order program is the Lean `Array` of naturals `code`, holding at most `depth`
+// values at once (`exact::tree`). The program goes up as an upload (`cached_naturals`), which a
+// replay stages, and its length and depth are scalar arguments. Replayable.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_reduce_tree(
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner, b_lean_obj_arg code,
+    uint32_t length, uint32_t depth) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_reduce_tree, input, outer, extent, inner, code,
+                       length, depth);
+  return invoke([&] {
+    const auto x = checked(input, {outer, extent, inner});
+    require(lean_array_size(code) == length && length >= 1, "reduceTree: a program expected");
+    const auto program = cached_naturals(code, kLong);
+    return box(exact::tree(x, outer, extent, inner, program, depth));
+  });
+}
+
+// The sums of the `[outer, extent, inner]` view of `input` along its middle axis in the order
+// `ReduceOrder.grid` with `2^levels` lanes a block and at most `blocks` blocks a pass
+// (`exact::grid`). Replayable: device work only.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_reduce_grid(
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner, uint32_t levels,
+    uint64_t blocks) {
+  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_reduce_grid, input, outer, extent, inner, levels,
+                       blocks);
+  return invoke([&] {
+    const auto x = checked(input, {outer, extent, inner});
+    return box(exact::grid(x, outer, extent, inner, levels, blocks));
   });
 }
 
@@ -2980,38 +3110,83 @@ extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_reduce_sum_axis(
   });
 }
 
-// Replayable: the positions are uploaded through `upload_naturals` and formed on the device, so a
-// replay re-stages the index vectors of every call.
-extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_gather_outer(
-    b_lean_obj_arg input, uint32_t count, b_lean_obj_arg base, b_lean_obj_arg rest) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_gather_outer, input, count, base, rest);
-  return invoke([&] { return box(gather_outer(checked(input, {count}), base, rest)); });
+namespace {
+
+// A handle on the tensor `make` gives, resident index data for a call on the device of `buffer`, made
+// outside any replay region: the region's calls read it as an outside buffer, so a replay copies it
+// on the device and stages no index again.
+template <class Make>
+lean_obj_res resident_index(b_lean_obj_arg buffer, const Make& make) {
+  const torchlean::replay::Depth outside;
+  return invoke([&] {
+    torchlean::on(static_cast<std::int32_t>(torchlean_cuda_buffer_device(buffer)));
+    return box(make());
+  });
 }
 
-// Replayable as `gather_outer`, except a binary16 or bfloat16 scatter with deterministic
-// reductions, which refuses the region (`scatter_add_outer`).
+// The calls of the gather and the scatters with their index data as buffers. Replayable.
+lean_obj_res gather_indexed(b_lean_obj_arg input, uint32_t count, b_lean_obj_arg index,
+                            b_lean_obj_arg rest) {
+  TORCHLEAN_REPLAYABLE(gather_indexed, input, count, index, rest);
+  return invoke([&] {
+    return box(gather_outer(checked(input, {count}), torchlean::tensor(index), rest));
+  });
+}
+
+lean_obj_res scatter_planned(b_lean_obj_arg input, b_lean_obj_arg values, uint32_t count,
+                             uint32_t entries, b_lean_obj_arg plan, b_lean_obj_arg rest,
+                             uint8_t fold) {
+  TORCHLEAN_REPLAYABLE(scatter_planned, input, values, count, entries, plan, rest, fold);
+  return invoke([&] {
+    return box(scatter_outer(checked(input, {count}), checked(values, {entries}),
+                             torchlean::reshape(torchlean::tensor(plan), {2, -1}), rest,
+                             static_cast<Fold>(fold)));
+  });
+}
+
+// The scatter of `values` into `input` by `fold` at the positions of `base` and `rest`.
+lean_obj_res scatter_at(b_lean_obj_arg input, b_lean_obj_arg values, uint32_t count,
+                        b_lean_obj_arg base, b_lean_obj_arg rest, Fold fold) {
+  uint32_t entries = 0;
+  lean_object* plan = resident_index(input, [&] {
+    entries = static_cast<uint32_t>(outer_count(base, rest));
+    return scatter_plan(base, rest);
+  });
+  lean_object* result =
+      scatter_planned(input, values, count, entries, plan, rest, static_cast<uint8_t>(fold));
+  lean_dec(plan);
+  return result;
+}
+
+}  // namespace
+
+// `Buffer.gatherOuter`: the bases as resident index data (`resident_naturals`), then the gather
+// (`gather_indexed`), which a replay region records.
+extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_gather_outer(
+    b_lean_obj_arg input, uint32_t count, b_lean_obj_arg base, b_lean_obj_arg rest) {
+  lean_object* index = resident_index(input, [&] {
+    outer_count(base, rest);
+    return resident_naturals(base);
+  });
+  lean_object* result = gather_indexed(input, count, index, rest);
+  lean_dec(index);
+  return result;
+}
+
+// `Buffer.scatterAddOuter`: the plan of the positions as resident index data (`scatter_plan`), then
+// the ordered sums (`scatter_outer`), which a replay region records.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_scatter_add_outer(
     b_lean_obj_arg input, b_lean_obj_arg values, uint32_t count, b_lean_obj_arg base,
     b_lean_obj_arg rest) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_scatter_add_outer, input, values, count, base, rest);
-  return invoke([&] {
-    const auto entries = outer_count(base, rest);
-    return box(scatter_add_outer(checked(input, {count}), checked(values, {entries}), base, rest));
-  });
+  return scatter_at(input, values, count, base, rest, Fold::sum);
 }
 
-// `input` (`count` entries) with the updates folded in at the outer-sum positions by IEEE maximum
-// (`maximum` true) or minimum (`scatter_extremum_outer`). Replayable as `gather_outer`.
+// `Buffer.scatterExtremumOuter`: `torchlean_cuda_buffer_scatter_add_outer` with IEEE maximum
+// (`maximum` true) or minimum as the fold.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_cuda_buffer_scatter_extremum_outer(
     b_lean_obj_arg input, b_lean_obj_arg values, uint32_t count, b_lean_obj_arg base,
     b_lean_obj_arg rest, uint8_t maximum) {
-  TORCHLEAN_REPLAYABLE(torchlean_cuda_buffer_scatter_extremum_outer, input, values, count, base,
-                       rest, maximum);
-  return invoke([&] {
-    const auto entries = outer_count(base, rest);
-    return box(scatter_extremum_outer(checked(input, {count}), checked(values, {entries}), base,
-                                      rest, maximum ? Fold::maximum : Fold::minimum));
-  });
+  return scatter_at(input, values, count, base, rest, maximum ? Fold::maximum : Fold::minimum);
 }
 
 // The base and update pullbacks of `torchlean_cuda_buffer_scatter_extremum_outer` at its output and

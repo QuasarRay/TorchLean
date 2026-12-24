@@ -8,11 +8,11 @@ module
 
 public import Batteries.Data.Float.Basic
 public import TorchLean.NN.RL.PPO.ActorCritic
-public import TorchLean.NN.Widget.Float32
+public import TorchLean.NN.Widget.Binary
 public import TorchLean.NN.Autograd.Model
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 public import TorchLean.Tensor.Reduce.Fold
 /-!
 # Float32 Semantics
@@ -54,7 +54,6 @@ open FloatLib.Floats (Binary32)
 open FloatLib.Floats.ExecFloat (Binary)
 open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
-open TorchLean.Activation.Kind
 
 namespace TorchLeanExamples.DeepDives.Floats.Float32Semantics
 open TorchLean
@@ -73,7 +72,7 @@ The file uses only these public entry points, never the autograd tape or session
 
 /--
 The host `Float` literal `0.1`, the standard decimal with no exact binary representation. The
-`#float32_round_view` widget shows the binary32 value that `Binary32` gets by
+`#binary32_round_view` widget shows the binary32 value that `Binary32` gets by
 rounding it.
 
 PyTorch analogue:
@@ -84,16 +83,16 @@ torch.tensor(0.1, dtype=torch.float32)
 -/
 def decimalTenth : Float := 0.1
 
-#float32_round_view decimalTenth
-#float32_view (1 : Binary32)
-#float32_view (Binary.canonicalNaN : Binary32)
-#float32_compare_view (1 : Binary32), (Binary.canonicalNaN : Binary32)
+#binary32_round_view decimalTenth
+#binary32_view (1 : Binary32)
+#binary32_view (Binary.canonicalNaN : Binary32)
+#binary32_compare_view (1 : Binary32), (Binary.canonicalNaN : Binary32)
 
 /-- The network run with native `Float32` and with FloatLib's `Binary32`. -/
 abbrev mlp : nn.Sequential [2] [1] :=
   -- Linear(2 -> 3) -> ReLU -> Linear(3 -> 1), built with the public `nn` layer API.
   -- `run` supplies every parameter tensor, so the init seed `0` has no effect on the results.
-  nn.build 0 <| nn.mlp 2 1 { hiddenWidths := [3], activation := relu }
+  nn.build 0 <| nn.mlp 2 1 { hiddenWidths := [3], activation := Op.relu }
 
 /-- The state layout of `model`: the weight and bias shapes of its two affine layers, in order. -/
 abbrev paramShapes : List Shape :=

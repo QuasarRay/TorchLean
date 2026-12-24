@@ -93,8 +93,14 @@ structure Adam.Options (α : Type) where
   coupledWeightDecay : Option α := none
 deriving Repr
 
-/-- AdamW's options: Adam's, and the decoupled weight decay. -/
-structure AdamW.Options (α : Type) extends toAdam : Adam.Options α where
+/-- AdamW's options. -/
+structure AdamW.Options (α : Type) where
+  /-- Learning rate. -/
+  lr : α
+  /-- Coefficients of the running averages of the gradient and of its square (torch `betas`). -/
+  betas : α × α
+  /-- Numerical stabilizer. -/
+  eps : α
   /-- Decoupled weight decay. -/
   weightDecay : α
 deriving Repr
@@ -162,7 +168,8 @@ def Adam.Options.map {α β : Type} (cast : α → β) (options : Adam.Options �
 /-- The options with every scalar converted by `cast`. -/
 def AdamW.Options.map {α β : Type} (cast : α → β) (options : AdamW.Options α) :
     AdamW.Options β :=
-  { toAdam := options.toAdam.map cast, weightDecay := cast options.weightDecay }
+  { lr := cast options.lr, betas := (cast options.betas.1, cast options.betas.2)
+    eps := cast options.eps, weightDecay := cast options.weightDecay }
 
 /-- The options with every scalar converted by `cast`. -/
 def Adadelta.Options.map {α β : Type} (cast : α → β) (options : Adadelta.Options α) :

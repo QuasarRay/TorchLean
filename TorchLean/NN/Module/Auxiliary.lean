@@ -52,14 +52,14 @@ def frozen {α : Type} [Storage α] : {ss : List Shape} → ParamList α ss → 
 copy is a device copy of its parameter's device value (`Param.getCUDAValue`, `Buffer.copy`), and no
 value passes through the host; otherwise it is the parameter's host value (`Param.syncToHost`).
 Later changes of either list do not reach the other. -/
-def copy {α : Type} [Storage α] [TensorTransfer α] (runtime : Session.Config) :
+def copy {α : Type} [Storage α] [Context α] [TensorTransfer α] (runtime : Session.Config) :
     {ss : List Shape} → ParamList α ss → IO (ParamList α ss)
   | [], .nil => pure .nil
   | shape :: _, .cons parameter rest => do
       let duplicate ← Param.createDeferred (α := α) (shape := shape) none (name := parameter.name)
         (requiresGrad := false)
-      if runtime.isCUDA then
-        let value ← Param.getCUDAValue parameter
+      if runtime.usesLibTorch then
+        let value ← runtime.withRuntime (Param.getCUDAValue parameter)
         Param.setCUDAValue duplicate { value with buffer := LibTorch.Buffer.copy value.buffer }
       else
         Param.syncToHost parameter
@@ -67,11 +67,9 @@ def copy {α : Type} [Storage α] [TensorTransfer α] (runtime : Session.Config)
       pure (.cons duplicate (← copy runtime rest))
 
 /-- The current device values of `parameters`, in order (`Param.getCUDAValue`). -/
-def cudaValues {α : Type} [Storage α] [TensorTransfer α] :
-    {ss : List Shape} → ParamList α ss → IO (Array LibTorch.SomeBuffer)
-  | [], .nil => pure #[]
-  | _ :: _, .cons parameter rest => do
-      pure (#[← Param.getCUDAValue parameter] ++ (← cudaValues rest))
+def cudaValues {α : Type} [Storage α] [Context α] [TensorTransfer α] {ss : List Shape}
+    (parameters : ParamList α ss) : IO (Array LibTorch.SomeBuffer) :=
+  return (← Pack.mapM (G := fun _ => LibTorch.SomeBuffer) Param.getCUDAValue parameters).toArray
 
 /-- Make `values[k]` the device value of the `k`-th parameter (`Param.setCUDAValue`), each buffer
 checked to hold the parameter's number of entries first (`SomeBuffer.validate`). An array of
@@ -129,13 +127,13 @@ def update {α : Type} [Storage α] [Context α] [TensorTransfer α] (runtime : 
     (targets sources : ParamList α ss) : IO Unit := do
   let deviceRule := rule (T := LibTorch.Buffer)
   let operation := s!"{deviceRule.name} update"
-  if runtime.isCUDA then
+  if runtime.usesLibTorch then
     let some flatten := TensorTransfer.toFloatArray? (α := α)
       | throw <| IO.userError s!"torch: {operation}: this scalar has no native dtype"
     let toFloat (x : α) : Float := (flatten (s := []) (Tensor.scalar x)).get! 0
     if h : deviceRule.slots = 0 then
-      let values := (← cudaValues targets).map (·.buffer)
-      let inputs := (← cudaValues sources).map (·.buffer)
+      let values := (← runtime.withRuntime (cudaValues targets)).map (·.buffer)
+      let inputs := (← runtime.withRuntime (cudaValues sources)).map (·.buffer)
       let noState : Fin deviceRule.slots → LibTorch.Buffer :=
         fun i => Fin.elim0 (Fin.cast h i)
       let updates ← Session.entrywiseBatches operation (optim.Lanes.buffer (α := α) toFloat)

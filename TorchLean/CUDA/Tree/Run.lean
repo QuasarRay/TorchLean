@@ -9,6 +9,7 @@ public import TorchLean.CUDA.Tree.Device
 public import TorchLean.CUDA.Tree.Fold
 public import TorchLean.CUDA.Tree.Row
 public import TorchLean.Tensor.List
+import TorchLean.Tensor.Trust
 
 /-!
 # Folds on the device
@@ -220,7 +221,7 @@ results of level zero as words of `width` bytes, or `none` when a read failed on
 runtime reads the handle with the checks of `Arena.Handle.words`, checks its slots, and rejects
 a count of blocks other than `arity` and a block that ends in a partial word before it uploads
 any. -/
-@[never_extract, extern "torchlean_tree_fold"]
+@[never_extract, extern "torchlean_tree_fold", trusted generated Tree.Step.schedule]
 private opaque Arena.Handle.fold (handle : @& Arena.Handle) (format : UInt32)
     (descriptor : @& String) (width indexSlots scalarSlots : UInt64) (source : @& String)
     (arity : UInt64) (inputs : @& Array ByteArray) : IO (Option ByteArray)

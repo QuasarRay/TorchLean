@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.RuntimeApprox.TransformerBlock.Nearest
+public import TorchLean.Verify.Roundoff.TransformerBlock.Nearest
 
 /-!
 # GPT-2-Small Block Rounding Bound
@@ -20,11 +20,11 @@ weights, the rounded block is within `0.589` of the exact block at every token, 
 
 The stage inequalities are checked by `norm_num` and `linarith` from rational bounds on the square
 roots, exponentials and summation constants involved. The file applies the generic bound
-`Arithmetic.sqrt_sum_sq_block_sub_le` of `TorchLean.Verify.RuntimeApprox.TransformerBlock` to
-`Contract.nearest`, which `TorchLean.Verify.RuntimeApprox.TransformerBlock.Nearest` builds for
+`Arithmetic.sqrt_sum_sq_block_sub_le` of `TorchLean.Verify.Roundoff.TransformerBlock` to
+`Contract.nearest`, which `TorchLean.Verify.Roundoff.TransformerBlock.Nearest` builds for
 round-to-nearest in any IEEE format. The token index type is arbitrary, and each token may take its
 keys in any order without repeats. `nearest_block_eq_forward` in
-`TorchLean.Verify.RuntimeApprox.TransformerBlock.Ops` shows that the op-table block evaluated at
+`TorchLean.Verify.Roundoff.TransformerBlock.Ops` shows that the op-table block evaluated at
 `Rounded format` (nearest-even rounding with no exponent bound), with the keys of each row in
 increasing order, is an instance of this arithmetic under its hypotheses, so the bound applies to
 that evaluation.
@@ -39,13 +39,17 @@ open FloatLib.Floats FloatLib.Floats.Formats.BinaryInterchange
 open TorchLean.Roundoff.TransformerBlock
 open TorchLean (var)
 
-/-- The rounding certificate of a layer normalization over 768 entries in `binary32` with `ε`
-within `0.1 %` of `10⁻⁵`, inputs of norm at most `29.8`, standard deviations in `[0.92, 1.08]` and
-weights at most `1.3`, at summation constants `g 768 ≤ 4.58e-5` and `h 768 ≤ 5.4e-43`. -/
-private theorem layerNormCertificate_ln1 {g h : ℕ → ℝ} (hg : g 768 ≤ 4.58e-5)
+/-- The rounding certificates of the block's two layer normalizations over 768 entries in
+`binary32`, with `ε` within `0.1 %` of `10⁻⁵`, weights at most `1.3` and summation constants `g 768
+≤ 4.58e-5` and `h 768 ≤ 5.4e-43`: the first for inputs of norm at most `29.8` and standard
+deviations in `[0.92, 1.08]`, the second for inputs of norm at most `29.918` and standard deviations
+in `[0.915, 1.085]`. -/
+private theorem layerNormCertificates {g h : ℕ → ℝ} (hg : g 768 ≤ 4.58e-5)
     (hh : h 768 ≤ 5.4e-43) {ε : ℝ} (hεlo : 9.99e-6 ≤ ε) (hεhi : ε ≤ 1.001e-5) :
     LayerNormCertificate g h 768 16777216⁻¹ 1427247692705959881058285969449495136382746624⁻¹
-      ε 1.3 29.8 0.92 1.08 0.0109 := by
+        ε 1.3 29.8 0.92 1.08 0.0109 ∧
+      LayerNormCertificate g h 768 16777216⁻¹ 1427247692705959881058285969449495136382746624⁻¹
+        ε 1.3 29.918 0.915 1.085 0.0111 := by
   obtain ⟨s768, hs768⟩ : ∃ s, √(768 : ℝ) = s := ⟨_, rfl⟩
   obtain ⟨i768, hi768⟩ : ∃ i, s768⁻¹ = i := ⟨_, rfl⟩
   obtain ⟨sε, hsε⟩ : ∃ s, √ε = s := ⟨_, rfl⟩
@@ -59,35 +63,16 @@ private theorem layerNormCertificate_ln1 {g h : ℕ → ℝ} (hg : g 768 ≤ 4.5
   have p1 := mul_le_mul hg hs768u (by linarith) (by norm_num)
   have hdiv : ∀ y : ℝ, y / s768 = y * i768 := fun y => by rw [div_eq_mul_inv, hi768]
   unfold LayerNormCertificate
-  refine ⟨4.94e-5, 0.00138, 29.9, 0.00139, 5.02e-5, 4.94e-5, 0.00138, 0.123, 1.2e-12, 0.000161,
-    0.000162, 0.000177, 0.00837, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-    ?_, ?_⟩ <;> (try simp only [Nat.cast_ofNat, hs768, hdiv, hsε]) <;> norm_num <;>
-    linarith
-
-/-- The rounding certificate of a layer normalization over 768 entries in `binary32` with `ε`
-within `0.1 %` of `10⁻⁵`, inputs of norm at most `29.918`, standard deviations in `[0.915, 1.085]`
-and weights at most `1.3`, at summation constants `g 768 ≤ 4.58e-5` and `h 768 ≤ 5.4e-43`. -/
-private theorem layerNormCertificate_ln2 {g h : ℕ → ℝ} (hg : g 768 ≤ 4.58e-5)
-    (hh : h 768 ≤ 5.4e-43) {ε : ℝ} (hεlo : 9.99e-6 ≤ ε) (hεhi : ε ≤ 1.001e-5) :
-    LayerNormCertificate g h 768 16777216⁻¹ 1427247692705959881058285969449495136382746624⁻¹
-      ε 1.3 29.918 0.915 1.085 0.0111 := by
-  obtain ⟨s768, hs768⟩ : ∃ s, √(768 : ℝ) = s := ⟨_, rfl⟩
-  obtain ⟨i768, hi768⟩ : ∃ i, s768⁻¹ = i := ⟨_, rfl⟩
-  obtain ⟨sε, hsε⟩ : ∃ s, √ε = s := ⟨_, rfl⟩
-  have hs768u : s768 ≤ 27.72 := hs768 ▸ Real.sqrt_le_iff.2 ⟨by norm_num, by norm_num⟩
-  have hs768l : 27.71 ≤ s768 := hs768 ▸ (Real.le_sqrt (by norm_num) (by norm_num)).2 (by norm_num)
-  have hi768u : i768 ≤ 0.03609 := by
-    rw [← hi768, inv_le_comm₀ (by linarith) (by norm_num)]; linarith
-  have hsεu : sε ≤ 0.003164 := hsε ▸ Real.sqrt_le_iff.2 ⟨by norm_num, by norm_num; linarith⟩
-  have hsεl : 0.00316 ≤ sε :=
-    hsε ▸ (Real.le_sqrt (by norm_num) (by linarith)).2 (by norm_num; linarith)
-  have p1 := mul_le_mul hg hs768u (by linarith) (by norm_num)
-  have hdiv : ∀ y : ℝ, y / s768 = y * i768 := fun y => by rw [div_eq_mul_inv, hi768]
-  unfold LayerNormCertificate
-  refine ⟨4.96e-5, 0.00138, 30, 0.00139, 5.02e-5, 4.96e-5, 0.00138, 0.124, 1.2e-12, 0.000162,
-    0.000163, 0.000179, 0.00847, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
-    ?_, ?_⟩ <;> (try simp only [Nat.cast_ofNat, hs768, hdiv, hsε]) <;> norm_num <;>
-    linarith
+  constructor
+  on_goal 1 => refine ⟨4.94e-5, 0.00138, 29.9, 0.00139, 5.02e-5, 4.94e-5, 0.00138, 0.123, 1.2e-12,
+    0.000161, 0.000162, 0.000177, 0.00837, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_, ?_, ?_⟩
+  on_goal -1 => refine ⟨4.96e-5, 0.00138, 30, 0.00139, 5.02e-5, 4.96e-5, 0.00138, 0.124, 1.2e-12,
+    0.000162, 0.000163, 0.000179, 0.00847, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    ?_, ?_, ?_, ?_⟩
+  all_goals try simp only [Nat.cast_ofNat, hs768, hdiv, hsε]
+  all_goals norm_num
+  all_goals linarith
 
 /-- In a format whose unit roundoff and underflow allowance are at most those of `binary32`, as in
 `binary32` and `binary64`, with unrounded stores, a GPT-2-small block (width 768, 12 heads of width
@@ -206,12 +191,12 @@ theorem sqrt_sum_sq_block_sub_le {format : FloatFormat}
   · intro t; rw [hCh]
     exact (mul_one_add_pow_mul_le (hcard t) (by norm_num) hη0).trans (by norm_num)
   case hLN1 =>
-    rw [Fintype.card_fin, hCu, hCη]; exact layerNormCertificate_ln1 g768 h768 hεlo hεhi
+    rw [Fintype.card_fin, hCu, hCη]; exact (layerNormCertificates g768 h768 hεlo hεhi).1
   case hLN2 =>
     refine LayerNormCertificate.mono (σlo' := 0.915) (σhi' := 1.085) ?_ C.u_nonneg C.η_nonneg
       (hg0 _) (hh0 _) (by norm_num) ?_ ?_ ?_
     · rw [Fintype.card_fin, hCu, hCη, show (29.8 : ℝ) + 0.118 = 29.918 by norm_num]
-      exact layerNormCertificate_ln2 g768 h768 hεlo hεhi
+      exact (layerNormCertificates g768 h768 hεlo hεhi).2
     all_goals
       simp only [Fintype.card_fin, Nat.cast_ofNat, hs768, hdiv]
       norm_num

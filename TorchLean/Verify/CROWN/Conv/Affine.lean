@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Conv.Index
+public import TorchLean.Verify.CROWN.Conv.Index
 public import TorchLean.Tensor.Layers.Conv.Window
 public import TorchLean.Tensor.LinearAlgebra.BlockDiag
 public import TorchLean.Tensor.ShapeChange.Flatten
@@ -212,7 +212,7 @@ theorem weightCoefficient_eq_sum {α : Type} [AddCommMonoid α]
             intro h
             apply hk
             have := congrArg (Shape.Coord.ofList? kernel)
-              (dilatedInputIndex?_kernel_inj hpos h hfound)
+              (eq_of_dilatedInputIndex?_eq_some hpos h hfound)
             simpa only [Shape.Coord.ofList?_toList, Option.some.injEq] using this
           simp [hne]
         · simp

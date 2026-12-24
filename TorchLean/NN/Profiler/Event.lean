@@ -24,7 +24,7 @@ after the span has run, which `Event.settle` merges into the key.
 
 TorchLean's own key type is `Key`: a `Kind`, a name, and `Tags` with at most one string per
 `Dim`. Keys are ordered lexicographically, and the order is lawful (`Std.TransOrd`,
-`Std.LawfulEqOrd`); `TorchLean.Profiler.Analysis` uses this to prove that grouping and sorting do
+`Std.LawfulEqOrd`); `TorchLean.NN.Profiler.Analysis` uses this to prove that grouping and sorting do
 not depend on the order of the events. `Interval.clip_within` states that an interval clipped to a
 well-formed bound lies inside it.
 
@@ -234,12 +234,30 @@ its input and output ports and `transcendentals` its transcendental evaluations,
 cost (`Op.work`). `nativeCalls` counts the exports a span's thread ran, and on an operator or
 backward span timed per native call (`Granularity.native`) the calls timed; `nativeNs` is the
 device time of those calls (the union of their intervals). `deviceErrorNs` is the largest error
-of the device readings of a capture (`LibTorch.Timing.Reading.error`). -/
+of the device readings of a capture (`LibTorch.Timing.Reading.error`).
+
+The counters from `kernels` on count the device's own work that a span queued, from the records
+of the device's tracer (`Activity.counters`, under `Config.kernels`): the kernels and the sum of
+their device times (`kernelNs`), the kernels that ran inside graph launches and the launches, the
+copies of each direction (host to device, device to host, device to device, host to host) with
+their bytes and the sum of their device times (`copyNs`), the memsets and their bytes, and the
+synchronizations the host waited in with the time waited (`syncNs`). `uploadBytes` and
+`downloadBytes` count what TorchLean's bridge copied, on the host side; `h2dBytes` and `d2hBytes`
+what the device copied, the copies inside a library call included.
+
+`atenCalls` and `atenLaunches` count the ATen calls of the bridge's capsule dispatch and those of
+them that launch a kernel (`LibTorch.NativeCounter.atenCalls`), which the native meter turns on for
+the spans it measures, and `hostReads` the device values the host read, each a wait for the
+device. The cost model reads them (`TorchLean.Cost.overheadsOf`). -/
 inductive Counter
   | allocatedBytes | reservedBytes | peakAllocatedBytes | inputBytes | outputBytes
   | transcendentals | compiles | compileNs | cacheHits | launches | nativeCalls | nativeNs
   | uploadBytes | downloadBytes | replayLaunches | replayMisses | userCpuMs | systemCpuMs
   | peakRssKb | deviceErrorNs
+  | kernels | kernelNs | graphKernels | graphLaunches
+  | h2dCopies | h2dBytes | d2hCopies | d2hBytes | d2dCopies | d2dBytes | h2hCopies | h2hBytes
+  | copyNs | memsets | memsetBytes | syncs | syncNs
+  | atenCalls | atenLaunches | hostReads
   deriving DecidableEq, Hashable, Inhabited, Repr
 
 namespace Counter

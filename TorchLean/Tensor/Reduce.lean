@@ -14,6 +14,8 @@ public import TorchLean.Tensor.Arithmetic
 public import TorchLean.Tensor.Rep.Traversal
 public import Mathlib.Logic.Equiv.Prod
 public import TorchLean.Tensor.Reduce.ReduceOrder
+public import TorchLean.Tensor.Options.Words
+public import TorchLean.Tensor.Stride
 
 /-!
 # Reductions
@@ -45,7 +47,13 @@ nonempty.
 * `Shape.sortedAxes`, `Shape.selectAxes`, `Shape.keepAxes` and `Shape.reduce` are the listed axes,
   their shape, the shape with extent one along them, and the output shape.
 * `Shape.reduceSource` is the input coordinate read at an output coordinate and a coordinate of
-  the reduced axes.
+  the reduced axes. Its flat offset is the weighted index of the output coordinate with
+  `Shape.reduceWeights` plus that of the reduced coordinate with the strides of the listed axes
+  (`Shape.linearize_reduceSource`), so compiled code runs `reduce` as `reduceFast`
+  (`reduce_eq_reduceFast`, every reduction, order, set of axes and `keepdim`): the loop
+  `reduceStrided` takes the fiber offsets (`Shape.reduceOffsets`) and the base weights as its
+  plan, computed once per call, or once per program where the shape and the axes are literal, and
+  each output entry folds from its base offset, building no coordinate.
 * `reduce_sum_apply`, `reduce_prod_apply`, `reduce_max_apply` and `reduce_min_apply` read an
   output entry as its fold. `reduce_finRange_apply_of_seed` reads a reduction with a seed over every
   axis as the flat fold of its input from that seed, and `sum_eq_foldl` and `prod_eq_foldl` read
@@ -341,6 +349,79 @@ theorem reduce_finRange (s : Shape) : s.reduce (List.finRange s.rank) false = []
   rw [reduce, Bool.cond_false, eraseAxes, otherAxes_finRange]
   rfl
 
+/-! ## Flat offsets of a reduction -/
+
+/-- The weights of the flat offset in `s` of an output coordinate of a reduction over `dims`: the
+strides in `s` of the unlisted axes, in order, and with `keepdim` the stride of each unlisted axis
+and zero along the listed ones, where the output index is zero. -/
+def reduceWeights (s : Shape) (dims : List (Fin s.rank)) (keepdim : Bool) : List Nat :=
+  bif keepdim then List.ofFn fun d => if d ∈ dims then 0 else s.stride d
+  else (s.otherAxes dims).map s.stride
+
+/-- The flat offsets in `s` of the entries of a fiber of a reduction over `dims`, numbered in
+row-major order of the listed axes. -/
+def reduceOffsets (s : Shape) (dims : List (Fin s.rank)) : Array Nat :=
+  Array.ofFn fun i : Fin (Shape.size (s.selectAxes dims)) =>
+    weightedIndex ((s.selectAxes dims).strideWeights ((s.sortedAxes dims).map s.stride)) i.val
+
+/-- **The flat offset of a coordinate that a reduction reads**: the weighted index of the output
+coordinate with `reduceWeights` plus that of the fiber coordinate with the strides of the listed
+axes. -/
+theorem linearize_reduceSource {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+    (o : (s.reduce dims keepdim).Coord) (r : (s.selectAxes dims).Coord) :
+    (Coord.linearize (s.reduceSource dims keepdim o r)).val =
+      ∑ q ∈ Finset.range (s.reduce dims keepdim).length,
+          Coord.index o q * (s.reduceWeights dims keepdim).getD q 0 +
+        ∑ q ∈ Finset.range (s.selectAxes dims).length,
+          Coord.index r q * ((s.sortedAxes dims).map s.stride).getD q 0 := by
+  rw [Coord.linearize_val_eq_sum]
+  have hsplit : ∀ d : Fin s.rank, (Coord.get (s.reduceSource dims keepdim o r) d).val * s.stride d =
+      (if d ∈ s.otherAxes dims then Coord.index o (s.keptIndex dims keepdim d) * s.stride d
+        else 0) +
+      (if d ∈ s.sortedAxes dims then
+        Coord.index r ((s.sortedAxes dims).idxOf d) * s.stride d else 0) := by
+    intro d
+    rw [Coord.val_get, index_reduceSource, dite_eq_left d.isLt]
+    by_cases hd : d ∈ dims
+    · simp [hd, mem_otherAxes]
+    · simp [hd, mem_otherAxes]
+  simp only [hsplit, Finset.sum_add_distrib]
+  rw [TorchLean.List.sum_ite_mem_idxOf (s.sortedAxes dims) ((List.nodup_finRange s.rank).filter _)
+      (fun q a => Coord.index r q * s.stride a),
+    TorchLean.List.sum_fin_getElem _ _ (fun q => Coord.index r q)]
+  have hsel : (s.selectAxes dims).length = (s.sortedAxes dims).length := by
+    simp [selectAxes]
+  rw [hsel]
+  congr 1
+  cases keepdim
+  · have hk : ∀ d : Fin s.rank, s.keptIndex dims false d = (s.otherAxes dims).idxOf d :=
+      fun _ => rfl
+    simp only [hk]
+    rw [TorchLean.List.sum_ite_mem_idxOf _ (s.nodup_otherAxes dims)
+        (fun q a => Coord.index o q * s.stride a),
+      TorchLean.List.sum_fin_getElem _ _ (fun q => Coord.index o q)]
+    simp [Shape.reduce, eraseAxes, reduceWeights]
+  · have hlen : (s.reduce dims true).length = s.rank := by
+      simp [Shape.reduce, keepAxes, Shape.rank_eq_length]
+    rw [hlen, reduceWeights, Bool.cond_true, TorchLean.List.sum_range_getD_ofFn]
+    refine Finset.sum_congr rfl fun d _ => ?_
+    simp only [mem_otherAxes, keptIndex, Bool.cond_true]
+    by_cases hd : d ∈ dims <;> simp [hd]
+
+
+/-- The flat offset that `Tensor.reduceFast` reads at the output index `o` and the fiber index `i`
+is that of the coordinate that `Tensor.reduce` reads there. -/
+theorem weightedIndex_add_reduceOffsets {s : Shape} (dims : List (Fin s.rank)) (keepdim : Bool)
+    (o : Fin (Shape.size (s.reduce dims keepdim))) (i : Fin (Shape.size (s.selectAxes dims))) :
+    weightedIndex ((s.reduce dims keepdim).strideWeights (s.reduceWeights dims keepdim)) o.val +
+        (s.reduceOffsets dims).getD i.val 0 =
+      (Coord.linearize (s.reduceSource dims keepdim (Coord.unlinearize o)
+        (Coord.unlinearize i))).val := by
+  rw [reduceOffsets, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, dite_eq_left i.isLt,
+    Option.getD_some, weightedIndex_strideWeights, weightedIndex_strideWeights,
+    linearize_reduceSource]
+
+
 end TorchLean.Shape
 
 namespace TorchLean.Loss
@@ -538,6 +619,78 @@ theorem reduce_min_apply_of_minimum_self [Context α] (hself : ∀ a : α, Conte
           ⟨0, Shape.size_selectAxes_pos (h rfl)⟩))) := by
   rw [reduce_min_apply, TorchLean.List.foldl_finRange_of_pos (Shape.size_selectAxes_pos (h rfl)),
     hself]
+
+/-- The loop of `reduceFast`, on any flat layout: output entry `o` folds the step of `op`, in the
+order `order`, over the `n` entries of `x` at the flat offsets `weightedIndex axes o + offsets[i]`,
+which `hread` bounds, from the seed of `op`, or without one from the first entry. Its plan,
+`axes`, `offsets` and `n`, is computed by the caller, so a caller with literal shapes and axes
+computes it once. -/
+def reduceStrided (op : ReduceOp) [ReduceOp.Scalar op α] {t : Shape} (x : Tensor α s)
+    (axes : List (Nat × Nat)) (offsets : Array Nat) (n : Nat)
+    (hread : ∀ (o : Fin (Shape.size t)) (i : Fin n),
+      Shape.weightedIndex axes o.val + offsets.getD i.val 0 < Shape.size s)
+    (hpos : (ReduceOp.Scalar.seed (op := op) (α := α)).isNone → 0 < n)
+    (order : ReduceOrder := .leftFold) : Tensor α t :=
+  let entry := fun (o : Nat) (ho : o < Shape.size t) =>
+    let base := Shape.weightedIndex axes o
+    let value := fun i : Fin n => x.getFlat ⟨base + offsets.getD i.val 0, hread ⟨o, ho⟩ i⟩
+    match order with
+    | .leftFold =>
+      match hs : ReduceOp.Scalar.seed (op := op) (α := α) with
+      | some seed => Fin.foldl n (fun acc i => ReduceOp.Scalar.step (op := op) acc (value i)) seed
+      | none =>
+          Fin.foldl (n - 1)
+            (fun acc (i : Fin (n - 1)) =>
+              ReduceOp.Scalar.step (op := op) acc (value ⟨i + 1, Nat.add_lt_of_lt_sub i.2⟩))
+            (value ⟨0, hpos (by simp [hs])⟩)
+    | order =>
+      match hs : ReduceOp.Scalar.seed (op := op) (α := α) with
+      | some seed => order.fold n (ReduceOp.Scalar.step (op := op)) seed value
+      | none =>
+          (order.fold n (Option.merge (ReduceOp.Scalar.step (op := op))) none
+            fun i => some (value i)).getD (value ⟨0, hpos (by simp [hs])⟩)
+  Tensor.ofFlatFnTasks n fun o => entry o.val o.isLt
+
+/-- `reduce` on the flat buffer, in every order: `reduceStrided` with the fiber offsets
+(`Shape.reduceOffsets`) and the weights of an output entry's base offset (`Shape.reduceWeights`),
+so entry `o` folds the step of `op` over the entries of `x` at its base offset plus each fiber
+offset, in the order and from the start that `reduce` uses. -/
+@[inline] def reduceFast (op : ReduceOp) [ReduceOp.Scalar op α] (x : Tensor α s)
+    (dims : List (Fin s.rank)) (keepdim : Bool)
+    (h : (ReduceOp.Scalar.seed (op := op) (α := α)).isNone → ∀ d ∈ dims, 0 < s.extent d := by
+      simp)
+    (order : ReduceOrder := .leftFold) :
+    Tensor α (s.reduce dims keepdim) :=
+  reduceStrided op x ((s.reduce dims keepdim).strideWeights (s.reduceWeights dims keepdim))
+    (s.reduceOffsets dims) (Shape.size (s.selectAxes dims))
+    (fun o i => by
+      rw [Shape.weightedIndex_add_reduceOffsets dims keepdim o i]
+      exact (Shape.Coord.linearize _).isLt)
+    (fun hs => Shape.size_selectAxes_pos (h hs)) order
+
+/-- Compiled code runs `reduce` as `reduceFast`, for every reduction, order and set of axes. -/
+@[csimp] theorem reduce_eq_reduceFast : @reduce = @reduceFast := by
+  funext α _ s op _ x dims keepdim h order
+  apply Tensor.ext
+  intro c
+  have hv : ∀ i : Fin (Shape.size (s.selectAxes dims)),
+      x (s.reduceSource dims keepdim c (Shape.Coord.unlinearize i)) =
+        x.getFlat ⟨Shape.weightedIndex ((s.reduce dims keepdim).strideWeights
+            (s.reduceWeights dims keepdim)) (Shape.Coord.linearize c).val +
+          (s.reduceOffsets dims).getD i.val 0, by
+            rw [Shape.weightedIndex_add_reduceOffsets]; exact (Shape.Coord.linearize _).isLt⟩ := by
+    intro i
+    rw [Tensor.getFlat_eq_get]
+    congr 1
+    apply Shape.Coord.linearize_injective
+    rw [Shape.Coord.linearize_unlinearize]
+    apply Fin.ext
+    have e := Shape.weightedIndex_add_reduceOffsets dims keepdim (Shape.Coord.linearize c) i
+    rw [Shape.Coord.unlinearize_linearize] at e
+    exact e.symm
+  cases order <;>
+    simp only [reduce, reduceFast, reduceStrided, Tensor.ofFlatFnTasks_eq_ofFlatFn,
+      Tensor.get_ofCoordFn, Tensor.get_ofFlatFn, hv, Fin.foldl_eq_finRange_foldl]
 
 /-! ## Sums as reductions -/
 
@@ -863,7 +1016,7 @@ theorem meanDenominator_pos (s : Shape) : 0 < meanDenominator s := by
 empty fiber. The exporter does not support a mean over axes unless `nativeKernels` holds, as
 `torch.mean` adds in its own order, and with it writes the sum at an empty fiber
 (`TorchLean.NN.PyTorch.Export.IR`). -/
-def mean {α : Type} [Storage α] [Algebraic α] {s : Shape}
+@[inline] def mean {α : Type} [Storage α] [Algebraic α] {s : Shape}
     (x : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
     (order : ReduceOrder := .leftFold) :
     Tensor α (s.reduce dims keepdim) :=
@@ -882,43 +1035,46 @@ theorem mean_finRange_item {α : Type} [Storage α] [Algebraic α]
     rw [Shape.selectAxes_finRange, meanDenominator]
   rw [mean, ← map_castShape, item_map, sum, hcount]
 
-/-- Squared error between two equally shaped tensors, averaged at `reduction := .mean`, the
-default, and summed at `reduction := .sum` (PyTorch's `mse_loss` with its `reduction`).
+/-- Squared error between two equally shaped tensors, averaged at
+`reduction := Loss.Reduction.mean`, the default, and summed at `reduction := Loss.Reduction.sum`
+(PyTorch's `mse_loss` with its `reduction`).
 
-Subtraction and squaring are pointwise, and the squares add in row-major order. At `.sum` that
-sum is the result. At `.mean` a finite sum is divided once by the totalized denominator
-`n = meanDenominator shape`, including for empty shapes. When every difference `d` is finite but
-the sum overflows, the mean is the row-major sum of `d * (d / n)`, each quotient rounded once
+Subtraction and squaring are pointwise, and the squares add from zero in the order `order`, in
+row-major order in the left fold, the default. At `.sum` that sum is the result. At `.mean` a finite
+sum is divided once by the totalized denominator `n = meanDenominator shape`, including for empty
+shapes. When every difference `d` is finite but the sum overflows, the mean is the sum of
+`d * (d / n)` in the same order, each quotient rounded once
 (`Algebraic.divNat`), whose exact terms do not exceed the exact mean. Binary32 differences
 `[2e19, 0, 0, 0]`, whose sum of squares overflows, give `1e38`. A nonfinite difference keeps the
 division of its sum. Torch 2.8.0's `mse_loss` gives `+∞` on that input and a NaN mean on empty
 tensors, where we give `0`. -/
 def mseLoss {α : Type} [TorchLean.Storage α] [Context α]
     {shape : Shape} (predicted target : Tensor α shape)
-    (reduction : Loss.Reduction := .mean) : α :=
+    (reduction : Loss.Reduction := .mean) (order : ReduceOrder := .leftFold) : α :=
   let diff := predicted - target
-  let total := sum (diff * diff)
+  let total := sum (diff * diff) order
   match reduction with
   | .mean =>
       if Context.isFinite total || !all Context.isFinite diff then
         Algebraic.divNat total (meanDenominator shape)
-      else sum (map (fun d => d * Algebraic.divNat d (meanDenominator shape)) diff)
+      else sum (map (fun d => d * Algebraic.divNat d (meanDenominator shape)) diff) order
   | .sum => total
 
 /-- A mean squared error whose sum of squares is finite, as every real one is, is that sum divided
-once by `meanDenominator`. -/
+once by `meanDenominator`, in every order. -/
 theorem mseLoss_of_isFinite {α : Type} [TorchLean.Storage α] [Context α]
-    {shape : Shape} (predicted target : Tensor α shape)
-    (finite : Context.isFinite (sum ((predicted - target) * (predicted - target))) = true) :
-    mseLoss predicted target =
-      Algebraic.divNat (sum ((predicted - target) * (predicted - target)))
+    {shape : Shape} (predicted target : Tensor α shape) {order : ReduceOrder}
+    (finite : Context.isFinite (sum ((predicted - target) * (predicted - target)) order) = true) :
+    mseLoss predicted target .mean order =
+      Algebraic.divNat (sum ((predicted - target) * (predicted - target)) order)
         (meanDenominator shape) := by
   simp only [mseLoss, finite, Bool.true_or, ↓reduceIte]
 
-/-- The summed squared error is the row-major sum of the squared differences. -/
+/-- The summed squared error is the sum of the squared differences, in every order. -/
 theorem mseLoss_sum {α : Type} [TorchLean.Storage α] [Context α]
-    {shape : Shape} (predicted target : Tensor α shape) :
-    mseLoss predicted target .sum = sum ((predicted - target) * (predicted - target)) := rfl
+    {shape : Shape} (predicted target : Tensor α shape) (order : ReduceOrder := .leftFold) :
+    mseLoss predicted target .sum order = sum ((predicted - target) * (predicted - target)) order :=
+  rfl
 
 end TorchLean.Tensor
 
@@ -1149,3 +1305,6 @@ theorem reduceAxisWith_apply {α : Type} [Storage α]
 
 
 end TorchLean.Tensor
+
+plain_options TorchLean.Loss.Reduction
+plain_options TorchLean.Tensor.ReduceOp

@@ -17,6 +17,7 @@ the comparisons, predicates and Boolean operators at the scalar element, which r
 and keep their output as a Boolean node of `1` and `0` whose parents are the operand nodes
 (`booleanEntry`); the host entry of every other operator with only data ports (`dataOnly?`); and
 the adapters `ofOp` passes every entry through: the device of its first parent (`onParentDevice`),
+the index nodes among its arguments read back to the host (`onHostIndices`),
 the nodes it reads at frozen, index, Boolean and integer ports as parents of its outputs, which
 carry no gradient (`withReads`), and the entry of a data movement at Boolean elements from the
 entry of its scalar form, run on Boolean nodes (`onBool`).
@@ -113,8 +114,8 @@ def booleanEntry {ins : List Port} {s : Shape} (label : String)
     match ← compute t dtype args with
     | .error message => pure (t, .error message)
     | .ok mask =>
-      let (t, id) := t.addNode (Node.data { shape := s, buffer := mask, bool := true } (some name)
-        (Tape.Args.nodes ins args).toArray)
+      let (t, id) := t.addNode (Node.data { shape := s, buffer := mask, contents := .bool }
+        (some name) (Tape.Args.nodes ins args).toArray)
       pure (t, .ok (.ref id, ()))
   contract? := some <| forwardOnlyContract label (forwardOnly "TorchLeanTest.CUDA.TapeData")
     s!"`{label}` on the device as 1 and 0 in its operands' dtype, kept as a node of the tape."
@@ -170,7 +171,7 @@ def readMask (t : Tape SomeBuffer) (id : Nat) (s : Shape) :
 /-- The parents of a data-only operator as its input values, on the host: each frozen, index,
 Boolean or integer port's host data, a frozen node read back as `Float` (`Tape.readFloat`) and a
 Boolean node as Booleans. A value or detached port is an error, which `dataOnly?` excludes, and so
-is an index or integer node, which this tape does not hold (`Tape.hostData`). -/
+is an index or integer node (`Tape.hostData`): `onHostIndices` has read the index nodes. -/
 def dataValues (t : Tape SomeBuffer) (name : String) : (ps : List Port) →
     Tape.Args (Tensor Float ·) ps → ExceptT String IO (Port.Values Float ps) :=
   List.TProd.mapM fun
@@ -202,7 +203,7 @@ the table with only frozen, index, Boolean or integer ports and no entry of its 
 operator has nothing to differentiate. Its inputs are read to the host (`dataValues`: a frozen or
 Boolean node is downloaded), the entry computes its outputs there with the operator's own rule over
 `Float` (`Op.checkedRule`, then the rule's checked node), the program `Op.invoke` runs, and returns
-them as host data, since index and integer data have no device form on this tape. A session of
+them as host data. A session of
 binary16, bfloat16, binary32 or binary64 hands its frozen entries over as the binary64 values they
 are, so a comparison or predicate gives the result of the session's scalar. `none` for an operator
 with a value or detached port. -/
@@ -215,11 +216,34 @@ def dataOnly? {ins outs : List Port} (op : Op ins outs) : Option (OpKernel ins o
           let prepared ← rule.check (← values) (Port.Flags.all ins)
           dataOuts name outs prepared.value)
       contract? := some <| forwardOnlyContract "data_only"
-        (forwardOnly "TorchLeanTest.CUDA.DataOnly")
+        (forwardOnly "TorchLeanTest.CUDA.Parity")
         ("An operator with only frozen, index, Boolean or integer ports and no device entry: " ++
           "computed on the host by the operator's reference rule over binary64, from the inputs " ++
           "read to the host; the outputs are host data.") }
   else none
+
+/-- `k`, with every index node among its arguments read back to the host before it records
+(`SomeBuffer.readIndices`), since the entries compute their positions there; a read that fails
+returns the tape with its error. An entry without an index port is `k` itself. -/
+def onHostIndices {ins outs : List Port} (k : OpKernel ins outs) : OpKernel ins outs :=
+  if ins.any (fun | ⟨.index _, _⟩ => true | _ => false) then
+    { k with
+      record := fun t name dtype args => do
+        match ← (List.TProd.mapM (m := ExceptT String IO) (read t) ins args).run with
+        | .error message => pure (t, .error message)
+        | .ok args => k.record t name dtype args }
+  else k
+where
+  /-- An argument at port `p` with an index node read back, and any other as it is. -/
+  read (t : Tape SomeBuffer) : (p : Port) →
+      Port.Slot (fun _ => Nat) (Port.FrozenArg (fun _ => Nat) (Tensor Float ·)) (fun _ => Nat)
+        (fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s) p →
+      ExceptT String IO (Port.Slot (fun _ => Nat) (Port.FrozenArg (fun _ => Nat) (Tensor Float ·))
+        (fun _ => Nat) (fun β _ s => Port.FrozenArg (fun _ => Nat) (Tensor β ·) s) p)
+    | ⟨.index bounds, s⟩, .ref id => do
+      let some stored := t.getValue? id | throw s!"autograd: cuda: no value at node {id}"
+      .data <$> stored.readIndices bounds s
+    | _, x => pure x
 
 /-- `k`, recording with the device of its first tape node among its arguments selected, so the
 constants and uploads it makes sit on the device of the buffers it reads. With that device already
@@ -283,10 +307,10 @@ def boolNode {s : Shape} (t : Tape SomeBuffer) (name : String) (dtype : DType)
   | .ref id => do
     let b ← Tape.requireBool t id s
     if b.dtype == dtype then pure (t, id) else
-      pure (t.addNode (Node.data { shape := s, buffer := Buffer.cast b dtype, bool := true }
+      pure (t.addNode (Node.data { shape := s, buffer := Buffer.cast b dtype, contents := .bool }
         (some name) #[id]))
   | .data m =>
-    pure (t.addNode { Node.data { shape := s, buffer := uploadMask m dtype, bool := true }
+    pure (t.addNode { Node.data { shape := s, buffer := uploadMask m dtype, contents := .bool }
       (some name) #[] with ownsValue := false })
 
 /-- The arguments at Booleans as the arguments of the scalar form: at a Boolean port that is a
@@ -326,7 +350,7 @@ def boolDType (t : Tape SomeBuffer) : (ps : List Port) →
 /-- `t` with node `id` marked as Boolean data, without a gradient. -/
 def markBool (t : Tape SomeBuffer) (id : Nat) : Tape SomeBuffer :=
   { nodes := t.nodes.modify id fun n =>
-      { n with value := { n.value with bool := true }, requiresGrad := false } }
+      { n with value := { n.value with contents := .bool }, requiresGrad := false } }
 
 /-- The outputs of the scalar form as the outputs at Booleans: the node of each value output
 marked as Boolean data (`markBool`) at its Boolean port, and every index, Boolean or integer output

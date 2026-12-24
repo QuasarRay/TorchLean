@@ -53,7 +53,7 @@ python3 TorchLeanExamples/Data/plot_fno1d_burgers.py --csv data/real/fno/predict
 
 The prepare script writes `burgers_{train,test}_{X,y}.npy` and `burgers_meta.json` under
 `data/real/fno/`, where `fno1d_burgers` reads them by default. `nn.fno` takes any spatial rank and
-batch shape. With its default `spectralPath := .automatic`, each spatial axis is transformed by
+batch shape. With its default `spectralPath := automatic`, each spatial axis is transformed by
 cuFFT in eager CUDA execution and by the rules `Tensor.rfft` and `Tensor.irfft` on the other
 interpreters. `.denseReference` multiplies by the dense matrices `RealFFT.forwardMatrix` and
 `RealFFT.inverseMatrix` instead. Both paths keep the same parameters and checkpoint layout.

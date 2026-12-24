@@ -44,6 +44,8 @@ minibatches come from the replay buffer.
 
 namespace TorchLeanExamples.Bench.Pendulum
 open TorchLean TorchLean.RL
+open TorchLean.Options.Words
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 
 /-- The pendulum's angle, angular velocity and the steps taken in the episode. -/
 structure State where
@@ -151,7 +153,7 @@ def run (algorithm : Algorithm) (runtime : Session.Config) (flags : CLI.Training
     (onStep := fun step ms => do
       let k ← updates.modifyGet fun k => (k, k + 1)
       metrics.record step ms (warm := k < metrics.warmup))
-    (synchronize := if runtime.device == .cuda then LibTorch.synchronize else pure ())
+    (synchronize := if runtime.device == cuda then LibTorch.synchronize else pure ())
   if let some path := saveFinal? then agent.saveState path
   metrics.finish exeName steps [("return", ← last.get)]
   IO.println s!"{exeName}: {steps} steps, return {← last.get}"
@@ -161,7 +163,7 @@ def main (algorithm : Algorithm) (args : List String) : IO UInt32 :=
   let exeName := algorithm.exeName
   TorchLean.CLI.Command.run
     (config := { banner? := some fun runtime => s!"{exeName} (device={runtime.device.cliName})"
-                 printSuccess := true, precision := .binary64 })
+                 printSuccess := true, precision := binary64 })
     exeName args fun runtime rest => do
       let (flags, rest) ← TorchLean.CLI.orThrow exeName <| CLI.Training.ReplayOptions.parse rest
         (batchOrder := false)

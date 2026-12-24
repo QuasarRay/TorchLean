@@ -191,38 +191,6 @@ theorem run_snd_eq_unstack {length inputWidth hiddenWidth : Nat}
   simp only [hidden_eq] at h
   exact h
 
-/-- Running the RNN cell is `RNN.sequence`: the hidden output stream and the final hidden
-state. -/
-theorem run_rnn {length inputWidth hiddenWidth : Nat}
-    (cell : Linear α (inputWidth + hiddenWidth) hiddenWidth)
-    (initial : Tensor α [hiddenWidth]) (inputs : Tensor α [length, inputWidth]) :
-    run (m := Id) (Cell.rnn (.cons cell.weight (.cons cell.bias .nil) : TensorPack α _))
-        initial inputs = RNN.sequence cell inputs initial :=
-  scan_rnnCell cell inputs initial
-
-/-- Running the `.resetBefore` GRU cell is `GRU.ResetBefore.sequence`: the hidden output stream
-and the final hidden state. -/
-theorem run_gru_resetBefore {length inputWidth hiddenWidth : Nat}
-    (cell : GRU.ResetBefore α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
-    (inputs : Tensor α [length, inputWidth]) :
-    run (m := Id) (Cell.gru .resetBefore
-        (.cons cell.reset.weight (.cons cell.reset.bias
-          (.cons cell.update.weight (.cons cell.update.bias (.cons cell.candidate.weight
-            (.cons cell.candidate.bias .nil))))) : TensorPack α _))
-        initial inputs = GRU.ResetBefore.sequence cell inputs initial :=
-  scan_gruCell_resetBefore cell inputs initial
-
-/-- Running the `.resetAfter` GRU cell is `GRU.sequence`: the hidden output
-stream and the final hidden state. -/
-theorem run_gru_resetAfter {length inputWidth hiddenWidth : Nat}
-    (cell : GRU α inputWidth hiddenWidth) (initial : Tensor α [hiddenWidth])
-    (inputs : Tensor α [length, inputWidth]) :
-    run (m := Id) (Cell.gru .resetAfter
-        (.cons cell.inputWeight (.cons cell.hiddenWeight (.cons cell.inputBias
-          (.cons cell.hiddenBias .nil))) : TensorPack α _)) initial inputs =
-      GRU.sequence cell inputs initial :=
-  scan_gruCell_resetAfter cell inputs initial
-
 /-- Running the LSTM cell is `LSTM.sequence`: the hidden output stream, and both final
 state components. -/
 theorem run_lstm {length inputWidth hiddenWidth : Nat}

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Training.Reporting -- shake: keep
+public import TorchLean.NN.Trainer.Reporting -- shake: keep
 public import TorchLean.NN.CLI.Command -- shake: keep
 public import TorchLean.NN.Data.Loader
 public import TorchLean.NN.Trainer.StepLog
@@ -72,15 +72,6 @@ def requireOrder (exeName : String) (options : ReplayOptions) : IO System.FilePa
   match options.batchOrder? with
   | some path => pure path
   | none => throw <| IO.userError s!"{exeName}: --batch-order PATH is required"
-
-/-- The minibatches of the batch-order file at `batch` samples each (`--batch-order` required),
-the first `--steps` of them when that is smaller than the file. -/
-def readOrder (exeName : String) (options : ReplayOptions) (batch : Nat) :
-    IO (Array (Array Nat)) := do
-  let order ← Data.readBatchOrder (← options.requireOrder exeName) batch
-  pure <| match options.steps? with
-    | some steps => order.extract 0 steps
-    | none => order
 
 /-- The number of updates of a run with `available` minibatches: `--steps` when it is smaller. -/
 def budget (options : ReplayOptions) (available : Nat) : Nat :=

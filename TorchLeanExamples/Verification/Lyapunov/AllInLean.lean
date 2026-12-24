@@ -22,7 +22,7 @@ The pipeline of **Figure 7 (iii)** in the TorchLean paper (`arXiv:2602.22631`) r
   IBP/CROWN bound propagation reports loss bounds on a small box around the origin.
 
 The bounds come from the in-repo IBP/CROWN engine, which leaves out many optimizations of external
-α/β-CROWN systems. The complete computation, including its float32 semantics, runs inside Lean
+α/β-CROWN systems. The complete computation, including its binary32 semantics, runs inside Lean
 and requires no external verifier.
 
 Run:
@@ -42,6 +42,7 @@ open TorchLean.Tensor
 
 namespace TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Verification.Lyapunov.Sampling
 open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
 
@@ -54,6 +55,7 @@ end TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
 
 namespace TorchLeanExamples.Verification.Lyapunov.AllInLean
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Verification.Lyapunov.Sampling
 open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
 local notation "Scalar" => FloatLib.Floats.Binary32
@@ -64,17 +66,17 @@ The seeds are hard-coded so a pipeline run is reproducible from the source alone
 because the verification result at the end is reported for this particular network. -/
 def initialParams (width : Nat) : TensorPack Float (paramShapes width) :=
   let wC : Tensor Float [uDim, xDim] :=
-    Init.tensor (.xavierUniform xDim uDim) (seed := 0)
+    Init.tensor (xavierUniform xDim uDim) (seed := 0)
   let bC : Tensor Float [uDim] :=
-    Init.tensor (shape := [uDim]) (scheme := .zeros) (seed := 1)
+    Init.tensor (shape := [uDim]) (scheme := Init.Scheme.zeros) (seed := 1)
   let w1 : Tensor Float [width, xDim] :=
-    Init.tensor (.xavierUniform xDim width) (seed := 2)
+    Init.tensor (xavierUniform xDim width) (seed := 2)
   let b1 : Tensor Float [width] :=
-    Init.tensor (shape := [width]) (scheme := .zeros) (seed := 3)
+    Init.tensor (shape := [width]) (scheme := Init.Scheme.zeros) (seed := 3)
   let w2 : Tensor Float [1, width] :=
-    Init.tensor (.xavierUniform width 1) (seed := 4)
+    Init.tensor (xavierUniform width 1) (seed := 4)
   let b2 : Tensor Float [1] :=
-    Init.tensor (shape := [1]) (scheme := .zeros) (seed := 5)
+    Init.tensor (shape := [1]) (scheme := Init.Scheme.zeros) (seed := 5)
   Pack.nil
     |>.snoc wC
     |>.snoc bC
@@ -87,6 +89,7 @@ end TorchLeanExamples.Verification.Lyapunov.AllInLean
 
 namespace TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Verification.Lyapunov.Sampling
 open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
 local notation "Scalar" => FloatLib.Floats.Binary32
@@ -159,6 +162,7 @@ end TorchLeanExamples.Verification.Lyapunov.AllInLean.CEGIS
 namespace TorchLeanExamples.Verification.Lyapunov.AllInLean
 open CEGIS
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Verification.Lyapunov.Sampling
 open TorchLeanExamples.Verification.Lyapunov.LossAnalysis
 local notation "Scalar" => FloatLib.Floats.Binary32

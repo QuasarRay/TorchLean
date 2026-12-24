@@ -31,6 +31,8 @@ updates and at the end.
 
 namespace TorchLeanExamples.Bench.Flow
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (custom)
 
 /-- The command's name. -/
 def exeName : String := "bench_realnvp"
@@ -40,8 +42,8 @@ def flow (seed batch : Nat) : nn.NormalizingFlow [batch] [2] :=
   nn.build seed (nn.realNVP 2 {} (batchShape := [batch]))
 
 /-- The negative log-likelihood of the flow's `logProb`, against no target. -/
-def objective {batchShape : Shape} : autograd.Model.Loss batchShape .none :=
-  .custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb =>
+def objective {batchShape : Shape} : autograd.Model.Loss batchShape Target.none :=
+  custom "flow negative log-likelihood" fun {_} _ _ => fun {_} _ _ => fun logProb =>
     Loss.negativeLogLikelihood logProb
 
 /-- The command's flags. -/
@@ -81,7 +83,7 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
   let steps := flags.protocol.budget order.size
   let model := flow runtime.seed batch
   let trainer := Trainer.create model.logProb
-    { runtime with target := .none, objective, optimizer := optim.adam { lr := flags.lr } }
+    { runtime with target := Target.none, objective, optimizer := optim.adam { lr := flags.lr } }
   let session ← trainer.open
   if let some path := flags.protocol.saveInit? then session.save path
   let metrics ← flags.protocol.openLog "bench-out"
@@ -101,7 +103,7 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
     pure (total / testRows.toFloat)
   for step in [0:steps] do
     let x := points train trainAt (order.getD step default)
-    let sample : autograd.Model.Target.Sample Float [batch, 2] .none :=
+    let sample : Target.Sample Float [batch, 2] Target.none :=
       { input := x, target := Tensor.scalar 0 }
     let _ ← metrics.update step (session.step sample (loss := true))
     if (step + 1) % flags.evalEvery == 0 then

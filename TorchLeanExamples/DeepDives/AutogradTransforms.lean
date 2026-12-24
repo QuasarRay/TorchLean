@@ -17,7 +17,7 @@ import Batteries.Lean.LawfulMonad
 import all Init.System.IO
 public import TorchLean.NN.Data.Source
 public import TorchLean.NN.Builder
-public import TorchLean.NN.Training.Reporting
+public import TorchLean.NN.Trainer.Reporting
 public import TorchLeanExamples.Quickstart.Autograd
 
 /-!
@@ -48,6 +48,8 @@ open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLeanExamples.DeepDives.AutogradTransforms
 open TorchLean
+open TorchLean.Options.Words
+open autograd.Model (Target)
 
 /-- Subcommand name, used in argument-error messages. -/
 def commandName : String := "autograd_transforms"
@@ -66,7 +68,7 @@ def linear : nn.Sequential [2] [3] :=
 /-- The entrywise `tanh` on `[2]`, whose input derivatives at zero are those of `tanh` at `0`:
 `1`, `0`, `-2` along one coordinate, and `0` for every mixed derivative. -/
 def field : nn.Sequential [2] [2] :=
-  nn.build 0 (nn.op .tanh)
+  nn.build 0 (nn.op Op.tanh)
 
 /--
 Print the Jacobian of `square` and the Hessian of `meanSquare` at `[0.5, -1.2]`, a JVP, an HVP and
@@ -86,7 +88,8 @@ def printDerivatives : IO Unit := do
   let target : Tensor Float [3] := [0.7, 0.1, -0.5]
   let direction : autograd.Model.State linear Float :=
     .fill 0.1
-  let mse : autograd.Model.Loss [3] (.value [3]) := autograd.Model.Loss.mse
+  let mse : autograd.Model.Loss [3] (value [3]) :=
+    autograd.Model.Loss.mse
 
   let directionalDerivative ←
     autograd.Model.jvp linear mse state x target direction
@@ -96,7 +99,7 @@ def printDerivatives : IO Unit := do
     autograd.Model.hvp linear mse state x target direction
   IO.println s!"loss Hessian-vector product = {reprStr curvature}"
 
-  let detached : autograd.Model.Loss [3] (.value [3]) :=
+  let detached : autograd.Model.Loss [3] (value [3]) :=
     autograd.Model.Loss.detach mse
   let stoppedGradient ← autograd.Model.grad linear detached state x target
   IO.println s!"state gradient after detaching the model output = {reprStr stoppedGradient}"
@@ -208,8 +211,8 @@ open TypedGraph Ops
 def expSquareM {α : Type} [Storage α] [Context α] (shape : Shape) :
     GraphM α [shape] (GraphM.Var shape) := do
   let x ← GraphM.arg 0 shape
-  let squared ← GraphM.apply .mul (x, x, ())
-  GraphM.apply .exp (squared, ())
+  let squared ← GraphM.apply Op.mul (x, x, ())
+  GraphM.apply Op.exp (squared, ())
 
 /-- Recording `expSquareM` succeeds at any scalar backend, and the recorded graph maps `x` to
 `Tensor.exp (x * x)`.
@@ -272,32 +275,33 @@ theorem expSquareM_derivative {shape : Shape} (n : Nat)
 
 /-- A parameter-free model made of the layer `nn.Layer.op .square` of the square operator. -/
 def squareModel (shape : Shape) : nn.Sequential shape shape :=
-  nn.Sequential.fromLayer (Layer.op .square)
+  nn.Sequential.fromLayer (Layer.op Op.square)
 
 private theorem squareModel_forward {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [LawfulMonad m] [Ops m α] (shape : Shape) :
     (nn.Sequential.forward (squareModel shape) (α := α) (m := m) :
       Ref (m := m) (α := α) shape → m (Ref (m := m) (α := α) shape)) = functional.square := by
   funext x
-  change nn.Sequential.forwardState (nn.Sequential.fromLayer (Layer.op (.square (s := shape))))
-    .eval (Pack.nil.append .nil) x = functional.square x
-  exact nn.Sequential.forwardState_fromLayer_eval (Layer.op .square) .nil x
+  change nn.Sequential.forwardState (nn.Sequential.fromLayer (Layer.op (Op.square (s := shape))))
+    nn.Mode.eval (Pack.nil.append .nil) x = functional.square x
+  exact nn.Sequential.forwardState_fromLayer_eval (Layer.op Op.square) .nil x
 
 private def squareM {α : Type} [Storage α] [Context α] (shape : Shape) :
     GraphM α [shape] (GraphM.Var shape) :=
-  GraphM.apply .square ({ id := 0 }, ())
+  GraphM.apply Op.square ({ id := 0 }, ())
 
 private theorem squareModel_lower {α : Type} [Storage α] [Context α] {shape : Shape} :
     nn.Sequential.lowerToTypedGraph (squareModel shape) (α := α) =
       IO.ofExcept (lower (squareM (α := α) shape)) := by
   unfold nn.Sequential.lowerToTypedGraph
   have hvalid : nn.Sequential.validate (squareModel shape) = .ok () := by
+    have hcheck : (Op.square (s := shape)).check = .ok () := rfl
     simp [squareModel, nn.Sequential.fromLayer, nn.Sequential.validate, StateSpec.validate,
-      Layer.op, Op.check, Init.Plan.validate]
+      Layer.op, hcheck, Init.Plan.validate]
   rw [hvalid]
-  simp only [Program.lowerToTypedGraph, squareModel_forward]
+  simp only [Program.lowerToTypedGraph, Program.recording, squareModel_forward]
   have hsquare : ∀ Γ, functional.square (α := α) (m := GraphM α Γ) (s := shape) =
-      fun x => GraphM.apply .square (x, ()) :=
+      fun x => GraphM.apply Op.square (x, ()) :=
     fun _ => funext fun x => Ops.apply_withData _ _
   rw [hsquare]
   rfl

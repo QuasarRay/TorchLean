@@ -9,6 +9,8 @@ The opaque CUDA buffer type and the map of the native sources behind TorchLean's
 module
 
 public import TorchLean.CUDA.LibTorch.DType
+public import FloatLib.Floats.Formats.BinaryInterchange.Format.Catalog
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Trusted CUDA Runtime Boundary
@@ -53,9 +55,10 @@ parity tests give evidence for one build on the inputs they run.
 
 - `csrc/libtorch/torchlean.cpp`
   Elementwise operations, reductions, indexing, normalization, Fourier transforms and scans,
-  direct calls to ATen backward operators, and the optimizer steps on host tensors.
-  Lean modules: `TorchLean.CUDA.LibTorch.Buffer`, `TorchLean.CUDA.LibTorch.Kernels` and
-  `TorchLean.CUDA.LibTorch.Host`.
+  direct calls to ATen backward operators, the optimizer steps on host tensors, and the launch of
+  a kernel family's generated kernel into the planes of one output.
+  Lean modules: `TorchLean.CUDA.LibTorch.Buffer`, `TorchLean.CUDA.LibTorch.Kernels`,
+  `TorchLean.CUDA.LibTorch.Families` and `TorchLean.CUDA.LibTorch.Host`.
   Lean composes attention in `TorchLean.NN.LibTorch.Attention` and the multi-head node of
   `TorchLean.LibTorch.OpKernel.ofOp` keeps Q/K/V and probability buffers on its tape, so the native
   buffer has no attention context. LibTorch owns the CUDA allocator, and TorchLean's payload
@@ -63,8 +66,8 @@ parity tests give evidence for one build on the inputs they run.
   bfloat16 according to the executable scalar type.
 
 - `csrc/libtorch/matmul.cpp`
-  Matrix products: the reproducible product over batches, ATen's batched product and
-  the scaled batched product.
+  Matrix products: the reproducible product over batches, whose generated kernel `kernels.cpp`
+  keeps, ATen's batched product and the scaled batched product.
   Lean modules: `TorchLean.CUDA.LibTorch.Buffer` and `TorchLean.CUDA.LibTorch.Kernels`.
 
 - `csrc/libtorch/exact.cpp`
@@ -75,14 +78,21 @@ parity tests give evidence for one build on the inputs they run.
   steps for rows and entries that are not finite, decided on the device the same way.
   Lean modules: `TorchLean.CUDA.LibTorch.Buffer` and `TorchLean.CUDA.LibTorch.Kernels`.
 
+- `csrc/libtorch/scan.cpp`
+  Exact prefix sums on the device in the left fold and the orders `blocked w`: the parts of a long
+  fiber folded at once from candidate starting values, and joined where the value a part ends with
+  is a candidate of the next (`Tensor.ReduceOrder.fold_blocked_eq_of_chain`).
+  Lean module: `TorchLean.CUDA.LibTorch.Kernels`.
+
 - `csrc/libtorch/losses.cpp`
-  Softmax cross-entropy and distillation over a class axis, with their pullbacks.
+  Softmax cross-entropy and distillation over a class axis, with their pullbacks, the
+  cross-entropy's from the forward's log-probabilities and statistics of each fiber.
   Lean module: `TorchLean.CUDA.LibTorch.Kernels`.
 
 - `csrc/libtorch/conv_pool.cpp`
   Grouped and transposed convolutions and max, average and smooth max pools through ATen, each
-  with its own backward call, and the windows of a grouped convolution with the sum of their
-  cotangents into the input's.
+  with its own backward call, a max pool's from the cells its forward selected, and the windows of
+  a grouped convolution with the sum of their cotangents into the input's.
   Lean modules: `TorchLean.CUDA.LibTorch.ConvPool`, `TorchLean.CUDA.LibTorch.ConvWindows` and
   `TorchLean.CUDA.LibTorch.Kernels`.
 
@@ -95,10 +105,12 @@ parity tests give evidence for one build on the inputs they run.
 - `csrc/libtorch/kernels.cpp`
   Generated kernels: the runtime compiler compiles each for the device's architecture, and the GPU
   runtime loads it in torch's context and launches it on torch's current stream, through the one
-  launcher of generated kernels, with the module caches. Also the device count, compute capability,
-  memory and synchronization of the runtime controls. The other sources call it for
+  launcher of generated kernels, with the module caches, the cache of compiled machine code on
+  disk, the cache of the direct-read kernels Lean generates by key (the reproducible product's and
+  the kernel families') and the index tables the families read. Also the device count, compute
+  capability, memory and synchronization of the runtime controls. The other sources call it for
   `TorchLean.CUDA.Kernel.Launch`, `TorchLean.CUDA.LibTorch.Buffer`,
-  `TorchLean.CUDA.LibTorch.Controls` and the tree modules.
+  `TorchLean.CUDA.LibTorch.Families`, `TorchLean.CUDA.LibTorch.Controls` and the tree modules.
 
 - `csrc/libtorch/gpu.h`, `compiler.h`, `nvrtc.cpp` and `hiprtc.cpp`
   The GPU runtime under the bridge's own device calls, the CUDA driver API or, in a bridge built
@@ -158,8 +170,7 @@ parity tests give evidence for one build on the inputs they run.
   Packed CPU kernels over `FloatArray` and `Array` storage: slice append, two-dimensional
   transpose, pointwise arithmetic, and addition of packed bytes to packed doubles. Weak boxed
   wrappers let Lean's evaluator find them in the package's dynamic library.
-  Lean modules: `TorchLean.Tensor.Storage`,
-  `TorchLean.Tensor.Native.Transpose` and
+  Lean modules: `TorchLean.Tensor.Storage` and
   `TorchLean.Tensor.Native.Pointwise`.
 
 - `csrc/runtime/allocator.cpp` and `csrc/runtime/lean_libc_compat.h`
@@ -167,9 +178,13 @@ parity tests give evidence for one build on the inputs they run.
   linked on Linux unless `-K sharedRuntime=true`. The header keeps the allocator's option parser
   on the pre-C23 `strtol` ABI of Lean's linker sysroot. No Lean module calls them.
 
-The GPU random stream computes the SplitMix64 draws of `TorchLean.Random.sampleNat` with ATen
-integer operations. The CUDA stress tests compare its Bernoulli masks exactly with
-`TorchLean.Random.keepBit` and its uniform buffers with `d / 2^32` within `1e-7`.
+The GPU random stream computes the SplitMix64 draws of `TorchLean.Random.sampleNat`: in binary32
+and binary64 as one generated kernel in unsigned 64-bit arithmetic (`fused_draws` in
+`csrc/libtorch/buffer.cpp`), in binary16 and bfloat16 with ATen integer operations. The CUDA
+stress tests (`runRNG` in `TorchLeanTest.CUDA.Stress`) compare its binary32 and binary64
+uniform buffers and Bernoulli masks word for word with `d / 2^32`, rounded to the format, and with
+`TorchLean.Random.keepBit`. A mask compares the exact `d / 2^32` with the keep probability rounded
+to the format, both in binary64.
 
 -/
 
@@ -199,3 +214,12 @@ instance : Nonempty Buffer := BufferPointed.property
 
 end LibTorch
 end TorchLean
+
+open FloatLib.Floats.Formats.BinaryInterchange (FloatFormat) in
+/-- A buffer's storage tag is written as FloatLib's name of its format, `binary32`, `binary64`,
+`binary16` or `bfloat16`; the tags keep torch's names (`DType.name`), which are data. -/
+plain_options TorchLean.LibTorch.DType where
+  | FloatFormat.binary32 => .float32
+  | FloatFormat.binary64 => .float64
+  | FloatFormat.binary16 => .float16
+  | FloatFormat.bfloat16 => .bfloat16

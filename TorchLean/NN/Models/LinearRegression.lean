@@ -11,7 +11,7 @@ public import TorchLean.NN.Loss
 public import TorchLean.NN.VJPOp
 public import TorchLean.Tensor.Sequence
 public import TorchLean.Tensor.Reduce
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 
 /-!
 # Linear regression (spec model)
@@ -44,9 +44,9 @@ In PyTorch 2.8 terms, `trainStep` is one step of `torch.optim.SGD` at its defaul
 
 No API builder implements this model as a unit: `nn.linear` builds the layer alone, without this
 loss and training step. No theorem relates the model to runtime code.
-`TorchLeanTest/Models/LinearRegression.lean` checks the values against NumPy and scikit-learn, the
+The private test suite checks the values against NumPy and scikit-learn, the
 tape gradients against central differences and PyTorch, and the training steps against
-scikit-learn's fits, and `TorchLeanTest/CUDA/LinearRegression.lean` runs the training on CUDA.
+scikit-learn's fits, and the private test suite runs the training on CUDA.
 -/
 
 @[expose] public section
@@ -166,7 +166,7 @@ conditional error bounds of the forward routes; `vjpOp_forward` proves it is `fo
 `batchShape := []` over every `Context`. With `forward` itself as the forward pass, the coverage
 finds no rule for the `.matmul` of the pure interpreter, and each forward route is unsupported. The
 backward pass returns the input gradient `w i * g` only (`Tensor.scale model.weight g`), so the
-weights and bias act as constants, and `TorchLeanTest/Models/LinearRegression.lean` compares it with
+weights and bias act as constants, and the private test suite compares it with
 the tape's input gradient.
 -/
 def vjpOp {inDim : Nat} (model : LinearRegression α inDim) : VJPOp α ([inDim]) .scalar :=
@@ -368,8 +368,7 @@ def LinearRegression.proximalStep {batch inDim : Nat}
 
 Polynomial regression can be expressed as linear regression on a fixed feature expansion
 `φ(x) = [x, x^2, ..., x^degree]` (per input coordinate). `LinearRegression.polynomialFeatures` is
-that expansion, and `LinearRegression.polynomialForward` applies `LinearRegression.forward` to the
-expanded input.
+that expansion, and `LinearRegression.forward` runs on it.
 -/
 
 /-- Expand a length-`inDim` input vector into polynomial features up to `degree`.
@@ -394,13 +393,5 @@ def LinearRegression.polynomialFeatures {inDim : Nat} (degree : Nat)
     let powers :=
       if i.val ≠ 0 ∧ coordinate.val = 0 then powers * input else powers
     (powers, Tensor.getScalar powers coordinate)).2
-
-/-- Forward pass for polynomial regression: expand features, then run linear regression. -/
-def LinearRegression.polynomialForward {inDim degree : Nat}
-  (model : LinearRegression α (inDim * degree))
-  (input : Tensor α [inDim]) :
-  Tensor α .scalar :=
-  let expandedInput := polynomialFeatures degree input
-  forward (batchShape := []) model expandedInput
 
 end TorchLean

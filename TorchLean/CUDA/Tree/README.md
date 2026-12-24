@@ -1,7 +1,8 @@
 # `TorchLean/CUDA/Tree`
 
-We evaluate recursive functions over trees one level at a time. Nodes at the same level can run in
-parallel on the host or on a GPU through LibTorch. The declarations are in the namespace
+We evaluate recursive functions over trees one level at a time. Nodes at the same level are
+independent, so a GPU runs them in parallel through LibTorch; the host computes them in one pass. The
+declarations are in the namespace
 `TorchLean.Tree`, and the kernel expressions, readers and errors they use are in
 `TorchLean.Kernel`.
 
@@ -107,6 +108,6 @@ text for the configured binary formats (`Row.emitBinary`) is tested, not proved.
 
 `scripts/lake.sh -Kcuda=true exe tree_tests` runs the device checks of `TorchLeanTest/Tree` when a
 device is available. With `TORCHLEAN_REQUIRE_CUDA=1` a missing device is an error.
-`scripts/lake.sh exe torchlean tree_bench [--log2 K,...] [--device auto|cpu|cuda]` times the
+`scripts/lake.sh exe torchlean tree_bench [--log2 K,...] [--device auto|cpu|cuda|libtorch]` times the
 stages of an arena and the folds, hylomorphisms, unfolds and tables of `TorchLeanExamples/Tree`,
 on the host by default.

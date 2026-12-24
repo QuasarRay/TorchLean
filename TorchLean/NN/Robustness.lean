@@ -50,7 +50,7 @@ and at most every nonnegative common bound of those (`Tensor.maxAbs_nonneg`,
 `Tensor.maxAbs_unstack_le`, `Tensor.abs_apply_le_maxAbs`, `Tensor.maxAbs_le_of_abs_le`). A
 binary floating-point format satisfies neither hypothesis: at `Float` the result is the first
 NaN entry, as `Tensor.maxAbs` documents. Lipschitz bounds are proved in
-`TorchLean.NN.Lipschitz.Network` and certified robustness procedures in `CROWN`.
+`TorchLean.NN.Robustness.Network` and certified robustness procedures in `CROWN`.
 
 ## References
 

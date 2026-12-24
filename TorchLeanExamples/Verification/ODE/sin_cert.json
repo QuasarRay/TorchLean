@@ -1,4 +1,6 @@
 {
+  "format": "torchlean.ode",
+  "version": 1,
   "rhs": "0",
   "segments": [
     {

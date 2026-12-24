@@ -7,11 +7,11 @@ Authors: TorchLean Team
 module
 
 public import TorchLeanExamples.DeepDives.Floats.RoundingBugs
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Coverage
-public import TorchLean.Verify.RuntimeApprox.Roundoff.Rules.Autograd -- shake: keep
-public import TorchLean.Verify.RuntimeApprox.Roundoff.SoftmaxShift
+public import TorchLean.Verify.Roundoff.Analysis.Coverage
+public import TorchLean.Verify.Roundoff.Analysis.Rules.Autograd -- shake: keep
+public import TorchLean.Verify.Roundoff.Analysis.SoftmaxShift
 import TorchLean.NN.Softmax.Correctness
-import TorchLean.Verify.RuntimeApprox.Roundoff.CrossEntropy
+import TorchLean.Verify.Roundoff.Analysis.CrossEntropy
 
 /-!
 # The sign of the cross-entropy gradient
@@ -29,12 +29,13 @@ are correctly rounded exponentials. When `t` is not the pivot its entry rounds `
 once and is negative when the computed exponential is below one. `roundoff` proves both
 theorems.
 
-The cross-entropy gradient `Tensor.crossEntropyBackwardInput .logits` of a one-hot target is this
-pullback at the computed log-probabilities `Tensor.logSoftmax x dim .twoLevel`. For finite logits
-with two or more classes they are negative wherever the forward computation is finite, provided that
-whenever the computed tail is zero, the computed exponential of the log-sum-exp of the other classes
-is finite and positive and every entry of the two-level result is finite: on the one-level branch
-the failed test `LogSoftmax.isTwoLevelCandidate` then makes the computed tail positive
+The cross-entropy gradient `Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits` of
+a one-hot target is this pullback at the computed log-probabilities
+`Tensor.logSoftmax x dim twoLevel`. For finite logits with two or more classes they are negative
+wherever the forward computation is finite, provided that whenever the computed tail is zero, the
+computed exponential of the log-sum-exp of the other classes is finite and positive and every entry
+of the two-level result is finite: on the one-level branch the failed test
+`LogSoftmax.isTwoLevelCandidate` then makes the computed tail positive
 (`Roundoff.CrossEntropy.twoLevelVec_neg`). So the summed gradient has these signs when, as above,
 `t` is the pivot of those log-probabilities or their computed `exp y_t` is below one: a negative
 `y_t` alone does not make its rounded exponential below one (`gradient_sign`). Mean reduction
@@ -74,18 +75,21 @@ variable {α : Type} [Storage α] [Context α]
 gradient of that row, each entry divided once by the batch's slice count. -/
 theorem unstack_crossEntropyBackwardInput {batch n : Nat}
     (logits target : Tensor α [batch, n]) (b : Fin batch) (i : Fin n) :
-    (Tensor.unstack (Tensor.crossEntropyBackwardInput .logits logits target ⟨1,
+    (Tensor.unstack
+      (Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits target ⟨1,
         by exact Nat.one_lt_succ_succ _⟩) b).getScalar i =
       (Tensor.map
           (Algebraic.divNat · (Tensor.axisMeanDenominator [batch, n] ⟨1, Shape.AxisInBounds.proof⟩))
-        (Tensor.crossEntropyBackwardInput .logits (Tensor.unstack logits b)
+        (Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
+          (Tensor.unstack logits b)
             (Tensor.unstack target b)
-          ⟨0, by exact Nat.zero_lt_succ _⟩ .sum)).getScalar i := by
+          ⟨0, by exact Nat.zero_lt_succ _⟩ Loss.Reduction.sum)).getScalar i := by
   change (Tensor.unstack (Tensor.map (Algebraic.divNat · _) (Tensor.stackLeading fun b =>
       LogSoftmax.vecBackward
         (Tensor.unstack
           (Tensor.stackLeading fun b =>
-            Tensor.logSoftmax (Tensor.unstack logits b) ⟨0, Nat.one_pos⟩ .twoLevel) b)
+            Tensor.logSoftmax (Tensor.unstack logits b) ⟨0, Nat.one_pos⟩
+              LogSoftmax.Normalizer.twoLevel) b)
         (Tensor.unstack (Tensor.map (fun x => -x) target) b))) b).getScalar i = _
   simp only [Tensor.unstack_map, Tensor.unstack_stackLeading]
   rfl
@@ -169,9 +173,10 @@ theorem gradient_sign [Storage Value] {n : Nat}
       else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
     let others := MathFunctions.exp (shift.getScalar runner + LogSoftmax.log1pSum inner)
     let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ .twoLevel
-    let gradient := Tensor.crossEntropyBackwardInput .logits logits
-      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ .sum
+    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ LogSoftmax.Normalizer.twoLevel
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits
+      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩
+        Loss.Reduction.sum
     (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
       ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
       (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
@@ -212,8 +217,8 @@ theorem mean_sign_of_pivot [Storage Value] {n : Nat}
       else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
     let others := MathFunctions.exp (shift.getScalar runner + LogSoftmax.log1pSum inner)
     let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ .twoLevel
-    let gradient := Tensor.crossEntropyBackwardInput .logits logits
+    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ LogSoftmax.Normalizer.twoLevel
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits
       (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩
     (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
       ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
@@ -231,9 +236,9 @@ theorem mean_sign_of_pivot [Storage Value] {n : Nat}
   obtain ⟨⟨hfiniteTarget, htarget⟩, hothers⟩ := gradient_sign logits t hformat hfinite hn hshift
     hsum hlogp (.inl hbackward) htwo
   have hentry (i : Fin (n + 1)) : gradient.getScalar i =
-      Algebraic.divNat ((Tensor.crossEntropyBackwardInput .logits logits
+      Algebraic.divNat ((Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits
         (Tensor.ofFn fun i => if i = t then 1 else 0)
-        ⟨0, by exact Nat.zero_lt_succ _⟩ .sum).getScalar i)
+        ⟨0, by exact Nat.zero_lt_succ _⟩ Loss.Reduction.sum).getScalar i)
         (Tensor.axisMeanDenominator [n + 1] ⟨0, Shape.AxisInBounds.proof⟩) := by
     simp only [gradient, Tensor.crossEntropyBackwardInput, Tensor.getScalar_map]
   have hcount : Tensor.axisMeanDenominator [n + 1] ⟨0, Shape.AxisInBounds.proof⟩ = 1 := rfl
@@ -299,10 +304,11 @@ theorem batch_sign [Storage Value] {batch n : Nat}
       else MathFunctions.exp (row.getScalar j - row.getScalar runner)
     let others := MathFunctions.exp (shift.getScalar runner + LogSoftmax.log1pSum inner)
     let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := Tensor.logSoftmax row ⟨0, Nat.one_pos⟩ .twoLevel
-    let summed := Tensor.crossEntropyBackwardInput .logits row
-      (Tensor.ofFn fun i => if i = labels b then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ .sum
-    let gradient := Tensor.crossEntropyBackwardInput .logits logits
+    let logp := Tensor.logSoftmax row ⟨0, Nat.one_pos⟩ LogSoftmax.Normalizer.twoLevel
+    let summed := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits row
+      (Tensor.ofFn fun i => if i = labels b then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩
+        Loss.Reduction.sum
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits
       (Tensor.stackLeading fun b => Tensor.ofFn fun i => if i = labels b then 1 else 0)
       ⟨1, by exact Nat.one_lt_succ_succ _⟩
     (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
@@ -345,7 +351,8 @@ computed exponential of the log-sum-exp of the other classes is `2⁻²⁴`. -/
 /-- The binary32 mean cross-entropy gradient at `[9, -9, -9]` is finite and negative at the
 target `0` and finite and nonnegative elsewhere. -/
 theorem gradient_sign_binary32 :
-    let gradient := Tensor.crossEntropyBackwardInput .logits (SoftmaxCollapse.logits (9 : Binary32))
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
+      (SoftmaxCollapse.logits (9 : Binary32))
       SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
     (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
         ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
@@ -358,7 +365,8 @@ theorem gradient_sign_binary32 :
 /-- The bfloat16 mean cross-entropy gradient at `[9, -9, -9]` is finite and negative at the
 target `0` and finite and nonnegative elsewhere. -/
 theorem gradient_sign_bfloat16 :
-    let gradient := Tensor.crossEntropyBackwardInput .logits (SoftmaxCollapse.logits (9 : BFloat16))
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
+      (SoftmaxCollapse.logits (9 : BFloat16))
       SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
     (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
         ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
@@ -372,7 +380,8 @@ theorem gradient_sign_bfloat16 :
 target `0` and finite and nonnegative elsewhere. The computed tail is zero there, and the
 two-level branch is taken. -/
 theorem gradient_sign_binary16 :
-    let gradient := Tensor.crossEntropyBackwardInput .logits (SoftmaxCollapse.logits (9 : Binary16))
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
+      (SoftmaxCollapse.logits (9 : Binary16))
       SoftmaxCrossEntropy.target ⟨0, by exact Nat.zero_lt_succ _⟩
     (ExecFloat.Binary.isFinite (gradient.getScalar 0) = true ∧
         ExecFloat.Binary.toReal (gradient.getScalar 0) < 0) ∧
@@ -388,7 +397,7 @@ theorem gradient_sign_binary16 :
 `-2⁻²⁴`. The log-softmax VJP of the negated one-hot target at the one-level log-softmax
 `Tensor.logSoftmax`, whose computed tail is zero there, decodes to zero. -/
 theorem binary16_toRat? :
-    ExecFloat.Binary.toRat? ((Tensor.crossEntropyBackwardInput .logits
+    ExecFloat.Binary.toRat? ((Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
         (SoftmaxCollapse.logits (9 : Binary16)) SoftmaxCrossEntropy.target
         ⟨0, by exact Nat.zero_lt_succ _⟩).getScalar 0) = some (-1 / 2 ^ 24) ∧
       ExecFloat.Binary.toRat? ((Tensor.logSoftmaxBackward
@@ -423,9 +432,10 @@ theorem gradient_sign_vocabulary (logits : Tensor BFloat16 [50257])
       else MathFunctions.exp (logits.getScalar j - logits.getScalar runner)
     let others := MathFunctions.exp (shift.getScalar runner + LogSoftmax.log1pSum inner)
     let twoLevel := shift - Tensor.full _ (Context.log1p others)
-    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ .twoLevel
-    let gradient := Tensor.crossEntropyBackwardInput .logits logits
-      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩ .sum
+    let logp := Tensor.logSoftmax logits ⟨0, Nat.one_pos⟩ LogSoftmax.Normalizer.twoLevel
+    let gradient := Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits logits
+      (Tensor.ofFn fun i => if i = t then 1 else 0) ⟨0, by exact Nat.zero_lt_succ _⟩
+        Loss.Reduction.sum
     (∀ i, ExecFloat.Binary.isFinite (shift.getScalar i) = true) →
       ExecFloat.Binary.isFinite (Tensor.sum tail) = true →
       (∀ i, ExecFloat.Binary.isFinite (logp.getScalar i) = true) →
@@ -444,7 +454,8 @@ theorem gradient_sign_vocabulary (logits : Tensor BFloat16 [50257])
 is finite and negative at the label and finite and nonnegative elsewhere. Each entry is divided by
 the slice count `2`. -/
 theorem batch_sign_bfloat16 :
-    let gradient := Tensor.unstack (Tensor.crossEntropyBackwardInput .logits
+    let gradient := Tensor.unstack
+      (Tensor.crossEntropyBackwardInput Loss.CrossEntropy.InputKind.logits
       (Tensor.stackLeading fun _ => SoftmaxCollapse.logits (9 : BFloat16) : Tensor BFloat16 [2, 3])
       (Tensor.stackLeading fun _ => Tensor.ofFn fun i => if i = 0 then 1 else 0)
       ⟨1, by exact Nat.one_lt_succ_succ _⟩) 0

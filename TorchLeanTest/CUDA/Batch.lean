@@ -6,13 +6,15 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.ViT
+public import TorchLeanExamples.Zoo.ViT
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Session
 public import TorchLeanTest.Harness
+public import TorchLeanTest.Harness.CUDA
 public import TorchLeanTest.Harness.Model
 import TorchLean.Tensor.Tactic.Init
 public import Aesop.BuiltinRules
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Batched layers on CUDA against the CPU reference
@@ -20,9 +22,9 @@ public import Aesop.BuiltinRules
 Linear, convolution, transposed convolution (between two views) and max, average and smooth max
 pooling over a minibatch each record one operator node, on CUDA and on the host. A model built from
 all five layers is trained for a few SGD updates on both devices from the same initialization, and
-the losses and final predictions must agree to binary32 round-off. Updates depend on every
-parameter gradient, so the comparison covers both the forward values and the backward passes of the
-batched nodes.
+the losses and final predictions must agree to binary32 round-off, and so on LibTorch's CPU. Updates
+depend on every parameter gradient, so the comparison covers both the forward values and the
+backward passes of the batched nodes.
 
 One `Op.linear` from width 3 to width 2 without leading axes, recorded on CUDA and differentiated
 with a seed whose first entry is a negative zero, must give the bits of `Linear.batchForward` and
@@ -35,6 +37,10 @@ per-sample form, `nn.mapLeading` over the batch and channel axes of the mean of 
 positions, written out here, runs on the host as the reference that the CUDA pooling must
 reproduce. The ViT class token and first-token readout are checked the same way
 against per-sequence definitions.
+
+`nn.functional.sum` and `nn.functional.mean` at their default order, the tree of the CUDA sum
+(`Tensor.ReduceOrder.cudaTree`), must give the host's words on CUDA, so a program's sums and means
+do not depend on the device.
 -/
 
 @[expose] public section
@@ -126,19 +132,21 @@ def halves {s : Shape} (phase : Nat) : Tensor Float s :=
 
 /-- `Op.linear` from width 3 to width 2 at the leading shape `lead`, recorded on CUDA and
 differentiated with the seed `seed`: the bits of its value and of the gradients of its weight,
-bias and input against the host's `Linear.batchForward` and its gradients. -/
+bias and input against the host's `Linear.batchForward` and its gradients, up to the sign of a zero
+on the CPU, whose matrix product (MKL's) adds every entry to `+0`. -/
 def checkLinear (lead : Shape) (seed : Tensor Float (lead ++ [2])) : IO Unit := do
   let layer : Linear Float 3 2 := { weight := halves 1, bias := halves 2 }
   let x : Tensor Float (lead ++ [3]) := halves 3
-  let session ← Session.create (α := Float) { backend := .maintained .cuda }
+  let session ← Session.create (α := Float) { backend := .maintained (← Harness.Runtime.device) }
   let weight ← session.input layer.weight (requiresGrad := true)
   let bias ← session.input layer.bias (requiresGrad := true)
   let input ← session.input x (requiresGrad := true)
   let (out, ()) ← session.apply "linear" (.linear (lead := lead) (inDim := 3) (outDim := 2))
     (weight, bias, input, ())
   let grads ← session.backwardDenseAll out seed
+  let onCPU ← Harness.CUDA.onCPU
   let same {s : Shape} (what : String) (actual expected : Tensor Float s) : IO Unit :=
-    unless actual.bits == expected.bits do
+    unless actual.bits == expected.bits || onCPU && actual.toArray == expected.toArray do
       throw <| IO.userError
         s!"CUDA linear at the leading shape {lead}: {what} is {actual.toArray}, \
           the host's {expected.toArray}"
@@ -170,7 +178,8 @@ def smoothObjective (device : Backend.Device) :
 /-- The CUDA smooth max pooling of the batch has the CPU's gradient, in binary64. -/
 def checkSmoothPooling : IO Unit := do
   let expected := (((← (← smoothObjective .cpu).grad .nil .nil)).get 0).to FloatArray
-  let actual := (((← (← smoothObjective .cuda).grad .nil .nil)).get 0).to FloatArray
+  let onDevice ← smoothObjective (← Harness.Runtime.device)
+  let actual := ((← onDevice.grad .nil .nil).get 0).to FloatArray
   unless actual.size == expected.size do
     throw <| IO.userError "CUDA batched smooth max pooling: gradient size mismatch"
   for i in [0:expected.size] do
@@ -179,6 +188,31 @@ def checkSmoothPooling : IO Unit := do
     unless isClose a e 1e-9 1e-9 do
       throw <| IO.userError
         s!"CUDA batched smooth max pooling: gradient entry {i} is {a}, CPU reference {e}"
+
+/-- An objective that sums, or averages, its state of `4099` entries whose sum rounds differently in
+different orders, at the default order of `nn.functional.sum` and `nn.functional.mean`. -/
+def defaultReduction (device : Backend.Device) (average : Bool) :
+    IO (nn.ObjectiveModule Float Float [[4099]] []) :=
+  nn.ObjectiveModule.create
+    (α := Float) (β := Float) (stateShapes := [[4099]]) (inputShapes := [])
+    (dataInputShapes := []) (runtime := { backend := .maintained device })
+    (loss := fun {m} _ _ x =>
+      (show m (Ops.Ref m Float []) from
+        if average then nn.functional.mean (m := m) (α := Float) x
+        else nn.functional.sum (m := m) (α := Float) x))
+    (initState := .cons (Tensor.ofFlatFn fun i =>
+      Float.ofNat ((i.val * 7919) % 1601) / 997.0 - 0.8) .nil)
+
+/-- The default sum and mean of a model have the same words on CUDA and on the host: both devices
+add in the same tree. -/
+def checkDefaultOrder : IO Unit := do
+  for average in [false, true] do
+    let host ← (← defaultReduction .cpu average).loss .nil .nil
+    let device ← (← defaultReduction (← Harness.Runtime.device) average).loss .nil .nil
+    unless host.bits == device.bits do
+      throw <| IO.userError
+        s!"CUDA {if average then "mean" else "sum"} at the default order is {device.toArray}, \
+          the host's {host.toArray}"
 
 /-- Four `2 × 2` patches of width three and a class token, so sequences have five tokens. -/
 def vitConfig : nn.ViT.EncoderConfig 2 :=
@@ -254,17 +288,20 @@ def run : IO Unit := do
   let config (device : Backend.Device) :
       TorchLean.Trainer.Config [batchSize, 2, 6, 6] [batchSize, 5] :=
     { backend := .maintained device, optimizer := optim.sgd { lr := 0.05 }, seed := 5 }
-  Batch.compare "CUDA batched layers"
-    (TorchLean.Trainer.create convNet (config .cuda))
-        (TorchLean.Trainer.create convNet (config .cpu))
+  for device in [(← Harness.Runtime.device), .libTorch].eraseDups do
+    Batch.compare s!"batched layers on {device.cliName}"
+      (TorchLean.Trainer.create convNet (config device))
+      (TorchLean.Trainer.create convNet (config .cpu))
   checkSmoothPooling
   IO.println "  batched linear, convolution and pooling match the CPU reference"
+  checkDefaultOrder
+  IO.println "  nn.functional.sum and mean at their default order have the host's words on CUDA"
   -- At the empty leading shape the bias gradient is the seed itself, so its negative zero stays.
   checkLinear [] (Tensor.ofFlatFn fun i => if i.val = 0 then -0.0 else 1.5)
   IO.println "  one linear node without leading axes has the words of Linear.batchForward and \
     its gradients, and a seed's negative zero is its bias gradient"
   Batch.compare "batched global average pooling on CUDA"
-    (TorchLean.Trainer.create (poolModel false) (config .cuda))
+    (TorchLean.Trainer.create (poolModel false) (config (← Harness.Runtime.device)))
     (TorchLean.Trainer.create (poolModel true) (config .cpu))
   IO.println "  batched global average pooling matches the per-sample definition"
   let tokenConfig (device : Backend.Device) :
@@ -274,7 +311,7 @@ def run : IO Unit := do
     (TorchLean.Trainer.create (tokenModel false) (tokenConfig .cpu))
     (TorchLean.Trainer.create (tokenModel true) (tokenConfig .cpu))
   compareTokens "batched ViT class token on CUDA"
-    (TorchLean.Trainer.create (tokenModel false) (tokenConfig .cuda))
+    (TorchLean.Trainer.create (tokenModel false) (tokenConfig (← Harness.Runtime.device)))
     (TorchLean.Trainer.create (tokenModel true) (tokenConfig .cpu))
   IO.println "  batched ViT class token and readout match the per-sample definitions"
 

@@ -35,8 +35,8 @@ is none). Its `validate` is the rule's value-domain check, which checked executi
 recording skips. Its prepared node reads the input values and keeps the prepared rule in a `Thunk`
 that only the value and the pullback force. Checked execution therefore runs `validate` on the
 captured inputs before the rule computes anything, and the value and the pullback share one prepared
-rule. `apply_run` states the recording, and `opNode_forward`, `opNode_jvp`, `opNode_vjp` and
-`opNode_vjp_alias` the node's programs.
+rule. `apply_run` states the recording, `apply_run_ok` what a successful recording did, and
+`opNode_forward`, `opNode_jvp`, `opNode_vjp` and `opNode_vjp_alias` the node's programs.
 
 `GraphM.applyAll op inputVars` is the outputs of an operator whose only output is a value, the value
 output of `apply`, and rejects an operator with an index, Boolean or integer output: that output
@@ -256,6 +256,56 @@ theorem apply_run {Γ : List Shape} {ins rest : List Port} {s : Shape}
           shapes := st.shapes.push s }) := by
   rw [apply_eq_push op args hcheck hspec hjvp hunits, push_run]
   simp only [hargs, Except.map]
+
+/-- A successful recording of a registered operator pushes the node of its rule, with the rule's
+forward-mode rule, on the resolved arguments and returns the variable at the node's position. -/
+theorem apply_run_ok {Γ : List Shape} {ins rest : List Port} {s : Shape}
+    (op : Op ins (.value s :: rest)) [supported : Op.Supported α op] (args : Args α Δ ins)
+    {st : StateWith α Δ Γ} {v : Var s}
+    {st' : StateWith α Δ Γ} (h : (apply (Γ := Γ) op args).run st = .ok (v, st')) :
+    ∃ rule jvp units xs, op.check = .ok () ∧ @Op.rule? α _ _ supported.caps _ _ op = some rule ∧
+      rule.jvp? = some jvp ∧
+      resolve st.shapes ins args = .ok xs ∧ v = ⟨Γ.length + st.nodeShapes.length⟩ ∧
+      st' = { nodeShapes := st.nodeShapes.snoc s
+              data := .snoc st.data (opNode rule jvp units xs)
+              randomCounter := st.randomCounter
+              shapes := st.shapes.push s } := by
+  cases hcheck : op.check with
+  | error e =>
+      simp only [apply, Op.checkedRule, hcheck, liftM, monadLift, MonadLift.monadLift,
+        StateT.run] at h
+      cases h
+  | ok u =>
+  cases hspec : @Op.rule? α _ _ supported.caps _ _ op with
+  | none =>
+      simp only [apply, Op.checkedRule, hcheck, hspec, liftM, monadLift,
+        MonadLift.monadLift, StateT.run, MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+      cases h
+  | some rule =>
+  have hrule : ∀ missing, @Op.checkedRule α _ _ supported.caps _ _ op missing = .ok rule :=
+    fun _ => by unfold Op.checkedRule; rw [hcheck, hspec]; rfl
+  cases hjvp : rule.jvp? with
+  | none =>
+      simp only [apply, hrule, hjvp, liftM, monadLift, MonadLift.monadLift, StateT.run,
+        Bind.bind, StateT.bind, StateT.lift, Except.bind, Pure.pure, Except.pure,
+        MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+      cases h
+  | some jvp =>
+  cases hunits : unitTangents? (α := α) rest with
+  | none =>
+      simp only [apply, hrule, hjvp, hunits, liftM, monadLift, MonadLift.monadLift,
+        StateT.run, Bind.bind, StateT.bind, StateT.lift, Except.bind, Pure.pure, Except.pure,
+        MonadExcept.throw, throwThe, MonadExceptOf.throw] at h
+      cases h
+  | some units =>
+  cases hargs : resolve st.shapes ins args with
+  | error e =>
+      simp only [apply_eq_push op args hcheck hspec hjvp hunits, push_run, hargs, Except.map,
+        reduceCtorEq] at h
+  | ok xs =>
+  rw [apply_run op args st hcheck hspec hjvp hunits hargs] at h
+  cases h
+  exact ⟨rule, jvp, units, xs, rfl, rfl, hjvp, rfl, rfl, rfl⟩
 
 /-- The forward map of `opNode`: the value output of the rule's forward map on the input values. -/
 theorem opNode_forward {shapes : List Shape} {ins rest : List Port} {s : Shape}

@@ -18,8 +18,8 @@ logical operators, the bitwise operators, shifts and bit counts of integer words
 `bitcast` between integer words, `broadcastedIota`, the index adapters `encodeIndex` and
 `decodeIndex`, and every operator at a Boolean or integer element. `Op.storageForward?` gives their
 forward at every scalar type with storage, the value-domain check and then the forward map of their
-rule at `Float` (`Op.ruleAt?`, so the table is not compiled again at `Float`) on the same tensors,
-so a typed program runs them without a `Context`. Every other operator has none.
+rule at `Float` (`Op.rule?`, compiled once over every scalar type) on the same tensors, so a typed
+program runs them without a `Context`. Every other operator has none.
 `Op.storageForward?_isSome` and `Op.storageForward?_isSome_element` list operators that have one.
 `Op.storageForward?_eq_rule` proves that where an operator has both a storage forward and a rule,
 the storage forward is the rule's value-domain check followed by its forward map, failures of the
@@ -70,7 +70,7 @@ def Op.storageForward? {ins outs : List Port} (op : Op ins outs) :
     Option (∀ (α : Type) [Storage α], Port.Values α ins → Except String (Port.Values α outs)) :=
   if h : ins.all (fun p => !p.kind.isScalar) ∧ outs.all (fun p => !p.kind.isScalar) then
     some fun _ _ xs => do
-      let some rule := op.ruleAt? (α := Float) |
+      let some rule := op.rule? (α := Float) |
         throw "op: no rule (an integer true division or a Boolean scatter other than a \
           replacement)"
       let prepared ← rule.check (Port.Values.transfer ins h.1 xs) (Port.Flags.all ins)
@@ -370,7 +370,7 @@ theorem Op.storageForward?_native {ins outs : List Port} (op : Op ins outs)
   swap
   · rw [Op.storageForward?, dite_eq_right hn] at hf
     cases hf
-  rw [Op.storageForward?, dite_eq_left hn, Op.ruleAt?] at hf
+  rw [Op.storageForward?, dite_eq_left hn] at hf
   cases hf
   have hxy : (Port.Values.transfer ins hn.1 xs : Port.Values Float ins) =
       Port.Values.transfer ins hn.1 ys := by
@@ -482,7 +482,7 @@ theorem Op.storageForward?_eq_rule {ins outs : List Port} (op : Op ins outs)
   swap
   · rw [Op.storageForward?, dite_eq_right hn] at hf
     cases hf
-  rw [Op.storageForward?, dite_eq_left hn, Op.ruleAt?] at hf
+  rw [Op.storageForward?, dite_eq_left hn] at hf
   cases hf
   have hio : (ins ++ outs).all (fun p => !p.kind.isScalar) := by
     rw [List.all_append, Bool.and_eq_true]
@@ -503,7 +503,7 @@ theorem Op.storageForward?_isOk_eq_false {ins outs : List Port} (op : Op ins out
   swap
   · rw [Op.storageForward?, dite_eq_right hn] at hf
     cases hf
-  rw [Op.storageForward?, dite_eq_left hn, Op.ruleAt?] at hf
+  rw [Op.storageForward?, dite_eq_left hn] at hf
   cases hf
   have hio : (ins ++ outs).all (fun p => !p.kind.isScalar) := by
     rw [List.all_append, Bool.and_eq_true]
@@ -529,7 +529,7 @@ theorem Op.invoke_storageForward? {ins outs : List Port} (op : Op ins outs)
   swap
   · rw [Op.storageForward?, dite_eq_right hn] at hf
     cases hf
-  rw [Op.storageForward?, dite_eq_left hn, Op.ruleAt?] at hf
+  rw [Op.storageForward?, dite_eq_left hn] at hf
   cases hf
   have hio : (ins ++ outs).all (fun p => !p.kind.isScalar) := by
     rw [List.all_append, Bool.and_eq_true]

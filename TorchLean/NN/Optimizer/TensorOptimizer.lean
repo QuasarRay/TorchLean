@@ -145,9 +145,9 @@ def adadelta (options : optim.Adadelta.Options α) : optim.TensorOptimizer α :=
 
 /-- Package Muon (`optim.Muon.update`) as an `optim.TensorOptimizer`, each parameter's state
 holding the backend that `orthogonalizer` returns for its shape: Newton-Schulz with
-`options.nsSteps` iterations by default, or a caller's orthogonalizer (`.custom backend`). With
-`nesterov := false` and the identity backend `.custom optim.Muon.Orthogonalizer.id`, a step moves
-the parameters as `sgd { lr, momentum := some momentum }` does
+`options.nsSteps` iterations by default, or a caller's orthogonalizer `backend`, written as itself.
+With `nesterov := false` and the identity orthogonalizer `optim.Muon.Orthogonalizer.id`, a step
+moves the parameters as `sgd { lr, momentum := some momentum }` does
 (`optim.Muon.update_parameters_eq_sgd`). -/
 def muon (options : optim.Muon.Options α)
     (orthogonalizer : {s : Shape} → optim.Muon.Backend α s :=

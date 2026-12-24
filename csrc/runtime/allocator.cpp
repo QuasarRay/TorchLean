@@ -3,7 +3,8 @@ Copyright (c) 2026 Lean FRO, LLC. All rights reserved.
 Released under Apache 2.0 license as described in Lean's LICENSE.
 Author: Julia M. Himmel
 
-Adapted from Lean 4.35's runtime/mimalloc.cpp and runtime/alloc_tls.h.
+Adapted from Lean 4.35's runtime/mimalloc.cpp and runtime/alloc_tls.h, whose structure and
+allocation code are the same in Lean 4.37.
 Keep the allocation entry points in the same translation unit as mimalloc:
 otherwise the static runtime pulls in its own allocator as well.
 */

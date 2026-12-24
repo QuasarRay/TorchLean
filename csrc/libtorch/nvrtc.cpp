@@ -8,6 +8,8 @@
 #include <dlfcn.h>
 #include <nvrtc.h>
 
+#include <algorithm>
+#include <iterator>
 #include <mutex>
 #include <string>
 
@@ -40,7 +42,24 @@ void load_nvrtc_builtins() {
   });
 }
 
+// The options of every compilation after the architecture's: C++17, no contraction of a product
+// and a sum, subnormals kept, correctly rounded division and square roots.
+constexpr const char* options[] = {"--std=c++17", "--fmad=false", "--ftz=false",
+                                   "--prec-div=true", "--prec-sqrt=true"};
+
 }  // namespace
+
+const std::string& identity() {
+  static const std::string text = [] {
+    int major = 0;
+    int minor = 0;
+    check_nvrtc(nvrtcVersion(&major, &minor));
+    std::string result = "NVRTC " + std::to_string(major) + "." + std::to_string(minor);
+    for (const char* option : options) result += std::string(" ") + option;
+    return result + "\n" + torchlean::binary_cuda;
+  }();
+  return text;
+}
 
 std::string compile(const std::string& source, const std::string& architecture) {
   load_nvrtc_builtins();
@@ -54,9 +73,10 @@ std::string compile(const std::string& source, const std::string& architecture) 
     ~ProgramGuard() { nvrtcDestroyProgram(program); }
   } program_guard{&program};
   const std::string target = "--gpu-architecture=" + architecture;
-  const char* options[] = {target.c_str(), "--std=c++17", "--fmad=false",
-                          "--ftz=false", "--prec-div=true", "--prec-sqrt=true"};
-  const auto status = nvrtcCompileProgram(program, 6, options);
+  const char* arguments[1 + std::size(options)] = {target.c_str()};
+  std::copy(std::begin(options), std::end(options), arguments + 1);
+  const auto status = nvrtcCompileProgram(program, static_cast<int>(std::size(arguments)),
+                                          arguments);
   size_t log_size = 0;
   check_nvrtc(nvrtcGetProgramLogSize(program, &log_size));
   std::string log(log_size, '\0');

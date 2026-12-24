@@ -47,6 +47,8 @@ References:
 
 namespace TorchLeanExamples.Models.RL.Bandits
 open TorchLean
+open TorchLean.Options.Words
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 open TorchLean.RL.Bandits (PreferenceState Prior ValueState)
 
 /-- Subcommand name. -/
@@ -75,7 +77,7 @@ probability, by `Random.keepBit`, and `0` otherwise. -/
 def bernoulliArms (probabilities : Tensor Float [4]) : Arms where
   means := probabilities
   draw key arm :=
-    Random.keepBit (Tensor.getScalar probabilities arm) (Random.sampleNat key arm.val) (2 ^ 32)
+    Random.keepBit (Tensor.getScalar probabilities arm) (Random.sampleNat key arm.val)
 
 /-- Gaussian arms: arm `i` pays its mean plus `noise` times the normal draw of the key at `i`. -/
 def gaussianArms (means : Tensor Float [4]) (noise : Float := 1) : Arms where
@@ -192,12 +194,12 @@ def run (runtime : Session.Config) : IO Unit := do
   IO.println s!"Bernoulli arms 0.2 0.4 0.6 0.8, {steps} steps:"
   IO.println s!"  {row bernoulliBandit "epsilon-greedy" (epsilonGreedy)}"
   IO.println s!"  {row bernoulliBandit "UCB1" ucb}"
-  IO.println s!"  {row bernoulliBandit "Thompson" (thompson (.beta 1 1))}"
+  IO.println s!"  {row bernoulliBandit "Thompson" (thompson (Prior.beta 1 1))}"
   IO.println s!"  {← gradientRow bernoulliBandit runtime}"
   IO.println s!"Gaussian arms 0 0.25 0.5 1 with unit noise, {steps} steps:"
   IO.println s!"  {row gaussianBandit "epsilon-greedy" (epsilonGreedy)}"
   IO.println s!"  {row gaussianBandit "UCB1" ucb}"
-  IO.println s!"  {row gaussianBandit "Thompson" (thompson (.normal 0 1 1))}"
+  IO.println s!"  {row gaussianBandit "Thompson" (thompson (Prior.normal 0 1 1))}"
   IO.println s!"  {← gradientRow gaussianBandit runtime}"
   IO.println "bandits: ok"
 
@@ -205,7 +207,7 @@ def run (runtime : Session.Config) : IO Unit := do
 def usage : String :=
   String.intercalate "\n"
     [ "Usage:"
-    , "  scripts/lake.sh exe torchlean bandits [--device cpu|cuda]"
+    , "  scripts/lake.sh exe torchlean bandits [--device cpu|cuda|libtorch]"
     , ""
     , "Runs epsilon-greedy, UCB1, Thompson sampling and the gradient bandit on a Bernoulli and a"
     , "Gaussian four-armed bandit and prints their best-arm fractions and regrets, in binary64"
@@ -215,7 +217,7 @@ def usage : String :=
 
 /-- Runner entrypoint used by `scripts/lake.sh exe torchlean bandits`. -/
 def main (args : List String) : IO UInt32 :=
-  CLI.Command.run exeName args (config := { usage? := some usage, precision := .binary64 })
+  CLI.Command.run exeName args (config := { usage? := some usage, precision := binary64 })
     (fun runtime rest => do
       CLI.requireNoArgs exeName rest
       run runtime)

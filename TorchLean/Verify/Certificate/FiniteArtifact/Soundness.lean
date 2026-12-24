@@ -11,13 +11,17 @@ public import TorchLean.Verify.Certificate.FiniteArtifact
 /-!
 # Real soundness of finite binary32 artifacts
 
-Exact decoding, local dominance and induction on the chain connect the supplied affine entries to
-`Program.eval` on real inputs. `isAccepted_sound` proves the requested margins from acceptance
-alone, with no transfer theorem or evaluation trace as a premise. `decode_coverage` shows that the
-query is at the decoded program's output node and that the chain's last entry is the certificate's
-entry there. `TorchLean.Verify.Certificate.FiniteArtifact.Semantics` relates
-`Program.eval` to `TorchLean.IR.Graph.eval` (`decodeGraph_eval`) and lifts acceptance to the
-original graph (`isAccepted_graph_sound`).
+Exact decoding and the table check of the graph passes connect the supplied affine entries to
+`Program.eval` on real inputs. `Decoded.check_sound` proves the requested margins from acceptance:
+every entry of the checked table, read as reals, encloses its node's value in the real run of the
+decoded program's graph (`Rational.checkTable_sound`), that graph evaluates to the program
+(`Monotonicity.Certificate.run_graph_real`), and the inequalities hold on the output's bounds
+(`Inequalities.check_sound`). `isAccepted_sound` proves the margins from acceptance alone, with no
+transfer theorem or evaluation trace as a premise. `decode_coverage` shows that the query is at the
+decoded program's output node and that the chain's last entry is the certificate's entry there.
+`TorchLean.Verify.Certificate.FiniteArtifact.Semantics` relates `Program.eval` to
+`TorchLean.IR.Graph.eval` (`decodeGraph_eval`) and lifts acceptance to the original graph
+(`isAccepted_graph_sound`).
 -/
 
 public section
@@ -44,48 +48,6 @@ theorem decodeTensor_sound {s : Shape} (value : Tensor (ExecFloat.Binary 8 23) s
     Tensor.ext fun c => ?_⟩
   simpa [realTensor] using (Model.Algebraic.toReal_of_toRat?_eq_some (hc c)).symm
 
-/-- Evaluation of a difference of decoded affine forms is their exact real difference. -/
-theorem affineDifference_eval {n m : Nat} (left right : Linear ℚ n m)
-    (x : Tensor ℝ [n]) (i : Fin m) :
-    (Linear.forward (realAffine (affineDifference left right)) x).getScalar i =
-      (Linear.forward (realAffine left) x).getScalar i -
-        (Linear.forward (realAffine right) x).getScalar i := by
-  simp only [Linear.forward, getScalar_add,
-    Tensor.getScalar_contract_matvec_eq_sum, realAffine_eq,
-    realTensor_get2, realTensor_getScalar, affineDifference]
-  simp [get2_eq_apply, getScalar_eq_apply, Tensor.sub_def,
-    sub_mul, Finset.sum_sub_distrib]
-  ring
-
-/-- Accepted dominance transfers an enclosure to the supplied artifact coefficients. -/
-theorem isDominating_sound {n m : Nat} (supplied exact : AffineBounds ℚ n m)
-    (input : Box ℚ [n]) (h : isDominating supplied exact input = true)
-    (x : Tensor ℝ [n]) (y : Tensor ℝ [m])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : Encloses exact x y) : Encloses supplied x y := by
-  simp only [isDominating, Bool.and_eq_true] at h
-  obtain ⟨hl, hu⟩ := h
-  intro i
-  have hl' := checkUpper_sound false _ input hl x hx i
-  have hu' := checkUpper_sound false _ input hu x hx i
-  simp only [Bool.false_eq_true, ↓reduceIte, affineDifference_eval] at hl' hu'
-  constructor
-  · exact (sub_nonpos.mp hl').trans (hy i).1
-  · exact (hy i).2.trans (sub_nonpos.mp hu')
-
-/-- `dominates_sound` at a vector shape. -/
-theorem VecBounds.dominates_sound {n : Nat} {s : Shape} (supplied exact : VecBounds n s)
-    (input : Box ℚ [n]) (h : VecBounds.dominates supplied exact input = true)
-    (x : Tensor ℝ [n]) (y : Tensor ℝ s)
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (hy : exact.Encloses x y) : supplied.Encloses x y :=
-  match s, supplied, exact, h, y, hy with
-  | [_], supplied, exact, h, y, hy =>
-      FiniteArtifact.isDominating_sound supplied exact input h x y hx hy
-  | [], b, _, _, _, _ | _ :: _ :: _, b, _, _, _, _ => PEmpty.elim b
-
 /-- Exact-real semantics of the program decoded independently from the graph and parameters: its
 layers' `nn.Sequential` model at the real parameters. -/
 @[expose] noncomputable def Program.eval {n m : Nat} (program : Program n m)
@@ -109,46 +71,6 @@ theorem Program.eval_relu {n m : Nat} (program : Program n m) (id : Nat) (x : Te
     (program.relu id).eval x = Tensor.relu (program.eval x) :=
   Monotonicity.Certificate.forwardState_comp program.layers (.relu [m]) x
 
-/-- If the entries pass their check from bounds `incoming` that enclose `y` at an input `x` of the
-box, the last entry encloses the layers' real output on `y` at `x`. -/
-theorem Entries.check_sound {n : Nat} {s t : Shape} {layers : Monotonicity.Certificate s t}
-    (entries : Entries n layers) (incoming : VecBounds n s) (input : Box ℚ [n])
-    (h : Entries.check entries incoming input = true) (x : Tensor ℝ [n])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i])
-    (y : Tensor ℝ s) (hy : incoming.Encloses x y) :
-    (Entries.bounds entries).Encloses x
-      (layers.model.forwardState (m := Id) .eval layers.params y) := by
-  induction entries with
-  | id b =>
-      simp only [Entries.check] at h
-      exact VecBounds.dominates_sound b incoming input h x y hx hy
-  | @linear k m layer b =>
-      simp only [Entries.check, Bool.and_eq_true] at h
-      exact isDominating_sound b _ input h.2 x _ hx
-        (linear_encloses incoming layer.weight layer.bias x y hy)
-  | relu a =>
-      simp only [Entries.check] at h
-      split at h
-      · rename_i exact hr
-        exact VecBounds.dominates_sound a.2 exact input h x _ hx
-          (VecBounds.relu_encloses none incoming input a.1 exact hr x y hx hy)
-      · contradiction
-  | comp first rest hf hr =>
-      simp only [Entries.check, Bool.and_eq_true] at h
-      rw [Monotonicity.Certificate.forwardState_comp]
-      exact hr _ h.2 _ (hf incoming h.1 y hy)
-
-/-- If the chain passes its check over `input`, its last entry encloses the real output of its
-program at every point of the box. -/
-theorem Chain.check_sound {n m : Nat} {program : Program n m} (chain : Chain program)
-    (input : Box ℚ [n]) (h : chain.check input = true) (x : Tensor ℝ [n])
-    (hx : Directed.RowEncloses
-      ⟨n, realTensor input.lo, realTensor input.hi⟩ n fun i => getAtOrZero x [i]) :
-    Encloses (Entries.bounds chain) x (program.eval x) := by
-  simp only [Chain.check, Bool.and_eq_true] at h
-  exact Entries.check_sound chain _ input h.2 x hx x (identity_encloses x)
-
 /-- Every requested inequality holds at the exact-real output of the decoded program. -/
 @[expose] def Decoded.Safe (decoded : Decoded) : Prop :=
   ∀ x : Tensor ℝ [decoded.graph.inputDim],
@@ -157,14 +79,26 @@ theorem Chain.check_sound {n m : Nat} {program : Program n m} (chain : Chain pro
         realTensor decoded.graph.input.hi⟩ decoded.graph.inputDim (fun i => getAtOrZero x [i]) →
     decoded.output.Holds (decoded.graph.program.eval x)
 
-/-- The local checks prove every output margin, including strict inequalities. -/
+/-- The local checks prove every output margin, including strict inequalities: every entry the
+table check accepts encloses its node's value in the real run of the decoded program's graph, and
+the margins hold on the bounds at its output. -/
 theorem Decoded.check_sound (decoded : Decoded) (h : decoded.check = true) :
     decoded.Safe := by
-  simp only [Decoded.check, Bool.and_eq_true] at h
-  obtain ⟨⟨_, hc⟩, hm⟩ := h
-  intro x hx
-  have he := decoded.artifact.check_sound decoded.graph.input hc x hx
-  exact decoded.output.check_sound _ decoded.graph.input hm x hx _ he
+  simp only [Decoded.check, Decoded.entriesCheck, Bool.and_eq_true] at h
+  obtain ⟨⟨_, htable⟩, hm⟩ := h
+  split at hm
+  · rename_i out hout
+    intro x hx
+    obtain ⟨b, hb, hbo⟩ := Option.bind_eq_some_iff.mp hout
+    obtain rfl := Rational.boundsOf?_eq hbo
+    obtain ⟨values, hrun, hin, hval⟩ := decoded.graph.program.layers.run_graph_real x
+    have henc := Rational.checkTable_sound _ _ #[] _ #[] (chord := some id)
+      (fun ρ hρ s hs => by cases hρ; exact hs) _ _ _ htable x _ values
+      (fun _ _ _ hB => by simp at hB) ((Rational.rowEncloses_realFlatBox _ _ _).mp hx) hin hrun
+      _ _ _ hb hval
+    exact decoded.output.check_sound out decoded.graph.input hm x hx _
+      (CROWNQuery.encloses_of_enclosesAtInput out x _ henc)
+  · cases hm
 
 /-- If `decoded.check` holds, the input, output and margin dimensions are all nonzero. -/
 theorem Decoded.check_nonempty (decoded : Decoded) (h : decoded.check = true) :

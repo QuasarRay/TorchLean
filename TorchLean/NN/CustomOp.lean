@@ -39,10 +39,12 @@ For `custom_op f (x₁ : α) … (xₙ : α) : α := body` it declares, under th
   reports. On the GPU each entry's branch then synchronizes to Lean.
 * `f.kernel α`: the GPU program of `f` with the proof that it computes `f` at `α`
   (`Kernel.Elementwise`), or the reason there is none. The kernel language has `+`, `-`, `*`,
-  `/`, negation, `fma`, comparisons and `if`, so a body with `abs`, `exp` or `sigmoid` has no
-  kernel, and `f.run (device := .cuda)` fails at a GPU scalar unless `grad := true` records it on
-  the tape. Such an operator runs on the GPU through the tape, as `f.layer` (softsign's
-  `softsign.layer`). The program's `gradient` and `tangent` are derived kernels.
+  `/`, negation, `fma`, comparisons, `if`, the Boolean connectives, `abs`, `sqrt`, the NaN test and
+  the sign of a number; a body with `exp` or `sigmoid` has no kernel, since the device's math
+  library need not give the CPU's results (`Kernel.Elementwise.forDevice`), and
+  `f.run (device := cuda)` fails at a GPU scalar unless `grad := true` records it on the tape. Such
+  an operator runs on the GPU through the tape, as `f.layer` (softsign's `softsign.layer`). The
+  program's `gradient` and `tangent` are derived kernels.
   `Kernel.Expr.map_gradient_eq_adjoint` is a statement over `ℝ`: the gradient kernel, read with
   real arithmetic, computes the adjoint of the derivative of a real function `F` at a point where
   the real reading of the program agrees with `F` nearby and is regular, with no zero divisor and
@@ -54,7 +56,7 @@ For `custom_op f (x₁ : α) … (xₙ : α) : α := body` it declares, under th
   certified kernel. A recorded graph holds the operators of the body, not `f.op`. These two are
   for graphs written by hand, and for saved graphs loaded by `Artifact.load` or
   `FlowArtifact.load` with the environment of `f.register` (`IR.load` registers no custom program).
-* With `TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp` imported where the operator is
+* With `TorchLean.Verify.Roundoff.Analysis.CustomOp` imported where the operator is
   declared, `f.mixedError`: the roundoff bound of the formula, registered for the analysis.
 
 Options after `where` give derivatives:
@@ -296,9 +298,9 @@ def elabWith (bound? : Option (Ident → Name → Nat → CommandElabM Unit)) : 
           {$s : TorchLean.Shape} {$m : Type → Type} [Monad $m] [$ops : TorchLean.Ops $m $a] :
           $applyType := $value)
     let direct ← apply (← program s)
-    let entrywise ← apply (← `(@TorchLean.autograd.Recording.program $a _ $s $s
+    let entrywise ← apply (← `(@TorchLean.autograd.Recording.program $a _ _ $s $s
       (TorchLean.autograd.Recording.elementwise
-        { context := inferInstance, program := fun {$m} _ _ => $(← program (← `([]))) })
+        { program := fun {$m} _ _ => $(← program (← `([]))) })
       $m _ $ops))
     let chosen ← elabFirst s!"tape operator for {f.getId}"
       (if arity == 1 then [direct, entrywise] else [direct])
@@ -349,7 +351,7 @@ def elabWith (bound? : Option (Ident → Name → Nat → CommandElabM Unit)) : 
         match $grad:ident with
         | false => TorchLean.Kernel.mapOnDevice $formula $value $device $gpuScalar $compilation
         | true => TorchLean.autograd.Recording.run
-            { context := inferInstance, program := $(sub "apply") } $value $device))
+            { program := $(sub "apply") } $value $device))
   elabCommand (← `($(doc s!"The GPU program of `{f.getId}` at the scalar `{a.getId}`, with the \
       proof that it computes the formula at that scalar, or why the formula has none. Its \
       `program.gradient` and `program.tangent` are the derived gradient and tangent \

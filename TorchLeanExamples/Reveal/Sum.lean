@@ -14,7 +14,7 @@ public import TorchLean.Verify.Reveal.Binary
 
 An example of `TorchLean.Reveal.Binary.reveal_fold` at a fold of a library: the schedule of
 `TorchLean.Verify.LibTorch.TreeSum`. Revealing `reduceSumTree` over `n` entries gives the canonical
-tree of `(sumOrder n).tree n` with its padding leaves pruned (`reveal_reduceSumTree`). The padding
+tree of `cudaTree.tree n` with its padding leaves pruned (`reveal_reduceSumTree`). The padding
 leaves are the `+0` that the partial sums of the schedule start from; a probe cannot see them,
 since adding `+0` changes no probe sum.
 
@@ -24,7 +24,7 @@ The comparison is a measurement of the native sum on the probes, not a proof abo
 on other inputs.
 
 To do the same for your own fold in Lean, prove that it is `ReduceOrder.fold` of the rounded
-addition in some order, from a finite zero, as `reduceSumTree_eq_fold` does here, and apply
+addition in some order, from a finite zero, as `reduceSumTree` is here, and apply
 `Binary.reveal_fold` at that order.
 -/
 
@@ -45,13 +45,13 @@ variable {format : FloatFormat} {plan : Configured.StoragePlan format} {code : T
 
 local notation "Value" => ExecFloat (Configured.Family format code plan)
 
-/-- The schedule over a list of `n` values read as entries `0, …, n - 1` is `sumOrder n`. -/
+/-- The fold over a list of `n` values read as entries `0, …, n - 1` is the fold over the values. -/
 private theorem fold_ofFn {β : Type*} {n : Nat} (step : β → β → β) (start : β) (x : Fin n → β) :
-    (sumOrder (List.ofFn x).length).fold (List.ofFn x).length step start ((List.ofFn x)[·]) =
-      (sumOrder n).fold n step start x := by
+    ReduceOrder.cudaTree.fold (List.ofFn x).length step start ((List.ofFn x)[·]) =
+      ReduceOrder.cudaTree.fold n step start x := by
   have key : ∀ (xs : List β) (h : xs.length = n),
-      (sumOrder xs.length).fold xs.length step start (xs[·]) =
-        (sumOrder n).fold n step start fun i => xs[i.val]'(h ▸ i.isLt) := by
+      ReduceOrder.cudaTree.fold xs.length step start (xs[·]) =
+        ReduceOrder.cudaTree.fold n step start fun i => xs[i.val]'(h ▸ i.isLt) := by
     intro xs h
     subst h
     rfl
@@ -61,7 +61,7 @@ private theorem fold_ofFn {β : Type*} {n : Nat} (step : β → β → β) (star
   simp
 
 /-- **The revealed tree of the deterministic CUDA sum.** In a format where `probe e u chunk` fits,
-revealing `reduceSumTree` over `n` entries gives the canonical tree of `(sumOrder n).tree n`
+revealing `reduceSumTree` over `n` entries gives the canonical tree of `cudaTree.tree n`
 without its padding leaves. -/
 theorem reveal_reduceSumTree {m : Type → Type} [Monad m] [LawfulMonad m]
     [cap : ExecFloat.Add (Configured.Family format code plan)]
@@ -71,17 +71,19 @@ theorem reveal_reduceSumTree {m : Type → Type} [Monad m] [LawfulMonad m]
         fun xs => pure (xs.map fun x : Fin n → Value =>
           reduceSumTree (format := format) (plan := plan) (code := code) (List.ofFn x)))
         (List.finRange n) =
-      pure ((ReduceOrder.prune id ((sumOrder n).tree n)).map fun t => (Reveal.canon t, [])) := by
+      pure ((ReduceOrder.prune id (ReduceOrder.cudaTree.tree n)).map fun t =>
+        (Reveal.canon t, [])) := by
   have hx : ∀ x : Fin n → Value,
       reduceSumTree (format := format) (plan := plan) (code := code) (List.ofFn x) =
-        (sumOrder n).fold n (· + ·) ExecFloat.Binary.zero x := by
+        ReduceOrder.cudaTree.fold n (· + ·) ExecFloat.Binary.zero x := by
     intro x
-    rw [reduceSumTree_eq_fold, fold_ofFn]
+    rw [reduceSumTree, fold_ofFn]
   have hfin : ExecFloat.Binary.isFinite (ExecFloat.Binary.zero : Value) = true := by
     unfold ExecFloat.Binary.isFinite ExecFloat.Binary.zero
     rw [ExecFloat.Binary.toModel_ofModel]
     exact Model.isFinite_eq_true_of_isZero_eq_true _ (Model.isZero_zero format false)
   simp only [hx]
-  exact Reveal.Binary.reveal_fold h hfin (by simp [ExecFloat.Binary.zero]) (sumOrder n) n
+  exact Reveal.Binary.reveal_fold h hfin (by simp [ExecFloat.Binary.zero])
+    ReduceOrder.cudaTree n
 
 end TorchLeanExamples.Reveal.Sum

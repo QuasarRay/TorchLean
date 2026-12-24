@@ -118,14 +118,11 @@ def eval (log : StepLog) (step : Nat) (fields : List (String × Float)) (withBit
   log.log.putStrLn s!"\{{body}}"
   log.log.flush
 
-/-- The median of the recorded update times in milliseconds. -/
-def medianMs (log : StepLog) : IO Float := do
-  pure (median (← log.times.get))
-
-/-- Flush the log and write `result.json`: `"framework": "torchlean"`, `"command": command`,
-`"steps": steps`, the numbers `fields`, the members `extra` (escaped keys and the JSON values as
-given), `timed_updates`, the number of updates past the warm-up whose times were recorded, and
-`step_ms_median`, their median time, or `null` when there is none (a run within its warm-up). -/
+/-- Flush the log and write `result.json`: `"version": 1`, the version of this file and of
+`log.jsonl`, `"framework": "torchlean"`, `"command": command`, `"steps": steps`, the numbers
+`fields`, the members `extra` (escaped keys and the JSON values as given), `timed_updates`, the
+number of updates past the warm-up whose times were recorded, and `step_ms_median`, their median
+time, or `null` when there is none (a run within its warm-up). -/
 def finish (log : StepLog) (command : String) (steps : Nat)
     (fields : List (String × Float)) (extra : List (String × String) := []) : IO Unit := do
   log.log.flush
@@ -133,7 +130,7 @@ def finish (log : StepLog) (command : String) (steps : Nat)
   let median := if times.isEmpty then "\"step_ms_median\": null"
     else jsonNumber "step_ms_median" (Trainer.median times)
   let body := String.intercalate ", " <|
-    [s!"\"framework\": \"torchlean\"", s!"\"command\": {jsonString command}",
+    ["\"version\": 1", "\"framework\": \"torchlean\"", s!"\"command\": {jsonString command}",
       s!"\"steps\": {steps}"] ++
     fields.map (fun (k, x) => jsonNumber k x) ++
     extra.map (fun (k, v) => s!"{jsonString k}: {v}") ++

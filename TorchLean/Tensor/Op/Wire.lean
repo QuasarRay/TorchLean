@@ -14,30 +14,42 @@ meta import Lean.Elab.Command
 /-!
 # The wire records of the registered operators
 
-An erased operator is `Σ ins outs, Op ins outs`. `Op.encode` writes it as a wire record (`Op.Wire`):
-the format version `Op.Wire.formatVersion`, the constructor's name as its tag, and one field
-(`Op.Wire.Field`) for each implicit shape and attribute, in binder order. The fields are shapes,
-naturals, Booleans, lists of naturals for axis lists and functions on `Fin r`, and pairs for batch
-dimensions. A custom node's name is a string, a generalized operator's element type is an
-`Op.Element` and a reduction's order is a `ReduceOrder`. Every attribute has its field in every
-record, at every value: a square root writes its policy code, a generalized operator its element
-(the scalar too), a reduction, contraction, matrix product, pool or cumulative sum, product, maximum
-or minimum its order (the left fold too), a loss with a `Loss.Reduction` its reduction (as the
-Boolean `reduction == .mean`), `pow` the role of its exponent (as the Boolean `exponent == .live`),
-`crossEntropy` its input (as the Boolean `input == .probabilities`), `softplus` its tail (as the
-Boolean `tail == .linear`), `clamp` its bounds' code, whether they are tensors and whether its ties
-are closed, `multiheadAttention` its leading shape, `[]` for one sequence, and the attention
-operators whether they take a mask (as the Boolean `masking == .masked`; the mask itself is an
-input).
+An erased operator is `Σ ins outs, Op ins outs`. Its wire record (`Op.Wire`) holds the format
+version `Op.Wire.formatVersion`, the constructor's name as its tag, and one field
+(`Op.Wire.Field`) for each implicit shape and attribute. The fields are shapes, naturals, Booleans,
+lists of naturals for axis lists and functions on `Fin r`, and pairs for batch dimensions. A custom
+node's name is a string, a generalized operator's element type is an `Op.Element` and a reduction's
+order is a `ReduceOrder`.
+
+How a value of an attribute type is written is the type's codec (`Op.Wire.Codec`): the one field of
+the value and how a field is read back, with the law that reading gives the value back
+(`Op.Wire.Codec.read_write`). Each codec here is one line over a reader and the lemma that inverts
+it: an axis below a rank (`fin?`, `fin?_val`), a list of axes (`finList?`), batch pairs
+(`finPairs?`), a function on `Fin r` (`fun?`), a function between `Fin` types (`finFun?`), a
+bijection (`equiv?`), a key below `2 ^ 64` (`uint64?`), a numeric element type
+(`Op.Element.numeric?`), the code of an enumeration (`sqrtPolicyCode`, `divRoundingCode`,
+`geluApproximationCode`, `clampBoundsCode`, `bitcastSideCode`, `poolOpCode`, `reduceOpCode`,
+`scatterOpCode`, `scheduleCode`), the field of a clamp's tie rule and of a cast source
+(`clampTiesField`, `castSourceField`), and a function by its name (`SpecialFn.torchName`,
+`ComplexFn.jaxName`). A two-valued attribute is a Boolean (`Codec.ofBool`): whether a loss's
+reduction is the mean, `pow`'s exponent is live, `crossEntropy`'s input holds probabilities,
+`softplus`'s tail is linear, a clamp bound is a tensor, and an attention operator is masked and
+weighted. A shape is a `List Nat` (`Shape` is an abbreviation), so shapes and lists of shapes have
+the named codecs `Codec.shape` and `Codec.shapes`, which the generator picks by the binder's type as
+written.
+
+`TorchLean.Tensor.Op.Schema` generates the encoder `Op.encode` and the decoder `Op.decode` from the
+declaration of `Op` and these codecs, and `TorchLean.Tensor.Op.Codec` proves that decoding inverts
+encoding.
 
 Records are version 21 (`Op.Wire.formatVersion`), and `Op.decode` accepts version 21 only. Proof
-attributes are not sent, and `Op.decode` decides each one. It checks what the typed operator needs:
-an axis below the rank, an equivalence that is a bijection and a key
-below `2 ^ 64`. On an arithmetic operator or a comparison the element must be numeric. It rejects
-any unknown tag and any field list other than its tag's. It does not run `Op.check`: a decoded
-pooling with an ill-formed window is an operator value, which a recorder rejects before reading its
-input. The ports are recomputed from the attributes, so two operators at different shapes have
-different records. `TorchLean.Tensor.Op.Codec` proves that decoding inverts encoding.
+attributes are not sent, and `Op.decode` decides each one (`prop?`). It checks what the typed
+operator needs through the codecs: an axis below the rank, an equivalence that is a bijection, a
+key below `2 ^ 64`, a numeric element on an arithmetic operator or a comparison. It rejects any
+unknown tag and any field list other than its tag's. It does not run `Op.check`: a decoded pooling
+with an ill-formed window is an operator value, which a recorder rejects before reading its input.
+The ports are recomputed from the attributes, so two operators at different shapes have different
+records.
 
 `Op.tag` reads the tag from the constructor alone, without building the record: one case per
 constructor, each its literal name, which `ctor_name%` generates from the declaration of `Op`.
@@ -184,18 +196,7 @@ def fun? (n : Nat) (l : List Nat) : Option (Fin n → Nat) :=
 @[simp] theorem fun?_ofFn {n : Nat} (f : Fin n → Nat) : fun? n (List.ofFn f) = some f := by
   simp [fun?]
 
-/-- The pooling window of rank `r` whose kernel, stride, low and high padding and dilation read
-the five lists, if each has length `r`. -/
-def window? (r : Nat) (kernel stride padLow padHigh dilation : List Nat) :
-    Option (Shape.Window r) :=
-  return ⟨← fun? r kernel, ← fun? r stride, ← fun? r padLow, ← fun? r padHigh, ← fun? r dilation⟩
 
-/-- `window? r` reads back every pooling window of rank `r` from the lists of its values. -/
-@[simp] theorem window?_ofFn {r : Nat} (window : Shape.Window r) :
-    window? r (List.ofFn window.kernel) (List.ofFn window.stride) (List.ofFn window.padLow)
-      (List.ofFn window.padHigh) (List.ofFn window.dilation) = some window := by
-  simp only [window?, fun?_ofFn]
-  rfl
 
 /-- The function `Fin m → Fin n` reading `l`, if `l` has length `m` and its entries are below `n`.
 It need not be injective or surjective (`equiv?` reads a bijection). -/
@@ -370,8 +371,9 @@ def clampBounds? : Nat → Option Op.ClampBounds
     clampBounds? (clampBoundsCode bounds) = some bounds := by
   cases bounds <;> rfl
 
-/-- The tie rule of a clamp as a field: the Boolean `ties = .closed` for `.interior` and
-`.closed`, as records before `.split` wrote them, and the natural `2` for `.split`. -/
+/-- The tie rule of a clamp as a field: for the rules `interior` and `closed` the Boolean that the
+rule is `closed`, as records written before the rule `split` existed hold it, and the natural `2`
+for `split`. -/
 def clampTiesField : Tensor.ClampTies → Field
   | .interior => .bool false
   | .closed => .bool true
@@ -450,694 +452,246 @@ def scheduleOfCode : Nat → Softmax.Schedule
     scheduleOfCode (scheduleCode schedule) = schedule := by
   cases schedule <;> rfl
 
-end Op.Wire
+/-- The kind of a field of a wire record: the constructor of `Op.Wire.Field` it uses. -/
+inductive Field.Kind where
+  /-- `Field.shape`. -/
+  | shape
+  /-- `Field.shapes`. -/
+  | shapes
+  /-- `Field.nat`. -/
+  | nat
+  /-- `Field.nats`. -/
+  | nats
+  /-- `Field.pairs`. -/
+  | pairs
+  /-- `Field.bool`. -/
+  | bool
+  /-- `Field.name`. -/
+  | name
+  /-- `Field.element`. -/
+  | element
+  /-- `Field.order`. -/
+  | order
+  deriving DecidableEq, Repr, Inhabited
 
-open Op.Wire in
-/-- The wire record of an erased operator. -/
-def Op.encode : (Σ ins outs, Op ins outs) → Op.Wire
-  | ⟨_, _, @Op.relu s⟩ => ⟨formatVersion, "relu", [.shape s]⟩
-  | ⟨_, _, @Op.sigmoid s⟩ => ⟨formatVersion, "sigmoid", [.shape s]⟩
-  | ⟨_, _, @Op.tanh s⟩ => ⟨formatVersion, "tanh", [.shape s]⟩
-  | ⟨_, _, @Op.exp s⟩ => ⟨formatVersion, "exp", [.shape s]⟩
-  | ⟨_, _, @Op.abs s⟩ => ⟨formatVersion, "abs", [.shape s]⟩
-  | ⟨_, _, @Op.sqrt s policy⟩ => ⟨formatVersion, "sqrt", [.shape s, .nat (sqrtPolicyCode policy)]⟩
-  | ⟨_, _, @Op.sin s⟩ => ⟨formatVersion, "sin", [.shape s]⟩
-  | ⟨_, _, @Op.cos s⟩ => ⟨formatVersion, "cos", [.shape s]⟩
-  | ⟨_, _, @Op.neg s e⟩ => ⟨formatVersion, "neg", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.add s e⟩ => ⟨formatVersion, "add", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.mul s e⟩ => ⟨formatVersion, "mul", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.maximum s e⟩ => ⟨formatVersion, "maximum", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.log s⟩ => ⟨formatVersion, "log", [.shape s]⟩
-  | ⟨_, _, @Op.detach s⟩ => ⟨formatVersion, "detach", [.shape s]⟩
-  | ⟨_, _, @Op.straightThrough s⟩ => ⟨formatVersion, "straightThrough", [.shape s]⟩
-  | ⟨_, _, @Op.softplus s tail⟩ =>
-      ⟨formatVersion, "softplus", [.shape s, .bool (tail == .linear)]⟩
-  | ⟨_, _, @Op.silu s⟩ => ⟨formatVersion, "silu", [.shape s]⟩
-  | ⟨_, _, @Op.square s⟩ => ⟨formatVersion, "square", [.shape s]⟩
-  | ⟨_, _, @Op.reciprocal s⟩ => ⟨formatVersion, "reciprocal", [.shape s]⟩
-  | ⟨_, _, @Op.sub s e⟩ => ⟨formatVersion, "sub", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.div s rounding e⟩ =>
-      ⟨formatVersion, "div", [.shape s, .nat (divRoundingCode rounding), .element e.toElement]⟩
-  | ⟨_, _, @Op.minimum s e⟩ => ⟨formatVersion, "minimum", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.cumsum s dim order⟩ =>
-      ⟨formatVersion, "cumsum", [.shape s, .nat dim.val, .order order]⟩
-  | ⟨_, _, @Op.safeLogSoftplus s⟩ => ⟨formatVersion, "safeLogSoftplus", [.shape s]⟩
-  | ⟨_, _, @Op.clamp s bounds bound ties⟩ =>
-      ⟨formatVersion, "clamp", [.shape s, .nat (clampBoundsCode bounds), .bool (bound == .tensor),
-        clampTiesField ties]⟩
-  | ⟨_, _, @Op.scale s⟩ => ⟨formatVersion, "scale", [.shape s]⟩
-  | ⟨_, _, @Op.elu s⟩ => ⟨formatVersion, "elu", [.shape s]⟩
-  | ⟨_, _, @Op.leakyReLU s⟩ => ⟨formatVersion, "leakyReLU", [.shape s]⟩
-  | ⟨_, _, @Op.softmax s dim⟩ => ⟨formatVersion, "softmax", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.logSoftmax s dim⟩ => ⟨formatVersion, "logSoftmax", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.linear lead inDim outDim⟩ =>
-      ⟨formatVersion, "linear", [.shape lead, .nat inDim, .nat outDim]⟩
-  | ⟨_, _, @Op.attentionFromScores batch rows keys width masking .weighted⟩ =>
-      ⟨formatVersion, "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width,
-        .bool (masking == .masked)]⟩
-  | ⟨_, _, @Op.attentionFromScores batch rows keys width masking .unweighted⟩ =>
-      ⟨formatVersion, "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width,
-        .bool (masking == .masked), .bool false]⟩
-  | ⟨_, _, @Op.sort s dim descending e⟩ =>
-      ⟨formatVersion, "sort", [.shape s, .nat dim.val, .bool descending, .element e]⟩
-  | ⟨_, _, @Op.topk s k dim _ largest⟩ =>
-      ⟨formatVersion, "topk", [.shape s, .nat dim.val, .nat k, .bool largest]⟩
-  | ⟨_, _, @Op.gather s t dims batchDims _ e⟩ =>
-      ⟨formatVersion, "gather", [.shape s, .shape t, .nats (dims.map (·.val)),
-        .pairs (batchDims.map fun p => (p.1.val, p.2.val)), .element e]⟩
-  | ⟨_, _, @Op.rand s key⟩ => ⟨formatVersion, "rand", [.shape s, .nat key.toNat]⟩
-  | ⟨_, _, @Op.randn s key⟩ => ⟨formatVersion, "randn", [.shape s, .nat key.toNat]⟩
-  | ⟨_, _, @Op.sign s⟩ => ⟨formatVersion, "sign", [.shape s]⟩
-  | ⟨_, _, @Op.floor s⟩ => ⟨formatVersion, "floor", [.shape s]⟩
-  | ⟨_, _, @Op.ceil s⟩ => ⟨formatVersion, "ceil", [.shape s]⟩
-  | ⟨_, _, @Op.round s⟩ => ⟨formatVersion, "round", [.shape s]⟩
-  | ⟨_, _, @Op.trunc s⟩ => ⟨formatVersion, "trunc", [.shape s]⟩
-  | ⟨_, _, @Op.frac s⟩ => ⟨formatVersion, "frac", [.shape s]⟩
-  | ⟨_, _, @Op.rsqrt s⟩ => ⟨formatVersion, "rsqrt", [.shape s]⟩
-  | ⟨_, _, @Op.exp2 s⟩ => ⟨formatVersion, "exp2", [.shape s]⟩
-  | ⟨_, _, @Op.expm1 s⟩ => ⟨formatVersion, "expm1", [.shape s]⟩
-  | ⟨_, _, @Op.log2 s⟩ => ⟨formatVersion, "log2", [.shape s]⟩
-  | ⟨_, _, @Op.log10 s⟩ => ⟨formatVersion, "log10", [.shape s]⟩
-  | ⟨_, _, @Op.log1p s⟩ => ⟨formatVersion, "log1p", [.shape s]⟩
-  | ⟨_, _, @Op.tan s⟩ => ⟨formatVersion, "tan", [.shape s]⟩
-  | ⟨_, _, @Op.asinh s⟩ => ⟨formatVersion, "asinh", [.shape s]⟩
-  | ⟨_, _, @Op.acosh s⟩ => ⟨formatVersion, "acosh", [.shape s]⟩
-  | ⟨_, _, @Op.atanh s⟩ => ⟨formatVersion, "atanh", [.shape s]⟩
-  | ⟨_, _, @Op.atan s⟩ => ⟨formatVersion, "atan", [.shape s]⟩
-  | ⟨_, _, @Op.asin s⟩ => ⟨formatVersion, "asin", [.shape s]⟩
-  | ⟨_, _, @Op.acos s⟩ => ⟨formatVersion, "acos", [.shape s]⟩
-  | ⟨_, _, @Op.erf s⟩ => ⟨formatVersion, "erf", [.shape s]⟩
-  | ⟨_, _, @Op.atan2 s⟩ => ⟨formatVersion, "atan2", [.shape s]⟩
-  | ⟨_, _, @Op.fmod s⟩ => ⟨formatVersion, "fmod", [.shape s]⟩
-  | ⟨_, _, @Op.remainder s e⟩ => ⟨formatVersion, "remainder", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.hypot s⟩ => ⟨formatVersion, "hypot", [.shape s]⟩
-  | ⟨_, _, @Op.copysign s⟩ => ⟨formatVersion, "copysign", [.shape s]⟩
-  | ⟨_, _, @Op.fmax s⟩ => ⟨formatVersion, "fmax", [.shape s]⟩
-  | ⟨_, _, @Op.fmin s⟩ => ⟨formatVersion, "fmin", [.shape s]⟩
-  | ⟨_, _, @Op.nanToNum s⟩ => ⟨formatVersion, "nanToNum", [.shape s]⟩
-  | ⟨_, _, @Op.select s e⟩ => ⟨formatVersion, "select", [.shape s, .element e]⟩
-  | ⟨_, _, @Op.lerp s⟩ => ⟨formatVersion, "lerp", [.shape s]⟩
-  | ⟨_, _, @Op.addcmul s⟩ => ⟨formatVersion, "addcmul", [.shape s]⟩
-  | ⟨_, _, @Op.addcdiv s⟩ => ⟨formatVersion, "addcdiv", [.shape s]⟩
-  | ⟨_, _, @Op.mulDiv s⟩ => ⟨formatVersion, "mulDiv", [.shape s]⟩
-  | ⟨_, _, @Op.mulDivTangent s⟩ => ⟨formatVersion, "mulDivTangent", [.shape s]⟩
-  | ⟨_, _, @Op.mulDivJet s k _⟩ => ⟨formatVersion, "mulDivJet", [.shape s, .nat k]⟩
-  | ⟨_, _, @Op.gelu s approximate⟩ =>
-      ⟨formatVersion, "gelu", [.shape s, .nat (geluApproximationCode approximate)]⟩
-  | ⟨_, _, @Op.sinh s⟩ => ⟨formatVersion, "sinh", [.shape s]⟩
-  | ⟨_, _, @Op.cosh s⟩ => ⟨formatVersion, "cosh", [.shape s]⟩
-  | ⟨_, _, @Op.safeInv s⟩ => ⟨formatVersion, "safeInv", [.shape s]⟩
-  | ⟨_, _, @Op.smoothAbs s⟩ => ⟨formatVersion, "smoothAbs", [.shape s]⟩
-  | ⟨_, _, @Op.safeDiv s⟩ => ⟨formatVersion, "safeDiv", [.shape s]⟩
-  | ⟨_, _, @Op.pow s e exponent⟩ =>
-      ⟨formatVersion, "pow", [.shape s, .element e.toElement, .bool (exponent == .live)]⟩
-  | ⟨_, _, @Op.cumprod s dim order⟩ =>
-      ⟨formatVersion, "cumprod", [.shape s, .nat dim.val, .order order]⟩
-  | ⟨_, _, @Op.cummax s dim order⟩ =>
-      ⟨formatVersion, "cummax", [.shape s, .nat dim.val, .order order]⟩
-  | ⟨_, _, @Op.cummin s dim order⟩ =>
-      ⟨formatVersion, "cummin", [.shape s, .nat dim.val, .order order]⟩
-  | ⟨_, _, @Op.mseLoss s reduction⟩ =>
-      ⟨formatVersion, "mseLoss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.l1Loss s reduction⟩ =>
-      ⟨formatVersion, "l1Loss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.huberLoss s reduction⟩ =>
-      ⟨formatVersion, "huberLoss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.hingeLoss s reduction⟩ =>
-      ⟨formatVersion, "hingeLoss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.poissonNLLLoss s reduction⟩ =>
-      ⟨formatVersion, "poissonNLLLoss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.logCoshLoss s reduction⟩ =>
-      ⟨formatVersion, "logCoshLoss", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.binaryCrossEntropy s reduction⟩ =>
-      ⟨formatVersion, "binaryCrossEntropy", [.shape s, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.binaryCrossEntropyWithLogits s⟩ =>
-      ⟨formatVersion, "binaryCrossEntropyWithLogits", [.shape s]⟩
-  | ⟨_, _, @Op.cosineLoss s dims keepdim⟩ =>
-      ⟨formatVersion, "cosineLoss", [.shape s, .nats (dims.map (·.val)), .bool keepdim]⟩
-  | ⟨_, _, @Op.crossEntropy s dim reduction input⟩ =>
-      ⟨formatVersion, "crossEntropy",
-        [.shape s, .nat dim.val, .bool (reduction == .mean), .bool (input == .probabilities)]⟩
-  | ⟨_, _, @Op.distillLoss s dim reduction⟩ =>
-      ⟨formatVersion, "distillLoss", [.shape s, .nat dim.val, .bool (reduction == .mean)]⟩
-  | ⟨_, _, @Op.reshape s t _ e⟩ =>
-      ⟨formatVersion, "reshape", [.shape s, .shape t, .element e]⟩
-  | ⟨_, _, @Op.permute s perm out _ e⟩ =>
-      ⟨formatVersion, "permute", [.shape s, .nats (List.ofFn fun i => (perm i).val), .shape out,
-        .element e]⟩
-  | ⟨_, _, @Op.broadcast s t dims _ e⟩ =>
-      ⟨formatVersion, "broadcast", [.shape s, .shape t, .nats (List.ofFn fun i => (dims i).val),
-        .element e]⟩
-  | ⟨_, _, @Op.fullLike s⟩ => ⟨formatVersion, "fullLike", [.shape s]⟩
-  | ⟨_, _, @Op.dropout s⟩ => ⟨formatVersion, "dropout", [.shape s]⟩
-  | ⟨_, _, @Op.embedding num dim t⟩ => ⟨formatVersion, "embedding", [.nat num, .nat dim, .shape t]⟩
-  | ⟨_, _, @Op.matmul batchA batchB batch m n p lv rv _ _ _ _ order⟩ =>
-      ⟨formatVersion, "matmul", [.shape batchA, .shape batchB, .shape batch, .nat m, .nat n,
-        .nat p, .bool lv, .bool rv, .order order]⟩
-  | ⟨_, _, @Op.scaledMatmul batchA batchB batch m n p lv rv _ _ _ _ order⟩ =>
-      ⟨formatVersion, "scaledMatmul", [.shape batchA, .shape batchB, .shape batch, .nat m, .nat n,
-        .nat p, .bool lv, .bool rv, .order order]⟩
-  | ⟨_, _, @Op.conv s k r dims stride padLow padHigh dilation groups lead _ _ _ _ _ _⟩ =>
-      ⟨formatVersion, "conv", [.shape s, .shape k, .nat r,
-        .nats (List.ofFn fun i => (dims.input i).val),
-        .nats (List.ofFn fun i => (dims.kernel i).val), .nats (List.ofFn stride),
-        .nats (List.ofFn padLow), .nats (List.ofFn padHigh), .nats (List.ofFn dilation),
-        .nat groups, .shape lead]⟩
-  | ⟨_, _, @Op.pool s op window ceilMode order⟩ =>
-      ⟨formatVersion, "pool", [.shape s, .nat (poolOpCode op), .nats (List.ofFn window.kernel),
-        .nats (List.ofFn window.stride), .nats (List.ofFn window.padLow),
-        .nats (List.ofFn window.padHigh), .nats (List.ofFn window.dilation), .bool ceilMode,
-        .order order]⟩
-  | ⟨_, _, @Op.smoothMaxPool s window ceilMode⟩ =>
-      ⟨formatVersion, "smoothMaxPool", [.shape s, .nats (List.ofFn window.kernel),
-        .nats (List.ofFn window.stride), .nats (List.ofFn window.padLow),
-        .nats (List.ofFn window.padHigh), .nats (List.ofFn window.dilation), .bool ceilMode]⟩
-  | ⟨_, _, @Op.layerNorm seqLen embedDim lead normalized _ _ _ _⟩ =>
-      ⟨formatVersion, "layerNorm", [.nat seqLen, .nat embedDim, .shape lead, .shape normalized]⟩
-  | ⟨_, _, @Op.batchNorm s dim⟩ =>
-      ⟨formatVersion, "batchNorm", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.batchNormRunning s dim⟩ =>
-      ⟨formatVersion, "batchNormRunning", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.multiheadAttention batch n numHeads dModel headDim _ masking⟩ =>
-      ⟨formatVersion, "multiheadAttention", [.shape batch, .nat n, .nat numHeads, .nat dModel,
-        .nat headDim, .bool (masking == .masked)]⟩
-  | ⟨_, _, @Op.convTranspose s k r dims stride padLow padHigh outputPadding dilation groups⟩ =>
-      ⟨formatVersion, "convTranspose", [.shape s, .shape k, .nat r,
-        .nats (List.ofFn fun i => (dims.input i).val),
-        .nats (List.ofFn fun i => (dims.kernel i).val), .nats (List.ofFn stride),
-        .nats (List.ofFn padLow), .nats (List.ofFn padHigh), .nats (List.ofFn outputPadding),
-        .nats (List.ofFn dilation), .nat groups]⟩
-  | ⟨_, _, @Op.eq s e⟩ => ⟨formatVersion, "eq", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.ne s e⟩ => ⟨formatVersion, "ne", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.lt s e⟩ => ⟨formatVersion, "lt", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.le s e⟩ => ⟨formatVersion, "le", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.gt s e⟩ => ⟨formatVersion, "gt", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.ge s e⟩ => ⟨formatVersion, "ge", [.shape s, .element e.toElement]⟩
-  | ⟨_, _, @Op.isNaN s⟩ => ⟨formatVersion, "isNaN", [.shape s]⟩
-  | ⟨_, _, @Op.isInf s⟩ => ⟨formatVersion, "isInf", [.shape s]⟩
-  | ⟨_, _, @Op.isFinite s⟩ => ⟨formatVersion, "isFinite", [.shape s]⟩
-  | ⟨_, _, @Op.logicalNot s⟩ => ⟨formatVersion, "logicalNot", [.shape s]⟩
-  | ⟨_, _, @Op.logicalAnd s⟩ => ⟨formatVersion, "logicalAnd", [.shape s]⟩
-  | ⟨_, _, @Op.logicalOr s⟩ => ⟨formatVersion, "logicalOr", [.shape s]⟩
-  | ⟨_, _, @Op.logicalXor s⟩ => ⟨formatVersion, "logicalXor", [.shape s]⟩
-  | ⟨_, _, @Op.bitwiseAnd signed width s⟩ =>
-      ⟨formatVersion, "bitwiseAnd", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.bitwiseOr signed width s⟩ =>
-      ⟨formatVersion, "bitwiseOr", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.bitwiseXor signed width s⟩ =>
-      ⟨formatVersion, "bitwiseXor", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.bitwiseNot signed width s⟩ =>
-      ⟨formatVersion, "bitwiseNot", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.bitwiseLeftShift signed width s⟩ =>
-      ⟨formatVersion, "bitwiseLeftShift", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.shiftRight signed width s arithmetic⟩ =>
-      ⟨formatVersion, "shiftRight", [.bool signed, .nat width, .shape s, .bool arithmetic]⟩
-  | ⟨_, _, @Op.populationCount signed width s⟩ =>
-      ⟨formatVersion, "populationCount", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.countLeadingZeros signed width s⟩ =>
-      ⟨formatVersion, "countLeadingZeros", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.mulhi signed width s⟩ =>
-      ⟨formatVersion, "mulhi", [.bool signed, .nat width, .shape s]⟩
-  | ⟨_, _, @Op.bitcast s width source target⟩ =>
-      ⟨formatVersion, "bitcast", [.shape s, .nat width, .nat (bitcastSideCode source),
-        .nat (bitcastSideCode target)]⟩
-  | ⟨_, _, @Op.cbrt s⟩ => ⟨formatVersion, "cbrt", [.shape s]⟩
-  | ⟨_, _, @Op.special orders f s⟩ =>
-      ⟨formatVersion, "special", [.name f.torchName, .nats orders, .shape s]⟩
-  | ⟨_, _, @Op.nextafter s⟩ => ⟨formatVersion, "nextafter", [.shape s]⟩
-  | ⟨_, _, @Op.frexp s⟩ => ⟨formatVersion, "frexp", [.shape s]⟩
-  | ⟨_, _, @Op.fma s⟩ => ⟨formatVersion, "fma", [.shape s]⟩
-  | ⟨_, _, @Op.complexUnary f s⟩ => ⟨formatVersion, "complexUnary", [.name f.jaxName, .shape s]⟩
-  | ⟨_, _, @Op.complexPow s⟩ => ⟨formatVersion, "complexPow", [.shape s]⟩
-  | ⟨_, _, @Op.argmax s dim keepdim _⟩ =>
-      ⟨formatVersion, "argmax", [.shape s, .nat dim.val, .bool keepdim]⟩
-  | ⟨_, _, @Op.argmin s dim keepdim _⟩ =>
-      ⟨formatVersion, "argmin", [.shape s, .nat dim.val, .bool keepdim]⟩
-  | ⟨_, _, @Op.flip s dims e⟩ =>
-      ⟨formatVersion, "flip", [.shape s, .nats (dims.map (·.val)), .element e]⟩
-  | ⟨_, _, @Op.broadcastedIota s dim⟩ =>
-      ⟨formatVersion, "broadcastedIota", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.cast s source⟩ => ⟨formatVersion, "cast", [.shape s, castSourceField source]⟩
-  | ⟨_, _, @Op.encodeIndex s bounds signed width⟩ =>
-      ⟨formatVersion, "encodeIndex", [.shape s, .nats bounds, .bool signed, .nat width]⟩
-  | ⟨_, _, @Op.decodeIndex s bounds signed width _⟩ =>
-      ⟨formatVersion, "decodeIndex", [.shape s, .nats bounds, .bool signed, .nat width]⟩
-  | ⟨_, _, @Op.scaledDotProductAttention batch rows keys depth width masking schedule⟩ =>
-      ⟨formatVersion, "scaledDotProductAttention", [.shape batch, .nat rows, .nat keys,
-        .nat depth, .nat width, .bool (masking == .masked), .nat (scheduleCode schedule)]⟩
-  | ⟨_, _, @Op.reduce s op dims keepdim _ order⟩ =>
-      ⟨formatVersion, "reduce", [.shape s, .nat (reduceOpCode op), .nats (dims.map (·.val)),
-        .bool keepdim, .order order]⟩
-  | ⟨_, _, @Op.mean s dims keepdim order⟩ =>
-      ⟨formatVersion, "mean", [.shape s, .nats (dims.map (·.val)), .bool keepdim, .order order]⟩
-  | ⟨_, _, @Op.contract s t dims batchDims _ order⟩ =>
-      ⟨formatVersion, "contract", [.shape s, .shape t,
-        .pairs (dims.map fun p => (p.1.val, p.2.val)),
-        .pairs (batchDims.map fun p => (p.1.val, p.2.val)), .order order]⟩
-  | ⟨_, _, @Op.maskedSoftmax s dim⟩ => ⟨formatVersion, "maskedSoftmax", [.shape s, .nat dim.val]⟩
-  | ⟨_, _, @Op.slice s dims starts stops steps _ e⟩ =>
-      ⟨formatVersion, "slice", [.shape s, .nats (dims.map (·.val)), .nats starts, .nats stops,
-        .nats steps, .element e]⟩
-  | ⟨_, _, @Op.pad s low high interior e⟩ =>
-      ⟨formatVersion, "pad", [.shape s, .nats (List.ofFn low), .nats (List.ofFn high),
-        .nats (List.ofFn interior), .element e]⟩
-  | ⟨_, _, @Op.indexAt s dim index⟩ =>
-      ⟨formatVersion, "indexAt", [.shape s, .nat dim.val, .nat index.val]⟩
-  | ⟨_, _, @Op.cat s dim sizes e⟩ =>
-      ⟨formatVersion, "cat", [.shape s, .nat dim.val, .nats sizes, .element e]⟩
-  | ⟨_, _, @Op.scatter s t rule dims _ e⟩ =>
-      ⟨formatVersion, "scatter", [.shape s, .shape t, .nat (scatterOpCode rule),
-        .nats (dims.map (·.val)), .element e]⟩
-  | ⟨_, _, @Op.topkMask s dim k⟩ => ⟨formatVersion, "topkMask", [.shape s, .nat dim.val, .nat k]⟩
-  | ⟨_, _, @Op.bernoulli s key⟩ =>
-      ⟨formatVersion, "bernoulli", [.shape s, .nat key.toNat]⟩
-  | ⟨_, _, @Op.rfft s dim n _⟩ => ⟨formatVersion, "rfft", [.shape s, .nat dim.val, .nat n]⟩
-  | ⟨_, _, @Op.irfft s dim n _⟩ => ⟨formatVersion, "irfft", [.shape s, .nat dim.val, .nat n]⟩
-  | ⟨_, _, @Op.selectiveScan s dim sharedA sharedB⟩ =>
-      ⟨formatVersion, "selectiveScan", [.shape s, .nat dim.val, .bool sharedA, .bool sharedB]⟩
-  | ⟨_, _, @Op.custom name inputs output⟩ =>
-      ⟨formatVersion, "custom", [.name name, .shapes inputs, .shape output]⟩
+/-- The kind of a field. -/
+def Field.kind : Field → Field.Kind
+  | .shape _ => .shape
+  | .shapes _ => .shapes
+  | .nat _ => .nat
+  | .nats _ => .nats
+  | .pairs _ => .pairs
+  | .bool _ => .bool
+  | .name _ => .name
+  | .element _ => .element
+  | .order _ => .order
+
+/-- The shape of a shape field. -/
+@[inline] def Field.shape? : Field → Option Shape
+  | .shape s => some s
+  | _ => none
+
+/-- The shapes of a shape-list field. -/
+@[inline] def Field.shapes? : Field → Option (List Shape)
+  | .shapes l => some l
+  | _ => none
+
+/-- The natural of a natural field. -/
+@[inline] def Field.nat? : Field → Option Nat
+  | .nat n => some n
+  | _ => none
+
+/-- The naturals of a natural-list field. -/
+@[inline] def Field.nats? : Field → Option (List Nat)
+  | .nats l => some l
+  | _ => none
+
+/-- The pairs of a pair field. -/
+@[inline] def Field.pairs? : Field → Option (List (Nat × Nat))
+  | .pairs l => some l
+  | _ => none
+
+/-- The Boolean of a Boolean field. -/
+@[inline] def Field.bool? : Field → Option Bool
+  | .bool b => some b
+  | _ => none
+
+/-- The name of a name field. -/
+@[inline] def Field.name? : Field → Option String
+  | .name s => some s
+  | _ => none
+
+/-- The element type of an element field. -/
+@[inline] def Field.element? : Field → Option Op.Element
+  | .element e => some e
+  | _ => none
+
+/-- The order of an order field. -/
+@[inline] def Field.order? : Field → Option ReduceOrder
+  | .order o => some o
+  | _ => none
+
+/-- How the values of an attribute type `α` are written in a record: the one field of a value, how
+a field is read back, and the law that reading gives the value back. The codecs below and their
+instances are `@[inline]`, so the generated encoder and decoder compile to the fields' own
+constructors and readers. -/
+class Codec (α : Type) where
+  /-- The kind of every field `write` writes, or `none` when the value decides it. -/
+  kind : Option Field.Kind
+  /-- The field of a value. -/
+  write : α → Field
+  /-- The value of a field, if the field holds one. -/
+  read : Field → Option α
+  /-- Reading a value's field gives the value. -/
+  read_write (a : α) : read (write a) = some a
+
+namespace Codec
+
+/-- Shapes, as shape fields. `Shape` abbreviates `List Nat`, so this codec is not an instance: the
+generator takes it for a binder written with the type `Shape`. -/
+@[inline, instance_reducible] def shape : Codec Shape :=
+  ⟨some .shape, .shape, Field.shape?, fun _ => rfl⟩
+
+/-- Lists of shapes, as shape-list fields, for a binder written with the type `List Shape`. -/
+@[inline, instance_reducible] def shapes : Codec (List Shape) :=
+  ⟨some .shapes, .shapes, Field.shapes?, fun _ => rfl⟩
+
+/-- Naturals, as natural fields. -/
+@[inline, instance_reducible] def nat : Codec Nat := ⟨some .nat, .nat, Field.nat?, fun _ => rfl⟩
+
+/-- Lists of naturals, as natural-list fields. -/
+@[inline, instance_reducible] def nats : Codec (List Nat) :=
+  ⟨some .nats, .nats, Field.nats?, fun _ => rfl⟩
+
+/-- Lists of pairs of naturals, as pair fields. -/
+@[inline, instance_reducible] def pairs : Codec (List (Nat × Nat)) :=
+  ⟨some .pairs, .pairs, Field.pairs?, fun _ => rfl⟩
+
+/-- Booleans, as Boolean fields. -/
+@[inline, instance_reducible] def bool : Codec Bool :=
+  ⟨some .bool, .bool, Field.bool?, fun _ => rfl⟩
+
+/-- Names, as name fields. -/
+@[inline, instance_reducible] def name : Codec String :=
+  ⟨some .name, .name, Field.name?, fun _ => rfl⟩
+
+/-- Element types, as element fields. -/
+@[inline, instance_reducible] def element : Codec Op.Element :=
+  ⟨some .element, .element, Field.element?, fun _ => rfl⟩
+
+/-- Reduction orders, as order fields. -/
+@[inline, instance_reducible] def order : Codec ReduceOrder :=
+  ⟨some .order, .order, Field.order?, fun _ => rfl⟩
+
+/-- Fields themselves, for a type whose values decide the kind of their field. -/
+@[inline, instance_reducible] def field : Codec Field := ⟨none, id, some, fun _ => rfl⟩
+
+/-- The codec of `α` written as the value `toRaw a` of the codec `c` and read back by `ofRaw`,
+which inverts `toRaw` (`h`). -/
+@[inline, reducible] def map {α R : Type} (c : Codec R) (toRaw : α → R) (ofRaw : R → Option α)
+    (h : ∀ a, ofRaw (toRaw a) = some a) : Codec α where
+  kind := c.kind
+  write a := c.write (toRaw a)
+  read f := (c.read f).bind ofRaw
+  read_write a := by simp [c.read_write, h]
+
+/-- The codec of a type of two values, every value `yes` or `no` (`h`), written as the Boolean
+`a = yes`. -/
+@[inline, reducible] def ofBool {α : Type} [DecidableEq α] (yes no : α)
+    (h : ∀ a, a = yes ∨ a = no) : Codec α :=
+  bool.map (fun a => decide (a = yes)) (fun b => some (if b then yes else no)) fun a => by
+    by_cases ha : a = yes
+    · simp [ha]
+    · simp [ha, ((h a).resolve_left ha).symm]
+
+end Codec
+
+@[inline] instance : Codec Nat := Codec.nat
+@[inline] instance : Codec (List Nat) := Codec.nats
+@[inline] instance : Codec Bool := Codec.bool
+@[inline] instance : Codec String := Codec.name
+@[inline] instance : Codec Op.Element := Codec.element
+@[inline] instance : Codec ReduceOrder := Codec.order
+@[inline] instance (n : Nat) : Codec (Fin n) := Codec.nat.map (·.val) (fin? n) fin?_val
+@[inline] instance (n : Nat) : Codec (List (Fin n)) :=
+  Codec.nats.map (·.map (·.val)) (finList? n) finList?_map
+@[inline] instance (m n : Nat) : Codec (List (Fin m × Fin n)) :=
+  Codec.pairs.map (·.map fun p => (p.1.val, p.2.val)) (finPairs? m n) finPairs?_map
+@[inline] instance (n : Nat) : Codec (Fin n → Nat) := Codec.nats.map List.ofFn (fun? n) fun?_ofFn
+@[inline] instance (m n : Nat) : Codec (Fin m → Fin n) :=
+  Codec.nats.map (fun f => List.ofFn fun i => (f i).val) (finFun? m n) finFun?_ofFn
+@[inline] instance (m n : Nat) : Codec (Fin m ≃ Fin n) :=
+  Codec.nats.map (fun e => List.ofFn fun i => (e i).val) (equiv? m n) equiv?_ofFn
+@[inline] instance : Codec UInt64 := Codec.nat.map UInt64.toNat uint64? uint64?_toNat
+@[inline] instance : Codec Op.NumericElement :=
+  Codec.element.map Op.NumericElement.toElement Op.Element.numeric? fun e => by cases e <;> rfl
+@[inline] instance : Codec Tensor.SqrtPolicy :=
+  Codec.nat.map sqrtPolicyCode sqrtPolicy? sqrtPolicy?_code
+@[inline] instance : Codec DivRounding :=
+  Codec.nat.map divRoundingCode divRounding? divRounding?_code
+@[inline] instance : Codec GELUApproximation :=
+  Codec.nat.map geluApproximationCode geluApproximation? geluApproximation?_code
+@[inline] instance : Codec Op.ClampBounds :=
+  Codec.nat.map clampBoundsCode clampBounds? clampBounds?_code
+@[inline] instance : Codec Op.BitcastSide :=
+  Codec.nat.map bitcastSideCode bitcastSide? bitcastSide?_code
+@[inline] instance : Codec Tensor.PoolOp := Codec.nat.map poolOpCode poolOp? poolOp?_code
+@[inline] instance : Codec Tensor.ReduceOp := Codec.nat.map reduceOpCode reduceOp? reduceOp?_code
+@[inline] instance : Codec Tensor.ScatterOp :=
+  Codec.nat.map scatterOpCode scatterOp? scatterOp?_code
+@[inline] instance : Codec Softmax.Schedule :=
+  Codec.nat.map scheduleCode (fun c => some (scheduleOfCode c)) fun s => by simp
+@[inline] instance : Codec Tensor.ClampTies :=
+  Codec.field.map clampTiesField clampTies? clampTies?_field
+@[inline] instance : Codec Op.CastSource :=
+  Codec.field.map castSourceField castSource? castSource?_field
+@[inline] instance (n : Nat) : Codec (SpecialFn n) :=
+  Codec.name.map SpecialFn.torchName (SpecialFn.ofTorchName? n) SpecialFn.ofTorchName?_torchName
+@[inline] instance : Codec ComplexFn :=
+  Codec.name.map ComplexFn.jaxName ComplexFn.ofJaxName? ComplexFn.ofJaxName?_jaxName
+@[inline] instance : Codec Op.SoftplusTail :=
+  Codec.ofBool .linear .smooth fun a => by cases a <;> simp
+@[inline] instance : Codec Op.ClampBound :=
+  Codec.ofBool .tensor .frozen fun a => by cases a <;> simp
+@[inline] instance : Codec Op.Masking :=
+  Codec.ofBool .masked .unmasked fun a => by cases a <;> simp
+@[inline] instance : Codec Op.Weighting :=
+  Codec.ofBool .weighted .unweighted fun a => by cases a <;> simp
+@[inline] instance : Codec Op.PowExponent :=
+  Codec.ofBool .live .frozen fun a => by cases a <;> simp
+@[inline] instance : Codec Loss.Reduction :=
+  Codec.ofBool .mean .sum fun a => by cases a <;> simp
+@[inline] instance : Codec Op.CrossEntropyInput :=
+  Codec.ofBool .probabilities .logits fun a => by cases a <;> simp
+
+/-- The fields of an optional attribute `a` whose default is `d`, in front of `rest`, the fields of
+the optional attributes after it: none when `a` is `d` and `rest` is empty, and `a`'s field
+otherwise. So a record at the defaults has the fields it had before the attributes existed. -/
+def writeOptional {α : Type} [c : Codec α] [DecidableEq α] (a d : α) (rest : List Field) :
+    List Field :=
+  if a = d ∧ rest = [] then [] else c.write a :: rest
+
+/-- An optional attribute read from the front of `fields`, with the fields after it: the default
+`d` when there are none. -/
+def readOptional {α : Type} [c : Codec α] (d : α) : List Field → Option (α × List Field)
+  | [] => some (d, [])
+  | f :: rest => (c.read f).map (·, rest)
+
+/-- Reading an optional attribute from the fields `writeOptional` wrote gives the attribute and
+the fields after it, at its default too. -/
+theorem readOptional_writeOptional {α : Type} [c : Codec α] [DecidableEq α] (a d : α)
+    (rest : List Field) : readOptional d (writeOptional a d rest) = some (a, rest) := by
+  unfold writeOptional
+  split
+  · next h =>
+      obtain ⟨rfl, rfl⟩ := h
+      rfl
+  · simp [readOptional, c.read_write]
+
+end Op.Wire
 
 /-- The tag of the wire record of `op`, the name of its constructor, read from the constructor
 without building the record (`Op.encode_tag`). -/
 def Op.tag {ins outs : List Port} (op : Op ins outs) : String := (ctor_name% Op) ins outs op
-
-/-- The tag of every operator's wire record is `Op.tag`: for every constructor and every value of
-its shapes and attributes. -/
-theorem Op.encode_tag {ins outs : List Port} (op : Op ins outs) :
-    (Op.encode ⟨ins, outs, op⟩).tag = op.tag := by
-  cases op <;> (try cases ‹Op.Weighting›) <;> rfl
-
-open Op.Wire in
-/-- The erased operator of a wire record of version `Op.Wire.formatVersion` whose tag is known and
-whose fields are the tag's, in order. The fields must meet the restrictions of the typed operator
-(an axis below the rank, a positive extent, a numeric element on an arithmetic operator), and
-`Op.check` checks further attributes, such as the positive width of an index adapter. -/
-def Op.decode (wire : Op.Wire) : Option (Σ ins outs, Op ins outs) :=
-  if wire.version = Op.Wire.formatVersion then
-    match wire.tag, wire.fields with
-    | "relu", [.shape s] => some ⟨_, _, Op.relu (s := s)⟩
-    | "sigmoid", [.shape s] => some ⟨_, _, Op.sigmoid (s := s)⟩
-    | "tanh", [.shape s] => some ⟨_, _, Op.tanh (s := s)⟩
-    | "exp", [.shape s] => some ⟨_, _, Op.exp (s := s)⟩
-    | "abs", [.shape s] => some ⟨_, _, Op.abs (s := s)⟩
-    | "sqrt", [.shape s, .nat code] => do
-        let policy ← sqrtPolicy? code
-        pure ⟨_, _, Op.sqrt (s := s) policy⟩
-    | "sin", [.shape s] => some ⟨_, _, Op.sin (s := s)⟩
-    | "cos", [.shape s] => some ⟨_, _, Op.cos (s := s)⟩
-    | "neg", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.neg (s := s) e⟩
-    | "add", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.add (s := s) e⟩
-    | "mul", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.mul (s := s) e⟩
-    | "maximum", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.maximum (s := s) e⟩
-    | "log", [.shape s] => some ⟨_, _, Op.log (s := s)⟩
-    | "detach", [.shape s] => some ⟨_, _, Op.detach (s := s)⟩
-    | "straightThrough", [.shape s] => some ⟨_, _, Op.straightThrough (s := s)⟩
-    | "softplus", [.shape s, .bool tail] =>
-        some ⟨_, _, Op.softplus (s := s) (if tail then .linear else .smooth)⟩
-    | "silu", [.shape s] => some ⟨_, _, Op.silu (s := s)⟩
-    | "square", [.shape s] => some ⟨_, _, Op.square (s := s)⟩
-    | "reciprocal", [.shape s] => some ⟨_, _, Op.reciprocal (s := s)⟩
-    | "sub", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.sub (s := s) e⟩
-    | "div", [.shape s, .nat code, .element e'] => do
-        let rounding ← divRounding? code
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.div (s := s) rounding e⟩
-    | "minimum", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.minimum (s := s) e⟩
-    | "cumsum", [.shape s, .nat dim', .order order] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.cumsum (s := s) (dim := dim) (order := order)⟩
-    | "safeLogSoftplus", [.shape s] => some ⟨_, _, Op.safeLogSoftplus (s := s)⟩
-    | "clamp", [.shape s, .nat code, .bool tensor, ties] => do
-        let bounds ← clampBounds? code
-        let ties ← clampTies? ties
-        pure ⟨_, _, Op.clamp (s := s) bounds (if tensor then .tensor else .frozen) ties⟩
-    | "scale", [.shape s] => some ⟨_, _, Op.scale (s := s)⟩
-    | "elu", [.shape s] => some ⟨_, _, Op.elu (s := s)⟩
-    | "leakyReLU", [.shape s] => some ⟨_, _, Op.leakyReLU (s := s)⟩
-    | "softmax", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.softmax (s := s) (dim := dim)⟩
-    | "logSoftmax", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.logSoftmax (s := s) (dim := dim)⟩
-    | "linear", [.shape lead, .nat inDim, .nat outDim] => some ⟨_, _, Op.linear (lead := lead)
-        (inDim := inDim) (outDim := outDim)⟩
-    | "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width, .bool masked] =>
-        some ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-          (width := width) (if masked then .masked else .unmasked)⟩
-    | "attentionFromScores", [.shape batch, .nat rows, .nat keys, .nat width, .bool masked,
-        .bool weighted] =>
-        some ⟨_, _, Op.attentionFromScores (batch := batch) (rows := rows) (keys := keys)
-          (width := width) (if masked then .masked else .unmasked)
-          (if weighted then .weighted else .unweighted)⟩
-    | "sort", [.shape s, .nat dim', .bool descending, .element e] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.sort (s := s) (dim := dim) (descending := descending) e⟩
-    | "topk", [.shape s, .nat dim', .nat k, .bool largest] => do
-        let dim ← fin? (s.rank) dim'
-        let ⟨h⟩ ← prop? (k ≤ s.extent dim)
-        pure ⟨_, _, Op.topk (s := s) (dim := dim) (k := k) (largest := largest) (h := h)⟩
-    | "gather", [.shape s, .shape t, .nats dims', .pairs batchDims', .element e] => do
-        let dims ← finList? (s.rank) dims'
-        let batchDims ← finPairs? (s.rank) (t.rank) batchDims'
-        let ⟨h⟩ ← prop? (Shape.GatherValid s t dims batchDims)
-        pure ⟨_, _, Op.gather (s := s) (t := t) (dims := dims) (batchDims := batchDims) (h := h) e⟩
-    | "rand", [.shape s, .nat key'] => do
-        let key ← uint64? key'
-        pure ⟨_, _, Op.rand (s := s) (key := key)⟩
-    | "randn", [.shape s, .nat key'] => do
-        let key ← uint64? key'
-        pure ⟨_, _, Op.randn (s := s) (key := key)⟩
-    | "sign", [.shape s] => some ⟨_, _, Op.sign (s := s)⟩
-    | "floor", [.shape s] => some ⟨_, _, Op.floor (s := s)⟩
-    | "ceil", [.shape s] => some ⟨_, _, Op.ceil (s := s)⟩
-    | "round", [.shape s] => some ⟨_, _, Op.round (s := s)⟩
-    | "trunc", [.shape s] => some ⟨_, _, Op.trunc (s := s)⟩
-    | "frac", [.shape s] => some ⟨_, _, Op.frac (s := s)⟩
-    | "rsqrt", [.shape s] => some ⟨_, _, Op.rsqrt (s := s)⟩
-    | "exp2", [.shape s] => some ⟨_, _, Op.exp2 (s := s)⟩
-    | "expm1", [.shape s] => some ⟨_, _, Op.expm1 (s := s)⟩
-    | "log2", [.shape s] => some ⟨_, _, Op.log2 (s := s)⟩
-    | "log10", [.shape s] => some ⟨_, _, Op.log10 (s := s)⟩
-    | "log1p", [.shape s] => some ⟨_, _, Op.log1p (s := s)⟩
-    | "tan", [.shape s] => some ⟨_, _, Op.tan (s := s)⟩
-    | "asinh", [.shape s] => some ⟨_, _, Op.asinh (s := s)⟩
-    | "acosh", [.shape s] => some ⟨_, _, Op.acosh (s := s)⟩
-    | "atanh", [.shape s] => some ⟨_, _, Op.atanh (s := s)⟩
-    | "atan", [.shape s] => some ⟨_, _, Op.atan (s := s)⟩
-    | "asin", [.shape s] => some ⟨_, _, Op.asin (s := s)⟩
-    | "acos", [.shape s] => some ⟨_, _, Op.acos (s := s)⟩
-    | "erf", [.shape s] => some ⟨_, _, Op.erf (s := s)⟩
-    | "atan2", [.shape s] => some ⟨_, _, Op.atan2 (s := s)⟩
-    | "fmod", [.shape s] => some ⟨_, _, Op.fmod (s := s)⟩
-    | "remainder", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.remainder (s := s) e⟩
-    | "hypot", [.shape s] => some ⟨_, _, Op.hypot (s := s)⟩
-    | "copysign", [.shape s] => some ⟨_, _, Op.copysign (s := s)⟩
-    | "fmax", [.shape s] => some ⟨_, _, Op.fmax (s := s)⟩
-    | "fmin", [.shape s] => some ⟨_, _, Op.fmin (s := s)⟩
-    | "nanToNum", [.shape s] => some ⟨_, _, Op.nanToNum (s := s)⟩
-    | "select", [.shape s, .element e] => some ⟨_, _, Op.select (s := s) e⟩
-    | "lerp", [.shape s] => some ⟨_, _, Op.lerp (s := s)⟩
-    | "addcmul", [.shape s] => some ⟨_, _, Op.addcmul (s := s)⟩
-    | "addcdiv", [.shape s] => some ⟨_, _, Op.addcdiv (s := s)⟩
-    | "mulDiv", [.shape s] => some ⟨_, _, Op.mulDiv (s := s)⟩
-    | "mulDivTangent", [.shape s] => some ⟨_, _, Op.mulDivTangent (s := s)⟩
-    | "mulDivJet", [.shape s, .nat k] => do
-        let ⟨hk⟩ ← prop? (2 ≤ k)
-        pure ⟨_, _, Op.mulDivJet (s := s) k hk⟩
-    | "gelu", [.shape s, .nat code] => do
-        let approximate ← geluApproximation? code
-        pure ⟨_, _, Op.gelu (s := s) approximate⟩
-    | "sinh", [.shape s] => some ⟨_, _, Op.sinh (s := s)⟩
-    | "cosh", [.shape s] => some ⟨_, _, Op.cosh (s := s)⟩
-    | "safeInv", [.shape s] => some ⟨_, _, Op.safeInv (s := s)⟩
-    | "smoothAbs", [.shape s] => some ⟨_, _, Op.smoothAbs (s := s)⟩
-    | "safeDiv", [.shape s] => some ⟨_, _, Op.safeDiv (s := s)⟩
-    | "pow", [.shape s, .element e', .bool live] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.pow (s := s) e (if live then .live else .frozen)⟩
-    | "cumprod", [.shape s, .nat dim', .order order] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.cumprod (s := s) (dim := dim) (order := order)⟩
-    | "cummax", [.shape s, .nat dim', .order order] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.cummax (s := s) (dim := dim) (order := order)⟩
-    | "cummin", [.shape s, .nat dim', .order order] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.cummin (s := s) (dim := dim) (order := order)⟩
-    | "mseLoss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.mseLoss (s := s) (if isMean then .mean else .sum)⟩
-    | "l1Loss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.l1Loss (s := s) (if isMean then .mean else .sum)⟩
-    | "huberLoss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.huberLoss (s := s) (if isMean then .mean else .sum)⟩
-    | "hingeLoss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.hingeLoss (s := s) (if isMean then .mean else .sum)⟩
-    | "poissonNLLLoss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.poissonNLLLoss (s := s) (if isMean then .mean else .sum)⟩
-    | "logCoshLoss", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.logCoshLoss (s := s) (if isMean then .mean else .sum)⟩
-    | "binaryCrossEntropy", [.shape s, .bool isMean] =>
-        some ⟨_, _, Op.binaryCrossEntropy (s := s) (if isMean then .mean else .sum)⟩
-    | "binaryCrossEntropyWithLogits", [.shape s] =>
-        some ⟨_, _, Op.binaryCrossEntropyWithLogits (s := s)⟩
-    | "cosineLoss", [.shape s, .nats dims', .bool keepdim] => do
-        let dims ← finList? (s.rank) dims'
-        pure ⟨_, _, Op.cosineLoss (s := s) dims keepdim⟩
-    | "crossEntropy", [.shape s, .nat dim', .bool isMean, .bool probabilities] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.crossEntropy (s := s) (dim := dim)
-          (reduction := if isMean then .mean else .sum)
-          (input := if probabilities then .probabilities else .logits)⟩
-    | "distillLoss", [.shape s, .nat dim', .bool isMean] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.distillLoss (s := s) (dim := dim)
-          (reduction := if isMean then .mean else .sum)⟩
-    | "reshape", [.shape s, .shape t, .element e] => do
-        let ⟨h⟩ ← prop? (s.size = t.size)
-        pure ⟨_, _, Op.reshape (s := s) (t := t) (h := h) e⟩
-    | "permute", [.shape s, .nats perm', .shape out, .element e] => do
-        let perm ← equiv? (s.rank) (s.rank) perm'
-        let ⟨hout⟩ ← prop? (out = s.permute perm)
-        pure ⟨_, _, Op.permute (s := s) (perm := perm) (out := out) (hout := hout) e⟩
-    | "broadcast", [.shape s, .shape t, .nats dims', .element e] => do
-        let dims ← finFun? s.rank t.rank dims'
-        let ⟨h⟩ ← prop? (Shape.BroadcastDims s t dims)
-        pure ⟨_, _, Op.broadcast (s := s) (t := t) dims h e⟩
-    | "fullLike", [.shape s] => some ⟨_, _, Op.fullLike (s := s)⟩
-    | "dropout", [.shape s] => some ⟨_, _, Op.dropout (s := s)⟩
-    | "embedding", [.nat num, .nat dim, .shape t] => some ⟨_, _, Op.embedding (num := num)
-        (dim := dim) (t := t)⟩
-    | "matmul", [.shape batchA, .shape batchB, .shape batch, .nat m, .nat n, .nat p, .bool lv,
-        .bool rv, .order order] => do
-        let ⟨hl⟩ ← prop? (lv = true → m = 1)
-        let ⟨hr⟩ ← prop? (rv = true → p = 1)
-        let ⟨broadcastA⟩ ← prop? (Shape.CanBroadcastTo batchA batch)
-        let ⟨broadcastB⟩ ← prop? (Shape.CanBroadcastTo batchB batch)
-        pure ⟨_, _, Op.matmul (batchA := batchA) (batchB := batchB) (batch := batch) (m := m)
-            (n := n) (p := p) lv rv hl hr broadcastA broadcastB order⟩
-    | "scaledMatmul", [.shape batchA, .shape batchB, .shape batch, .nat m, .nat n, .nat p,
-        .bool lv, .bool rv, .order order] => do
-        let ⟨hl⟩ ← prop? (lv = true → m = 1)
-        let ⟨hr⟩ ← prop? (rv = true → p = 1)
-        let ⟨broadcastA⟩ ← prop? (Shape.CanBroadcastTo batchA batch)
-        let ⟨broadcastB⟩ ← prop? (Shape.CanBroadcastTo batchB batch)
-        pure ⟨_, _, Op.scaledMatmul (batchA := batchA) (batchB := batchB) (batch := batch)
-            (m := m) (n := n) (p := p) lv rv hl hr broadcastA broadcastB order⟩
-    | "conv", [.shape s, .shape k, .nat r, .nats dimsInput, .nats dimsKernel, .nats stride',
-        .nats padLow', .nats padHigh', .nats dilation', .nat groups, .shape lead] => do
-        let dimsIn ← equiv? (r + 2) s.rank dimsInput
-        let dimsKer ← equiv? (r + 2) k.rank dimsKernel
-        let dims : Shape.ConvDims s k r := ⟨dimsIn, dimsKer⟩
-        let stride ← fun? r stride'
-        let padLow ← fun? r padLow'
-        let padHigh ← fun? r padHigh'
-        let dilation ← fun? r dilation'
-        let ⟨hlead⟩ ← prop? (s.extent (dims.input ⟨0, Nat.zero_lt_succ _⟩) = lead.size)
-        let ⟨valid⟩ ← prop? (dims.Valid stride (fun _ => 1) dilation groups 1)
-        pure ⟨_, _, Op.conv (s := s) (k := k) (r := r) (dims := dims) (stride := stride)
-            (padLow := padLow) (padHigh := padHigh) (dilation := dilation) (groups := groups)
-            (lead := lead) hlead rfl rfl valid⟩
-    | "pool", [.shape s, .nat op', .nats kernel, .nats stride, .nats padLow, .nats padHigh,
-        .nats dilation, .bool ceilMode, .order order] => do
-        let op ← poolOp? op'
-        let window ← window? s.rank kernel stride padLow padHigh dilation
-        pure ⟨_, _, Op.pool (s := s) (op := op) (window := window) (ceilMode := ceilMode)
-            (order := order)⟩
-    | "smoothMaxPool", [.shape s, .nats kernel, .nats stride, .nats padLow, .nats padHigh,
-        .nats dilation, .bool ceilMode] => do
-        let window ← window? s.rank kernel stride padLow padHigh dilation
-        pure ⟨_, _, Op.smoothMaxPool (s := s) (window := window) (ceilMode := ceilMode)⟩
-    | "layerNorm", [.nat seqLen, .nat embedDim, .shape lead, .shape normalized] => do
-        let ⟨hlead⟩ ← prop? (seqLen = lead.size)
-        let ⟨hnormalized⟩ ← prop? (embedDim = normalized.size)
-        pure ⟨_, _, Op.layerNorm (seqLen := seqLen) (embedDim := embedDim) (lead := lead)
-            (normalized := normalized) hlead hnormalized rfl⟩
-    | "batchNorm", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.batchNorm (s := s) dim⟩
-    | "batchNormRunning", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.batchNormRunning (s := s) dim⟩
-    | "multiheadAttention", [.shape batch, .nat n, .nat numHeads, .nat dModel, .nat headDim,
-        .bool masked] => do
-        let ⟨h1⟩ ← prop? (n ≠ 0)
-        pure ⟨_, _, Op.multiheadAttention (batch := batch) (n := n) (numHeads := numHeads)
-            (dModel := dModel) (headDim := headDim) (h1 := h1)
-            (masking := if masked then .masked else .unmasked)⟩
-    | "convTranspose", [.shape s, .shape k, .nat r, .nats dimsInput, .nats dimsKernel,
-        .nats stride',
-        .nats padLow', .nats padHigh', .nats outputPadding', .nats dilation', .nat groups] => do
-        let dimsIn ← equiv? (r + 2) s.rank dimsInput
-        let dimsKer ← equiv? (r + 2) k.rank dimsKernel
-        let dims : Shape.ConvDims s k r := ⟨dimsIn, dimsKer⟩
-        let stride ← fun? r stride'
-        let padLow ← fun? r padLow'
-        let padHigh ← fun? r padHigh'
-        let outputPadding ← fun? r outputPadding'
-        let dilation ← fun? r dilation'
-        pure ⟨_, _, Op.convTranspose (s := s) (k := k) (r := r) (dims := dims) (stride := stride)
-            (padLow := padLow)
-              (padHigh := padHigh) (outputPadding := outputPadding) (dilation := dilation)
-              (groups := groups)⟩
-    | "eq", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.eq (s := s) e⟩
-    | "ne", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.ne (s := s) e⟩
-    | "lt", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.lt (s := s) e⟩
-    | "le", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.le (s := s) e⟩
-    | "gt", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.gt (s := s) e⟩
-    | "ge", [.shape s, .element e'] => do
-        let e ← e'.numeric?
-        pure ⟨_, _, Op.ge (s := s) e⟩
-    | "isNaN", [.shape s] => some ⟨_, _, Op.isNaN (s := s)⟩
-    | "isInf", [.shape s] => some ⟨_, _, Op.isInf (s := s)⟩
-    | "isFinite", [.shape s] => some ⟨_, _, Op.isFinite (s := s)⟩
-    | "logicalNot", [.shape s] => some ⟨_, _, Op.logicalNot (s := s)⟩
-    | "logicalAnd", [.shape s] => some ⟨_, _, Op.logicalAnd (s := s)⟩
-    | "logicalOr", [.shape s] => some ⟨_, _, Op.logicalOr (s := s)⟩
-    | "logicalXor", [.shape s] => some ⟨_, _, Op.logicalXor (s := s)⟩
-    | "bitwiseAnd", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.bitwiseAnd (signed := signed) (width := width) (s := s)⟩
-    | "bitwiseOr", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.bitwiseOr (signed := signed) (width := width) (s := s)⟩
-    | "bitwiseXor", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.bitwiseXor (signed := signed) (width := width) (s := s)⟩
-    | "bitwiseNot", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.bitwiseNot (signed := signed) (width := width) (s := s)⟩
-    | "bitwiseLeftShift", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.bitwiseLeftShift (signed := signed) (width := width) (s := s)⟩
-    | "shiftRight", [.bool signed, .nat width, .shape s, .bool arithmetic] =>
-        some ⟨_, _, Op.shiftRight (signed := signed) (width := width) (s := s) arithmetic⟩
-    | "populationCount", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.populationCount (signed := signed) (width := width) (s := s)⟩
-    | "countLeadingZeros", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.countLeadingZeros (signed := signed) (width := width) (s := s)⟩
-    | "mulhi", [.bool signed, .nat width, .shape s] =>
-        some ⟨_, _, Op.mulhi (signed := signed) (width := width) (s := s)⟩
-    | "bitcast", [.shape s, .nat width, .nat source', .nat target'] => do
-        let source ← bitcastSide? source'
-        let target ← bitcastSide? target'
-        pure ⟨_, _, Op.bitcast (s := s) width source target⟩
-    | "cbrt", [.shape s] => some ⟨_, _, Op.cbrt (s := s)⟩
-    | "special", [.name f', .nats orders, .shape s] => do
-        let f ← SpecialFn.ofTorchName? orders.length f'
-        pure ⟨_, _, Op.special orders f (s := s)⟩
-    | "nextafter", [.shape s] => some ⟨_, _, Op.nextafter (s := s)⟩
-    | "frexp", [.shape s] => some ⟨_, _, Op.frexp (s := s)⟩
-    | "fma", [.shape s] => some ⟨_, _, Op.fma (s := s)⟩
-    | "complexUnary", [.name f', .shape s] => do
-        let f ← ComplexFn.ofJaxName? f'
-        pure ⟨_, _, Op.complexUnary f (s := s)⟩
-    | "complexPow", [.shape s] => some ⟨_, _, Op.complexPow (s := s)⟩
-    | "argmax", [.shape s, .nat dim', .bool keepdim] => do
-        let dim ← fin? (s.rank) dim'
-        let ⟨h⟩ ← prop? (0 < s.extent dim)
-        pure ⟨_, _, Op.argmax (s := s) (dim := dim) (keepdim := keepdim) (h := h)⟩
-    | "argmin", [.shape s, .nat dim', .bool keepdim] => do
-        let dim ← fin? (s.rank) dim'
-        let ⟨h⟩ ← prop? (0 < s.extent dim)
-        pure ⟨_, _, Op.argmin (s := s) (dim := dim) (keepdim := keepdim) (h := h)⟩
-    | "flip", [.shape s, .nats dims', .element e] => do
-        let dims ← finList? (s.rank) dims'
-        pure ⟨_, _, Op.flip (s := s) (dims := dims) e⟩
-    | "broadcastedIota", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.broadcastedIota (s := s) (dim := dim)⟩
-    | "cast", [.shape s, source'] => do
-        let source ← castSource? source'
-        pure ⟨_, _, Op.cast (s := s) source⟩
-    | "encodeIndex", [.shape s, .nats bounds, .bool signed, .nat width] =>
-        some ⟨_, _, Op.encodeIndex (s := s) bounds signed width⟩
-    | "decodeIndex", [.shape s, .nats bounds, .bool signed, .nat width] => do
-        let ⟨h⟩ ← prop? ((∀ b ∈ bounds, 0 < b) ∨ s.size = 0)
-        pure ⟨_, _, Op.decodeIndex (s := s) bounds signed width h⟩
-    | "scaledDotProductAttention", [.shape batch, .nat rows, .nat keys, .nat depth, .nat width,
-        .bool masked, .nat schedule'] => do
-        let schedule := scheduleOfCode schedule'
-        pure ⟨_, _, Op.scaledDotProductAttention (batch := batch) (rows := rows) (keys := keys)
-          (depth := depth) (width := width) (masking := if masked then .masked else .unmasked)
-          (schedule := schedule)⟩
-    | "reduce", [.shape s, .nat op', .nats dims', .bool keepdim, .order order] => do
-        let op ← reduceOp? op'
-        let dims ← finList? (s.rank) dims'
-        let ⟨h⟩ ← prop? (op = .max ∨ op = .min → ∀ d ∈ dims, 0 < s.extent d)
-        pure ⟨_, _, Op.reduce (s := s) op dims keepdim h order⟩
-    | "mean", [.shape s, .nats dims', .bool keepdim, .order order] => do
-        let dims ← finList? (s.rank) dims'
-        pure ⟨_, _, Op.mean (s := s) dims keepdim order⟩
-    | "contract", [.shape s, .shape t, .pairs dims', .pairs batchDims', .order order] => do
-        let dims ← finPairs? s.rank t.rank dims'
-        let batchDims ← finPairs? s.rank t.rank batchDims'
-        let ⟨h⟩ ← prop? (Shape.ContractValid s t dims batchDims)
-        pure ⟨_, _, Op.contract (s := s) (t := t) dims batchDims h order⟩
-    | "maskedSoftmax", [.shape s, .nat dim'] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.maskedSoftmax (s := s) dim⟩
-    | "slice", [.shape s, .nats dims', .nats starts, .nats stops, .nats steps, .element e] => do
-        let dims ← finList? (s.rank) dims'
-        let ⟨h⟩ ← prop? (Shape.SliceValid s dims starts stops steps)
-        pure ⟨_, _, Op.slice (s := s) dims starts stops steps h e⟩
-    | "pad", [.shape s, .nats low', .nats high', .nats interior', .element e] => do
-        let low ← fun? s.rank low'
-        let high ← fun? s.rank high'
-        let interior ← fun? s.rank interior'
-        pure ⟨_, _, Op.pad (s := s) low high interior e⟩
-    | "indexAt", [.shape s, .nat dim', .nat index'] => do
-        let dim ← fin? (s.rank) dim'
-        let index ← fin? (s.extent dim) index'
-        pure ⟨_, _, Op.indexAt (s := s) dim index⟩
-    | "cat", [.shape s, .nat dim', .nats sizes, .element e] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.cat (s := s) dim sizes e⟩
-    | "scatter", [.shape s, .shape t, .nat rule', .nats dims', .element e] => do
-        let rule ← scatterOp? rule'
-        let dims ← finList? (s.rank) dims'
-        let ⟨h⟩ ← prop? dims.Nodup
-        pure ⟨_, _, Op.scatter (s := s) (t := t) rule dims h e⟩
-    | "topkMask", [.shape s, .nat dim', .nat k] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.topkMask (s := s) dim k⟩
-    | "bernoulli", [.shape s, .nat key'] => do
-        let key ← uint64? key'
-        pure ⟨_, _, Op.bernoulli (s := s) key⟩
-    | "rfft", [.shape s, .nat dim', .nat n] => do
-        let dim ← fin? (s.rank) dim'
-        let ⟨hn⟩ ← prop? (0 < n)
-        pure ⟨_, _, Op.rfft (s := s) dim n hn⟩
-    | "irfft", [.shape s, .nat dim', .nat n] => do
-        let dim ← fin? (s.rank) dim'
-        let ⟨hn⟩ ← prop? (0 < n)
-        pure ⟨_, _, Op.irfft (s := s) dim n hn⟩
-    | "selectiveScan", [.shape s, .nat dim', .bool sharedA, .bool sharedB] => do
-        let dim ← fin? (s.rank) dim'
-        pure ⟨_, _, Op.selectiveScan (s := s) dim sharedA sharedB⟩
-    | "custom", [.name name, .shapes inputs, .shape output] => some ⟨_, _, Op.custom
-        (name := name) (inputs := inputs) (output := output)⟩
-    | _, _ => none
-  else none
 
 end TorchLean

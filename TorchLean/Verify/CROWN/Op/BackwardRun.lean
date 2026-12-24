@@ -599,13 +599,15 @@ theorem equation_of_eval {o : IR.Operator}
   case reshape => exact reshape_eq h hvals hself
   case add => exact equation_add h hvals hself
   case sub => exact sub_eq h hvals hself
-  case linear => exact linear_eq h hconsts hvals hself
+  case linear order =>
+    cases order <;> first | exact linear_eq h hconsts hvals hself | exact True.intro
   case reduce rop _ _ _ order =>
     cases rop <;> cases order <;> first | exact sum_eq h hvals hself | exact True.intro
   case slice => exact slice_eq h hvals hself
   case cat => exact cat_eq h hvals hself
   case permute => exact permute_eq h hvals hself
-  case conv => exact conv_eq h hconsts hvals hself
+  case conv order =>
+    cases order <;> first | exact conv_eq h hconsts hvals hself | exact True.intro
   all_goals exact True.intro
 
 /-- At an operator node that evaluates, the real equations of `ProductEquation` hold at the point
@@ -779,7 +781,7 @@ theorem productEquation_of_run (hrun : G.run Pr inputs = .ok values) {id : Nat}
 
 /-- A port reads a value only at the value's own port, or as a frozen or detached port of a value
 tensor of its shape. -/
-theorem port_of_read {p : Port} {x : ErasedValue ℝ} {y : p.Carrier ℝ}
+theorem port_of_read {α : Type} [Storage α] {p : Port} {x : ErasedValue α} {y : p.Carrier α}
     (h : p.read x = .ok y) :
     x.1 = p ∨ x.1 = .value p.shape ∧ (p.kind = .frozen ∨ p.kind = .detached) := by
   unfold Port.read at h
@@ -799,8 +801,9 @@ theorem port_of_read {p : Port} {x : ErasedValue ℝ} {y : p.Carrier ℝ}
     · simp [throw, throwThe, MonadExceptOf.throw] at h
 
 /-- A port reads a value with a flat tensor as a tensor with the same flat value. -/
-theorem flatOf_read {p : Port} {x : ErasedValue ℝ} {y : p.Carrier ℝ} {t : FlatTensor ℝ}
-    (ht : flatOf x = some t) (h : p.read x = .ok y) : flatOf ⟨p, y⟩ = some t := by
+theorem flatOf_read {α : Type} [Storage α] {p : Port} {x : ErasedValue α} {y : p.Carrier α}
+    {t : FlatTensor α} (ht : flatOf x = some t) (h : p.read x = .ok y) :
+    flatOf ⟨p, y⟩ = some t := by
   refine (flatOf_of_read ?_ h).symm.trans ht
   obtain ⟨⟨e, u⟩, z⟩ := x
   rcases port_of_read h with hq | ⟨-, hp⟩

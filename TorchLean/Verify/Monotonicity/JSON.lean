@@ -8,7 +8,7 @@ module
 
 public import TorchLean.Verify.Monotonicity
 public import TorchLean.Verify.Certificate.RationalJSON
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 
 /-!
 # JSON acceptance implies real monotonicity
@@ -33,16 +33,19 @@ open Certificate.RationalJson
 open Monotonicity.Certificate (check check_sound)
 
 /--
-Decode a `monotonicity_v1` document into a layer chain, rejecting another `format`, malformed
-dimensions and unsupported layer kinds.
+Decode a `monotonicity_v1` document into a layer chain, rejecting another `format`, unknown keys,
+malformed dimensions and unsupported layer kinds.
 -/
 def Certificate.ofJson (j : Json) : Except String (Σ n m : Nat, Certificate [n] [m]) := do
   unless (← (← j.getObjVal? "format").getStr?) == "monotonicity_v1" do
     throw "unsupported certificate format"
+  Json.checkKeys "certificate" ["format", "input_dim", "layers"] j
   let n ← (← j.getObjVal? "input_dim").getNat?
   let layers ← (← j.getObjVal? "layers").getArr?
   let ⟨m, cert⟩ ← decodeChain (Chain := fun n m => Certificate [n] [m])
-    (fun layer => pure (.linear layer)) (fun a _ => pure (.relu [a])) .comp n layers.toList
+    (fun layer => pure (.linear layer)) (fun a layer => do
+      Json.checkKeys "relu layer" ["kind"] layer
+      pure (.relu [a])) .comp n layers.toList
   return ⟨n, m, cert⟩
 
 /-- The executable JSON checker, which rejects malformed documents and failed weight checks. -/

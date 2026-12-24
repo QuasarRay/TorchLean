@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 public import TorchLean.Verify.VNNLib
 
 /-!
@@ -45,17 +45,20 @@ Load a suite in the compact JSON format `vnnlib_suite_v0_1`.
 
 Each entry of `instances` has an `id`, finite input endpoints `input_lo` and `input_hi` of equal
 length with `input_lo ≤ input_hi`, and a `spec` array of terms with a rectangular `mat` and one
-`rhs` entry per row.
+`rhs` entry per row. An unknown field is refused.
 -/
 def loadSuite (path : String) : IO (Array Instance) := do
-  let top ← IO.ofExcept <| Json.object "top-level" (← Json.readFile path)
+  let document ← Json.readFile path
+  let top ← IO.ofExcept <| Json.object "top-level" document
   let format ← IO.ofExcept <|
     Json.field "top-level" "format" top >>= Json.string "top-level.format"
   IO.ofExcept <| Json.expectFormat format "vnnlib_suite_v0_1"
+  IO.ofExcept <| Json.checkKeys "top-level" ["format", "instances"] document
   let instArr ← IO.ofExcept <|
     Json.field "top-level" "instances" top >>= Json.array "top-level.instances"
   let mut out : Array Instance := #[]
   for ex in instArr do
+    IO.ofExcept <| Json.checkKeys "instance" ["id", "input_lo", "input_hi", "spec"] ex
     let exo ← IO.ofExcept <| Json.object "instance" ex
     let id ← IO.ofExcept <|
       Json.field "instance" "id" exo >>=
@@ -75,6 +78,7 @@ def loadSuite (path : String) : IO (Array Instance) := do
       Json.field "instance" "spec" exo >>= Json.array "instance.spec"
     let mut specOut : TorchLean.VNNLib.Property Float := #[]
     for t in specArr do
+      IO.ofExcept <| Json.checkKeys "spec term" ["mat", "rhs"] t
       let termObj ← IO.ofExcept <| Json.object "spec term" t
       let matJ ← IO.ofExcept <| Json.field "spec term" "mat" termObj
       let mat ← IO.ofExcept <| Json.finiteFloatMatrix "spec term.mat" matJ

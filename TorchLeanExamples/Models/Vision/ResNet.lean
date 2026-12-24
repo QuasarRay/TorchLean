@@ -11,7 +11,7 @@ Run:
 module
 
 public import TorchLeanExamples.Models.RealData
-public import TorchLean.NN.Models.ResNet
+public import TorchLeanExamples.Zoo.ResNet
 public import TorchLeanExamples.Models.Training
 
 /-!

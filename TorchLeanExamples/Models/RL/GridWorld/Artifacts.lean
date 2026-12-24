@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import Lean.Data.Json.Basic
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 
 /-!
 # GridWorld Run Artifacts

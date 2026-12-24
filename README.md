@@ -16,14 +16,11 @@ run it on a CPU or GPU, differentiate it and prove properties about the same imp
 
 TorchLean also works with models written in other frameworks: we import computations from
 PyTorch and JAX into the same intermediate representation (IR) we use for models written in
-Lean. We also support [StableHLO](python/README.md#stablehlo) and [ONNX](docs/ONNX.md), so you
+Lean. We also support [StableHLO](languages/python/README.md#stablehlo) and [ONNX](docs/ONNX.md), so you
 can use TorchLean with other frameworks that export to either format, provided we support the
 operations in your model.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/torchlean-dark.svg">
-  <img src="docs/figures/torchlean.svg" width="100%" alt="Lean models, PyTorch graphs, Jaxprs and supported StableHLO and ONNX programs share TorchLean's IR. We can check the graph, compare evaluations and prove properties in Lean.">
-</picture>
+<img src="home_page/assets/media/figures/stack.svg" width="100%" alt="Programs written in Lean, PyTorch, JAX, StableHLO or ONNX, any tensor program and not only ML, become one graph of the TorchLean IR. Lean loops (every op, any scalar type, proved), kernels generated from Lean or LibTorch on NVIDIA, AMD and the CPU run it. Any property can be proved about that IR, for example specifications, floating-point bits and error bounds, neural network verification and verified autograd, and every theorem passes Lean's kernel and the five other kernels of lake check --paranoid (leanchecker-paranoid, lean4lean, nanoda, con-leche and con-ron), with AnTT as an optional extra.">
 
 With the computation in Lean, we can type-check it, run it at different precisions,
 compare the results with the original framework and prove properties about the graph.
@@ -43,6 +40,13 @@ scripts/lake.sh build
 
 For platform-specific instructions and GPU support (CUDA or ROCm), see the
 [installation guide](https://lean-dojo.github.io/TorchLean/installation/).
+
+Most of a first build is the roundoff coverage modules, which analyze every operator. With
+`scripts/lake.sh -K compiledCoverage=true build` they run that analysis compiled, which takes a fifth
+to a quarter off its time, after compiling the C objects of the modules it imports (a build of the
+tests compiles them anyway). Some generated theorems can then come out with the conditions of a
+hypothesis in another order or their bound variables named otherwise, so the option is off by
+default ([Contributing](docs/CONTRIBUTING.md#roundoff-coverage) has the details).
 
 ## Quickstart
 
@@ -73,12 +77,13 @@ import TorchLean.NN.Data.Dataset
 import TorchLean.NN.Trainer.Constructor
 import TorchLean.NN.Trainer.Train
 open TorchLean
+open TorchLean.Options.Words
 
 /-- A two-layer regression model. The dimensions are checked when the layers are composed. -/
 def model :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 
@@ -96,7 +101,7 @@ def data : Data.Dataset [2] [1] := Data.fromTensors xs ys
 def trainOnce : IO Unit := do
   let trainer :=
     Trainer.create model
-      { objective := .mse
+      { objective := mse
         optimizer := optim.sgd { lr := 0.05 } }
   -- Inspect the initialized model before any parameter updates.
   let initialPrediction ← trainer.predict ([0.5, -0.25] : Tensor Float [2])
@@ -109,9 +114,9 @@ def trainOnce : IO Unit := do
 
 ### Importing a Python model
 
-From the repository root, install the Python package with `python -m pip install -e python`,
-build the checker with `scripts/lake.sh build verify`, and put `@torchlean.compile` on a model
-class:
+From the repository root, install the Python package with `python -m pip install -e languages/python`,
+build the checker with `scripts/lake.sh build torchlean_check`, and put `@torchlean.compile` on a
+model class:
 
 ```python
 import torch
@@ -146,13 +151,13 @@ error.
 
 For TensorFlow, JAX or PyTorch through `torch_xla`, we can import a StableHLO module as MLIR text
 or bytecode. The reader needs JAX 0.12.1 or later, regardless of which framework wrote the file.
-See the [operation table](python/README.md#stablehlo) and the [ONNX importer](docs/ONNX.md).
+See the [operation table](languages/python/README.md#stablehlo) and the [ONNX importer](docs/ONNX.md).
 
 A successful check tells us the graph is well formed. We still need a separate argument to show that
 the graph represents the original Python program. To see how its outputs compare with Python on a
 given input, or export it to Lean for a proof, try the [captured computation
-example](https://lean-dojo.github.io/TorchLean/examples/verify/). The [Python
-binding](python/native/README.md) lets you run the checker in the same process.
+example](https://lean-dojo.github.io/TorchLean/examples/verify/). The package's
+[optional extension](languages/python/README.md#installing) runs the checker in the same process.
 
 ## Commands
 
@@ -199,7 +204,8 @@ projects](https://lean-dojo.github.io/TorchLean/installation/#use-torchlean-from
 
 We record the forward pass on a Lean tape. On the CPU we evaluate the Lean rules for each
 operation. On a GPU we call ATen through LibTorch or compile a kernel with NVRTC or hipRTC.
-In both cases TorchLean uses the tape to compute gradients.
+`--device libtorch` runs the same LibTorch route on the CPU, in a GPU build or in one made with
+`-Klibtorch=true`. In every case TorchLean uses the tape to compute gradients.
 
 ### Training on a GPU
 
@@ -239,14 +245,15 @@ call site:
 ```lean
 import TorchLean.NN.Kernel.Function
 open TorchLean
+open TorchLean.Options.Words
 
 def square := fun (x : Float32) => x * x
 
 def input : Tensor Float32 [3] := Tensor.ofFn fun i => Float32.ofNat (i.val + 1)
-def onCpu : IO (Tensor Float32 [3]) := square.run input (device := .cpu)
-def onGpu : IO (Tensor Float32 [3]) := square.run input (device := .cuda)
+def onCpu : IO (Tensor Float32 [3]) := square.run input (device := cpu)
+def onGpu : IO (Tensor Float32 [3]) := square.run input (device := cuda)
 
-#eval square.run input (device := .cpu)
+#eval square.run input (device := cpu)
 -- [1.000000, 4.000000, 9.000000]
 ```
 
@@ -333,7 +340,7 @@ the [roundoff guide](docs/ROUNDOFF.md) explain the supported bounds and the rema
 Floating-point addition isn't associative, so the order of a sum can change its result. Every
 ordered operation (sums, products, dot products, contractions, matrix products, pools and scans)
 takes a reduction order as its last argument, the left fold by default, as in
-`Tensor.sum x (order := .pairwise)`. Orders compose: besides the left fold, pairwise and blocked
+`Tensor.sum x (order := Tensor.ReduceOrder.pairwise)`. Orders compose: besides the left fold, pairwise and blocked
 sums and explicit trees, an order can split its entries into blocks (`split`), deal them out
 round-robin (`stride`), pair entries half the count apart (`halving`) or run backwards
 (`reverse`). Every composition has its coverage and depth proved, so the ordered-sum error bound
@@ -362,9 +369,33 @@ matrix-product entry from cuBLAS on an A100 is a tree of depth 36. The
 [example](https://lean-dojo.github.io/TorchLean/examples/numerical-runtime/#which-order-does-a-native-sum-use)
 runs it.
 
+## Specs
+
+When AI writes most of the code, the part people should write and read is the spec: what a
+computation may do and what must hold of every result, in the words PyTorch, JAX and other
+frameworks already use. Specs of TorchLean's programs are written in
+[SpecLib](https://github.com/lean-dojo/SpecLib), whose
+[`Repos/TorchLean`](https://github.com/lean-dojo/SpecLib/tree/main/Repos/TorchLean) reads the
+graphs, the models and the captured runs of this library:
+
+```lean
+spec Bounded extends strict where
+  dtype = bfloat16
+  for every matmul: accumulate = bfloat16
+  for every matmul: require sums_within_family_bound
+
+theorem narrow_bounded : chain meets Bounded := by spec_auto
+```
+
+SpecLib's README and guide describe the language, and its `Repos/TorchLean` has TorchLean's words,
+presets and examples. Running a program under its settings, `#explain`, registering a kernel with
+`@[kernel op]` and checking a recorded run are TorchLean's own
+([runs under settings](docs/IR.md#runs-under-settings)), and a spec gives those settings in words.
+TorchLean doesn't depend on SpecLib.
+
 ## Versions and coverage
 
-TorchLean uses Lean 4.37.0, Mathlib v4.37.0 and FloatLib 4.5.0. The guide and the optional Python
+TorchLean uses Lean 4.37.0, Mathlib v4.37.0 and FloatLib 4.6.0. The guide and the optional Python
 binding use the same toolchain and the library's pinned dependencies.
 
 We use LibTorch for both CUDA and ROCm. On an AMD Instinct MI355X with ROCm 7.2, 36 of the 37 GPU
@@ -384,37 +415,27 @@ conversions. Operation coverage differs by frontend and type. The Python package
 or later.
 
 The [IR guide](docs/IR.md) and the [PyTorch guide](docs/PYTORCH.md) give the supported operations,
-precision rules, control-flow semantics and refusal cases.
+precision rules, control-flow semantics and refusal cases. The
+[performance page](https://lean-dojo.github.io/TorchLean/performance/) compares TorchLean with
+PyTorch, `torch.compile`, JAX, TensorFlow, NumPy and SciPy, CuPy and NetworkX on the same programs,
+including where we lose.
 
 ## Repository layout
 
-- [`TorchLean/Tensor`](TorchLean/Tensor/README.md): shape-indexed tensors and their operations,
-  packed CPU storage, scalar formats, the operator table, reduction orders, proof automation and
-  tensor proofs ([details](docs/TENSOR.md)).
-- [`TorchLean/CUDA`](TorchLean/CUDA/README.md): the LibTorch boundary, the GPU compiler for custom
-  computations, and folds over trees on the GPU ([details](docs/KERNEL.md)).
-- [`TorchLean/NN`](TorchLean/NN/README.md): the application API, model and dynamical-system
-  specifications, executable autograd, optimizers, training loops, `custom_op`, PyTorch
-  import/export, Jaxpr and StableHLO graph import, RL runtime support, backend plans, the graph
-  IR, the profiler, learning theory and proofs ([IR](docs/IR.md), [autograd](docs/AUTOGRAD.md),
-  [PyTorch](docs/PYTORCH.md)).
-- [`TorchLean/Verify`](TorchLean/Verify/README.md): CROWN and IBP, certificate checkers and CLI
-  workflows, roundoff proofs, `#reveal_order`, and the floating-point bridges and contracts
-  ([details](docs/VERIFY.md)).
-- [`TorchLeanExamples`](TorchLeanExamples/README.md): quickstarts, runnable model examples,
-  widgets, certificates and examples of importing models.
-- [`TorchLeanTest`](TorchLeanTest/README.md): the tests behind `scripts/lake.sh test`, for what no
-  proof covers: GPU kernels against the CPU semantics, native floats against FloatLib, file
-  formats that other tools write, fixed bugs and one short run per model family.
-- `csrc`: native sources, with the CPU tensor core in `csrc/cpu`, the LibTorch backend and its
-  stub in [`csrc/libtorch`](csrc/libtorch/README.md), and the pinned Linux allocator in
-  `csrc/runtime`.
-- [`python`](python/README.md): the `torchlean` Python package, which imports PyTorch and JAX
-  graphs, StableHLO modules and the static part of ONNX models into the IR and checks them.
-- [`python/native`](python/native/README.md): the optional in-process Python binding of the
-  checker.
+- [`TorchLean`](TorchLean/README.md): the library, in the layers `Tensor`, `CUDA`, `NN` and
+  `Verify`.
+- [`TorchLeanExamples`](TorchLeanExamples/README.md): quickstarts, model programs, widgets and
+  certificates.
+- [`TorchLeanTest`](TorchLeanTest/README.md): the tests behind `scripts/lake.sh test`.
+- `csrc`: native sources, with the LibTorch backend in [`csrc/libtorch`](csrc/libtorch/README.md).
+- [`languages/python`](languages/python/README.md) and [`languages/rust`](languages/rust/README.md):
+  the `torchlean` Python package and the optional bridge that reads Rust functions.
 - [`scripts`](scripts/README.md): the build, test and check scripts.
-- `home_page`: the website, with the guide's source in `home_page/blueprint/TorchLeanBlueprint`.
+- `docs`: the references, such as [tensors](docs/TENSOR.md), [the graph IR](docs/IR.md) and
+  [verification](docs/VERIFY.md). `home_page`: the website and the guide's source.
+
+[docs/MAP.md](docs/MAP.md) has one line for every folder, what to import for each task and the root
+of each executable.
 
 ## Proofs and trust boundaries
 
@@ -423,6 +444,11 @@ by external tools, such as bound-propagation and scientific-computing workflows.
 certificate check reports that the checker accepted the certificate. A semantic guarantee also
 needs the checker's soundness theorem and its hypotheses, and a Lean proof needs kernel-checked
 evidence of acceptance. None of these checks certifies the program that produced the certificate.
+
+Every theorem is checked by Lean's kernel, and the library passes `lake check --paranoid`, which
+replays it through five more independent kernels: `leanchecker-paranoid`, `lean4lean`, `nanoda`,
+`con-leche` and `con-ron`. [AnTT](https://github.com/anthropics/rattle/tree/main/antt) is an
+optional extra; its fast kernel accepts 14,017 of our 14,807 theorems.
 
 CPU instructions, CUDA and HIP kernels, cuBLAS, LibTorch, PyTorch, Julia and other external
 systems are runtime providers. [`docs/TRUST_BOUNDARIES.md`](docs/TRUST_BOUNDARIES.md) lists their

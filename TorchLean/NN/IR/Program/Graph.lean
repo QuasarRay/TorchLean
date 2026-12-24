@@ -7,18 +7,31 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.IR.Program
+public import TorchLean.Tensor.Op.Table.Movement
 import FloatLib.Numerics.Executable.Conversion.Proof
 
 /-!
 # Typed programs as operator graphs
 
-A program whose steps are all operator-graph nodes, with one scalar or none, has an operator
-graph (`IR.Program.graph?`). Once the program and its payload pass their checks, it runs on its
-arguments as its graph. At a scalar `d` with arithmetic, every step's outputs are the graph's at
-`d` with the payload's constants and registered custom programs (`Payload.graph`), and no flag is
-raised (`run_graph?_ok`). Without a scalar, every step's outputs are the graph's at any scalar
-type, as the same Boolean, integer and index values (`run_graph?_none`). Neither theorem assumes
-that every operator has a rule: a step that fails fails in both.
+`Step.toNode` is the one translation of a program step to an operator-graph node, at one scalar:
+an operator-graph step is its node, and a conversion of an output to a value port of its shape is
+the node of `Op.cast` from a Boolean, index or integer source, or a reshape to its own shape from a
+value, frozen or detached source, the identity at one scalar (`eval_toNode_cast_value`). A call, a
+platform index, a pullback and an assertion have no node. `Program.lowerSteps` translates every
+step of a program, reading the port of each earlier output (`Graph.portBefore`); a capture document
+read as a model runs this graph at the interpreter's scalar (`IR.Imported.bundle`).
+
+A program whose steps are all operator-graph nodes, with one scalar or none, has an operator graph
+(`IR.Program.graph?`), the nodes `Step.toNode` gives (`lowerSteps_of_graph?`), each at the position
+of its step (`step_graph?`), so the names of the program's steps (`IR.Names`) name the graph's. Once
+the program and its payload pass their checks, it runs on its arguments as its graph. At a scalar
+`d` with arithmetic, every step's outputs are the graph's at `d` with the payload's constants and
+registered custom programs (`Payload.graph`), and no flag is raised (`run_graph?_ok`). Without a
+scalar, every step's outputs are the graph's at any scalar type, as the same Boolean, integer and
+index values (`run_graph?_none`). Neither theorem assumes that every operator has a rule: a step
+that fails fails in both. A conversion rounds at its target element type and raises flags under a
+runtime, so these two theorems are about programs without conversions; at one scalar a conversion is
+the node above.
 -/
 
 @[expose] public section
@@ -27,6 +40,7 @@ namespace TorchLean
 
 open Port
 open FloatLib.Floats.ExecFloat (ConversionStatus)
+open FloatLib.Floats.Formats.BinaryInterchange.Model (IEEERoundingMode)
 
 namespace IR.Program
 
@@ -130,6 +144,29 @@ private theorem Value.mapM_toErased_ofErased_none (d : DType) :
         exact ⟨_ :: zs, .cons ((Value.toErased_ofErased_none d _ _).2 (by constructor)) hzs,
           .cons (by constructor) hr⟩
 
+/-- The operator-graph node of step `n` with id `j` of a program read at one scalar, where `ports r`
+is the port of an earlier output `r`: an operator-graph step is its node; a conversion of an output
+to a value port of its shape is the node of `Op.cast` from a Boolean, index or integer source, and a
+reshape to its own shape from a value, frozen or detached source, the identity at one scalar. A
+conversion of no earlier output, to another port or from another port, and a call, platform,
+pullback or assertion step have none, an error. -/
+def Step.toNode (ports : Ref → Option Port) (j : Nat) : Step → Except String IR.Node
+  | .node n => pure n
+  | .cast _ source port => do
+    let some from_ := ports source
+      | throw s!"IR: step {j}: a conversion of no earlier output"
+    unless port.kind == .value && from_.shape == port.shape do
+      throw s!"IR: step {j}: a conversion to a {repr port.kind} port has no node at one scalar"
+    let s := port.shape
+    match from_.kind with
+    | .bool => pure (.op ⟨_, _, Op.cast (s := s) .bool⟩ #[source])
+    | .index [bound] => pure (.op ⟨_, _, Op.cast (s := s) (.index bound)⟩ #[source])
+    | .integer signed width =>
+        pure (.op ⟨_, _, Op.cast (s := s) (.integer signed width)⟩ #[source])
+    | .value | .frozen | .detached => pure (.op ⟨_, _, Op.reshape (s := s) (t := s) rfl⟩ #[source])
+    | kind => throw s!"IR: step {j}: a conversion from a {repr kind} port"
+  | _ => throw s!"IR: step {j}: a call, platform, pullback or assertion step has no node"
+
 /-- The operator-graph node of a step that is one, and none for a conversion, a call or a platform
 step. -/
 def Step.node? : Step → Option IR.Node
@@ -184,6 +221,69 @@ theorem graph?_eq_some {g : Graph} {sd : Option DType} (h : p.graph? = some (g, 
             exact List.mem_filterMap.2 ⟨n, Array.mem_toList_iff.2 (Array.mem_of_getElem? hn), hne⟩
           exact (beq_iff_eq.1 (List.all_eq_true.1 hall e hmem)).symm
       · cases h
+
+/-- Step `i` of the operator graph of a program is the node of step `i` of the program, at every
+position: the translation keeps positions, so the program's names (`IR.Names`, entry `i` naming
+step `i`) are its graph's. -/
+theorem step_graph? {g : Graph} {sd : Option DType} (h : p.graph? = some (g, sd)) (i : Nat) :
+    p.nodes[i]?.map (·.step) = g.nodes[i]?.map .node := by
+  obtain ⟨hnodes, -, -⟩ := graph?_eq_some h
+  simpa using congrArg (·[i]?) hnodes
+
+/-- The operator-graph nodes of the steps of `p` read at one scalar (`Step.toNode`), each with the
+ports of the outputs before it, or the first error. -/
+def lowerSteps (p : Program) : Except String (Array IR.Node) :=
+  p.nodes.zipIdx.mapM fun x => Step.toNode (p.portBefore x.2) x.2 x.1.step
+
+/-- A program with a graph reads at one scalar as that graph's nodes. -/
+theorem lowerSteps_of_graph? {g : Graph} {sd : Option DType} (h : p.graph? = some (g, sd)) :
+    p.lowerSteps = .ok g.nodes := by
+  obtain ⟨hnodes, -, -⟩ := graph?_eq_some h
+  unfold lowerSteps
+  rw [Array.mapM_eq_mapM_toList]
+  have key : ∀ (l : List (Typed × Nat)) (ns : List IR.Node), l.map (·.1.step) = ns.map .node →
+      l.mapM (fun x => Step.toNode (p.portBefore x.2) x.2 x.1.step) = .ok ns := by
+    intro l
+    induction l with
+    | nil => intro ns h; cases ns <;> simp_all [pure, Except.pure]
+    | cons a l ih =>
+        intro ns h
+        cases ns with
+        | nil => simp at h
+        | cons n ns =>
+            simp only [List.map_cons, List.cons.injEq] at h
+            obtain ⟨h₁, h₂⟩ := h
+            rcases a with ⟨⟨st, sc⟩, j⟩
+            simp only at h₁
+            subst h₁
+            rw [List.mapM_cons, ih ns h₂]
+            rfl
+  have h' : p.nodes.toList.map (·.step) = g.nodes.toList.map Step.node := by
+    simpa using congrArg Array.toList hnodes
+  have hfst : p.nodes.zipIdx.toList.map (·.1.step) = p.nodes.toList.map (·.step) := by
+    rw [Array.toList_zipIdx]
+    calc p.nodes.toList.zipIdx.map (fun x => x.1.step)
+        = (p.nodes.toList.zipIdx.map Prod.fst).map (fun n : Typed => n.step) := by
+          rw [List.map_map]; rfl
+      _ = p.nodes.toList.map (·.step) := by rw [List.zipIdx_map_fst]
+  have hl := key p.nodes.zipIdx.toList g.nodes.toList (hfst.trans h')
+  rw [Array.toList_zipIdx] at hl
+  simp [hl, Functor.map, Except.map]
+
+/-- At every scalar, the node of a conversion of output `source` between two value ports of one
+shape returns the source's tensor: one scalar holds both. -/
+theorem eval_toNode_cast_value {α : Type} [Storage α] [Context α] [Op.Capabilities α]
+    {ports : Ref → Option Port} {j : Nat} {rounding : IEEERoundingMode} {source : Ref}
+    {s : Shape} (hsrc : ports source = some (.value s)) {n : IR.Node}
+    (hn : Step.toNode ports j (.cast rounding source (.value s)) = .ok n)
+    {P : IR.Payload α} {inputs : List (ErasedValue α)} {earlier : Array (List (ErasedValue α))}
+    {id : Nat} {x : Tensor α s} (hx : source.read earlier = .ok ⟨.value s, x⟩) :
+    n.eval P inputs earlier id = .ok [⟨.value s, x⟩] := by
+  simp only [Step.toNode, hsrc] at hn
+  simp [pure, Except.pure] at hn
+  subst hn
+  rw [IR.Node.eval_unary (Op.reshape (s := s) (t := s) rfl) rfl rfl (Op.rule?_reshape rfl) hx]
+  simp
 
 /-- The payload of a program's operator graph at the scalar `d`: the constants read at `d` and
 the registered custom programs at `d`. -/
@@ -466,7 +566,7 @@ private theorem step_some (hctx : R.arithmetic d = some ctx)
   | input k port =>
       -- Both sides read argument `k`: converted at `d` when the step's scalar is `d`, read natively
       -- otherwise, where `Value.read_native` matches the two readings.
-      have hk := forall₂_getElem? hargs k
+      have hk := List.forall₂_getElem? hargs k
       rw [Array.getElem?_toList] at hk
       simp only [step, IR.Node.eval]
       rcases hs with hs | ⟨hs, hp⟩
@@ -647,7 +747,7 @@ private theorem step_some (hctx : R.arithmetic d = some ctx)
                   Σ outs, Op (shapes.map Port.value) outs) → False :=
             fun name shapes output h₁ h₂ => hc ⟨name, shapes, output, h₁, h₂⟩
           rw [runOp.eq_2 _ _ _ _ _ _ _ _ _ hc', evalOp.eq_2 _ _ _ _ _ _ _ hc']
-          simp only [hread, hctx]
+          simp only [hread, hctx, invokeOp]
           constructor
           · intro h₁
             obtain ⟨rs, h₂, h₃⟩ := Except.bind_eq_ok_iff.1 h₁
@@ -913,8 +1013,8 @@ theorem run_graph?_none {g : Graph} (hg : p.graph? = some (g, none))
   have hargs' : ∀ k : Nat, Option.Rel (fun a w => ∃ z, a.toErased none = .ok z ∧ Op.NativeRel z w)
       args[k]? gargs[k]? := by
     intro k
-    have h₁ := forall₂_getElem? (List.mapM_eq_ok_iff_forall₂.1 hargs) k
-    have h₂ := forall₂_getElem? hrel k
+    have h₁ := List.forall₂_getElem? (List.mapM_eq_ok_iff_forall₂.1 hargs) k
+    have h₂ := List.forall₂_getElem? hrel k
     rw [Array.getElem?_toList] at h₁
     generalize args[k]? = oa at h₁ ⊢
     generalize args₀[k]? = oz at h₁ h₂

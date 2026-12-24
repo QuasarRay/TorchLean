@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.CausalTransformer.LanguageModel
+public import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
 public import TorchLean.NN.Text.Generation
 public import TorchLeanExamples.Data.RealPaths
 public import TorchLeanExamples.Models.Training
@@ -28,7 +28,7 @@ The example follows the character-level Transformer from Andrej Karpathy's
 
 The `karpathy` preset follows the lecture configuration: batch size 64, context length 256, width
 384, six attention heads, six pre-normalized Transformer blocks, ReLU feed-forward layers, dropout
-0.2, AdamW, and 5,000 updates. CPU and CUDA runs both compute in float32. The example applies
+0.2, AdamW, and 5,000 updates. CPU and CUDA runs both compute in binary32. The example applies
 dropout to the attention and feed-forward sublayer outputs. The lecture code also applies it to the
 attention weights, which the `attentionDropout?` field controls and the example leaves unset. The
 width, head count, depth, dropout, batch size and context length all have command-line flags.
@@ -59,11 +59,12 @@ Reference: <https://github.com/karpathy/ng-video-lecture/blob/master/gpt.py>.
 
 @[expose] public section
 
-open TorchLean.Activation.Kind
 open TorchLean.Shape (size)
 
 namespace TorchLeanExamples.Models.Sequence.CharGPT
 open TorchLean
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
 def exeName : String := "chargpt"
@@ -247,11 +248,11 @@ abbrev modelConfig (contextLength vocabularySize modelWidth attentionHeads trans
     headWidth := modelWidth / attentionHeads
     feedForwardWidth := 4 * modelWidth
     layerCount := transformerLayers
-    activation := relu
+    activation := Op.relu
     dropout? := if dropoutProbability == 0.0 then none else some dropoutProbability
     normalizeFirst := true
     attentionOutputBias := true
-    parameterInit? := some (.normal 0.0 0.02) }
+    parameterInit? := some (Init.Scheme.normal 0.0 0.02) }
 
 /--
 Prediction function of a trained character GPT whose sizes are chosen at run time. It maps a batch
@@ -381,8 +382,8 @@ def main (args : List String) : IO UInt32 := do
         let trainer := Trainer.create model
           { runtime with
             optimizer := optim.adamW { lr := train.training.lr }
-            target := .labels (config.tokenShape [batchSize]) [] config.vocabularySize
-            objective := .crossEntropy 2 }
+            target := Target.labels (config.tokenShape [batchSize]) [] config.vocabularySize
+            objective := crossEntropy 2 }
 
         let encoded := tok.encode corpus
         let allTokens ← CLI.orThrow exeName <|
@@ -397,16 +398,16 @@ def main (args : List String) : IO UInt32 := do
             contextLength}"
 
         let trainingBatchAt (step : Nat) :
-            autograd.Model.Target.Sample Float (config.tokenShape [batchSize])
-              (.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
+            Target.Sample Float (config.tokenShape [batchSize])
+              (Target.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
               (some config.vocabularySize) :=
           Data.CausalLM.tokenSample [batchSize] contextLength <|
             Text.Corpus.randomTokenBatch trainTokens batchSize contextLength runtime.seed step
               unknownTokenId
         -- Validation batches draw from their own seed.
         let validationBatchAt (step : Nat) :
-            autograd.Model.Target.Sample Float (config.tokenShape [batchSize])
-              (.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
+            Target.Sample Float (config.tokenShape [batchSize])
+              (Target.labels (config.tokenShape [batchSize]) [] config.vocabularySize)
               (some config.vocabularySize) :=
           Data.CausalLM.tokenSample [batchSize] contextLength <|
             Text.Corpus.randomTokenBatch valTokens batchSize contextLength

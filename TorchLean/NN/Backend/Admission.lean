@@ -16,11 +16,12 @@ backend, we run the GPU checks of `gpu_checks list` on that backend and record t
 capsule that failed a check on a backend is rejected there, and selection does not use a rejected
 capsule (`Availability.admitsCapsule`, which also requires its device and provider). A backend is
 identified by the GPU runtime the bridge is built against, with its release (`LibTorch.platform`,
-such as `HIP 7.2`), and by the torch release (`LibTorch.version`). `runs` holds one recorded run
+such as `HIP 7.2`), or `CPU` for LibTorch's CPU device, and by the torch release
+(`LibTorch.version`). `runs` holds one recorded run
 per backend: the device, the date, how many of the checks passed (subnormals included), and each
 rejected capsule with the check that failed and its result.
 
-A CUDA session on a recorded backend excludes that run's rejected capsules
+A CUDA or `libTorch` session on a recorded backend excludes that run's rejected capsules
 (`Availability.refused`), so their operators run on TorchLean's generated entries
 (`LibTorch.OpKernel.generated`) or fail to select, and the error message names the rejection. A
 run lists only the capsules it rejects, not those that passed, so every other capsule stays
@@ -53,7 +54,7 @@ structure Refused where
 
 /-- A run of the checks of `gpu_checks list` on one backend. -/
 structure Run where
-  /-- The GPU runtime and release, as `LibTorch.platform` reports them. -/
+  /-- The GPU runtime and release, as `LibTorch.platform` reports them, or `CPU`. -/
   platform : String
   /-- The torch release, as `LibTorch.version` reports it. -/
   torch : String
@@ -77,9 +78,12 @@ def runs : Array Run := #[
   -- its result can differ from TorchLean's semantics.
   { platform := "HIP 7.2", torch := "2.13.0",
     device := "AMD Instinct MI355X (gfx950), ROCm 7.2.4", date := "2026-11-29",
-    checks := (37, 36) }]
+    checks := (37, 36) },
+  { platform := "CPU", torch := "2.13.0",
+    device := "Intel Xeon Platinum 8275CL, glibc 2.34", date := "2026-12-23",
+    checks := (19, 19) }]
 
-/-- The runtime of a platform string, its first word: `CUDA` or `HIP`. -/
+/-- The runtime of a platform string, its first word: `CUDA`, `HIP` or `CPU`. -/
 def runtime (platform : String) : String :=
   (platform.splitOn " ").headD platform
 

@@ -34,9 +34,9 @@ and C's `log10` and `log2` (F.9.3.8 and F.9.3.10) for `logb`. C's own `logb` (7.
 the exponent, and its `logb (-∞)` is `+∞` (F.9.3.11). A quiet NaN comes back unchanged, the
 recommended practice of F.9, paragraph 13.
 
-`TorchLean.Verify.RuntimeApprox.Elementary` proves the rounding in an IEEE format, and
-`TorchLeanTest.Tensor.Elementary.checkRealFunctions` tests binary16, binary32 and binary64 words
-against 400-digit mpmath: binary16 `tan 355` is the subnormal `0x1fa`.
+`TorchLean.Verify.Roundoff.Elementary` proves the rounding in an IEEE format, and the
+private test suite checks binary16, binary32 and binary64 words against 400-digit mpmath: binary16
+`tan 355` is the subnormal `0x1fa`.
 The `Context` of every configured format lifts them to configured binary values through the
 format's codec (`ExecFloat.ModelCodec.liftUnary`).
 -/

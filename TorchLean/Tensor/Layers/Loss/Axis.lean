@@ -9,19 +9,21 @@ module
 public import TorchLean.Tensor.Reduce.Backward
 public import TorchLean.Tensor.Reduce.Fibers
 public import TorchLean.Tensor.Layers.Loss
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Cross-entropy and cosine loss along any axes
 
 `crossEntropy input x target dim` is the cross-entropy with classes along `dim`, at any positive
-rank, and `input` says what `x` holds. With `.probabilities epsilon` the probabilities are clamped
-into `[epsilon, 1 - epsilon]` before the logarithm: a probability `p` is below the upper clamp
-where `1 - p > epsilon`, the logarithm at the upper clamp is `log1p (-epsilon)`, so no rounded
-`1 - epsilon` enters the loss, and a zero target weight drops its term (`Loss.weightedLog`). With
-`.logits` the log-probabilities of each fiber come from `LogSoftmax.twoLevelVec`, and a weighted
-term whose log-probability is not finite is rebuilt from the shifted normalizer and a rescaled
-logit difference. Both sum the weighted log-probabilities in one flat row-major fold over the
-whole tensor and divide by the number of fibers along `dim` at `reduction := .mean`, the default.
+rank, and `input` says what `x` holds. With `Loss.CrossEntropy.InputKind.probabilities epsilon` the
+probabilities are clamped into `[epsilon, 1 - epsilon]` before the logarithm: a probability `p` is
+below the upper clamp where `1 - p > epsilon`, the logarithm at the upper clamp is
+`log1p (-epsilon)`, so no rounded `1 - epsilon` enters the loss, and a zero target weight drops its
+term (`Loss.weightedLog`). With `.logits` the log-probabilities of each fiber come from
+`LogSoftmax.twoLevelVec`, and a weighted term whose log-probability is not finite is rebuilt from
+the shifted normalizer and a rescaled logit difference. Both sum the weighted log-probabilities in
+one flat row-major fold over the whole tensor and divide by the number of fibers along `dim` at
+`reduction := Loss.Reduction.mean`, the default.
 
 The `.logits` case is `torch.nn.CrossEntropyLoss` (PyTorch 2.8 docs) with class-probability
 targets, `l_n = -Σ_c y_{n,c} log softmax(x_n)_c` averaged as `Σ_n l_n / N`, at torch's defaults
@@ -110,21 +112,24 @@ namespace TorchLean.Tensor
 variable {α : Type} [Storage α] {s : Shape}
 variable [Context α]
 
-/-- Cross-entropy of `x` against `target` with classes along `dim`: minus the flat row-major sum of
-the target-weighted log-probabilities, divided by the number of fibers along `dim` at `.mean`. The
-sum is taken before the division, so the mean overflows where the sum does: in binary16, two rows
-`[1/4, 3/4]` against the target `[32768, -32768]` give `+∞` where the mean is about `35999.3`. -/
+/-- Cross-entropy of `x` against `target` with classes along `dim`: minus the flat sum of the
+target-weighted log-probabilities, in the order `order` (row-major in the left fold, the default),
+divided by the number of fibers along `dim` at `.mean`. Of logits, the log-softmax adds its
+exponentials in the order `denominatorOrder`; probabilities have no such sum. The sum is taken
+before the division, so the mean overflows where the sum does: in binary16, two rows `[1/4, 3/4]`
+against the target `[32768, -32768]` give `+∞` where the mean is about `35999.3`. -/
 def crossEntropy (input : Loss.CrossEntropy.InputKind α) (x target : Tensor α s) (dim : Fin s.rank)
-    (reduction : Loss.Reduction := .mean) : α :=
+    (reduction : Loss.Reduction := .mean) (denominatorOrder order : ReduceOrder := .leftFold) :
+    α :=
   match input with
   | .probabilities epsilon =>
       let total := Tensor.sum
-        (zipWith Loss.weightedLog target (map (Loss.CrossEntropy.logClamped epsilon) x))
+        (zipWith Loss.weightedLog target (map (Loss.CrossEntropy.logClamped epsilon) x)) order
       match reduction with
       | .mean => meanOverAxisSlices (s := s) dim (-total)
       | .sum => -total
   | .logits =>
-      let total := Tensor.sum (Loss.CrossEntropy.terms dim x target)
+      let total := Tensor.sum (Loss.CrossEntropy.terms dim x target denominatorOrder) order
       match reduction with
       | .mean => meanOverAxisSlices (s := s) dim (-total)
       | .sum => -total
@@ -133,7 +138,7 @@ def crossEntropy (input : Loss.CrossEntropy.InputKind α) (x target : Tensor α 
 target, divided by the number of fibers along `dim` at `.mean`. For probabilities it is
 `-target / x` strictly inside the clamp window, where `x > epsilon` and `1 - x > epsilon` as in
 `Loss.CrossEntropy.logClamped`, and zero elsewhere, including at the two clamp kinks. For logits it
-is the log-softmax VJP of `-target` at the log-probabilities `logSoftmax x dim .twoLevel` of the
+is the log-softmax VJP of `-target` at the log-probabilities `logSoftmax x dim twoLevel` of the
 loss, so each class fiber contributes `softmax x * sum target - target`, the gradient of the loss
 for weighted, unnormalized and zero targets alike. -/
 def crossEntropyBackwardInput (input : Loss.CrossEntropy.InputKind α)
@@ -151,10 +156,10 @@ def crossEntropyBackwardInput (input : Loss.CrossEntropy.InputKind α)
   | .mean => map (Algebraic.divNat · (axisMeanDenominator s dim)) grad
   | .sum => grad
 
-/-- The pullback of `crossEntropy (.probabilities epsilon) x target dim reduction` to `x` at the
-cotangent `seed` of each entry: `seededPullback` of the gradient
-`crossEntropyBackwardInput (.probabilities epsilon) x target dim reduction`, its entries
-`-(Algebraic.mulDiv target seed x)` strictly inside the clamp window, tested as
+/-- With `k := probabilities epsilon`, the pullback of
+`crossEntropy k x target dim reduction` to `x` at the cotangent `seed` of each entry:
+`seededPullback` of the gradient `crossEntropyBackwardInput k x target dim reduction`, its
+entries `-(Algebraic.mulDiv target seed x)` strictly inside the clamp window, tested as
 `crossEntropyBackwardInput` tests it, and zero elsewhere, divided by the number of fibers along
 `dim` at `.mean`. The entries never round the gradient `target / x` alone, so they can be in range
 where that gradient overflows: in binary16 at `x = 2 ^ -16`, `target = 1` and seed `2 ^ -16` the
@@ -198,20 +203,22 @@ def crossEntropyBackwardTarget (input : Loss.CrossEntropy.InputKind α) (x : Ten
 /-! ## Cosine loss -/
 
 /-- Cosine loss of `x` and `y` over the axes `dims`: `Loss.Cosine.fiberLoss` of the fibers
-through each output coordinate, read in row-major order of `x`. -/
+through each output coordinate, read in row-major order of `x`, each fiber's sums in the order
+`order`. -/
 def cosineLoss (x y : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (epsilon : α := Algebraic.defaultEpsilon) : Tensor α (s.reduce dims keepdim) :=
+    (epsilon : α := Algebraic.defaultEpsilon) (order : ReduceOrder := .leftFold) :
+    Tensor α (s.reduce dims keepdim) :=
   Tensor.ofCoordFn fun o =>
     Loss.Cosine.fiberLoss (Tensor.ofCoordFn fun r => x (s.reduceSource dims keepdim o r))
-      (Tensor.ofCoordFn fun r => y (s.reduceSource dims keepdim o r)) epsilon
+      (Tensor.ofCoordFn fun r => y (s.reduceSource dims keepdim o r)) epsilon order
 
-/-- An entry of `cosineLoss x y dims keepdim epsilon` is the cosine loss of the fibers through
-it. -/
+/-- An entry of `cosineLoss x y dims keepdim epsilon order` is the cosine loss of the fibers
+through it, in every order. -/
 theorem cosineLoss_apply (x y : Tensor α s) (dims : List (Fin s.rank)) (keepdim : Bool)
-    (epsilon : α) (o : (s.reduce dims keepdim).Coord) :
-    cosineLoss x y dims keepdim epsilon o =
+    (epsilon : α) (o : (s.reduce dims keepdim).Coord) (order : ReduceOrder := .leftFold) :
+    cosineLoss x y dims keepdim epsilon order o =
       Loss.Cosine.fiberLoss (Tensor.ofCoordFn fun r => x (s.reduceSource dims keepdim o r))
-        (Tensor.ofCoordFn fun r => y (s.reduceSource dims keepdim o r)) epsilon :=
+        (Tensor.ofCoordFn fun r => y (s.reduceSource dims keepdim o r)) epsilon order :=
   Tensor.get_ofCoordFn _ o
 
 end TorchLean.Tensor
@@ -221,12 +228,13 @@ open TorchLean.Tensor
 variable {α : Type} [Storage α] {s : Shape}
 variable [Context α]
 
-/-- The cosine loss of two tensors does not depend on how their equal shape is spelled. -/
+/-- The cosine loss of two tensors does not depend on how their equal shape is spelled, in every
+order. -/
 theorem fiberLoss_castShape {t u : Shape}
     (h : t = u) (x y : Tensor α t)
-    (epsilon : α) :
-    Loss.Cosine.fiberLoss (castShape x h) (castShape y h) epsilon =
-      Loss.Cosine.fiberLoss x y epsilon := by
+    (epsilon : α) (order : ReduceOrder := .leftFold) :
+    Loss.Cosine.fiberLoss (castShape x h) (castShape y h) epsilon order =
+      Loss.Cosine.fiberLoss x y epsilon order := by
   subst h
   rfl
 
@@ -245,13 +253,13 @@ variable {α : Type} [Storage α] {s : Shape}
 variable [Context α]
 
 /-- The cosine loss over every axis, read at its one output coordinate, is the loss of the two
-whole tensors. -/
+whole tensors, in every order. -/
 theorem cosineLoss_finRange (x y : Tensor α s) (keepdim : Bool) (epsilon : α)
-    (o : (s.reduce (List.finRange s.rank) keepdim).Coord) :
-    cosineLoss x y (List.finRange s.rank) keepdim epsilon o =
-      Loss.Cosine.fiberLoss x y epsilon := by
-  rw [cosineLoss_apply, ofFn_reduceSource_finRange, ofFn_reduceSource_finRange,
-    Loss.Cosine.fiberLoss_castShape]
+    (o : (s.reduce (List.finRange s.rank) keepdim).Coord) (order : ReduceOrder := .leftFold) :
+    cosineLoss x y (List.finRange s.rank) keepdim epsilon order o =
+      Loss.Cosine.fiberLoss x y epsilon order := by
+  rw [cosineLoss_apply (order := order), ofFn_reduceSource_finRange, ofFn_reduceSource_finRange,
+    Loss.Cosine.fiberLoss_castShape (order := order)]
 
 /-- The gradient of `cosineLoss x y dims keepdim epsilon` with respect to `x` at the upstream
 gradient `g`: on the fiber through each output coordinate `o`, `Loss.Cosine.fiberLossDeriv` of the
@@ -357,3 +365,5 @@ theorem cosineLossJvp_finRange (x y dx : Tensor α s) (keepdim : Bool) (epsilon 
   exact hdot _ _ _
 
 end TorchLean.Tensor
+
+plain_options TorchLean.Loss.CrossEntropy.InputKind

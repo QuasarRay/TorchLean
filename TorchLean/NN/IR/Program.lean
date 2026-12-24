@@ -10,6 +10,7 @@ public import TorchLean.NN.Backend
 public import TorchLean.NN.IR.Eval
 public import TorchLean.NN.IR.Scalar
 public import TorchLean.Tensor.Op.Storage
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Typed programs of registered operators
@@ -66,6 +67,10 @@ conversion runs entry by entry with `R.cast`, a call by the payload's implementa
 must have the step's type, a pullback by `Op.pullback` with the scalar's arithmetic and
 capabilities, and an assertion fails with its message where its Boolean is false. The run merges
 the conversion flags of every step, and `IR.Program.eval` reads the outputs.
+
+A step builds the storage, arithmetic and capabilities of its scalar once and passes them as
+values to code compiled once for every runtime (`invokeOp`, `convertEntries`, `Op.pullback`,
+`IR.customOutput`, none of which is specialized), so no element of the step builds them again.
 
 `TorchLean.NN.IR.Program.Graph` runs a program whose steps are all operator-graph nodes, with one
 scalar or none, as its operator graph, and `TorchLean.NN.IR.Program.Step` states the steps of
@@ -343,14 +348,18 @@ def Step.pullbackPorts (ins : List Port) : List Port := ins.map fun q => .value 
 /-- The port of a platform step's index: an `int32` scalar, as JAX's `platform_index` returns. -/
 abbrev Step.platformPort : Port := .integer true 32 []
 
-/-- The position of the last of `choices` that names `device`, or else of the last default,
-`none`, and none where neither exists: the choice that JAX's `platform_index` selects when XLA
-compiles the program for `device`. -/
+/-- The position of the last of `choices` that names `device`'s platform, or else of the last
+default, `none`, and none where neither exists: the choice that JAX's `platform_index` selects when
+XLA compiles the program for that platform. LibTorch on the CPU is the CPU's platform. -/
 def Step.platformChoice (choices : List (Option (List Backend.Device)))
     (device : Backend.Device) : Option Nat :=
+  let platform : Backend.Device → Backend.Device
+    | .libTorch => .cpu
+    | device => device
   let positions (p : Option (List Backend.Device) → Bool) :=
     choices.zipIdx.filterMap fun (c, k) => if p c then some k else none
-  (positions (·.any (·.contains device))).getLast? <|> (positions (·.isNone)).getLast?
+  (positions (·.any (·.any (platform · == platform device)))).getLast? <|>
+    (positions (·.isNone)).getLast?
 
 /-- The ports a step produces. -/
 def Step.outs : Step → List Port
@@ -669,6 +678,20 @@ def Payload.check {R : Machine} (P : Payload R) (p : Program) : Except String Un
             step that reads none"
     | none => pure ()
 
+/-- The conversion of every entry of `x` by `convert`, in row-major order, the conversion flags
+merged. It is neither inlined nor specialized, so the storage of both element types are values its
+caller builds once. -/
+@[noinline, nospecialize]
+def convertEntries {α β : Type} [Storage α] [Storage β] {s : Shape}
+    (convert : α → Except String (β × ConversionStatus)) (x : Tensor α s) :
+    Except String (Tensor β s × ConversionStatus) :=
+  let compute : StateT ConversionStatus (Except String) (Tensor β s) :=
+    Tensor.generateFlatM s fun index => do
+      let (converted, flags) ← convert (Tensor.getFlat x index)
+      modify fun accumulated => accumulated.merge flags
+      pure converted
+  compute.run {}
+
 namespace Machine
 
 /-- The storage of the entries of an element type: the runtime's at a scalar type, Lean's at
@@ -697,19 +720,13 @@ theorem entry_carrier (R : Machine) {d : DType} (h : d.isScalar = true) :
   | _ => rfl
 
 /-- The conversion of every entry of a tensor of `source` entries to `target`, in row-major order,
-the conversion flags merged. -/
+the conversion flags merged (`convertEntries`). -/
 def castTensor (R : Machine) (source target : DType) (rounding : IEEERoundingMode) {s : Shape}
     (x : @Tensor (Entry R.Carrier source) s (R.entryStorage source)) :
     Except String (@Tensor (Entry R.Carrier target) s (R.entryStorage target) × ConversionStatus) :=
   letI := R.entryStorage source
   letI := R.entryStorage target
-  let compute : StateT ConversionStatus (Except String) (Tensor (Entry R.Carrier target) s) :=
-    Tensor.generateFlatM s fun index => do
-      let value := Tensor.getFlat x index
-      let (converted, flags) ← R.cast source target rounding value
-      modify fun accumulated => accumulated.merge flags
-      pure converted
-  compute.run {}
+  convertEntries (R.cast source target rounding) x
 
 end Machine
 
@@ -884,6 +901,17 @@ theorem ofEntries_entries {w : Value R} {d : DType} {s : Shape}
 
 end Value
 
+/-- The operator-level stages of `o` (`Op.checkedRule`, failing with `missing` where the scalar has
+no rule), then its invocation on `inputs` (`Op.invoke`): an operator step at a scalar with
+arithmetic. It is neither inlined nor specialized, so a runtime builds the storage, arithmetic and
+capabilities of the step's scalar once and every element read uses those values. -/
+@[noinline, nospecialize]
+def invokeOp {α : Type} [Storage α] [Context α] [Op.Capabilities α] (missing : String)
+    {ins outs : List Port} (o : Op ins outs) (inputs : List (ErasedValue α)) :
+    Except String (List (ErasedValue α)) := do
+  let _ ← o.checkedRule (α := α) missing
+  o.invoke (pure inputs)
+
 /-- The outputs of operator `o` of step `i` at the scalar `d`, without arithmetic: its storage
 forward after its attribute check and the reading of its inputs, or an error where it has none. -/
 def runStorage (R : Machine) (i : Nat) (d : Option DType) {ins outs : List Port}
@@ -903,7 +931,8 @@ steps, which are read first. A custom operation runs its checked program. Anothe
 invoked at the scalar's arithmetic and capabilities after the operator-level stages of every
 checked runner (`Op.checkedRule`), its attributes and then its rule, and where it has no rule there
 (a capability it reads is absent or does not fit) the error names the step, the operator and the
-scalar. Without arithmetic, or without a scalar, the operator runs its storage forward. -/
+scalar (`invokeOp`). Without arithmetic, or without a scalar, the operator runs its storage
+forward. -/
 def runOp (R : Machine) (P : Payload R) (earlier : Array (List (Value R))) (i : Nat)
     (refs : Array Ref) :
     (d : Option DType) → Operator →
@@ -925,10 +954,7 @@ def runOp (R : Machine) (P : Payload R) (earlier : Array (List (Value R))) (i : 
           letI := R.storage e
           letI := ctx
           letI := R.capabilities e
-          do
-          let _ ← o.checkedRule (α := R.Carrier e)
-            s!"IR: step {i} ({o.tag}): no rule at {e}"
-          o.invoke (pure inputs)
+          invokeOp s!"IR: step {i} ({o.tag}): no rule at {e}" o inputs
       | none => runStorage R i (some e) o inputs
   | none, ⟨_, _, o⟩ => do
       let inputs ← refs.toList.mapM fun r => do (← r.read earlier).toErased none
@@ -1021,3 +1047,6 @@ def eval (R : Machine) (P : Payload R) (args : Array (Value R)) :
 end IR.Program
 
 end TorchLean
+
+plain_options TorchLean.IR.Program.Content
+plain_options TorchLean.IR.Program.Machine

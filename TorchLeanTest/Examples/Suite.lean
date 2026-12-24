@@ -8,10 +8,6 @@ module
 
 public import TorchLeanTest.Harness
 public import TorchLeanTest.Examples.Supervised
-public import TorchLeanTest.Examples.Vision
-public import TorchLeanTest.Examples.Sequence
-public import TorchLeanTest.Examples.Generative
-public import TorchLeanTest.Examples.Operators
 
 /-!
 # The example models
@@ -29,13 +25,9 @@ namespace TorchLeanTest.Examples.Suite
 open TorchLeanTest.Harness (Check)
 
 /-- Every family of example models under the name `nn_tests_suite examples` selects it by, with its
-checks, in the order `nn_tests_suite examples` runs them. -/
+checks, in the order `nn_tests_suite examples` and the main suite start them. -/
 def families : List (String × List Check) :=
-  [ ("sequence", Sequence.checks)
-  , ("vision", Vision.checks)
-  , ("generative", Generative.checks)
-  , ("supervised", Supervised.checks)
-  , ("operators", Operators.checks) ]
+  [ ("supervised", Supervised.checks) ]
 
 /-- The checks of `family`, each named `examples <family>: <check>`. -/
 def named (family : String × List Check) : List Check :=

@@ -10,6 +10,7 @@ public import TorchLean.NN.FDeriv.PullbackTensor
 public import TorchLean.Tensor.Op.Table.Conv
 public import TorchLean.NN.Op.Certificates
 public import TorchLean.NN.Tactic.OpDeriv
+public import TorchLean.NN.Op.Extremum
 public import TorchLean.Tensor.Op.Cert
 
 /-!
@@ -33,10 +34,12 @@ window selects the same coordinate, the pool agrees with the linear map `poolJVP
 map is its derivative. A window of padding only selects nothing and gives zero.
 
 The assumption is exact (`differentiableAt_pool_iff`). If a window of a maximum pool takes its
-largest entry at two coordinates `c ≠ c'`, then for `t > 0` its entry at `x + t • (2 • e c - e c')`
-exceeds its entry at `x + t • e c` by `t`, where `e c` is one at `c` and zero elsewhere. A
-derivative `D` would then satisfy `D (e c) - D (e c') = 1` and, with `c` and `c'` swapped,
-`D (e c') - D (e c) = 1`, which is impossible. A minimum pool is the same with the signs reversed.
+largest entry at two coordinates `c ≠ c'`, then along the line `x + t • (e c - e c')`, where `e c`
+is one at `c` and zero elsewhere, the entry of the window is `x c + |t|`, which has no derivative at
+`t = 0` (`not_differentiableAt_of_line_abs`). A minimum pool is the negated maximum pool of the
+negated input (`pool_min_eq_neg`), so its statements follow from those of the maximum pool. The
+selection, its local constancy and the tie argument are those of `TorchLean.NN.Op.Extremum`, one
+argument for every operator that selects entries by comparing them.
 -/
 
 @[expose] public section
@@ -470,11 +473,37 @@ theorem poolSource_eq_none_or_exists_lt {β : Type*} [LinearOrder β] (v : s.Coo
     by_contra hk
     exact hS ⟨k, Option.ne_none_iff_exists'.1 hk⟩
 
-/-- A strict inequality between two entries of a real tensor holds on a neighbourhood of it. -/
-theorem eventually_apply_lt {x : Tensor ℝ s} {a b : s.Coord} (h : x a < x b) :
-    ∀ᶠ y in 𝓝 x, y a < y b :=
-  (coordinateCLM a).continuous.continuousAt.eventually_lt
-    (coordinateCLM b).continuous.continuousAt h
+/-- A pool that selects with `poolIndices largest` selects `c` in the window of `o` when the window
+reads `c` and every other coordinate `d` that the window reads has `v (y d) < v (y c)`, for a view
+`v` of the reals in which `pool.isWinner largest` is `<`: `id` for a maximum pool and
+`OrderDual.toDual` for a minimum pool. -/
+private theorem poolIndices_eq_some_of_lt {β : Type*} [LinearOrder β] {largest : Bool}
+    (v : ℝ → β) (hv : ∀ a b, pool.isWinner largest a b = decide (v b < v a)) (y : Tensor ℝ s)
+    {o : (s.pool window ceilMode).Coord} {c : s.Coord} (hc : ∃ k, poolSource o k = some c)
+    (hlt : ∀ k d, poolSource o k = some d → d ≠ c → v (y d) < v (y c)) :
+    poolIndices largest y window ceilMode o = some c :=
+  poolIndices_eq_some largest y o c hc fun k d hd hdc => by
+    rw [hv, hv]
+    exact ⟨decide_eq_true (hlt k d hd hdc), decide_eq_false (hlt k d hd hdc).not_gt⟩
+
+/-- If every window of a pool that selects with `poolIndices largest` takes its largest entry of
+`x` under the view `v` (as in `poolIndices_eq_some_of_lt`) at one input coordinate only, then every
+tensor near `x` has the same `poolIndices largest` as `x`. -/
+private theorem eventually_poolIndices_eq {β : Type*} [LinearOrder β] [TopologicalSpace β]
+    [OrderClosedTopology β] {largest : Bool} (v : ℝ → β) (hvc : Continuous v)
+    (hv : ∀ a b, pool.isWinner largest a b = decide (v b < v a)) {x : Tensor ℝ s}
+    (h : ∀ (o : (s.pool window ceilMode).Coord)
+      (k k' : (s.poolWindow window).Coord) (c c' : s.Coord), poolSource o k = some c →
+      poolSource o k' = some c' →
+      (∀ k'' d, poolSource o k'' = some d → v (x d) ≤ v (x c) ∧ v (x d) ≤ v (x c')) → c = c') :
+    ∀ᶠ y in 𝓝 x, ∀ o, poolIndices largest y window ceilMode o =
+      poolIndices largest x window ceilMode o := by
+  filter_upwards [TorchLean.eventually_forall_lt_of_lt (key := fun c (y : Tensor ℝ s) => v (y c))
+    fun c => (hvc.comp (coordinateCLM c).continuous).continuousAt] with y hy o
+  rcases poolSource_eq_none_or_exists_lt (fun c => v (x c)) o (h o) with hnone | ⟨c, hc, hlt⟩
+  · rw [poolIndices_eq_none largest y o hnone, poolIndices_eq_none largest x o hnone]
+  · rw [poolIndices_eq_some_of_lt v hv y hc fun k d hd hdc => hy d c (hlt k d hd hdc),
+      poolIndices_eq_some_of_lt v hv x hc hlt]
 
 /-- If every window of a maximum pool takes its largest entry of `x` at one input coordinate only,
 then every tensor near `x` has the same `poolIndices true` as `x`. -/
@@ -484,24 +513,8 @@ theorem eventually_poolIndices_true_eq {x : Tensor ℝ s}
       poolSource o k' = some c' →
       (∀ k'' d, poolSource o k'' = some d → x d ≤ x c ∧ x d ≤ x c') → c = c') :
     ∀ᶠ y in 𝓝 x, ∀ o, poolIndices true y window ceilMode o =
-      poolIndices true x window ceilMode o := by
-  refine Filter.eventually_all.2 fun o => ?_
-  rcases poolSource_eq_none_or_exists_lt (fun c => x c) o (h o) with hnone | ⟨c, hc, hlt⟩
-  · exact Filter.Eventually.of_forall fun y => by
-      rw [poolIndices_eq_none true y o hnone, poolIndices_eq_none true x o hnone]
-  · have hsel : ∀ y : Tensor ℝ s, (∀ k d, poolSource o k = some d → d ≠ c → y d < y c) →
-        poolIndices true y window ceilMode o = some c :=
-      fun y hy => poolIndices_eq_some true y o c hc fun k d hd hdc => by
-        rw [pool.isWinner_true, pool.isWinner_true]
-        exact ⟨decide_eq_true (hy k d hd hdc), decide_eq_false (hy k d hd hdc).not_gt⟩
-    have hev : ∀ᶠ y in 𝓝 x, ∀ k d, poolSource o k = some d → d ≠ c → y d < y c := by
-      refine Filter.eventually_all.2 fun k => Filter.eventually_all.2 fun d => ?_
-      by_cases hkd : poolSource o k = some d ∧ d ≠ c
-      · filter_upwards [eventually_apply_lt (hlt k d hkd.1 hkd.2)] with y hy
-        exact fun _ _ => hy
-      · exact Filter.Eventually.of_forall fun _ hk hd => absurd ⟨hk, hd⟩ hkd
-    filter_upwards [hev] with y hy
-    rw [hsel y hy, hsel x hlt]
+      poolIndices true x window ceilMode o :=
+  eventually_poolIndices_eq id continuous_id pool.isWinner_true h
 
 /-- If every window of a minimum pool takes its smallest entry of `x` at one input coordinate
 only, then every tensor near `x` has the same `poolIndices false` as `x`. -/
@@ -511,29 +524,9 @@ theorem eventually_poolIndices_false_eq {x : Tensor ℝ s}
       poolSource o k' = some c' →
       (∀ k'' d, poolSource o k'' = some d → x c ≤ x d ∧ x c' ≤ x d) → c = c') :
     ∀ᶠ y in 𝓝 x, ∀ o, poolIndices false y window ceilMode o =
-      poolIndices false x window ceilMode o := by
-  refine Filter.eventually_all.2 fun o => ?_
-  rcases poolSource_eq_none_or_exists_lt (fun c => OrderDual.toDual (x c)) o
-      (fun k k' c c' hk hk' hle => h o k k' c c' hk hk' fun k'' d hd =>
-        ⟨OrderDual.toDual_le_toDual.1 (hle k'' d hd).1,
-          OrderDual.toDual_le_toDual.1 (hle k'' d hd).2⟩) with hnone | ⟨c, hc, hlt⟩
-  · exact Filter.Eventually.of_forall fun y => by
-      rw [poolIndices_eq_none false y o hnone, poolIndices_eq_none false x o hnone]
-  · have hlt' : ∀ k d, poolSource o k = some d → d ≠ c → x c < x d := fun k d hd hdc =>
-      OrderDual.toDual_lt_toDual.1 (hlt k d hd hdc)
-    have hsel : ∀ y : Tensor ℝ s, (∀ k d, poolSource o k = some d → d ≠ c → y c < y d) →
-        poolIndices false y window ceilMode o = some c :=
-      fun y hy => poolIndices_eq_some false y o c hc fun k d hd hdc => by
-        rw [pool.isWinner_false, pool.isWinner_false]
-        exact ⟨decide_eq_true (hy k d hd hdc), decide_eq_false (hy k d hd hdc).not_gt⟩
-    have hev : ∀ᶠ y in 𝓝 x, ∀ k d, poolSource o k = some d → d ≠ c → y c < y d := by
-      refine Filter.eventually_all.2 fun k => Filter.eventually_all.2 fun d => ?_
-      by_cases hkd : poolSource o k = some d ∧ d ≠ c
-      · filter_upwards [eventually_apply_lt (hlt' k d hkd.1 hkd.2)] with y hy
-        exact fun _ _ => hy
-      · exact Filter.Eventually.of_forall fun _ hk hd => absurd ⟨hk, hd⟩ hkd
-    filter_upwards [hev] with y hy
-    rw [hsel y hy, hsel x hlt']
+      poolIndices false x window ceilMode o :=
+  eventually_poolIndices_eq OrderDual.toDual continuous_toDual
+    (fun _ _ => by simp [pool.isWinner_false]) h
 
 /-- `pool op` has derivative `poolDerivCLM op x` at `x`. For a maximum (minimum) pool we assume that
 every window takes its largest (smallest) entry of `x` at one input coordinate only, which
@@ -572,11 +565,7 @@ theorem pool_max_apply_of_lt (y : Tensor ℝ s)
     {o : (s.pool window ceilMode).Coord} {c : s.Coord} (hc : ∃ k, poolSource o k = some c)
     (hlt : ∀ k d, poolSource o k = some d → d ≠ c → y d < y c) :
     (pool .max y window ceilMode) o = y c := by
-  have hsel : poolIndices true y window ceilMode o = some c :=
-    poolIndices_eq_some true y o c hc fun k d hd hdc => by
-      rw [pool.isWinner_true, pool.isWinner_true]
-      exact ⟨decide_eq_true (hlt k d hd hdc), decide_eq_false (hlt k d hd hdc).not_gt⟩
-  simp only [pool, Tensor.get_ofCoordFn, hsel]
+  simp only [pool, Tensor.get_ofCoordFn, poolIndices_eq_some_of_lt id pool.isWinner_true y hc hlt]
 
 /-- A minimum pool reads `y c` in the window of `o` when the window reads `c` and every other
 coordinate `d` that the window reads has `y c < y d`. -/
@@ -584,42 +573,24 @@ theorem pool_min_apply_of_lt (y : Tensor ℝ s)
     {o : (s.pool window ceilMode).Coord} {c : s.Coord} (hc : ∃ k, poolSource o k = some c)
     (hlt : ∀ k d, poolSource o k = some d → d ≠ c → y c < y d) :
     (pool .min y window ceilMode) o = y c := by
-  have hsel : poolIndices false y window ceilMode o = some c :=
-    poolIndices_eq_some false y o c hc fun k d hd hdc => by
-      rw [pool.isWinner_false, pool.isWinner_false]
-      exact ⟨decide_eq_true (hlt k d hd hdc), decide_eq_false (hlt k d hd hdc).not_gt⟩
-  simp only [pool, Tensor.get_ofCoordFn, hsel]
+  simp only [pool, Tensor.get_ofCoordFn, poolIndices_eq_some_of_lt (largest := false)
+    OrderDual.toDual (fun _ _ => by simp [pool.isWinner_false]) y hc hlt]
 
-end Tensor
-
-end TorchLean
-
-namespace HasFDerivAt
-
-/-- A real function with derivative `D` at `x`, whose values on the rays `x + t • v` and
-`x + t • w` differ by `a * t` for every `t > 0`, satisfies `D v - D w = a`. -/
-theorem sub_eq_of_ray {E : Type*} [NormedAddCommGroup E] [NormedSpace ℝ E]
-    {F : E → ℝ} {D : E →L[ℝ] ℝ} {x : E} (hF : HasFDerivAt F D x) (v w : E) (a : ℝ)
-    (h : ∀ t : ℝ, 0 < t → F (x + t • v) - F (x + t • w) = a * t) : D v - D w = a := by
-  have hray : ∀ u : E, HasDerivAt (fun t : ℝ => F (x + t • u)) (D u) 0 := fun u => by
-    have hl : HasDerivAt (fun t : ℝ => x + t • u) u 0 := by
-      simpa using ((hasDerivAt_id' (0 : ℝ)).smul_const u).const_add x
-    exact hF.comp_hasDerivAt_of_eq 0 hl (by simp)
-  have hlin : HasDerivWithinAt (fun t : ℝ => a * t) a (Set.Ioi 0) 0 := by
-    simpa using ((hasDerivAt_id' (0 : ℝ)).const_mul a).hasDerivWithinAt (s := Set.Ioi 0)
-  exact (uniqueDiffWithinAt_Ioi 0).eq_deriv _ ((hray v).sub (hray w)).hasDerivWithinAt
-    (hlin.congr (fun t ht => h t ht) (by simp))
-
-end HasFDerivAt
-
-namespace TorchLean
-
-namespace Tensor
-
-variable {s : Shape} {window : Shape.Window s.rank} {ceilMode : Bool}
+/-- Over the reals a minimum pool is the negated maximum pool of the negated input: in each window
+the minimum pool selects the coordinate that the maximum pool selects in the negated input. -/
+theorem pool_min_eq_neg (y : Tensor ℝ s) :
+    pool .min y window ceilMode = -pool .max (-y) window ceilMode := by
+  have hidx : poolIndices false y window ceilMode = poolIndices true (-y) window ceilMode :=
+    Tensor.ext fun o => by
+      simp only [poolIndices, poolSelect, Tensor.get_ofCoordFn, Tensor.neg_apply,
+        pool.isWinner_true, pool.isWinner_false, neg_lt_neg_iff]
+  refine Tensor.ext fun o => ?_
+  simp only [pool, Tensor.get_ofCoordFn, Tensor.neg_apply, hidx]
+  cases poolIndices true (-y) window ceilMode o <;> simp
 
 /-- If a maximum pool is differentiable at `x`, then no window takes its largest entry of `x` at
-two distinct input coordinates. -/
+two distinct input coordinates: along the line that raises one of them and lowers the other, the
+entry of the window is that largest entry plus `|t|`. -/
 theorem eq_of_differentiableAt_pool_max {x : Tensor ℝ s}
     (h : DifferentiableAt ℝ
       (fun y => pool .max y window ceilMode) x)
@@ -628,51 +599,39 @@ theorem eq_of_differentiableAt_pool_max {x : Tensor ℝ s}
     (hk' : poolSource o k' = some c')
     (hle : ∀ k'' d, poolSource o k'' = some d → x d ≤ x c ∧ x d ≤ x c') : c = c' := by
   by_contra hcc
-  obtain ⟨e, he⟩ : ∃ e : s.Coord → Tensor ℝ s, ∀ a d, e a d = if d = a then 1 else 0 :=
-    ⟨fun a => Tensor.ofCoordFn fun d => if d = a then 1 else 0, fun a d => Tensor.get_ofCoordFn _ d⟩
-  have he_self : ∀ a, e a a = 1 := fun a => (he a a).trans (ite_eq_left rfl)
-  have he_ne : ∀ a d, d ≠ a → e a d = 0 := fun a d hda => (he a d).trans (ite_eq_right hda)
-  have he_nonneg : ∀ a d, 0 ≤ e a d := fun a d => by
-    by_cases hda : d = a
-    · rw [hda, he_self]
-      exact zero_le_one
-    · rw [he_ne a d hda]
-  have hray : ∀ a b : s.Coord, a ≠ b → (∃ k, poolSource o k = some a) →
-      (∀ k d, poolSource o k = some d → x d ≤ x a) → ∀ t : ℝ, 0 < t →
-        (pool .max (x + t • ((2 : ℝ) • e a - e b)) window ceilMode) o -
-          (pool .max (x + t • e a) window ceilMode) o =
-        1 * t := by
-    intro a b hab ha hla t ht
-    have h2 : (pool .max (x + t • ((2 : ℝ) • e a - e b)) window ceilMode) o =
-        x a + t * (2 * 1 - 0) := by
-      refine (pool_max_apply_of_lt (x + t • ((2 : ℝ) • e a - e b)) ha
-        fun k d hd hda => ?_).trans ?_
-      · simp only [Tensor.add_apply, Tensor.smul_apply, sub_apply, smul_eq_mul, he_self,
-          he_ne a d hda, he_ne b a hab]
-        linarith [hla k d hd, mul_nonneg ht.le (he_nonneg b d)]
-      · simp only [Tensor.add_apply, Tensor.smul_apply, sub_apply, smul_eq_mul, he_self,
-          he_ne b a hab]
-    have h1 : (pool .max (x + t • e a) window ceilMode) o =
-        x a + t * 1 := by
-      refine (pool_max_apply_of_lt (x + t • e a) ha fun k d hd hda => ?_).trans ?_
-      · simp only [Tensor.add_apply, Tensor.smul_apply, smul_eq_mul, he_self, he_ne a d hda]
-        linarith [hla k d hd]
-      · simp only [Tensor.add_apply, Tensor.smul_apply, smul_eq_mul, he_self]
-    rw [h2, h1]
-    ring
-  have hF : HasFDerivAt
-      (fun y => (pool .max y window ceilMode) o) ((coordinateCLM o).comp (fderiv ℝ
-        (fun y => pool .max y window ceilMode) x)) x :=
-    (coordinateCLM o).hasFDerivAt.comp x h.hasFDerivAt
-  have h1 := HasFDerivAt.sub_eq_of_ray hF ((2 : ℝ) • e c - e c') (e c) 1
-    (hray c c' hcc ⟨k, hk⟩ fun k'' d hd => (hle k'' d hd).1)
-  have h2 := HasFDerivAt.sub_eq_of_ray hF ((2 : ℝ) • e c' - e c) (e c') 1
-    (hray c' c (Ne.symm hcc) ⟨k', hk'⟩ fun k'' d hd => (hle k'' d hd).2)
-  simp only [map_sub, map_smul, smul_eq_mul] at h1 h2
-  linarith
+  have heq : x c' = x c := le_antisymm (hle k' c' hk').1 (hle k c hk).2
+  let e : Tensor ℝ s :=
+    Tensor.ofCoordFn fun d => (if d = c then 1 else 0) - if d = c' then 1 else 0
+  have hy : ∀ (t : ℝ) d, (x + t • e) d =
+      x d + t * ((if d = c then 1 else 0) - if d = c' then 1 else 0) := fun t d => by
+    simp only [e, Tensor.add_apply, Tensor.smul_apply, Tensor.get_ofCoordFn, smul_eq_mul]
+  refine not_differentiableAt_of_line_abs (f := fun y => (pool .max y window ceilMode) o)
+    (e := e) (a := x c) (b := 0) (c := 1) one_ne_zero (fun t ht => ?_)
+    ((coordinateCLM o).differentiableAt.comp x h)
+  rcases ht.lt_or_gt with ht | ht
+  · rw [pool_max_apply_of_lt _ ⟨k', hk'⟩ fun k'' d hd hdc => ?_, hy, abs_of_neg ht]
+    · simp only [Ne.symm hcc, ite_false, ite_true, heq]
+      ring
+    · rw [hy, hy]
+      by_cases hdc' : d = c
+      · subst hdc'
+        simp only [hcc, Ne.symm hcc, ite_false, ite_true, heq]
+        linarith
+      · simp only [hdc', hdc, ite_false, Ne.symm hcc, ite_true]
+        linarith [(hle k'' d hd).2]
+  · rw [pool_max_apply_of_lt _ ⟨k, hk⟩ fun k'' d hd hdc => ?_, hy, abs_of_pos ht]
+    · simp only [hcc, ite_false, ite_true]
+      ring
+    · rw [hy, hy]
+      by_cases hdc' : d = c'
+      · subst hdc'
+        simp only [hdc, hcc, ite_false, ite_true, heq]
+        linarith
+      · simp only [hdc', hdc, ite_false, hcc, ite_true]
+        linarith [(hle k'' d hd).1]
 
 /-- If a minimum pool is differentiable at `x`, then no window takes its smallest entry of `x` at
-two distinct input coordinates. -/
+two distinct input coordinates, by the maximum's statement at `-x` (`pool_min_eq_neg`). -/
 theorem eq_of_differentiableAt_pool_min {x : Tensor ℝ s}
     (h : DifferentiableAt ℝ
       (fun y => pool .min y window ceilMode) x)
@@ -680,50 +639,11 @@ theorem eq_of_differentiableAt_pool_min {x : Tensor ℝ s}
     (k k' : (s.poolWindow window).Coord) (c c' : s.Coord) (hk : poolSource o k = some c)
     (hk' : poolSource o k' = some c')
     (hle : ∀ k'' d, poolSource o k'' = some d → x c ≤ x d ∧ x c' ≤ x d) : c = c' := by
-  by_contra hcc
-  obtain ⟨e, he⟩ : ∃ e : s.Coord → Tensor ℝ s, ∀ a d, e a d = if d = a then 1 else 0 :=
-    ⟨fun a => Tensor.ofCoordFn fun d => if d = a then 1 else 0, fun a d => Tensor.get_ofCoordFn _ d⟩
-  have he_self : ∀ a, e a a = 1 := fun a => (he a a).trans (ite_eq_left rfl)
-  have he_ne : ∀ a d, d ≠ a → e a d = 0 := fun a d hda => (he a d).trans (ite_eq_right hda)
-  have he_nonneg : ∀ a d, 0 ≤ e a d := fun a d => by
-    by_cases hda : d = a
-    · rw [hda, he_self]
-      exact zero_le_one
-    · rw [he_ne a d hda]
-  have hray : ∀ a b : s.Coord, a ≠ b → (∃ k, poolSource o k = some a) →
-      (∀ k d, poolSource o k = some d → x a ≤ x d) → ∀ t : ℝ, 0 < t →
-        (pool .min (x + t • (e b - (2 : ℝ) • e a)) window ceilMode) o -
-          (pool .min (x + t • -e a) window ceilMode) o =
-        -1 * t := by
-    intro a b hab ha hla t ht
-    have h2 : (pool .min (x + t • (e b - (2 : ℝ) • e a)) window ceilMode) o =
-        x a + t * (0 - 2 * 1) := by
-      refine (pool_min_apply_of_lt (x + t • (e b - (2 : ℝ) • e a)) ha
-        fun k d hd hda => ?_).trans ?_
-      · simp only [Tensor.add_apply, Tensor.smul_apply, sub_apply, smul_eq_mul, he_self,
-          he_ne a d hda, he_ne b a hab]
-        linarith [hla k d hd, mul_nonneg ht.le (he_nonneg b d)]
-      · simp only [Tensor.add_apply, Tensor.smul_apply, sub_apply, smul_eq_mul, he_self,
-          he_ne b a hab]
-    have h1 : (pool .min (x + t • -e a) window ceilMode) o =
-        x a + t * -1 := by
-      refine (pool_min_apply_of_lt (x + t • -e a) ha fun k d hd hda => ?_).trans ?_
-      · simp only [Tensor.add_apply, Tensor.smul_apply, Tensor.neg_apply, smul_eq_mul, he_self,
-          he_ne a d hda]
-        linarith [hla k d hd]
-      · simp only [Tensor.add_apply, Tensor.smul_apply, Tensor.neg_apply, smul_eq_mul, he_self]
-    rw [h2, h1]
-    ring
-  have hF : HasFDerivAt
-      (fun y => (pool .min y window ceilMode) o) ((coordinateCLM o).comp (fderiv ℝ
-        (fun y => pool .min y window ceilMode) x)) x :=
-    (coordinateCLM o).hasFDerivAt.comp x h.hasFDerivAt
-  have h1 := HasFDerivAt.sub_eq_of_ray hF (e c' - (2 : ℝ) • e c) (-e c) (-1)
-    (hray c c' hcc ⟨k, hk⟩ fun k'' d hd => (hle k'' d hd).1)
-  have h2 := HasFDerivAt.sub_eq_of_ray hF (e c - (2 : ℝ) • e c') (-e c') (-1)
-    (hray c' c (Ne.symm hcc) ⟨k', hk'⟩ fun k'' d hd => (hle k'' d hd).2)
-  simp only [map_sub, map_smul, map_neg, smul_eq_mul] at h1 h2
-  linarith
+  simp only [pool_min_eq_neg] at h
+  exact eq_of_differentiableAt_pool_max
+    ((differentiableAt_neg_comp_neg_iff (g := fun y => pool .max y window ceilMode)).mp h)
+    o k k' c c' hk hk' fun k'' d hd => by
+      simpa only [Tensor.neg_apply, neg_le_neg_iff] using hle k'' d hd
 
 /-- A pool is differentiable at `x` exactly when, for a maximum (minimum) pool, every window takes
 its largest (smallest) entry of `x` at one input coordinate only. -/
@@ -817,7 +737,8 @@ theorem pool_backward_eq_adjoint {s : Shape} (op : PoolOp) (window : Shape.Windo
           (((Op.pool op window ceilMode order).rule? (α := ℝ)
             |>.get (by cases order <;> rfl)).forward (x', ())).1) x).adjoint δ := by
   op_deriv
-    [Tensor.pool_eq_leftFold_real op _ window ceilMode hcov]
+    [Tensor.pool_eq_leftFold (α := ℝ) (fun a b c => add_assoc a b c) (fun a b => add_comm a b) op _
+      window ceilMode (.inl hcov)]
 
 /-- At every input, entry `c` of the stored backward of `Op.pool` is
 `∑ o, poolWeight op x o c * δ o`, and for a maximum (minimum) pool it is the sum of `δ o` over

@@ -117,13 +117,6 @@ def evalSum [ExecFloat.Add (Configured.Family format code plan)] (leaf : α → 
     (t : ReductionTree α) : Value :=
   t.eval ExecFloat.add leaf
 
-omit [ExecFloat.ModelCodec plan (Model format) code] in
-/-- Mapping the leaves of a schedule composes the map into the leaf map. -/
-theorem evalSum_map [ExecFloat.Add (Configured.Family format code plan)] {β : Type*}
-    (leaf : α → Value) (f : β → α) (t : ReductionTree β) :
-    evalSum leaf (t.map f) = evalSum (leaf ∘ f) t :=
-  ReductionTree.eval_map t f ExecFloat.add leaf
-
 /-- The leaf map of a dot product: the executable product of an operand pair. -/
 def mulLeaf [ExecFloat.Mul (Configured.Family format code plan)] (p : Value × Value) : Value :=
   ExecFloat.mul p.1 p.2

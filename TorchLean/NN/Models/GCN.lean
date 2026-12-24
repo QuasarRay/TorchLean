@@ -59,8 +59,8 @@ References:
 functions as an `nn.Layer` and an `nn.Sequential` whose state is the record's tensors, each
 layer's edge weights a non-trainable buffer, and `GCN.forwardState_sequential` proves that the
 model at a record's tensors (`GCN.state`) evaluates to `GCN.forward`. No `[n, n]` tensor is built.
-The graph attention layer of `nn` is `nn.gatConv` of `TorchLean.NN.Models.GAT`, and GraphSAGE is
-`nn.sageConv` of `TorchLean.NN.Models.GraphSAGE`.
+The graph attention layer of `nn` is `nn.gatConv` of `TorchLeanExamples.Zoo.GAT`, and GraphSAGE is
+`nn.sageConv` of `TorchLeanExamples.Zoo.GraphSAGE`.
 -/
 
 @[expose] public section

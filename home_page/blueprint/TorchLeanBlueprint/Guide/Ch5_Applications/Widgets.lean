@@ -4,7 +4,7 @@ import TorchLean.NN.Widget.IR.ExecutionTrace
 import TorchLean.NN.Widget.IR.Rewrite
 import TorchLean.NN.Widget.IR.ShapeInference
 import TorchLean.NN.Widget.PyTorchTranslator
-import TorchLean.NN.Widget.Float32
+import TorchLean.NN.Widget.Binary
 import TorchLeanExamples.Models.RL.GridWorld.Widgets
 import TorchLean.NN.Widget.RL.Boundary
 import TorchLean.NN.Widget.RL.PPO
@@ -22,7 +22,7 @@ import FloatLib
 import TorchLean.Verify.CROWN.Op.ExecCROWN
 import TorchLean.NN.Tape.Apply
 import TorchLean.NN.Tape.Backward
-import TorchLean.NN.Training
+import TorchLean.NN.Trainer.Training
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 
@@ -100,7 +100,7 @@ The available views:
   * What it exposes
 *
   * tensor values or representation
-  * `#tensor_view`, `#tensor_stats_view`, `#float32_view`
+  * `#tensor_view`, `#tensor_stats_view`, `#binary32_view`
   * entries, shape, summaries, or binary32 fields
 *
   * graph structure or execution
@@ -251,7 +251,7 @@ shows the binary32 bits. One is exact in both formats. One tenth isn't a binary 
 neither format holds it exactly, and the two formats hold different approximations of it
 {Informal.citep goldberg1991}[]. This comparison converts each binary32 result to the native
 decimal display. The configured tensor's own printer can show its exact dyadic value, and
-`#float32_view` below exposes the encoding and exceptional-value fields.
+`#binary32_view` below exposes the encoding and exceptional-value fields.
 
 # Graphs And The IR
 
@@ -297,19 +297,19 @@ Four views attach to those definitions:
 ```lean
 -- Inspect structure first, then compare shapes, the edited
 -- graph, and execution.
-#ir_view (graph (op := .add))
+#ir_view (graph (op := Op.add))
 
 -- 1) Invariant check:
 -- expected input ports vs the ports read.
-#shape_infer_view (graph (op := .add))
+#shape_infer_view (graph (op := Op.add))
 
 -- 2) Before/after view:
 -- handy for compiler/optimizer passes.
-#graph_rewrite_view (graph (op := .add)),
-  (graph (op := .sub))
+#graph_rewrite_view (graph (op := Op.add)),
+  (graph (op := Op.sub))
 
 -- 3) Evaluation trace: step through the IR semantics.
-#ir_exec_trace_view (graph (op := .add)), payload, input
+#ir_exec_trace_view (graph (op := Op.add)), payload, input
 ```
 
 In the graph view, node `2` depends on the input and the constant. The shape view lists the
@@ -322,7 +322,7 @@ node's output in node order:
 -- Evaluate all nodes so each displayed value can be matched
 -- to its parent values.
 #eval do
-  let g := graph (op := .add)
+  let g := graph (op := Op.add)
   match g.run payload input with
   | .ok outs =>
     for (vs, i) in outs.zipIdx do
@@ -344,10 +344,10 @@ incorrect addition. Shape checking addresses the failures that prevent this eval
 succeeding.
 
 The rewrite view compares addition with subtraction as a display example, not as a justified graph
-rewrite: `graph (op := .sub)` changes the mathematical operation. The side-by-side view locates the
-change but can't establish that the two graphs compute the same result. For an optimizer rewrite,
-the correctness statement must relate the source and destination semantics under its hypotheses,
-and the structural diff shows which nodes and payloads that statement has to cover.
+rewrite: `graph (op := Op.sub)` changes the mathematical operation. The side-by-side view locates
+the change but can't establish that the two graphs compute the same result. For an optimizer
+rewrite, the correctness statement must relate the source and destination semantics under its
+hypotheses, and the structural diff shows which nodes and payloads that statement has to cover.
 
 ## Shape Inference Errors
 
@@ -373,7 +373,7 @@ and stops at the first reference whose port its operator's input doesn't accept:
 -- Derived output ports, then the structural check of both
 -- graphs.
 #eval do
-  let g := graph (op := .add)
+  let g := graph (op := Op.add)
   let ports := g.nodes.toList.map Node.outsPretty
   IO.println s!"addition graph produces {ports}"
   match g.check with
@@ -422,14 +422,15 @@ def one32 : (ExecFloat.Binary 8 23) :=
 def qnan32 : (ExecFloat.Binary 8 23) :=
   ExecFloat.Binary.ofBits32 (0x7fc00000 : UInt32)
 
-#float32_view one32
-#float32_view (1 : (ExecFloat.Binary 8 23))
-#float32_view qnan32
-#float32_compare_view one32, qnan32
+#binary32_view one32
+#binary32_view (1 : (ExecFloat.Binary 8 23))
+#binary32_view qnan32
+#binary32_compare_view one32, qnan32
 
--- Compare a Float64 input to its Float32 rounding:
-#float32_round_view decimalTenth
-#float32_round_view third
+-- A Lean `Float` (binary64) beside its rounding to
+-- FloatLib's binary32, not to Lean's `Float32`:
+#binary32_round_view decimalTenth
+#binary32_round_view third
 ```
 
 The same sign, exponent and fraction fields that the viewer displays:
@@ -513,21 +514,21 @@ def seeds (id : Nat) : Option (FlatBox Float) :=
   if id = 0 then some inputBox else none
 
 def boxes : Array (Option (FlatBox Float)) :=
-  Op.runIBP (graph (op := .add)) payload seeds
+  Op.runIBP (graph (op := Op.add)) payload seeds
 
 def affine :
     Array (Option (FlatAffineBounds Float)) :=
-  Op.runCROWN (graph (op := .add)) payload
+  Op.runCROWN (graph (op := Op.add)) payload
     { inputId := 0, inputDim := 2 } seeds boxes inputBox
 
-#crown_view (graph (op := .add)), boxes, affine
+#crown_view (graph (op := Op.add)), boxes, affine
 
 -- Interval widths (`hi - lo`) are a
 -- "where did bounds blow up?" diagnostic.
-#bounds_tightness_view (graph (op := .add)), boxes
+#bounds_tightness_view (graph (op := Op.add)), boxes
 ```
 
-The engines run on the same `graph (op := .add)` as above, so a trace value and a bound refer to
+The engines run on the same `graph (op := Op.add)` as above, so a trace value and a bound refer to
 the same node id. `boxes` and `affine` are what the operator-graph engines `Op.runIBP` and
 `Op.runCROWN` compute from the input box. These values are diagnostic state, not a checked
 certificate. Adding the exact constant $`0.25` shifts $`[-1,1]` to $`[-0.75,1.25]` without changing
@@ -914,7 +915,7 @@ Four changes to try:
    from the same Lean value.
 2. Give the constant node another port shape. `#shape_infer_view` should then mark the addition,
    whose input doesn't accept the changed port. Restore the shape before continuing.
-3. Change `op := .add` to `op := .sub` in the rewrite view and inspect the changed operation tag
+3. Change `op := Op.add` to `op := Op.sub` in the rewrite view and inspect the changed operation tag
    instead of comparing raw record syntax.
 4. Compare `(1 : ExecFloat.Binary 8 23)` with a quiet NaN. The bit viewer should expose the
    exponent, fraction, and classification that ordinary decimal printing hides.
@@ -937,8 +938,8 @@ the view once its type is correct.
 These focused examples are useful when one artifact is the whole subject:
 
 - {src "TorchLeanExamples/DeepDives/Floats/Float32Semantics.lean"}[Float32 semantics]
-  pairs `#float32_view`, `#float32_compare_view`, and `#float32_round_view` with executable binary32
-  values.
+  pairs `#binary32_view`, `#binary32_compare_view`, and `#binary32_round_view` with executable
+  binary32 values.
 - {src "TorchLeanExamples/Verification/CROWNOpsWorkflow.lean"}[CROWN workflow]
   and
   {src "TorchLeanExamples/Verification/IBPWorkflow.lean"}[IBP workflow] provide real verifier states

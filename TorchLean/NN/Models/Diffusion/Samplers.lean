@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Lipschitz.TensorNorm
+public import TorchLean.NN.Robustness.TensorNorm
 public import TorchLean.NN.Models.Diffusion.ImageDDIM
 public import TorchLean.NN.Models.Diffusion.PFODE
 public import TorchLean.NN.Models.Diffusion.ReverseDDPM

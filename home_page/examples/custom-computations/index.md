@@ -17,6 +17,7 @@ a roundoff bound with one additional import.
 import TorchLean.NN.Kernel.Function
 import TorchLean.Tensor.Literal
 open TorchLean
+open TorchLean.Options.Words
 
 def square := fun (x : Float32) => x * x
 
@@ -38,10 +39,10 @@ devices:
 
 ```lean
 def onCpu : IO (Tensor Float32 [3]) :=
-  square.run input (device := .cpu)
+  square.run input (device := cpu)
 
 def onGpu : IO (Tensor Float32 [3]) :=
-  square.run input (device := .cuda)
+  square.run input (device := cuda)
 ```
 
 `onGpu` needs a CUDA or ROCm build with a visible GPU (the [GPU
@@ -70,7 +71,7 @@ def signedInput : Tensor Float32 [3] := [-2, 1, 3]
 -- [0.000000, 1.000000, 9.000000]
 
 def activationOnGpu : IO (Tensor Float32 [3]) :=
-  positiveSquare.run signedInput (device := .cuda)
+  positiveSquare.run signedInput (device := cuda)
 ```
 
 Only the selected branch is evaluated, on the CPU and in the generated kernel alike.
@@ -81,7 +82,7 @@ A parameter such as a slope is an ordinary argument of the Lean function:
 
 ```lean
 def activate (slope : Float32) (xs : Tensor Float32 [3])
-    (device : TorchLean.Backend.Device := .cpu) :
+    (device : TorchLean.Backend.Device := cpu) :
     IO (Tensor Float32 [3]) :=
   (fun x => if x < 0 then slope * x else x).run xs
     (device := device)
@@ -90,7 +91,7 @@ def activate (slope : Float32) (xs : Tensor Float32 [3])
 -- [-0.500000, 1.000000, 3.000000]
 ```
 
-With `device := .cuda`, `slope` enters the generated kernel. Captured scalars, unsigned indices and
+With `device := cuda`, `slope` enters the generated kernel. Captured scalars, unsigned indices and
 Boolean switches are uniform across entries: we evaluate them on the CPU and embed them in the GPU
 source, so changing one can require a new compilation (repeated calls with identical source reuse
 the native cache). A parameter that changes every training step can instead be read from an
@@ -101,7 +102,7 @@ input tensor in an indexed program.
 ```lean
 def blend (weight : Float32)
     (left right : Tensor Float32 [3])
-    (device : TorchLean.Backend.Device := .cpu) :
+    (device : TorchLean.Backend.Device := cpu) :
     IO (Tensor Float32 [3]) :=
   (fun x y => weight * x + (1 - weight) * y).zipWith
     left right (device := device)
@@ -140,7 +141,7 @@ def inputs : TensorPack Float32 [[3], [3]] :=
 
 `read 0 i` and `read 1 i` read the two inputs at the flat index `i`, in row-major order with the
 last axis changing fastest, and every read is bounds-checked. The output shape `[3]` is an argument
-of `run`, and `device := .cuda` runs the same program on the GPU. Bounded folds keep the sequential
+of `run`, and `device := cuda` runs the same program on the GPU. Bounded folds keep the sequential
 accumulation order of the source.
 
 ## Reductions
@@ -160,7 +161,7 @@ def rowSum (width : UInt64) : Kernel.Program Float32 :=
 -- [6.000000, 15.000000]
 
 def rowsOnGpu : IO (Tensor Float32 [2]) :=
-  (rowSum 3).run (.singleton matrix) [2] (device := .cuda)
+  (rowSum 3).run (.singleton matrix) [2] (device := cuda)
 ```
 
 `width` is both the row stride and the number of steps, so the same definition serves any width.
@@ -209,14 +210,14 @@ def power {α : Type} [One α] [Mul α] (x : α) : Nat → α
   | n + 1 => power x n * x
 
 def powers (depth : UInt64) (input : Tensor Float32 [3])
-    (device : TorchLean.Backend.Device := .cpu) : IO (Tensor Float32 [3]) :=
+    (device : TorchLean.Backend.Device := cpu) : IO (Tensor Float32 [3]) :=
   (fun x => power x depth.toNat).run input (device := device)
 
 #eval powers 3 input
 -- [1.000000, 8.000000, 27.000000]
 ```
 
-With `device := .cuda` the same definition runs on the GPU: the frontend reads Lean's equations for
+With `device := cuda` the same definition runs on the GPU: the frontend reads Lean's equations for
 `power` at zero and at a successor, derives an ordered loop, and checks a proof that the loop agrees
 with `power`. The generated program does not grow with the depth. Output entries run independently,
 and the multiplications within one entry stay sequential.
@@ -354,7 +355,7 @@ def squareWide := fun (x : Wide) => x * x
 def wideInput : Tensor Wide [2] := [3, 5]
 
 def wideOnGpu : IO (Tensor Wide [2]) :=
-  squareWide.run wideInput (device := .cuda)
+  squareWide.run wideInput (device := cuda)
 
 #eval do
   let output ← squareWide.run wideInput
@@ -458,7 +459,7 @@ differentiated:
 -- [0.000000, 2.000000, 6.000000]
 
 def activationGradientOnGpu :=
-  positiveSquare.run signedInput (device := .cuda) (grad := true)
+  positiveSquare.run signedInput (device := cuda) (grad := true)
 ```
 
 Only the selected branch is recorded, so an unused branch can't introduce an invalid division or
@@ -494,7 +495,7 @@ binary64, and configured binary types keep their complete words. A binary128 gra
 same way:
 
 ```lean
-def wideGradientOnGpu := squareWide.run wideInput (device := .cuda) (grad := true)
+def wideGradientOnGpu := squareWide.run wideInput (device := cuda) (grad := true)
 ```
 
 Configured GPU recording supports addition, subtraction, multiplication, division, negation and the
@@ -552,7 +553,7 @@ command also declares:
 | `gate.derivative_x`, `gate.derivative_y` | The declared derivatives, at every scalar. One argument gives `f.derivative`, and `f.vjp`, the same rule as a `VJPOp`. |
 | `gate.kernel α` | The GPU program with its proof (`Kernel.Elementwise`) and its derived gradient and tangent kernels, or the reason there is none. `Kernel.Expr.map_gradient_eq_adjoint` proves over the reals that the gradient kernel computes the adjoint of the derivative wherever the program's real reading is regular (no zero divisor, no tie in a comparison). |
 | `gate.op scalar s`, `gate.register env scalar s kernel` | The IR operator `Op.custom` and the environment that runs it by the program of a certified kernel, for graphs written by hand and for saved graphs loaded by `Artifact.load` or `FlowArtifact.load` with that environment. A recorded graph holds the operators of the body. |
-| `softsign.mixedError` | The `roundoff` bound in every IEEE format, registered for the analysis, in a file that imports `TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp`. |
+| `softsign.mixedError` | The `roundoff` bound in every IEEE format, registered for the analysis, in a file that imports `TorchLean.Verify.Roundoff.Analysis.CustomOp`. |
 
 The layers go into a model like any other:
 
@@ -610,7 +611,7 @@ That adds `cube.hasDerivAt`, the theorem
 `Mathlib.Analysis.Calculus.Deriv.Mul`. A formula with no derivative at some point, such as
 `Algebraic.abs x` at `0`, has no such proof.
 
-With `TorchLean.Verify.RuntimeApprox.Roundoff.CustomOp` imported, the same `custom_op softsign`
+With `TorchLean.Verify.Roundoff.Analysis.CustomOp` imported, the same `custom_op softsign`
 declares `softsign.mixedError`. For finite `x` whose `1 + |x|` and result don't overflow, it states
 that `softsign x` is finite and within relative error `(1 + u) * u / (1 - u) + u` of
 `x / (1 + |x|)`, plus the format's underflow error, where `u` is its unit roundoff.
@@ -620,7 +621,7 @@ information message that starts with `custom_op: no`. The GPU kernel is always d
 that holds either the program or the reason there is none. Take
 `custom_op swish (x : α) : α := x * Context.sigmoid x`: it records on the tape, but the kernel
 language has no sigmoid, so `swish.kernel Float32` holds an error and
-`swish.run x (device := .cuda)` fails with it. A body that branches on its argument, as
+`swish.run x (device := cuda)` fails with it. A body that branches on its argument, as
 `if x < 0 then x / (1 - x) else x / (1 + x)` does, records on one scalar and runs entry by entry,
 which the command reports. On the GPU each entry's branch synchronizes to Lean.
 

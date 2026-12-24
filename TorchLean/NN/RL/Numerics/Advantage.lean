@@ -10,34 +10,25 @@ public import TorchLean.NN.RL.Numerics.Returns
 public import TorchLean.Tensor.LinearAlgebra.Algorithms
 
 /-!
-# Checked TD Residuals, GAE and Advantage Normalization
+# Checked TD Residuals
 
-This module holds the advantage estimation that runs on top of the checked discounted backup, in
-any configured FloatLib binary format: TD residuals, fixed-horizon $\operatorname{GAE}(\lambda)$
-and z-score normalization. The TD residual and GAE are the `RL.LabelledArithmetic` programs that
-also define their `RL` specs, run in the checked arithmetic `arithmeticWithSub`, so they perform
-the same operations in the same order and check every result. The z-score normalization checks the
-entries it returns.
+This module holds the TD residual on top of the checked discounted backup, in any configured
+FloatLib binary format. It is the `RL.LabelledArithmetic` program that also defines
+`RL.tdResidual`, run in the checked arithmetic `arithmeticWithSub`, so it performs the same
+operations in the same order and checks every result.
 
-The residual is the TD error (6.5) of Sutton and Barto, which the GAE paper writes $\delta^V_t$,
-and `gae` is that paper's eq. (16) cut off at the horizon. In an IEEE format,
+The residual is the TD error (6.5) of Sutton and Barto. In an IEEE format,
 `RL.Checked.toReal_of_tdResidual` gives the real value of a successful residual with each operation
-rounded once. No theorem covers `gae` or `normalizeZScore`.
+rounded once.
 
 ## Main declarations
 
 * `arithmeticWithSub`: the checked arithmetic with the difference.
 * `tdResidual` and `tdResidual_eq_ok`: the checked TD residual, and the finiteness and
   `TorchLean.RL.tdResidual` equation of a successful run.
-* `gae`: checked $\operatorname{GAE}(\lambda)$ with separate
-  termination and boundary masks.
-* `normalizeZScore`: checked z-score normalization of advantages.
 
-References:
-- Sutton and Barto, *Reinforcement Learning: An Introduction* (2nd ed., MIT Press, 2018),
-  Section 6.1, eq. (6.5): http://incompleteideas.net/book/the-book-2nd.html
-- Schulman et al., "High-Dimensional Continuous Control Using Generalized Advantage Estimation"
-  (2015), ICLR 2016, Section 3 and eq. (16): https://arxiv.org/abs/1506.02438
+Reference: Sutton and Barto, *Reinforcement Learning: An Introduction* (2nd ed., MIT Press, 2018),
+Section 6.1, eq. (6.5): http://incompleteideas.net/book/the-book-2nd.html
 -/
 
 @[expose] public section
@@ -138,39 +129,6 @@ theorem tdResidual_eq_ok
       · simpa [out0, htargetEq] using hout0
       · rw [hout, RL.tdResidual, ← htargetEq]
         rfl
-
-/--
-`RL.gae` in the checked arithmetic, performing its operations in the same order with every result
-checked, as the routine `"gae"`. `terminated[t]` drops the bootstrap value `nextValues[t]` and
-`boundaries[t]` stops the recursion from reading step `t + 1`, so a time-limit truncation sets only
-`boundaries[t]`. Terms that a mask discards are never computed, so they cannot fail a check.
--/
-def gae
-    [ExecFloat.Backend.PolicyFor (Configured.Family format code plan)]
-    [ExecFloat.Add (Configured.Family format code plan)]
-    [ExecFloat.Mul (Configured.Family format code plan)]
-    [ExecFloat.Sub (Configured.Family format code plan)]
-    {n : Nat}
-    (gamma lam : Value)
-    (rewards values nextValues : Tensor Value [n])
-    (terminated boundaries : Tensor Bool [n]) :
-    Except String (Tensor Value [n]) :=
-  arithmeticWithSub.gae gamma lam rewards values nextValues terminated boundaries
-
-/--
-`Tensor.normalizeZscore x`, the population z-score, when every entry of it is finite, otherwise
-an error. When the largest magnitude of the centered entries is not positive the spec returns the
-centered vector, which is checked the same way.
--/
-def normalizeZScore {n : Nat}
-    (x : Tensor Value [n]) :
-    Except String (Tensor Value [n]) := do
-  let y : Tensor Value [n] :=
-    Tensor.normalizeZscore (α := Value) x
-  if y.all Binary.isFinite then
-    .ok y
-  else
-    .error "RL numerics: normalizeZScore produced a non-finite entry."
 
 
 end Checked

@@ -42,8 +42,8 @@ permutations. We'll state the property for every real vector and every permutati
 about the graph's Lean semantics.
 
 From the TorchLean checkout, install the Python package with
-`python -m pip install -e python` and build the checker once with
-`scripts/lake.sh build verify`. Then pass the function and its tensor arguments
+`python -m pip install -e languages/python` and build the checker once with
+`scripts/lake.sh build torchlean_check`. Then pass the function and its tensor arguments
 to `torchlean.verify`. Capture and translation happen inside that call, with no file to export
 first.
 
@@ -197,7 +197,7 @@ report = torchlean.verify(
 
 `SumSquares.artifact` contains the captured operations, shapes, types and constants.
 `SumSquares.program` is `SumSquares.artifact.program`. The file proves artifact decoding and
-`Program.check .reference`, which checks the program's dependencies, shapes, types and interface.
+`Program.check` at the reference runtime (`IR.Program.Machine.reference`), which checks the program's dependencies, shapes, types and interface.
 Lean checks those proofs when we open the module or compile it:
 
 ```bash
@@ -363,13 +363,13 @@ import TorchLean.NN.JAX
 open TorchLean
 
 /-- The outputs of the flow of an exported document, run on the document's arguments. -/
-def runExport (document : Lean.Json) : IO (List (IR.Program.Value .reference)) := do
+def runExport (document : Lean.Json) : IO (List (IR.Program.Value IR.Program.Machine.reference)) := do
   let (flow, fuel) ← IO.ofExcept (JAX.load document)
   -- The arguments are typed tensor values, loaded from their exact interchange words.
-  let arguments ← IO.ofExcept (IR.loadArguments .reference document)
+  let arguments ← IO.ofExcept (IR.loadArguments IR.Program.Machine.reference document)
   -- `run {}` also returns the conversion flags of the run.
   let (outputs, _flags) ← IO.ofExcept
-    ((flow.eval (IR.Flow.programs .reference) fuel arguments.toList).run {})
+    ((flow.eval (IR.Flow.programs IR.Program.Machine.reference) fuel arguments.toList).run {})
   pure outputs
 ```
 
@@ -516,7 +516,7 @@ correctly rounded, as long as the sum computed in that order is finite. A finite
 guarantee that for every order, and the bound's constant grows with the tree's depth. So we can
 state the bound of a sum at the tree the backend actually used, which `TorchLean.Reveal` can
 record. The
-[package README](https://github.com/lean-dojo/TorchLean/blob/main/python/README.md#stablehlo)
+[package README](https://github.com/lean-dojo/TorchLean/blob/main/languages/python/README.md#stablehlo)
 lists every operation of the specification with the IR operators it becomes or the reason it is
 refused, and the commands that get a module out of each producer. The guide's
 [StableHLO chapter]({{ '/blueprint/PyTorch-JAX-and-StableHLO/StableHLO/' | relative_url }})
@@ -527,7 +527,7 @@ covers the import in more depth.
 The hand-written weights above keep the graph small. To use the same interface with learned
 weights, we can measure accuracy on test data at several precisions and then state a separate
 mathematical property of the imported computation. Run the MNIST companion from the checkout after
-`scripts/lake.sh build verify TorchLean.Verify.Robustness.LipschitzCertified`, which
+`scripts/lake.sh build verify TorchLean.NN.Robustness.LipschitzCertified`, which
 builds `verify` and the module its Lean proofs import. `uv run` installs the script's
 declared JAX and NumPy versions.
 Use a fresh output directory for each run:

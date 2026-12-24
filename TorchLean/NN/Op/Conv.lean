@@ -7,11 +7,13 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.FDeriv.PullbackTensor
+public import TorchLean.NN.Op.Adjoint
 public import TorchLean.Tensor.Movement.BroadcastAdjoint
 public import TorchLean.Tensor.Op.Cert
 public import TorchLean.Tensor.Op.Table.Conv
 public import TorchLean.Tensor.Window
 public import TorchLean.Tensor.Layers.Conv.Window
+public import TorchLean.NN.IR.Order
 
 /-!
 # The derivatives of `Op.conv` and `Op.convTranspose`
@@ -19,11 +21,13 @@ public import TorchLean.Tensor.Layers.Conv.Window
 We prove that the stored backward of `Op.conv` and of `Op.convTranspose` is the adjoint of the
 derivative of the forward. We expand each forward, a window sum bilinear in the input and the kernel
 plus the broadcast bias, and each stored gradient into sums over pairs of coordinates in an index
-relation (`Tensor.convRel` and the others), and we show that the relations agree. This gives
+relation (`Tensor.convRel` and the others), each the iteration space of one loop nest, with
+`sum_mul_sum_ite_eq_sum_ite`. We show that the relations agree, and the transpose identities
 `Tensor.inner_conv_eq_inner_convBackwardWeight`, `Tensor.inner_conv_eq_inner_convBackwardInput` and
-their `convTranspose` counterparts. With `O` and `I` the kernel's output and input features and `C`
-the input's features, we prove the identities of `conv` at every valid geometry
-(`Shape.ConvDims.Valid`), the kernel identity of `convTranspose` where `groups ≤ 1`,
+their `convTranspose` counterparts are then instances of `Tensor.inner_eq_of_reads` and
+`Tensor.inner_eq_of_reads_right` (`TorchLean.NN.Op.Adjoint`). With `O` and `I` the kernel's output
+and input features and `C` the input's features, we prove the identities of `conv` at every valid
+geometry (`Shape.ConvDims.Valid`), the kernel identity of `convTranspose` where `groups ≤ 1`,
 `0 < I / groups`, `I = 0` or `C = 0`, and its input identity where `groups ≤ 1`, `0 < C / groups`
 with `C / groups = I / groups`, or `C = 0`. These conditions are sufficient, not exact. The other
 identities of `convTranspose` need no hypothesis.
@@ -37,14 +41,14 @@ and all three inputs of `convTranspose` under the hypotheses above, and all thre
 `convTranspose` on the range that `Op.check` accepts.
 
 The expansion `Tensor.convWith_eq_sum` and the bilinear map `Tensor.convWithCLM` are those of the
-total convolution `convWith` in the left fold, at every geometry, valid or not. `conv_eq_sum` and
-`convCLM` are their cases at a valid geometry. With them, `Conv.hasFDerivAt_forwardWith_input` and
+total convolution `convWith` in the left fold, at every geometry, valid or not; the map is
+`Tensor.clm₂OfReads` of the relation, as `convTransposeCLM` is. `conv_eq_sum` and `convCLM` are
+their cases at a valid geometry. With them, `Conv.hasFDerivAt_forwardWith_input` and
 `Conv.fderiv_forwardWith_input` state at every geometry that the derivative of `Conv.forwardWith`
 in its input, with the kernel and bias fixed, sends a variation to the same convolution of it with
-zero bias. `Conv.hasFDerivAt_forward_input` and `Conv.fderiv_forward_input` are their cases for
-`Conv.forward` at a valid geometry. `Conv.fderiv_mapLeading_forwardWith_input` and
-`Conv.fderiv_mapLeading_forward_input` state the same of the convolution mapped over any leading
-shape in front of its batch axis (`Tensor.mapLeading`), which may have no axis or several.
+zero bias. `Conv.fderiv_mapLeading_forwardWith_input` states the same of the convolution mapped
+over any leading shape in front of its batch axis (`Tensor.mapLeading`), which may have no axis or
+several.
 -/
 
 @[expose] public section
@@ -93,13 +97,6 @@ private theorem forall_fin_add_two {r : Nat} {P : Fin (r + 2) → Prop} :
 namespace Tensor
 
 variable {s t : Shape} {r : Nat}
-
-/-- A sum of an indicator over a type on which the indicated set has at most one point is the
-indicator of its nonemptiness. -/
-private theorem sum_ite_exists {ι : Type*} [Fintype ι] (P : ι → Prop) [DecidablePred P]
-    {_ : Decidable (∃ i, P i)} (a : ℝ) (h : ∀ i j, P i → P j → i = j) :
-    ∑ i, (if P i then a else 0) = if ∃ i, P i then a else 0 := by
-  convert Fintype.sum_ite_eq_ite_exists P h a
 
 /-- A left fold adding a function of the coordinates of `W` in row-major order is the sum of the
 function. -/
@@ -153,20 +150,14 @@ private theorem sum_ite_getPositionsOrZero_mul {W : Shape} {n m : Nat}
     (h : ∀ q q', (∀ p, I q p = I q' p) → (∀ p, J q p = J q' p) → q = q') :
     ∑ q, (if P q then getPositionsOrZero u e₁ (I q) * getPositionsOrZero v e₂ (J q) else 0) =
       ∑ a, ∑ b, if R a b then u a * v b else 0 := by
-  have hq :
-      ∀ q, (if P q then getPositionsOrZero u e₁ (I q) * getPositionsOrZero v e₂ (J q) else 0) =
-      ∑ a, ∑ b, if (P q ∧ ∀ p, Shape.Coord.index a (e₁ p).val = I q p) ∧
-        ∀ p, Shape.Coord.index b (e₂ p).val = J q p then u a * v b else 0 := fun q => by
-    rw [getPositionsOrZero_eq_sum u, getPositionsOrZero_eq_sum v]
-    by_cases hP : P q
-    · simp only [hP, ↓reduceIte, true_and, Finset.sum_mul_sum, ite_zero_mul_ite_zero]
-    · simp only [hP, ↓reduceIte, false_and, Finset.sum_const_zero]
-  simp only [hq, hR]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun a _ => ?_
-  rw [Finset.sum_comm]
-  exact Finset.sum_congr rfl fun b _ => sum_ite_exists _ _ fun q q' hq hq' =>
-    h q q' (fun p => (hq.1.2 p).symm.trans (hq'.1.2 p)) fun p => (hq.2 p).symm.trans (hq'.2 p)
+  refine Eq.trans (Finset.sum_congr rfl fun q _ => ?_) (sum_mul_sum_ite_eq_sum_ite
+    (decP := fun _ _ => inferInstance) (decP' := fun _ _ => inferInstance) hR
+    (fun q q' a b ha hb ha' hb' => h q q' (fun p => (ha.2 p).symm.trans (ha'.2 p))
+      fun p => (hb p).symm.trans (hb' p)) u v)
+  rw [getPositionsOrZero_eq_sum u, getPositionsOrZero_eq_sum v]
+  by_cases hP : P q
+  · simp only [hP, true_and, ↓reduceIte]
+  · simp only [hP, false_and, ↓reduceIte, Finset.sum_const_zero, zero_mul]
 
 /-- `convInput` is the sum of the entries at the input coordinates the window cell reads. -/
 theorem convInput_eq_sum (x : Tensor ℝ s) (dims : Shape.ConvDims s t r)
@@ -231,26 +222,14 @@ theorem convWith_eq_sum (x : Tensor ℝ s) (w : Tensor ℝ t) (dims : Shape.Conv
   dsimp only [ConvSchedule.entry]
   rw [foldl_add_unlinearize (fun k => convInput x dims stride padLow padHigh
     inputDilation dilation groups batchGroups o k * w (dims.kernelCoord (dims.outFeature o) k))]
-  have hk : ∀ k, convInput x dims stride padLow padHigh inputDilation dilation groups batchGroups
-      o k * w (dims.kernelCoord (dims.outFeature o) k) = ∑ c, ∑ w', if
-        ((∀ p, dims.isInputAligned stride padLow padHigh inputDilation dilation batchGroups o k p =
-            true) ∧
-          ∀ p, Shape.Coord.index c (dims.input p).val =
-            dims.inputIndex stride padLow padHigh inputDilation dilation groups batchGroups o k p) ∧
-        ∀ p, Shape.Coord.index w' (dims.kernel p).val =
-          Shape.Coord.index (dims.kernelCoord (dims.outFeature o) k) (dims.kernel p).val
-        then x c * w w' else 0 := fun k => by
-    rw [convInput_eq_sum, apply_eq_sum_ite w dims.kernel (dims.kernelCoord _ k), Finset.sum_mul_sum]
-    simp only [ite_zero_mul_ite_zero]
-  simp only [hk]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun c _ => ?_
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun w' _ => ?_
-  refine sum_ite_exists _ _ fun k k' hk hk' => Shape.Coord.ext_index fun q hq => ?_
+  -- Each window cell `k` reads the input and the kernel, and the kernel read determines `k`.
+  refine Eq.trans (Finset.sum_congr rfl fun k _ => by
+      rw [convInput_eq_sum, apply_eq_sum_ite w dims.kernel (dims.kernelCoord _ k)])
+    (sum_mul_sum_ite_eq_sum_ite (fun _ _ => Iff.rfl) (fun k k' _ _ _ hk _ hk' =>
+      Shape.Coord.ext_index fun q hq => ?_) x w)
   rw [Shape.rank_convWindow] at hq
-  have h1 := hk.2 ⟨q + 1, by omega⟩
-  have h2 := hk'.2 ⟨q + 1, by omega⟩
+  have h1 := hk ⟨q + 1, by omega⟩
+  have h2 := hk' ⟨q + 1, by omega⟩
   simp only [Shape.ConvDims.kernelCoord, Shape.Coord.index_ofPositions] at h1 h2
   omega
 
@@ -289,11 +268,6 @@ namespace Tensor
 variable {s t : Shape} {r : Nat}
 
 open Shape.ConvDims (val_output)
-
-/-- Three nested sums in reverse order. -/
-private theorem sum_comm_three {A B C : Type*} [Fintype A] [Fintype B] [Fintype C]
-    (F : A → B → C → ℝ) : ∑ a, ∑ b, ∑ c, F a b c = ∑ c, ∑ b, ∑ a, F a b c := by
-  rw [Finset.sum_comm, Finset.sum_congr rfl fun b _ => Finset.sum_comm, Finset.sum_comm]
 
 /-- The relation of the weight gradient of `conv`: at the kernel coordinate `w`, some cell of
 the output's batch and spatial window reads the input coordinate `c` against the output coordinate
@@ -433,14 +407,11 @@ theorem inner_conv_eq_inner_convBackwardWeight (x : Tensor ℝ s) (w : Tensor �
     (δ : Tensor ℝ (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
     ⟪conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid, δ⟫ =
       ⟪w, convBackwardWeight x dims stride padLow padHigh inputDilation dilation groups batchGroups
-        valid δ⟫ := by
-  rw [Tensor.inner_eq_sum, Tensor.inner_eq_sum]
-  simp only [conv_eq_sum, convBackwardWeight_eq_sum, Finset.sum_mul, Finset.mul_sum]
-  refine Eq.trans ?_ (sum_comm_three _).symm
-  refine Finset.sum_congr rfl fun o _ => Finset.sum_congr rfl fun c _ =>
-    Finset.sum_congr rfl fun w' _ => ?_
-  rw [convRel_iff_convBackwardWeightRel]
-  split_ifs <;> ring
+        valid δ⟫ :=
+  inner_eq_of_reads_right (fun w o => conv_eq_sum x w dims stride padLow padHigh inputDilation
+      dilation groups batchGroups valid o)
+    (convBackwardWeight_eq_sum x dims stride padLow padHigh inputDilation dilation groups
+      batchGroups valid) (fun _ _ _ => convRel_iff_convBackwardWeightRel) w δ
 
 /-- A nonzero sliding window output extent has a nonzero stride. -/
 private theorem stride_ne_zero_of_lt {n k st d pl ph i : Nat}
@@ -677,15 +648,13 @@ theorem inner_conv_eq_inner_convBackwardInput (x : Tensor ℝ s) (w : Tensor ℝ
     (δ : Tensor ℝ (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups)) :
     ⟪conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid, δ⟫ =
       ⟪x, convBackwardInput w dims stride padLow padHigh inputDilation dilation groups batchGroups
-        valid δ⟫ := by
-  rw [Tensor.inner_eq_sum, Tensor.inner_eq_sum]
-  simp only [conv_eq_sum, convBackwardInput_eq_sum, Finset.sum_mul, Finset.mul_sum]
-  refine Eq.trans Finset.sum_comm ?_
-  refine Finset.sum_congr rfl fun c _ => Finset.sum_congr rfl fun o _ =>
-    Finset.sum_congr rfl fun w' _ => ?_
-  rw [convRel_iff_convBackwardInputRel ((Nat.eq_zero_or_pos _).symm.imp_left fun h =>
-    Nat.div_pos (Nat.le_of_dvd h valid.groups_dvd) valid.groups_pos)]
-  split_ifs <;> ring
+        valid δ⟫ :=
+  inner_eq_of_reads (fun x o => conv_eq_sum x w dims stride padLow padHigh inputDilation dilation
+      groups batchGroups valid o)
+    (convBackwardInput_eq_sum w dims stride padLow padHigh inputDilation dilation groups
+      batchGroups valid)
+    (fun _ _ _ => convRel_iff_convBackwardInputRel ((Nat.eq_zero_or_pos _).symm.imp_left fun h =>
+      Nat.div_pos (Nat.le_of_dvd h valid.groups_dvd) valid.groups_pos)) x δ
 
 end Tensor
 
@@ -766,40 +735,27 @@ open Classical in
 theorem convTranspose_eq_sum (x : Tensor ℝ s) (w : Tensor ℝ t) (dims : Shape.ConvDims s t r)
     (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat)
     (o : (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups).Coord) :
-    convTranspose x w dims stride padLow padHigh outputPadding dilation groups o =
+    (convTranspose x w dims stride padLow padHigh outputPadding dilation groups) o =
       ∑ c, ∑ w', if convTransposeRel dims stride padLow padHigh outputPadding dilation groups o c
         w' then x c * w w' else 0 := by
   rw [convTranspose_apply, foldl_add_unlinearize (fun k => convTransposeInput x dims stride
     padLow padHigh outputPadding dilation groups o k * w (convTransposeKernel dims o k))]
-  have hk : ∀ k, convTransposeInput x dims stride padLow padHigh outputPadding dilation groups o
-      k * w (convTransposeKernel dims o k) = ∑ c, ∑ w', if
-        ((∀ p, isConvTransposeAligned dims stride padLow padHigh outputPadding dilation groups o k
-            p = true) ∧
-          ∀ p, Shape.Coord.index c (dims.input p).val =
-            convTransposeIndex dims stride padLow padHigh outputPadding dilation groups o k p) ∧
-        ∀ p, Shape.Coord.index w' (dims.kernel p).val =
-          Shape.Coord.index (convTransposeKernel dims o k) (dims.kernel p).val
-        then x c * w w' else 0 := fun k => by
-    rw [convTransposeInput_eq_sum, apply_eq_sum_ite w dims.kernel (convTransposeKernel dims o k),
-      Finset.sum_mul_sum]
-    simp only [ite_zero_mul_ite_zero]
-  simp only [hk]
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun c _ => ?_
-  rw [Finset.sum_comm]
-  refine Finset.sum_congr rfl fun w' _ => ?_
-  refine sum_ite_exists _ _ fun k k' hk hk' => Shape.Coord.ext_index fun n hn => ?_
+  -- Each window cell `k` reads the input and the kernel, and the kernel read determines `k`.
+  refine Eq.trans (Finset.sum_congr rfl fun k _ => by
+      rw [convTransposeInput_eq_sum, apply_eq_sum_ite w dims.kernel (convTransposeKernel dims o k)])
+    (sum_mul_sum_ite_eq_sum_ite (fun _ _ => Iff.rfl) (fun k k' _ _ _ hk _ hk' =>
+      Shape.Coord.ext_index fun n hn => ?_) x w)
   rw [rank_convTransposeWindow] at hn
   match n, hn with
   | 0, _ =>
-    have h1 := hk.2 ⟨1, by omega⟩
-    have h2 := hk'.2 ⟨1, by omega⟩
+    have h1 := hk ⟨1, by omega⟩
+    have h2 := hk' ⟨1, by omega⟩
     simp only [convTransposeKernel, Shape.Coord.index_ofPositions] at h1 h2
     show k.1.val = k'.1.val
     omega
   | j + 1, hj =>
-    have h1 := hk.2 ⟨j + 2, by omega⟩
-    have h2 := hk'.2 ⟨j + 2, by omega⟩
+    have h1 := hk ⟨j + 2, by omega⟩
+    have h2 := hk' ⟨j + 2, by omega⟩
     simp only [convTransposeKernel, Shape.Coord.index_ofPositions] at h1 h2
     omega
 
@@ -1189,15 +1145,11 @@ theorem inner_convTranspose_eq_inner_convTransposeBackwardWeight (x : Tensor ℝ
     (δ : Tensor ℝ (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups)) :
     ⟪convTranspose x w dims stride padLow padHigh outputPadding dilation groups, δ⟫ =
       ⟪w, convTransposeBackwardWeight x dims stride padLow padHigh outputPadding dilation groups
-        δ⟫ := by
-  rw [Tensor.inner_eq_sum, Tensor.inner_eq_sum]
-  simp only [convTranspose_eq_sum, convTransposeBackwardWeight_eq_sum, Finset.sum_mul,
-    Finset.mul_sum]
-  refine Eq.trans ?_ (sum_comm_three _).symm
-  refine Finset.sum_congr rfl fun o _ => Finset.sum_congr rfl fun c _ =>
-    Finset.sum_congr rfl fun w' _ => ?_
-  rw [convTransposeRel_iff_convTransposeBackwardWeightRel hI]
-  split_ifs <;> ring
+        δ⟫ :=
+  inner_eq_of_reads_right (fun w o => convTranspose_eq_sum x w dims stride padLow padHigh
+      outputPadding dilation groups o)
+    (convTransposeBackwardWeight_eq_sum x dims stride padLow padHigh outputPadding dilation groups)
+    (fun _ _ _ => convTransposeRel_iff_convTransposeBackwardWeightRel hI) w δ
 
 /-- Where `groups` is at most one, or the input and the kernel have the same positive number of
 input features per group, or the input has no features, the input gradient of `convTranspose` is
@@ -1212,15 +1164,15 @@ theorem inner_convTranspose_eq_inner_convTransposeBackwardInput (x : Tensor ℝ 
     (δ : Tensor ℝ (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups)) :
     ⟪convTranspose x w dims stride padLow padHigh outputPadding dilation groups, δ⟫ =
       ⟪x, convTransposeBackwardInput w dims stride padLow padHigh outputPadding dilation groups
-        δ⟫ := by
-  rw [Tensor.inner_eq_sum, Tensor.inner_eq_sum]
-  simp only [convTranspose_eq_sum, convTransposeBackwardInput_eq_sum, Finset.sum_mul,
-    Finset.mul_sum]
-  refine Eq.trans Finset.sum_comm ?_
-  refine Finset.sum_congr rfl fun c _ => Eq.trans Finset.sum_comm ?_
-  refine Finset.sum_congr rfl fun w' _ => Finset.sum_congr rfl fun o _ => ?_
-  rw [convTransposeRel_iff_convTransposeBackwardInputRel hC]
-  split_ifs <;> ring
+        δ⟫ :=
+  -- The stored input gradient sums over the kernel coordinate first.
+  inner_eq_of_reads (R' := fun c o w' => convTransposeBackwardInputRel dims stride padLow padHigh
+      outputPadding dilation groups c w' o)
+    (fun x o => convTranspose_eq_sum x w dims stride padLow padHigh outputPadding dilation groups o)
+    (fun δ c => (convTransposeBackwardInput_eq_sum w dims stride padLow padHigh outputPadding
+      dilation groups δ c).trans <| Finset.sum_comm.trans <| Finset.sum_congr rfl fun _ _ =>
+        Finset.sum_congr rfl fun _ _ => by rw [mul_comm])
+    (fun _ _ _ => convTransposeRel_iff_convTransposeBackwardInputRel hC) x δ
 
 /-- Summing over every axis but `d` and casting to a vector of length `n` is the reduction
 `broadcastBackward` of the broadcast of such vectors along `d`. -/
@@ -1233,27 +1185,18 @@ theorem castShape_reduce_otherAxes_eq_broadcastBackward {S : Shape} (d : Fin S.r
     (List.cons.inj (h.symm.trans (Shape.eraseAxes_otherAxes_singleton S d))).1
   exact reduce_otherAxes_eq_broadcastBackward d δ
 
+open Classical in
 /-- `convWith` in the left fold as a continuous bilinear map of the input and the kernel, at any
-geometry, valid or not. -/
+geometry, valid or not: it reads them through `convRel` (`convWith_eq_sum`). -/
 noncomputable def convWithCLM (dims : Shape.ConvDims s t r)
     (stride padLow padHigh inputDilation dilation : Fin r → Nat) (groups batchGroups : Nat) :
     Tensor ℝ s →L[ℝ] Tensor ℝ t →L[ℝ]
       Tensor ℝ (s.conv t dims stride padLow padHigh inputDilation dilation batchGroups) :=
-  LinearMap.toContinuousLinearMap <| LinearMap.toContinuousLinearMap.toLinearMap ∘ₗ LinearMap.mk₂ ℝ
-      (fun x w => convWith x w dims stride padLow padHigh inputDilation dilation groups batchGroups
-        ConvSchedule.leftFold.entry)
-      (fun x x' w => Tensor.ext fun o => by
-        simp only [convWith_eq_sum, Tensor.add_apply, ← Finset.sum_add_distrib]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun a x w => Tensor.ext fun o => by
-        simp only [convWith_eq_sum, Tensor.smul_apply, smul_eq_mul, Finset.mul_sum]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun x w w' => Tensor.ext fun o => by
-        simp only [convWith_eq_sum, Tensor.add_apply, ← Finset.sum_add_distrib]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun a x w => Tensor.ext fun o => by
-        simp only [convWith_eq_sum, Tensor.smul_apply, smul_eq_mul, Finset.mul_sum]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
+  clm₂OfReads (fun x w => convWith x w dims stride padLow padHigh inputDilation dilation groups
+      batchGroups ConvSchedule.leftFold.entry)
+    (convRel dims stride padLow padHigh inputDilation dilation groups batchGroups)
+    fun x w => convWith_eq_sum x w dims stride padLow padHigh inputDilation dilation groups
+      batchGroups
 
 /-- `convWithCLM` applied to an input and a kernel is their `convWith` in the left fold. -/
 @[simp] theorem convWithCLM_apply (dims : Shape.ConvDims s t r)
@@ -1285,25 +1228,17 @@ noncomputable def convCLM (dims : Shape.ConvDims s t r)
       conv x w dims stride padLow padHigh inputDilation dilation groups batchGroups valid :=
   rfl
 
-/-- `convTranspose` as a continuous bilinear map of the input and the kernel. -/
+open Classical in
+/-- `convTranspose` as a continuous bilinear map of the input and the kernel, at every geometry: it
+reads them through `convTransposeRel` (`convTranspose_eq_sum`). -/
 noncomputable def convTransposeCLM (dims : Shape.ConvDims s t r)
     (stride padLow padHigh outputPadding dilation : Fin r → Nat) (groups : Nat) :
     Tensor ℝ s →L[ℝ] Tensor ℝ t →L[ℝ]
       Tensor ℝ (s.convTranspose t dims stride padLow padHigh outputPadding dilation groups) :=
-  LinearMap.toContinuousLinearMap <| LinearMap.toContinuousLinearMap.toLinearMap ∘ₗ LinearMap.mk₂ ℝ
-      (fun x w => convTranspose x w dims stride padLow padHigh outputPadding dilation groups)
-      (fun x x' w => Tensor.ext fun o => by
-        simp only [convTranspose_eq_sum, Tensor.add_apply, ← Finset.sum_add_distrib]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun a x w => Tensor.ext fun o => by
-        simp only [convTranspose_eq_sum, Tensor.smul_apply, smul_eq_mul, Finset.mul_sum]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun x w w' => Tensor.ext fun o => by
-        simp only [convTranspose_eq_sum, Tensor.add_apply, ← Finset.sum_add_distrib]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
-      (fun a x w => Tensor.ext fun o => by
-        simp only [convTranspose_eq_sum, Tensor.smul_apply, smul_eq_mul, Finset.mul_sum]
-        exact Finset.sum_congr rfl fun _ _ => Finset.sum_congr rfl fun _ _ => by split_ifs <;> ring)
+  clm₂OfReads
+    (fun x w => convTranspose x w dims stride padLow padHigh outputPadding dilation groups)
+    (convTransposeRel dims stride padLow padHigh outputPadding dilation groups)
+    fun x w => convTranspose_eq_sum x w dims stride padLow padHigh outputPadding dilation groups
 
 /-- `convTransposeCLM` applied to an input and a kernel is their `convTranspose`. -/
 @[simp] theorem convTransposeCLM_apply (dims : Shape.ConvDims s t r)
@@ -1541,7 +1476,8 @@ theorem convTranspose_prod_backward_eq_adjoint_of_div_eq {s k : Shape} {r : Nat}
     exact castShape_reduce_otherAxes_eq_broadcastBackward _ _ _ _
 
 /-- At every attribute, the forward of `Op.conv` is differentiable in its kernel, bias and input on
-their L2 product, and its backward is the adjoint of that derivative. -/
+their L2 product, and its backward is the adjoint of that derivative. It holds in every order of the
+sums of `Op.conv`, since over `ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.conv derivative 0 1 2]
 theorem conv_prod_backward_eq_adjoint {s k : Shape} {r : Nat} (dims : Shape.ConvDims s k r)
     (stride padLow padHigh dilation : Fin r → Nat) (groups : Nat) {lead x y : Shape}
@@ -1551,24 +1487,37 @@ theorem conv_prod_backward_eq_adjoint {s k : Shape} {r : Nat} (dims : Shape.Conv
       (dims.output stride padLow padHigh (fun _ => 1) dilation 1 ⟨0, by omega⟩) lead)
     (valid : dims.Valid stride (fun _ => 1) dilation groups 1)
     (kernel : Tensor ℝ k) (bias : Tensor ℝ [k.extent (dims.kernel ⟨0, by omega⟩)])
-    (input : Tensor ℝ x) (δ : Tensor ℝ y) :
+    (input : Tensor ℝ x) (δ : Tensor ℝ y)
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ k ×
           WithLp 2 (Tensor ℝ [k.extent (dims.kernel ⟨0, by omega⟩)] × Tensor ℝ x)) =>
-        (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule? (α := ℝ)
+        (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+            (order := order)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ())).1)
       (WithLp.toLp 2 (kernel, WithLp.toLp 2 (bias, input))) ∧
-    WithLp.toLp 2 ((((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule?
+    WithLp.toLp 2 ((((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+        (order := order)).rule?
           (α := ℝ) |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule? (α := ℝ)
+          ((((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+              (order := order)).rule? (α := ℝ)
             |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).2.1,
-          (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule? (α := ℝ)
+          (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+              (order := order)).rule? (α := ℝ)
             |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ k ×
           WithLp 2 (Tensor ℝ [k.extent (dims.kernel ⟨0, by omega⟩)] × Tensor ℝ x)) =>
-        (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule? (α := ℝ)
+        (((Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+            (order := order)).rule? (α := ℝ)
           |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ())).1)
         (WithLp.toLp 2 (kernel, WithLp.toLp 2 (bias, input)))).adjoint δ := by
+  have e : (Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+      (order := order)).rule? (α :=
+          ℝ) = (Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid).rule? (α :=
+              ℝ) :=
+    Op.rule?_real (op := Op.conv dims stride padLow padHigh dilation groups hlead hx hy valid
+        (order := order)) (.inl rfl)
+  simp only [e]
   simp only [Op.rule?_conv, Option.get_some]
   apply HasPullbackAt.derivCert
   · fun_prop
@@ -1577,9 +1526,10 @@ theorem conv_prod_backward_eq_adjoint {s k : Shape} {r : Nat} (dims : Shape.Conv
     exact castShape_reduce_otherAxes_eq_broadcastBackward _ _ _ _
 
 /-- Where `groups` is positive and divides the input's features, which are the kernel's input
-features, the forward of `Op.convTranspose` is differentiable in its kernel, bias and input on
-their L2 product, and its backward is the adjoint of that derivative. These sufficient hypotheses
-are the range that `Op.check` accepts. -/
+features, the forward of `Op.convTranspose` is differentiable in its kernel, bias and input on their
+L2 product, and its backward is the adjoint of that derivative. These sufficient hypotheses are the
+range that `Op.check` accepts. It holds in every order of the sums of `Op.convTranspose`, since over
+`ℝ` each has the left fold's rule (`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.convTranspose derivative 0 1 2]
 theorem convTranspose_prod_backward_eq_adjoint {s k : Shape} {r : Nat}
     (dims : Shape.ConvDims s k r) (stride padLow padHigh outputPadding dilation : Fin r → Nat)
@@ -1587,29 +1537,42 @@ theorem convTranspose_prod_backward_eq_adjoint {s k : Shape} {r : Nat}
     (hI : k.extent (dims.kernel ⟨1, by omega⟩) = s.extent (dims.input ⟨1, by omega⟩))
     (kernel : Tensor ℝ k) (bias : Tensor ℝ [groups * k.extent (dims.kernel ⟨0, by omega⟩)])
     (input : Tensor ℝ s)
-    (δ : Tensor ℝ (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups)) :
+    (δ : Tensor ℝ (s.convTranspose k dims stride padLow padHigh outputPadding dilation groups))
+    (order : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ k ×
           WithLp 2 (Tensor ℝ [groups * k.extent (dims.kernel ⟨0, by omega⟩)] × Tensor ℝ s)) =>
-        (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule?
+        (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+            (order := order)).rule?
           (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ())).1)
       (WithLp.toLp 2 (kernel, WithLp.toLp 2 (bias, input))) ∧
     WithLp.toLp 2
-        ((((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule?
+        ((((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+            (order := order)).rule?
           (α := ℝ) |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule?
+          ((((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+              (order := order)).rule?
             (α := ℝ) |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).2.1,
-          (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule?
+          (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+              (order := order)).rule?
             (α := ℝ) |>.get rfl).backward (kernel, bias, input, ()) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ k ×
           WithLp 2 (Tensor ℝ [groups * k.extent (dims.kernel ⟨0, by omega⟩)] × Tensor ℝ s)) =>
-        (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule?
+        (((Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+            (order := order)).rule?
           (α := ℝ) |>.get rfl).forward (p.fst, p.snd.fst, p.snd.snd, ())).1)
-        (WithLp.toLp 2 (kernel, WithLp.toLp 2 (bias, input)))).adjoint δ :=
-  have hC0 := (Nat.eq_zero_or_pos (s.extent (dims.input ⟨1, by omega⟩))).symm
-  convTranspose_prod_backward_eq_adjoint_of_div_eq dims stride padLow padHigh outputPadding
-    dilation groups (Or.inr (hC0.imp_left fun h =>
-      ⟨Nat.div_pos (Nat.le_of_dvd h hdvd) hgroups, by rw [hI]⟩)) kernel bias input δ
+        (WithLp.toLp 2 (kernel, WithLp.toLp 2 (bias, input)))).adjoint δ := by
+  have e : (Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+      (order := order)).rule? (α := ℝ) =
+      (Op.convTranspose dims stride padLow padHigh outputPadding dilation groups).rule? (α := ℝ) :=
+    Op.rule?_real (op := Op.convTranspose dims stride padLow padHigh outputPadding dilation groups
+        (order := order)) (.inl rfl)
+  simp only [e]
+  exact
+    have hC0 := (Nat.eq_zero_or_pos (s.extent (dims.input ⟨1, by omega⟩))).symm
+    convTranspose_prod_backward_eq_adjoint_of_div_eq dims stride padLow padHigh outputPadding
+      dilation groups (Or.inr (hC0.imp_left fun h =>
+        ⟨Nat.div_pos (Nat.le_of_dvd h hdvd) hgroups, by rw [hI]⟩)) kernel bias input δ
 
 end Op
 
@@ -1657,35 +1620,6 @@ theorem fderiv_forwardWith_input (paddingBefore paddingAfter : Tensor Nat [d])
   rw [left_eq_add]
   exact Tensor.ext fun c => (Tensor.broadcast_apply _ _ _ _ c).trans
     ((Tensor.zero_apply _).trans (Tensor.zero_apply c).symm)
-
-/-- At a valid geometry, `Conv.forward` with a fixed kernel `K` and bias has at every input the
-derivative `Tensor.convCLM` at `K`, cast to the output shape (`hasFDerivAt_forwardWith_input`). -/
-theorem hasFDerivAt_forward_input (paddingBefore paddingAfter : Tensor Nat [d])
-    (h : kernel.toArray.toList.length = inSpatial.toArray.toList.length) (groups : Nat)
-    (valid : Valid N inC outC groups kernel stride dilation inSpatial)
-    (K : Tensor ℝ (outC :: inC / groups :: kernel.toArray.toList)) (bias : Tensor ℝ [outC])
-    (x : Tensor ℝ (N :: inC :: inSpatial.toArray.toList)) :
-    HasFDerivAt (fun y => forward paddingBefore paddingAfter h groups valid K bias y)
-      ((Tensor.castShapeCLM (Shape.conv_channelsFirst_dilated inSpatial kernel stride dilation
-          paddingBefore paddingAfter)).comp
-        ((Tensor.convCLM (Shape.ConvDims.channelsFirst h)
-          (fun j => stride.getScalar (Fin.cast (by simp) j))
-          (fun j => paddingBefore.getScalar (Fin.cast (by simp) j))
-          (fun j => paddingAfter.getScalar (Fin.cast (by simp) j)) (fun _ => 1)
-          (fun j => dilation.getScalar (Fin.cast (by simp) j)) groups 1 valid).flip K)) x :=
-  hasFDerivAt_forwardWith_input paddingBefore paddingAfter h groups K bias x
-
-/-- At a valid geometry, the derivative of `Conv.forward` in its input, with a fixed kernel `K`
-and bias, sends a variation `v` to `Conv.forward` of `v` with zero bias
-(`fderiv_forwardWith_input`). -/
-theorem fderiv_forward_input (paddingBefore paddingAfter : Tensor Nat [d])
-    (h : kernel.toArray.toList.length = inSpatial.toArray.toList.length) (groups : Nat)
-    (valid : Valid N inC outC groups kernel stride dilation inSpatial)
-    (K : Tensor ℝ (outC :: inC / groups :: kernel.toArray.toList)) (bias : Tensor ℝ [outC])
-    (x v : Tensor ℝ (N :: inC :: inSpatial.toArray.toList)) :
-    fderiv ℝ (fun y => forward paddingBefore paddingAfter h groups valid K bias y) x v =
-      forward paddingBefore paddingAfter h groups valid K 0 v :=
-  fderiv_forwardWith_input paddingBefore paddingAfter h groups K bias x v
 
 /-- Mapped over a leading shape `L`, a map `f` that is an additive and homogeneous map `g` plus
 `f 0` has at every input the derivative that maps `g` over `L`. -/
@@ -1745,20 +1679,6 @@ theorem fderiv_mapLeading_forwardWith_input (leading : Shape)
       Tensor.convWith_eq_sum, zero_mul, ite_self, Finset.sum_const_zero, zero_add]
     rw [add_right_comm, left_eq_add]
     exact (Tensor.broadcast_apply _ _ _ _ _).trans (Tensor.zero_apply _)
-
-/-- At a valid geometry, `Conv.forward` mapped over any leading shape `leading` in front of its
-batch axis, with a fixed kernel `K` and bias, has at every input the derivative that sends a
-variation `v` to the same map of `v` with zero bias (`fderiv_mapLeading_forwardWith_input`). -/
-theorem fderiv_mapLeading_forward_input (leading : Shape)
-    (paddingBefore paddingAfter : Tensor Nat [d])
-    (h : kernel.toArray.toList.length = inSpatial.toArray.toList.length) (groups : Nat)
-    (valid : Valid N inC outC groups kernel stride dilation inSpatial)
-    (K : Tensor ℝ (outC :: inC / groups :: kernel.toArray.toList)) (bias : Tensor ℝ [outC])
-    (x v : Tensor ℝ (leading ++ (N :: inC :: inSpatial.toArray.toList))) :
-    fderiv ℝ (Tensor.mapLeading leading (forward paddingBefore paddingAfter h groups valid K bias))
-        x v =
-      Tensor.mapLeading leading (forward paddingBefore paddingAfter h groups valid K 0) v :=
-  fderiv_mapLeading_forwardWith_input leading paddingBefore paddingAfter h groups K bias x v
 
 end Conv
 

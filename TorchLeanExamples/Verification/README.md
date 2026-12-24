@@ -20,8 +20,8 @@ The routine local suite checks the bundled artifact examples:
 scripts/lake.sh exe verify -- all
 ```
 
-It runs `ibp-cert`, `camera-box3d-cert`, `pinn-cert`, `spline-cert` and `abcrown-leaf`, in that
-order, each on its bundled artifact.
+It runs `ibp-cert`, `camera-box3d-cert`, `pinn-cert`, `spline-cert`, `abcrown-leaf` and
+`certificate`, in that order, each on its bundled artifact.
 
 The two executables have separate jobs:
 
@@ -38,12 +38,14 @@ Successful training is not a verification result.
 | --- | --- |
 | [`IBPCert/`](IBPCert/README.md) | An IBP certificate for a 3 → 4 → 2 ReLU MLP and its producer. |
 | [`AbCROWN/`](AbCROWN/README.md) | Consistency checks of alpha-beta-CROWN leaf reports. |
+| [`Branch/`](Branch/README.md) | A branch-and-bound proof of a VNN-LIB property of a small ONNX network. |
 | [`PINN/`](PINN/README.md) | PINN certificate and dataset checks, and a residual-bounding CLI. |
 | [`ODE/`](ODE/README.md) | Corridor certificates for a scalar ODE `u' = f(t, u)`. |
 | [`Splines/`](Splines/README.md) | Exact checks that polynomial pieces meet at their endpoints. |
 | [`Geometry3D/`](Geometry3D/README.md) | Camera projection checks of 3D box certificates. |
 | [`VNNComp/`](VNNComp/README.md) | VNN-COMP 2022 `mnist_fc` checks on files under `_external/`. |
 | [`Lyapunov/`](Lyapunov/README.md) | An all-in-Lean CEGIS training pipeline for a learned Lyapunov candidate. |
+| `Instances/` | Rounding theorems at single inputs: the log-softmax gradient at the binary32 logits `[0, -20]`, the distillation loss at two equal logits and the cross-entropy gradient at two rows of zero bfloat16 logits. |
 | Top level | `Main.lean`, `CLI.lean`, `BoundArithmetic.lean` and four graph workflows. |
 
 Three more Lean files sit at the top level. `Lyapunov.lean` and `PINN.lean` hold the shared cores
@@ -54,6 +56,7 @@ Representative commands:
 ```bash
 scripts/lake.sh exe verify -- ibp-cert
 scripts/lake.sh exe verify -- abcrown-leaf
+scripts/lake.sh exe verify -- certificate
 scripts/lake.sh exe verify -- pinn-cert
 scripts/lake.sh exe verify -- spline-cert
 scripts/lake.sh exe verify -- camera-box3d-cert
@@ -83,7 +86,7 @@ scripts/lake.sh exe verify -- torchlean-mlp-workflow
 ```
 
 The MLP workflow trains a classifier and calls
-`trained.verify center (radius := 0.10) (property := .topLabel 0)`. Its graph and bound state stay
+`trained.verify center (radius := 0.10) (property := topLabel 0)`. Its graph and bound state stay
 internal. The default algorithm is `crown`, which is directed backward CROWN on rounded scalars
 such as this workflow's. Use these commands when changing graph lowering, bound propagation, typed
 graph execution, or the verification API.
@@ -118,8 +121,8 @@ scripts/lake.sh build TorchLeanExamples.Verification.RobustMLP
 ```lean
 theorem robust (x : Tensor ℝ [1]) (hx : |x.getScalar 0| ≤ 1 / 4) :
     (3 : ℝ) / 4 ≤
-    (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 0 -
-      (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 1
+    (network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar 0 -
+      (network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar 1
 ```
 
 It covers every real input with `|x| ≤ 1/4`, without sampling. The first score exceeds the second
@@ -129,8 +132,8 @@ cross zero inside the interval.
 ### Proof by a CROWN query
 
 `query` asks for `score₁ - score₀ + 3/4 ≤ 0` on `[-1/4, 1/4]`. `Certificate.CROWNQuery.check`, in
-`TorchLean/Verify/Certificate/CROWNQuery.lean`, propagates affine bounds through the network in
-exact rational arithmetic. The lower ReLU slopes are the zeros stored in `network`, and the upper
+`TorchLean/Verify/Certificate/CROWNQuery.lean`, propagates affine bounds through the network's graph
+in exact rational arithmetic, with the forward pass every graph uses. The lower ReLU slopes are the zeros stored in `network`, and the upper
 bound of a ReLU whose input crosses zero is the chord from `(l, 0)` to `(u, u)`. For this network
 the propagated upper bound of `score₁ - score₀ + 3/4` is `-x/2 - 1/8`, which is at most 0 on the
 interval. `decide +kernel` evaluates the check, `CROWNQuery.check_sound` turns it into

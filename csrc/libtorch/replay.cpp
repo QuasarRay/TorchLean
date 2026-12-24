@@ -127,8 +127,6 @@ bool same(lean_object* a, lean_object* b) {
   }
 }
 
-// Whether the graph can read the outside tensor `t` of a buffer through a copy. If not, `why`
-// gives the reason.
 bool plain(const std::optional<Tensor>& t, std::string& why) {
   if (!t) {
     why = "a released buffer";
@@ -138,9 +136,8 @@ bool plain(const std::optional<Tensor>& t, std::string& why) {
     why = "a buffer that is not on a CUDA device";
     return false;
   }
-  if (t->dim() != 1 || !t->is_contiguous() || t->storage_offset() != 0 ||
-      bytes(*t) != storage_bytes(*t) || identity(*t).lazy) {
-    why = "an outside buffer that is not a whole storage";
+  if (t->dim() != 1 || !t->is_contiguous() || identity(*t).lazy) {
+    why = "an outside buffer that is not one contiguous part of its storage";
     return false;
   }
   return true;
@@ -153,8 +150,10 @@ Form tagged(uint32_t value) {
   return value & kSlot ? Form::of(Form::Slot, value & kIndex) : Form::of(Form::Value, value);
 }
 
-// The slot of the outside buffer `buffer` of `size` elements, created on first use. The region
-// becomes unreplayable if the buffer is not plain or shares a storage with another outside buffer.
+// The slot of the outside buffer `buffer` of `size` elements, created on first use, in the first
+// run of its storage that it lies within `kRunGap` bytes of, which it extends to the bytes it
+// reads, or in a new run of that storage's group. The region becomes unreplayable if the buffer is
+// not plain or is a part of a storage whose other outside buffers have another dtype.
 Form slot_of(Region& r, const std::optional<Tensor>& buffer, size_t size, size_t width,
              lean_object* format) {
   auto& rec = *r.recording;
@@ -167,9 +166,34 @@ Form slot_of(Region& r, const std::optional<Tensor>& buffer, size_t size, size_t
   const auto id = identity(t);
   if (auto it = r.externals.find(id.tensor); it != r.externals.end())
     return Form::of(Form::Slot, it->second);
-  if (r.storages.count(id.storage)) {
-    refuse(r, "two outside buffers that share a storage");
-    return {};
+  const size_t at = byte_offset(t);
+  const size_t begin = at - at % 512, end = at + bytes(t);
+  const auto group =
+      r.storages.try_emplace(id.storage, static_cast<uint32_t>(r.storages.size())).first->second;
+  auto run = static_cast<uint32_t>(rec.runs.size());
+  for (uint32_t k = 0; k < rec.runs.size(); ++k) {
+    auto& part = rec.runs[k];
+    if (part.group != group) continue;
+    // The runs of a group share one dtype, the first one's.
+    if (part.dtype != t.scalar_type()) {
+      refuse(r, "outside buffers of two dtypes that are parts of one storage");
+      return {};
+    }
+    if (begin <= part.end + kRunGap && part.begin <= end + kRunGap) {
+      part.begin = std::min(part.begin, begin);
+      part.end = std::max(part.end, end);
+      run = k;
+      break;
+    }
+  }
+  if (run == rec.runs.size()) {
+    Run part;
+    part.group = group;
+    part.device = t.get_device_index();
+    part.dtype = t.scalar_type();
+    part.begin = begin;
+    part.end = end;
+    rec.runs.push_back(std::move(part));
   }
   Slot slot;
   slot.numel = t.numel();
@@ -178,11 +202,12 @@ Form slot_of(Region& r, const std::optional<Tensor>& buffer, size_t size, size_t
   slot.size = size;
   slot.width = width;
   slot.format = Owned(format);
+  slot.run = run;
+  slot.at = at;
   const auto k = static_cast<uint32_t>(rec.slots.size());
   rec.slots.push_back(std::move(slot));
   r.externals.emplace(id.tensor, k);
   r.held.push_back(t);
-  r.storages.insert(id.storage);
   return Form::of(Form::Slot, k);
 }
 

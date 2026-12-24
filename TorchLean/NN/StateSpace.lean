@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Dynamics
+public import TorchLean.NN.StateSpace.Dynamics
 public import TorchLean.Tensor.Contract
 public import TorchLean.Tensor.Layers.StateSpace
 
@@ -28,8 +28,8 @@ The definitions here cover the diagonal (channelwise) version, which is:
 - and a useful educational baseline for examples.
 
 `DiagonalSSM.toDrivenSystem` views a model over `ℝ` as a `DrivenSystem` from
-`TorchLean/NN/Dynamics.lean`, so `DrivenSystem.iterate` runs it on an input stream, and after
-`DrivenSystem.freeze` Mathlib's iterate `step^[n]`, `Function.IsFixedPt` and
+`TorchLean/NN/StateSpace/Dynamics.lean`, so `DrivenSystem.iterate` runs it on an input stream, and
+after `DrivenSystem.freeze` Mathlib's iterate `step^[n]`, `Function.IsFixedPt` and
 `Robustness.IsContractive` of the step apply.
 
 We wrote `DiagonalSSM` by hand in discrete time. `A` is the transition itself, with no step size and

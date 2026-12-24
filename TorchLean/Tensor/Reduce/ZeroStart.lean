@@ -22,15 +22,19 @@ enough, over any carrier:
 
 - `eval_add_tree_eq_sum`: over any order, a reading of the leaves into a commutative monoid that
   is zero at the start value sums to the sum over the entries, whatever the number of start
-  leaves.
+  leaves. Over an order that covers the entries, a reading sums to its value at the start value
+  plus the sum over the entries (`eval_add_tree_eq_add_sum`). Both read the sum of
+  `ReduceOrder.sum_map_leaves_tree`, which counts each start leaf.
 - `abs_fold_sub_sum_le`: an ordered sum over any carrier `β` read by `r`, from a start value with
   `r start = 0`, with an addition whose local error is `v · (|x| + |y|) + ε` wherever its result
   satisfies a predicate `ok`, is within `((1 + v)^d - 1) · Σ |xᵢ| + n · (1 + v)^d · ε` of
   `Σ xᵢ` when the result satisfies `ok`, `d` the depth and `n` the count of nodes of the order's
   tree. No coverage premise is needed.
 
-`TorchLean.IEEE754.abs_fold_add_sub_sum_le` is the bound at every IEEE 754 format of FloatLib's
-configured binary family, with `ok` finiteness and `ε = 0`.
+At every IEEE 754 format of FloatLib's configured binary family, where adding a zero rounds
+nothing, `TorchLean.IEEE754.abs_fold_add_sub_sum_le` bounds the same sum at the depth of the tree
+with its start leaves dropped (`pruneDepth`, `TorchLean/Tensor/Reduce/Relational.lean`), which is
+no larger.
 
 ## Verifying a kernel
 
@@ -56,15 +60,16 @@ value sums to the sum of its values at the entries. -/
 theorem eval_add_tree_eq_sum {M : Type*} [AddCommMonoid M] (order : ReduceOrder) (n : Nat)
     (g : Option (Fin n) → M) (hg : g none = 0) :
     (order.tree n).eval (· + ·) g = ∑ i, g (some i) := by
-  have hdrop : ∀ l : List (Option (Fin n)),
-      (l.map g).sum = ((l.filterMap id).map (g ∘ some)).sum := by
-    intro l
-    induction l with
-    | nil => rfl
-    | cons x l ih => cases x <;> simp [hg, ih]
-  rw [ReductionTree.eval_add_eq_sum, hdrop,
-    (List.Perm.map _ (filterMap_leaves_tree_perm order n)).sum_eq, Fin.sum_univ_def]
-  rfl
+  rw [ReductionTree.eval_add_eq_sum, sum_map_leaves_tree, hg, nsmul_zero, zero_add,
+    Fin.sum_univ_def]
+
+/-- Over an order that covers `n` entries, a reading of the leaves into a commutative monoid sums
+to its value at the start value plus its values at the entries. -/
+theorem eval_add_tree_eq_add_sum {M : Type*} [AddCommMonoid M] {order : ReduceOrder} {n : Nat}
+    (hcov : order.Covers n) (g : Option (Fin n) → M) :
+    (order.tree n).eval (· + ·) g = g none + ∑ i, g (some i) := by
+  rw [ReductionTree.eval_add_eq_sum, sum_map_leaves_tree, covers_iff_count_none.1 hcov, one_nsmul,
+    Fin.sum_univ_def]
 
 /-- An ordered sum from a start value that reads as zero, in any order, with an addition whose
 local error is `v · (|x| + |y|) + ε` wherever its result satisfies `ok`, is within

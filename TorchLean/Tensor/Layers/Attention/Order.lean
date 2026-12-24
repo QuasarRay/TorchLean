@@ -116,7 +116,7 @@ private theorem scaledMatmul.products_real {order : ReduceOrder} {batch : Shape}
   induction batch with
   | scalar =>
       have hm : Tensor.matmul a b order = Tensor.matmul a b :=
-        contract_eq_leftFold a b _ _ _ _ _ (hcov.mono (Nat.le_of_eq (Shape.size_vector n)))
+        contract_eq_leftFold a b _ _ _ _ _ (.inl (hcov.mono (Nat.le_of_eq (Shape.size_vector n))))
       simp only [scaledMatmul.products, scaledMatmul.slice,
         Numeric.QuotientArithmetic.supported_real, Bool.not_false, ite_true, hm]
   | dim k rest ih => simp only [scaledMatmul.products, ih]

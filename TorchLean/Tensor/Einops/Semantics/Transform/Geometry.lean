@@ -176,18 +176,6 @@ theorem rearrange_size_eq (checked : Transform .rearrange) :
       Coord.card checked.plan.normalized.inputShape
 
 /--
-Every input coordinate has exactly one output coordinate under a checked
-rearrangement. Thus rearrange neither drops nor duplicates tensor entries,
-including for rank-zero and zero-size shapes.
--/
-theorem rearrange_fiber_card (checked : Transform .rearrange)
-    (inputCoordinate : Coord checked.plan.normalized.inputShape) :
-    Fintype.card
-        (Tensor.Fiber checked.rearrangeEquiv inputCoordinate) =
-      1 :=
-  Tensor.Fiber.card_equiv checked.rearrangeEquiv inputCoordinate
-
-/--
 Every input coordinate of a checked expand is read by one output coordinate for
 each setting of the output axes absent from the input.
 
@@ -305,6 +293,38 @@ input-axis assignment.
       AxisTuple.select checked.reducedAxes_subset_inputAxes
         (checked.inputCoordEquiv inputCoordinate.1) :=
   rfl
+
+/--
+The input coordinate of the fiber of `outputCoordinate` at an assignment of the removed axes: the
+elementary axes of the output coordinate merged with the removed ones.
+-/
+theorem reductionFiberEquiv_symm_apply (checked : Transform .reduce)
+    (outputCoordinate : Coord checked.plan.outputShape)
+    (reducedCoordinate : AxisTuple checked.plan.axisLength checked.reducedAxes) :
+    ((checked.reductionFiberEquiv outputCoordinate).symm reducedCoordinate).1 =
+      checked.inputCoordEquiv.symm
+        (AxisTuple.merge checked.plan.normalized.outputAxes
+          (checked.outputCoordEquiv outputCoordinate) reducedCoordinate) := by
+  have hOutput : checked.outputOfInput checked.output_subset_of_reduce
+      (checked.inputCoordEquiv.symm
+        (AxisTuple.merge checked.plan.normalized.outputAxes
+          (checked.outputCoordEquiv outputCoordinate) reducedCoordinate)) = outputCoordinate := by
+    apply checked.outputCoordEquiv.injective
+    simp only [outputOfInput, Equiv.apply_symm_apply]
+    exact AxisTuple.select_merge_left checked.plan.valid_normalized.outputAxes_nodup
+      checked.output_subset_of_reduce (checked.outputCoordEquiv outputCoordinate)
+      reducedCoordinate
+  have hFiber : checked.reductionFiberEquiv outputCoordinate ⟨_, hOutput⟩ = reducedCoordinate := by
+    rw [checked.reductionFiberEquiv_apply outputCoordinate]
+    change AxisTuple.select checked.reducedAxes_subset_inputAxes
+      (checked.inputCoordEquiv (checked.inputCoordEquiv.symm _)) = _
+    rw [Equiv.apply_symm_apply]
+    exact AxisTuple.select_merge_right checked.plan.valid_normalized.inputAxes_nodup
+      (checked.outputCoordEquiv outputCoordinate) reducedCoordinate
+  have h := congrArg Subtype.val
+    ((checked.reductionFiberEquiv outputCoordinate).symm_apply_apply ⟨_, hOutput⟩)
+  rw [hFiber] at h
+  exact h
 
 /--
 Every output coordinate of a checked reduction aggregates one input

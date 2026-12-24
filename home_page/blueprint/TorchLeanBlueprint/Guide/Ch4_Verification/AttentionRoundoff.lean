@@ -1,7 +1,7 @@
 import VersoManual
 import TorchLean.Tensor.Literal
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax
-import TorchLean.Verify.RuntimeApprox.TransformerBlock
+import TorchLean.Verify.Roundoff.OnlineSoftmax.Configured
+import TorchLean.Verify.Roundoff.TransformerBlock
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
 
@@ -12,6 +12,7 @@ open Verso.Genre.Manual.InlineLean
 -- opened here so that the displayed `#check` lines stay short. The FloatLib namespaces name the
 -- configured binary formats that the rounding theorems quantify over.
 open TorchLean
+open TorchLean.Options.Words
 open Softmax.Online
 open FloatLib.Floats (ExecFloat)
 open FloatLib.Floats.Formats.BinaryInterchange
@@ -66,13 +67,16 @@ is the update for one block:
 
 ```leanOutput arStep (whitespace := lax)
 @Softmax.onlineStep : {β : Type} →
-  [Context β] → (β → β) → (β → β) → (β → β) → β × β × β → List (β × β) → β × β × β
+  [Context β] → (β → β) → (β → β) → (β → β) → β × β × β → List (β × β) →
+    optParam Tensor.ReduceOrder Tensor.ReduceOrder.leftFold →
+      optParam Tensor.ReduceOrder Tensor.ReduceOrder.leftFold → β × β × β
 ```
 
 The three function arguments are the exponential and two roundings of each weight, one applied
 before the weight enters the normalizer and one before it multiplies its value. In exact arithmetic
 both roundings are the identity; the section on narrower formats below uses them for weights
-stored in `bfloat16` or `binary16`.
+stored in `bfloat16` or `binary16`. The two optional orders say how the block's weights and its
+products are added, in key order by default.
 
 The following example groups five score-value pairs into blocks of two and prints the state
 $`(m,l,o)` after each block:
@@ -141,7 +145,7 @@ def arScores : Tensor Float [5] :=
 
 #eval Tensor.softmax arScores ⟨0, by decide⟩
 #eval Tensor.softmax arScores ⟨0, by decide⟩ none
-  (.online ⟨2⟩)
+  (Softmax.Schedule.online ⟨2⟩)
 ```
 
 ```leanOutput arSchedules (whitespace := lax)
@@ -218,15 +222,16 @@ $$`\exp\bigl(u(M-s)+u(B+3T-1)\bigr)-1,`
 and the remaining terms are underflow allowances. The theorem needs finite inputs, scores at most
 half the largest finite value in magnitude, values bounded by $`V`, a normalizer allowance below
 the exact normalizer, and range conditions on these input-only quantities. We proved it by hand in
-{src "TorchLean/Verify/RuntimeApprox/OnlineSoftmax.lean"}[the online-softmax proofs]: a closed form
+{src "TorchLean/Verify/Roundoff/OnlineSoftmax.lean"}[the online-softmax proofs]: a closed form
 needs an invariant over all the keys seen so far, which a generated recurrence doesn't provide.
 
 Started at a value at least as large as every score, as when the maximum is computed in a first
-pass, the same fold is the blocked two-pass softmax. `ErrorLaws.onlineAverage_error_of_le` bounds
-it with $`B+T+1` and $`B+T+2` units. The uniform bounds differ by $`2u(T-1)`: a block that raises
-the maximum adds two roundings to the exponent budget of every sum accumulated before it. One block
-of all the keys is the two-pass softmax with sequential sums. `ErrorLaws.onlineAverage_blocks_error`
-and `ErrorLaws.onlineAverage_blocks_error_of_max` state both bounds in closed form for blocks of
+pass, the same fold is the blocked two-pass softmax.
+`ErrorLaws.onlineAverage_error_of_schedule` bounds it with $`B+T+1` and $`B+T+2` units. The uniform
+bounds differ by $`2u(T-1)`: a block that raises the maximum adds two roundings to the exponent
+budget of every sum accumulated before it. One block of all the keys is the two-pass softmax with
+sequential sums. `ErrorLaws.onlineAverage_blocks_error` and
+`ErrorLaws.onlineAverage_blocks_error_of_max` state both bounds in closed form for blocks of
 $`B` keys, through Gibbs' inequality $`\sum w(M-s)\le S(\log N-\log S)` (`sum_exp_mul_sub_le`). When
 every scaled shift $`u(M-s)` is at most one, the normalizer's relative error is at most
 $`(e^c-1)+2ue^c\log N` plus its underflow residual.
@@ -239,7 +244,7 @@ rounded shift, exponential and division for the key itself.
 # Bounds At Fixed Sizes
 
 At fixed sizes the closed forms evaluate to numbers.
-{src "TorchLean/Verify/RuntimeApprox/OnlineSoftmax/Binary32.lean"}[`OnlineSoftmax/Binary32.lean`]
+{src "TorchLean/Verify/Roundoff/OnlineSoftmax/Binary32.lean"}[`OnlineSoftmax/Binary32.lean`]
 evaluates them for a working format with the unit roundoff and underflow allowance of `binary32`,
 values of magnitude at most one, and a largest finite value at least $`2^{100}`. Each size is
 exact certificate data: `blockedCertificates` lists the schedule, the number of keys and blocks,
@@ -390,7 +395,7 @@ FlashAttention-2's recipe by `0.004`, against `2.9e-5` with `binary32` weights.
 # Online Softmax In The Coverage Analysis
 
 `roundoff` analyzes the online schedule too. For every IEEE format and every list of blocks of any
-sizes, {src "TorchLean/Verify/RuntimeApprox/Roundoff/OnlineSoftmax.lean"}[the generated fold]
+sizes, {src "TorchLean/Verify/Roundoff/Analysis/OnlineSoftmax.lean"}[the generated fold]
 proves that the normalizer and the output of one query are finite and have mixed bounds against the
 same schedule in real arithmetic (`blockedNormalizer_error`, `blockedAttention_error`). Its
 budgets are recurrences over the blocks, not closed forms.
@@ -398,7 +403,7 @@ budgets are recurrences over the blocks, not closed forms.
 Online routes of `Tensor.softmax` and `Tensor.scaledDotProductAttention` fold over the allowed keys
 of a fiber (a list that the mask selects), and the analysis doesn't read that list as a loop over
 stored entries. Instead,
-{src "TorchLean/Verify/RuntimeApprox/Roundoff/Rules/OnlineSoftmax.lean"}[our online-softmax rules]
+{src "TorchLean/Verify/Roundoff/Analysis/Rules/OnlineSoftmax.lean"}[our online-softmax rules]
 register the hand-proved bounds `ErrorLaws.onlineWeight_error` and `ErrorLaws.onlineAverage_error`
 as `roundoff` rules for the two iterators, at the configured values and, in absolute form, at the
 rounded reals and at native `Float32`. The rounded rules state that the allowed scores and values
@@ -417,7 +422,7 @@ floats.
 # Transformer-Block Roundoff Bound
 
 Attention is one stage of a transformer block.
-{src "TorchLean/Verify/RuntimeApprox/TransformerBlock.lean"}[The transformer-block bound] treats a
+{src "TorchLean/Verify/Roundoff/TransformerBlock.lean"}[The transformer-block bound] treats a
 pre-normalization block over the reals: layer normalization, attention of every head over the keys
 of each token, an output projection and a residual sum, then a second layer normalization, a
 two-layer perceptron and a second residual sum. `Arithmetic.block` evaluates the same block with

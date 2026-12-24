@@ -24,7 +24,7 @@ open TorchLean
 | `Tensor.lean`, `Docs.lean`, `UI.lean` | Tensors, docstrings, shared UI helpers |
 | `IR/` | Graph structure, shape inference, rewrites, execution traces |
 | `Autograd.lean`, `Training.lean` | Autograd tapes, training logs, confusion matrices |
-| `Float32.lean` | Binary floating-point values, bits and rounding |
+| `Binary.lean` | FloatLib binary floating-point values, bits and rounding |
 | `RL/` | PPO rollouts, transition contracts |
 | `PyTorchTranslator.lean` | PyTorch constructor recognition and model sketches |
 

@@ -42,6 +42,7 @@ open TorchLean.Shape (size)
 
 namespace TorchLeanExamples.DeepDives.IRAxisOps
 open TorchLean
+open TorchLean.Options.Words
 
 open IR
 
@@ -110,8 +111,8 @@ deterministic and distinct. The graph has no input.
 -/
 def catGraph (axis : Fin 3 := 1) : Except String Graph :=
   let (b, xs) := ({} : Graph.Builder).op
-    (Op.rand (s := [2, 3, 4]) (Random.keyOf 0 1)) []
-  let (b, ys) := b.op (Op.rand (s := [2, 5, 4]) (Random.keyOf 1 2)) []
+    (rand (s := [2, 3, 4]) (Random.keyOf 0 1)) []
+  let (b, ys) := b.op (rand (s := [2, 5, 4]) (Random.keyOf 1 2)) []
   let (b, zs) := b.op (Op.cat (s := [2, 0, 4]) axis [3, 5]) (xs ++ ys)
   b.build zs.toArray
 

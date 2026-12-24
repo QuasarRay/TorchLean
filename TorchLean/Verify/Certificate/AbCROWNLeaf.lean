@@ -8,8 +8,8 @@ module
 
 public import TorchLean.Verify.Tensor
 public import TorchLean.Verify.Certificate.DecimalJSON
-public import TorchLean.Verify.JSON
-public import TorchLean.Verify.Numeric.ApproxEq
+public import TorchLean.Verify.Certificate.JSON
+public import TorchLean.Tensor.Numeric.ApproxEq
 public import TorchLean.Tensor.Context.Rational
 public import TorchLean.Verify.Certificate.Report
 
@@ -116,8 +116,8 @@ The report accepts the artifact iff every leaf lies in the root box and clears i
 `witness_margin` is within `1 / 1000000` of `lb - threshold` at the leaf's `witness_idx`, and
 `leavesCoverRoot` finds that the leaves cover the root box, a claim of the producer's consistency
 (`Claim.producerConsistency`): the leaf bounds are not recomputed. Structural problems with the
-document itself (wrong format tag, missing fields, inconsistent dimensions, no leaves) throw
-`IO.userError` immediately. A leaf that parses but fails one of the three leaf predicates is
+document itself (wrong format tag, missing or unknown fields, inconsistent dimensions, no leaves)
+throw `IO.userError` immediately. A leaf that parses but fails one of the three leaf predicates is
 counted, and the report gives its reasons in a line before the summary line. The three failure modes
 call for different responses. A leaf outside the root box means the exporter built the wrong region,
 a failed prune inequality means the producer's bound does not clear the threshold, and a stale
@@ -127,6 +127,7 @@ def check (path : String) : IO Report := do
   let top ← DecimalJson.readObjectFile path
   IO.ofExcept <| top.field "format" "top-level" >>= (·.string "top-level.format") >>=
     (expectFormat · "abcrown_leaf_artifact_v0_1")
+  IO.ofExcept <| top.checkKeys ["format", "input_dim", "root", "leaves"] "top-level"
   let inputDim ← IO.ofExcept <|
     top.field "input_dim" "top-level" >>= (·.nat "top-level.input_dim")
 
@@ -146,6 +147,7 @@ def check (path : String) : IO Report := do
   let mut boxes : Array (Box ℚ [inputDim]) := #[]
   for leaf in leaves do
     let region ← IO.ofExcept <| FlatBox.parseEndpoints "leaf" leaf
+      ["lb", "threshold", "witness_idx", "witness_margin"]
     let lb ← IO.ofExcept <| leaf.field "lb" "leaf" >>= Certificate.DecimalJson.Value.rats "leaf.lb"
     let thr ← IO.ofExcept <|
       leaf.field "threshold" "leaf" >>= Certificate.DecimalJson.Value.rats "leaf.threshold"

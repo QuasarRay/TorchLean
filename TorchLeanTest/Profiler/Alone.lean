@@ -13,10 +13,10 @@ public import TorchLean.NN.Profiler.Run
 
 The root of the executable `profiler_alone`. It imports only the profiler's modules of
 `TorchLean.NN` (`TorchLean.NN.Profiler.Run` and what it imports, which is Lean's `Std`), so its link
-holds Lean's runtime and the profiler's thread state (`csrc/cpu/profiler_thread.c`) and none of
-TorchLean's other native code. It runs one `Profiler.run` with scopes on the main thread and on a
-task attached to one of them, checks the report, and prints one line, which
-`TorchLeanTest.Profiler.runAlone` reads.
+holds Lean's runtime, the profiler's thread state (`csrc/cpu/profiler_thread.c`) and its loader of a
+device tracer (`csrc/cupti/loader.c`), and none of TorchLean's other native code. It runs one
+`Profiler.run` with scopes on the main thread and on a task attached to one of them, checks the
+report, and prints one line, which `TorchLeanTest.Profiler.runAlone` reads.
 -/
 
 @[expose] public section

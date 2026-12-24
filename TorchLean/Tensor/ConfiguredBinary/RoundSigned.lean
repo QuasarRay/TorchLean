@@ -29,7 +29,7 @@ ratio `(α * e + β) / (γ * e + δ)` with rationals, for rational coefficients.
 `expRatioCompare α β γ δ r` compares that ratio with rationals, so `roundSigned` of it rounds the
 ratio once. It covers the logistic function, the exponential and `exp r - 1 - r`.
 
-`TorchLean.Verify.RuntimeApprox.RoundSigned` proves that in an IEEE format `roundSigned` is the
+`TorchLean.Verify.Roundoff.RoundSigned` proves that in an IEEE format `roundSigned` is the
 nearest-even rounding of `y` when `|y|` is below the overflow threshold and the infinity of the sign
 of `y` otherwise, and that each comparator compares the real it is built for, for every real `e`.
 -/

@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.RL.Backup
-public import TorchLean.NN.FinsetSup
+public import TorchLean.NN.RL.FinsetSup
 public import TorchLean.NN.RL.MDP
 public import Mathlib.Analysis.Normed.Lp.lpSpace
 public import Mathlib.MeasureTheory.Constructions.BorelSpace.Metrizable

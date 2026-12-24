@@ -9,8 +9,8 @@ module
 public import TorchLeanExamples.Bench.Step.Harness
 public import TorchLeanExamples.Bench.Step.Synthetic
 public import TorchLean.NN.Models.GCN.Sequential
-public import TorchLean.NN.Models.GraphSAGE
-public import TorchLean.NN.Models.UNet
+public import TorchLeanExamples.Zoo.GraphSAGE
+public import TorchLeanExamples.Zoo.UNet
 public import TorchLean.NN.Models.T5
 public import TorchLean.NN.CLI.Training.Command
 
@@ -27,7 +27,7 @@ synthetic minibatches that every framework builds from the same SplitMix64 strea
 Every update reads its loss back. For every update the record holds the loss and its binary32
 word, the time from before the call to after `LibTorch.synchronize`, and the bytes copied from
 the device to the host and the device values read on the host during the update
-(`LibTorch.nativeCounter .downloadBytes` and `.hostReads`).
+(`LibTorch.nativeCounter downloadBytes` and `hostReads`).
 
 `bench_heldout --arch NAME [--steps 100] [--lr 0.01] [--save-init PATH] [--out FILE]
 [--validate]`; `--validate` only builds the model and runs `nn.Sequential.validate` on the host,
@@ -37,7 +37,10 @@ and with `--out` writes the state shapes.
 @[expose] public section
 
 open TorchLean
+open TorchLean.Options.Words
 open scoped TorchLean.nn.Sequential
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 namespace TorchLeanExamples.Bench.HeldOut
 
@@ -119,7 +122,7 @@ def scaled (stream fanIn : Nat) {s : Shape} : Tensor Float s :=
 
 /-- Train `model` for `o.steps` updates of plain SGD on CUDA with `objective` (cross-entropy over
 the class axis against one-hot targets), minibatch `k` being `sample k`, and write the record. -/
-def train {σ τ : Shape} (o : Opts) (objective : autograd.Model.Loss τ (.value τ))
+def train {σ τ : Shape} (o : Opts) (objective : autograd.Model.Loss τ (value τ))
     (model : nn.Builder (nn.Sequential σ τ))
     (sample : Nat → Sample.Supervised Float σ τ) : IO Unit := do
   if o.validate then
@@ -135,7 +138,7 @@ def train {σ τ : Shape} (o : Opts) (objective : autograd.Model.Loss τ (.value
   let trainer := Trainer.create model
     { o.runtime with
       objective := objective, optimizer := optim.sgd { lr := o.lr },
-      backend := .maintained .cuda }
+      backend := cuda }
   let openStart ← IO.monoNanosNow
   let session ← trainer.open
   let openStop ← IO.monoNanosNow
@@ -143,22 +146,22 @@ def train {σ τ : Shape} (o : Opts) (objective : autograd.Model.Loss τ (.value
   let mut losses : Array Float := #[]
   let mut stepNs : Array Nat := #[]
   let mut downloads : Array Nat := #[]
-  let mut hostReads : Array Nat := #[]
+  let mut reads : Array Nat := #[]
   for k in [0:o.steps] do
     let s := sample k
     LibTorch.synchronize
-    let d0 ← LibTorch.nativeCounter .downloadBytes
-    let h0 ← LibTorch.nativeCounter .hostReads
+    let d0 ← LibTorch.nativeCounter downloadBytes
+    let h0 ← LibTorch.nativeCounter hostReads
     let t0 ← IO.monoNanosNow
     let loss ← session.step s (loss := true)
     LibTorch.synchronize
     let t1 ← IO.monoNanosNow
-    let d1 ← LibTorch.nativeCounter .downloadBytes
-    let h1 ← LibTorch.nativeCounter .hostReads
+    let d1 ← LibTorch.nativeCounter downloadBytes
+    let h1 ← LibTorch.nativeCounter hostReads
     losses := losses.push loss
     stepNs := stepNs.push (t1 - t0)
     downloads := downloads.push (d1 - d0)
-    hostReads := hostReads.push (h1 - h0)
+    reads := reads.push (h1 - h0)
   let shapes := nn.Sequential.stateShapes trainer.model
   let record := "{" ++ ",".intercalate [
     field "framework" (Trainer.jsonString "TorchLean"), field "arch" (Trainer.jsonString o.arch),
@@ -171,7 +174,7 @@ def train {σ τ : Shape} (o : Opts) (objective : autograd.Model.Loss τ (.value
     field "lossBits" (jsonNats (losses.toList.map fun x => x.toFloat32.toBits.toNat)),
     field "stepNs" (jsonNats stepNs.toList),
     field "downloadBytes" (jsonNats downloads.toList),
-    field "hostReads" (jsonNats hostReads.toList)] ++ "}"
+    field "hostReads" (jsonNats reads.toList)] ++ "}"
   match o.out? with
   | some path => IO.FS.writeFile path (record ++ "\n")
   | none => IO.println record
@@ -199,7 +202,7 @@ def fn {σ τ : Shape} (kind : String)
 
 /-- Swap the last two axes of `[a, b, c]`. -/
 def swap12 (a b c : Nat) : nn.Builder (nn.Sequential [a, b, c] [a, c, b]) :=
-  (nn.op (.permute (s := [a, b, c]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) _ rfl)).map
+  (nn.op (Op.permute (s := [a, b, c]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) _ rfl)).map
     (castSeq _ _ "Transpose")
 
 /-! ## MLP-Mixer -/
@@ -213,13 +216,13 @@ def mixerBlock (batch tokens channels tokenHidden channelHidden : Nat) :
     nn.layerNorm (batchShape := [batch, tokens]) (normalized := [channels]),
     swap12 batch tokens channels,
     nn.linear tokens tokenHidden (batchShape := [batch, channels]),
-    nn.activation .geluTanh,
+    nn.activation (Op.gelu GELUApproximation.tanh),
     nn.linear tokenHidden tokens (batchShape := [batch, channels]),
     swap12 batch channels tokens]
   let ch ← nn.Sequential![
     nn.layerNorm (batchShape := [batch, tokens]) (normalized := [channels]),
     nn.linear channels channelHidden (batchShape := [batch, tokens]),
-    nn.activation .geluTanh,
+    nn.activation (Op.gelu GELUApproximation.tanh),
     nn.linear channelHidden channels (batchShape := [batch, tokens])]
   pure (nn.residual tok >>> nn.residual ch)
 
@@ -251,8 +254,8 @@ def causalConv (channels length d : Nat) :
 def tcnBlock (channels length d : Nat) :
     nn.Builder (nn.Sequential [8, channels, length] [8, channels, length]) := do
   let inner ← nn.Sequential![
-    causalConv channels length d, nn.activation .relu,
-    causalConv channels length d, nn.activation .relu]
+    causalConv channels length d, nn.activation Op.relu,
+    causalConv channels length d, nn.activation Op.relu]
   pure (nn.residual inner)
 
 /-- A TCN on 8 sequences of 64 steps of 16 features: a 1 × 1 convolution to 32 channels, three
@@ -284,9 +287,9 @@ def odeBlock (width : Nat) : nn.Builder (nn.Sequential [8, width] [8, width]) :=
       let field (y : Ops.Ref (m := m) (α := α) [8, width]) :
           m (Ops.Ref (m := m) (α := α) [8, width]) := do
         let h ← nn.functional.linear (leadingShape := [8]) y w1 (some b1)
-        let h ← Activation.Kind.forward .tanh h
+        let h ← Activation.Kind.forward Op.tanh h
         let h ← nn.functional.linear (leadingShape := [8]) h w2 (some b2)
-        Activation.Kind.forward .tanh h
+        Activation.Kind.forward Op.tanh h
       let axpy (a : α) (u v : Ops.Ref (m := m) (α := α) [8, width]) :
           m (Ops.Ref (m := m) (α := α) [8, width]) := do
         let au ← nn.functional.affine u a 0
@@ -330,10 +333,10 @@ def lstmLM : nn.Builder (nn.Sequential [8, 32, 64] [8, 32, 64]) := do
     fun {α} _ _ {m} _ _ ps x => do
       let .cons e rest := ps
       let et ← Ops.apply (m := m) (α := α)
-        (.permute (s := [64, 128]) (Equiv.swap ⟨0, by simp⟩ ⟨1, by simp⟩) [128, 64] (by rfl))
+        (Op.permute (s := [64, 128]) (Equiv.swap ⟨0, by simp⟩ ⟨1, by simp⟩) [128, 64] (by rfl))
         (e, ())
       let embedded ← nn.functional.linear (leadingShape := [8, 32]) x et
-      let h ← nn.Sequential.forwardState lstm .train rest embedded
+      let h ← nn.Sequential.forwardState lstm nn.Mode.train rest embedded
       nn.functional.linear (leadingShape := [8, 32]) h e
 
 /-! ## Graph networks -/
@@ -348,7 +351,7 @@ def ringGraph : nn.Graph 128 :=
 7 classes. -/
 def gcn : nn.Builder (nn.Sequential [128, 32] [128, 7]) := do
   let g := ringGraph.gcn
-  let relu ← nn.activation (s := [128, 16]) .relu
+  let relu ← nn.activation (s := [128, 16]) Op.relu
   pure (nn.Sequential.fromLayer (GCN.layer g 32 16 0) >>> relu >>>
     nn.Sequential.fromLayer (GCN.layer g 16 7 1))
 
@@ -371,7 +374,7 @@ def bn2 (c h w : Nat) : nn.Builder (nn.Sequential [8, c, h, w] [8, c, h, w]) :=
     (castSeq _ _ "BatchNorm2d")
 
 /-- ReLU at shape `s`. -/
-def relu (s : Shape) : nn.Builder (nn.Sequential s s) := nn.activation (s := s) .relu
+def relu (s : Shape) : nn.Builder (nn.Sequential s s) := nn.activation (s := s) Op.relu
 
 /-! ## U-Net -/
 
@@ -445,12 +448,12 @@ def toFirstPerm : Equiv.Perm (Fin 4) := (Equiv.swap 1 2).trans (Equiv.swap 2 3)
 
 /-- `8 × c × h × w` to `8 × h × w × c`. -/
 def toChannelsLast (c h w : Nat) : nn.Builder (nn.Sequential [8, c, h, w] [8, h, w, c]) :=
-  (nn.op (.permute (s := [8, c, h, w]) toLastPerm _ rfl)).map
+  (nn.op (Op.permute (s := [8, c, h, w]) toLastPerm _ rfl)).map
     (castSeq _ _ "ChannelsLast")
 
 /-- `8 × h × w × c` to `8 × c × h × w`. -/
 def toChannelsFirst (c h w : Nat) : nn.Builder (nn.Sequential [8, h, w, c] [8, c, h, w]) :=
-  (nn.op (.permute (s := [8, h, w, c]) toFirstPerm _ rfl)).map
+  (nn.op (Op.permute (s := [8, h, w, c]) toFirstPerm _ rfl)).map
     (castSeq _ _ "ChannelsFirst")
 
 /-- LayerNorm over the channels of `8 × c × h × w` (ConvNeXt's `channels_first` LayerNorm,
@@ -463,7 +466,7 @@ def channelNorm (c h w : Nat) : nn.Builder (nn.Sequential [8, c, h, w] [8, c, h,
 /-- GELU at shape `s`, with the tanh approximation: the exact GELU's operator needs a capability
 that a generic layer does not supply (`Op.Supported α (Op.gelu .none)`). -/
 def geluExact (s : Shape) : nn.Builder (nn.Sequential s s) :=
-  nn.activation (s := s) .geluTanh
+  nn.activation (s := s) (Op.gelu GELUApproximation.tanh)
 
 /-- A learned per-channel scale `γ ⊙ x` on `8 × h × w × c`, started at `1e-6`. -/
 def layerScale (h w c : Nat) : nn.Builder (nn.Sequential [8, h, w, c] [8, h, w, c]) :=
@@ -526,10 +529,10 @@ def attend {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m]
   let split {n : Nat} (h : Shape.size [8, n, 64] = Shape.size [8, n, heads, d])
       (z : Ops.Ref (m := m) (α := α) [8, n, 64]) :
       m (Ops.Ref (m := m) (α := α) [8, heads, n, d]) := do
-    let r ← Ops.apply (m := m) (α := α) (.reshape (s := [8, n, 64]) (t := [8, n, heads, d]) h)
+    let r ← Ops.apply (m := m) (α := α) (Op.reshape (s := [8, n, 64]) (t := [8, n, heads, d]) h)
       (z, ())
     let p ← Ops.apply (m := m) (α := α)
-      (.permute (s := [8, n, heads, d]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) [8, heads, n, d]
+      (Op.permute (s := [8, n, heads, d]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) [8, heads, n, d]
         rfl) (r, ())
     pure p
   let qh ← split (n := q) hq (Ops.Ref.cast (by rfl)
@@ -543,9 +546,9 @@ def attend {α : Type} [Storage α] [Context α] {m : Type → Type} [Monad m]
     (Ops.Ref.cast (by rfl) vh)
   let o : Ops.Ref (m := m) (α := α) [8, heads, q, d] := Ops.Ref.cast (by rfl) o
   let o ← Ops.apply (m := m) (α := α)
-    (.permute (s := [8, heads, q, d]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) [8, q, heads, d] rfl)
+    (Op.permute (s := [8, heads, q, d]) (Equiv.swap ⟨1, by simp⟩ ⟨2, by simp⟩) [8, q, heads, d] rfl)
     (o, ())
-  let o ← Ops.apply (m := m) (α := α) (.reshape (s := [8, q, heads, d]) (t := [8, q, 64]) hq.symm)
+  let o ← Ops.apply (m := m) (α := α) (Op.reshape (s := [8, q, heads, d]) (t := [8, q, 64]) hq.symm)
     (o, ())
   let o ← nn.functional.linear (leadingShape := [8, q]) o wo (some bo)
   pure (Ops.Ref.cast (by rfl) o)
@@ -597,7 +600,8 @@ def perceiverBlock {α : Type} [Storage α] [Context α] {m : Type → Type} [Mo
       let h : Ops.Ref (m := m) (α := α) [8, 32, 64] ← nn.functional.add latent a
       let z ← nn.functional.layerNorm (leading := [8, 32]) (normalized := [64]) h g2 b2
       let z ← nn.functional.linear (leadingShape := [8, 32]) z w1 (some c1)
-      let z ← Ops.apply (m := m) (α := α) (.gelu (s := [8, 32, 128]) .tanh) (z, ())
+      let z ← Ops.apply (m := m) (α := α) (Op.gelu (s := [8, 32, 128]) GELUApproximation.tanh)
+        (z, ())
       let z ← nn.functional.linear (leadingShape := [8, 32]) z w2 (some c2)
       nn.functional.add h (fix (t := [8, 32, 64]) rfl z)
   | false, .cons g1 (.cons b1 (.cons wq (.cons bq (.cons wk (.cons bk
@@ -608,7 +612,8 @@ def perceiverBlock {α : Type} [Storage α] [Context α] {m : Type → Type} [Mo
       let h : Ops.Ref (m := m) (α := α) [8, 32, 64] ← nn.functional.add latent a
       let z ← nn.functional.layerNorm (leading := [8, 32]) (normalized := [64]) h g2 b2
       let z ← nn.functional.linear (leadingShape := [8, 32]) z w1 (some c1)
-      let z ← Ops.apply (m := m) (α := α) (.gelu (s := [8, 32, 128]) .tanh) (z, ())
+      let z ← Ops.apply (m := m) (α := α) (Op.gelu (s := [8, 32, 128]) GELUApproximation.tanh)
+        (z, ())
       let z ← nn.functional.linear (leadingShape := [8, 32]) z w2 (some c2)
       nn.functional.add h (fix (t := [8, 32, 64]) rfl z)
 
@@ -730,7 +735,7 @@ def t5 : nn.Builder (nn.Sequential [8, 32, 64] [8, 16, 64]) :=
       let eps : α := Rat.cast (1 / 1000000 : Rat)
       let one : α := Algebraic.divNat 1 1
       let et ← Ops.apply (m := m) (α := α)
-        (.permute (s := [64, 64]) (Equiv.swap ⟨0, by simp⟩ ⟨1, by simp⟩) [64, 64] (by rfl))
+        (Op.permute (s := [64, 64]) (Equiv.swap ⟨0, by simp⟩ ⟨1, by simp⟩) [64, 64] (by rfl))
         (e, ())
       let src ← nn.functional.narrow x ⟨1, by simp⟩ 0 16
       let tgt ← nn.functional.narrow x ⟨1, by simp⟩ 16 16
@@ -853,12 +858,13 @@ def swinBlock (r c heads d w nw s : Nat) (base : Nat)
         rollBack r c s 1 hs y
       -- Windows: [8, nw, w, nw, w, c] → [8, nw, nw, w, w, c] → [B, N, c].
       let y ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [8, r, r, c]) (t := [8, nw, w, nw, w, c]) h1)
+        (Op.reshape (s := [8, r, r, c]) (t := [8, nw, w, nw, w, c]) h1)
         (y, ())
       let y ← Ops.apply (m := m) (α := α)
-        (.permute (s := [8, nw, w, nw, w, c]) (Shape.adjacentSwap [8, nw, w, nw, w, c] 2)
+        (Op.permute (s := [8, nw, w, nw, w, c]) (Shape.adjacentSwap [8, nw, w, nw, w, c] 2)
           [8, nw, nw, w, w, c] (by tensor_shape)) (y, ())
-      let y ← Ops.apply (m := m) (α := α) (.reshape (s := [8, nw, nw, w, w, c]) (t := [B, N, c]) h2)
+      let y ← Ops.apply (m := m) (α := α)
+        (Op.reshape (s := [8, nw, nw, w, w, c]) (t := [B, N, c]) h2)
         (y, ())
       let qkv ← nn.functional.linear (leadingShape := [B, N]) y wqkv (some bqkv)
       let qkv : Ops.Ref (m := m) (α := α) [B, N, 3 * c] := Ops.Ref.cast (by rfl) qkv
@@ -866,59 +872,60 @@ def swinBlock (r c heads d w nw s : Nat) (base : Nat)
       let part (start : Nat) (h : start + c ≤ c + c + c) :
           m (Ops.Ref (m := m) (α := α) [B, heads, N, d]) := do
         let z ← nn.functional.narrow qkv ⟨2, by simp⟩ start c (by simpa [Shape.extent] using h)
-        let z ← Ops.apply (m := m) (α := α) (.reshape (s := [B, N, c]) (t := [B, N, heads, d]) h3)
+        let z ← Ops.apply (m := m) (α := α) (Op.reshape (s := [B, N, c]) (t := [B, N, heads, d]) h3)
           (Ops.Ref.cast (by rfl) z, ())
         Ops.apply (m := m) (α := α)
-          (.permute (s := [B, N, heads, d]) (Shape.adjacentSwap [B, N, heads, d] 1)
+          (Op.permute (s := [B, N, heads, d]) (Shape.adjacentSwap [B, N, heads, d] 1)
             [B, heads, N, d] (by tensor_shape)) (z, ())
       let q ← part 0 (by omega)
       let k ← part c (by omega)
       let v ← part (c + c) (by omega)
       let kt ← Ops.apply (m := m) (α := α)
-        (.permute (s := [B, heads, N, d]) (Shape.adjacentSwap [B, heads, N, d] 2)
+        (Op.permute (s := [B, heads, N, d]) (Shape.adjacentSwap [B, heads, N, d] 2)
           [B, heads, d, N] (by tensor_shape)) (k, ())
       let scale : α := (1 : α) / Attention.scaleDenominator d
       let scores ← Ops.apply (m := m) (α := α)
-        (.scaledMatmul (batchA := [B, heads]) (batchB := [B, heads]) (batch := [B, heads])
+        (Op.scaledMatmul (batchA := [B, heads]) (batchB := [B, heads]) (batch := [B, heads])
           (m := N) (n := d) (p := N) false false (fun h => nomatch h) (fun h => nomatch h)
           (Shape.CanBroadcastTo.refl _) (Shape.CanBroadcastTo.refl _))
         (q, kt, .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar scale)), ())
       let bias ← T5.positionBias (m := m) (α := α) table (relativeIndex w hpos)
       let bias ← Ops.apply (m := m) (α := α)
-        (.broadcast (s := [heads, N, N]) (t := [B, heads, N, N])
+        (Op.broadcast (s := [heads, N, N]) (t := [B, heads, N, N])
           (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (bias, ())
-      let scores ← Ops.apply (m := m) (α := α) (.add (s := [B, heads, N, N])) (scores, bias, ())
+      let scores ← Ops.apply (m := m) (α := α) (Op.add (s := [B, heads, N, N])) (scores, bias, ())
       let scores ← if s == 0 then pure scores else do
         let sc ← Ops.apply (m := m) (α := α)
-          (.reshape (s := [B, heads, N, N]) (t := [8, nw * nw, heads, N, N]) h4) (scores, ())
+          (Op.reshape (s := [B, heads, N, N]) (t := [8, nw * nw, heads, N, N]) h4) (scores, ())
         let mask ← Ops.const (m := m) (α := α) (shiftMask (α := α) r w s nw)
         let mask ← Ops.apply (m := m) (α := α)
-          (.reshape (s := [nw * nw, N, N]) (t := [nw * nw, 1, N, N]) h5) (mask, ())
+          (Op.reshape (s := [nw * nw, N, N]) (t := [nw * nw, 1, N, N]) h5) (mask, ())
         let mask ← Ops.apply (m := m) (α := α)
-          (.broadcast (s := [nw * nw, 1, N, N]) (t := [8, nw * nw, heads, N, N])
+          (Op.broadcast (s := [nw * nw, 1, N, N]) (t := [8, nw * nw, heads, N, N])
             (Shape.BroadcastTo.proof).dims (Shape.BroadcastTo.proof).broadcastDims) (mask, ())
-        let sc ← Ops.apply (m := m) (α := α) (.add (s := [8, nw * nw, heads, N, N])) (sc, mask, ())
+        let sc ← Ops.apply (m := m) (α := α) (Op.add (s := [8, nw * nw, heads, N, N]))
+          (sc, mask, ())
         Ops.apply (m := m) (α := α)
-          (.reshape (s := [8, nw * nw, heads, N, N]) (t := [B, heads, N, N]) h4.symm) (sc, ())
+          (Op.reshape (s := [8, nw * nw, heads, N, N]) (t := [B, heads, N, N]) h4.symm) (sc, ())
       let o ← nn.functional.attentionFromScores (batch := [B, heads]) (rows := N) (keys := N)
         (width := d) scores v
       let o ← Ops.apply (m := m) (α := α)
-        (.permute (s := [B, heads, N, d]) (Shape.adjacentSwap [B, heads, N, d] 1)
+        (Op.permute (s := [B, heads, N, d]) (Shape.adjacentSwap [B, heads, N, d] 1)
           [B, N, heads, d] (by tensor_shape)) (o, ())
       let o ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [B, N, heads, d]) (t := [B, N, c]) h3.symm)
+        (Op.reshape (s := [B, N, heads, d]) (t := [B, N, c]) h3.symm)
         (o, ())
       let o ← nn.functional.linear (leadingShape := [B, N]) o wo (some bo)
       let o : Ops.Ref (m := m) (α := α) [B, N, c] := Ops.Ref.cast (by rfl) o
       -- Windows back: [B, N, c] → [8, nw, nw, w, w, c] → [8, nw, w, nw, w, c] → [8, r, r, c].
       let o ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [B, N, c]) (t := [8, nw, nw, w, w, c]) h2.symm)
+        (Op.reshape (s := [B, N, c]) (t := [8, nw, nw, w, w, c]) h2.symm)
         (o, ())
       let o ← Ops.apply (m := m) (α := α)
-        (.permute (s := [8, nw, nw, w, w, c]) (Shape.adjacentSwap [8, nw, nw, w, w, c] 2)
+        (Op.permute (s := [8, nw, nw, w, w, c]) (Shape.adjacentSwap [8, nw, nw, w, w, c] 2)
           [8, nw, w, nw, w, c] (by tensor_shape)) (o, ())
       let o ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [8, nw, w, nw, w, c]) (t := [8, r, r, c]) h1.symm)
+        (Op.reshape (s := [8, nw, w, nw, w, c]) (t := [8, r, r, c]) h1.symm)
         (o, ())
       let o ← if s == 0 then pure o else do
         let o ← rollBack r c (r - s) 0 (by omega) o
@@ -926,7 +933,8 @@ def swinBlock (r c heads d w nw s : Nat) (base : Nat)
       let h : Ops.Ref (m := m) (α := α) [8, r, r, c] ← nn.functional.add x o
       let z ← nn.functional.layerNorm (leading := [8, r, r]) (normalized := [c]) h g2 b2
       let z ← nn.functional.linear (leadingShape := [8, r, r]) z w1 (some c1)
-      let z ← Ops.apply (m := m) (α := α) (.gelu (s := [8, r, r, 4 * c]) .tanh) (z, ())
+      let z ← Ops.apply (m := m) (α := α) (Op.gelu (s := [8, r, r, 4 * c]) GELUApproximation.tanh)
+        (z, ())
       let z ← nn.functional.linear (leadingShape := [8, r, r]) z w2 (some c2)
       let z : Ops.Ref (m := m) (α := α) [8, r, r, c] := Ops.Ref.cast (by rfl) z
       nn.functional.add h z
@@ -944,17 +952,17 @@ def patchMerging (r c q : Nat) (base : Nat)
     fun {α} _ _ {m} _ _ ps x => do
       let .cons g (.cons b (.cons wr .nil)) := ps
       let y ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [8, r, r, c]) (t := [8, q, 2, q, 2, c]) h1)
+        (Op.reshape (s := [8, r, r, c]) (t := [8, q, 2, q, 2, c]) h1)
         (x, ())
       -- [8, q, hy, q, hx, c] → [8, q, q, hy, hx, c] → [8, q, q, hx, hy, c]
       let y ← Ops.apply (m := m) (α := α)
-        (.permute (s := [8, q, 2, q, 2, c]) (Shape.adjacentSwap [8, q, 2, q, 2, c] 2)
+        (Op.permute (s := [8, q, 2, q, 2, c]) (Shape.adjacentSwap [8, q, 2, q, 2, c] 2)
           [8, q, q, 2, 2, c] (by tensor_shape)) (y, ())
       let y ← Ops.apply (m := m) (α := α)
-        (.permute (s := [8, q, q, 2, 2, c]) (Shape.adjacentSwap [8, q, q, 2, 2, c] 3)
+        (Op.permute (s := [8, q, q, 2, 2, c]) (Shape.adjacentSwap [8, q, q, 2, 2, c] 3)
           [8, q, q, 2, 2, c] (by tensor_shape)) (y, ())
       let y ← Ops.apply (m := m) (α := α)
-        (.reshape (s := [8, q, q, 2, 2, c]) (t := [8, q, q, 4 * c]) h2)
+        (Op.reshape (s := [8, q, q, 2, 2, c]) (t := [8, q, q, 4 * c]) h2)
         (y, ())
       let y ← nn.functional.layerNorm (leading := [8, q, q]) (normalized := [4 * c]) y g b
       let y ← nn.functional.linear (leadingShape := [8, q, q]) (Ops.Ref.cast (by rfl) y) wr
@@ -994,32 +1002,32 @@ def swinT : nn.Builder (nn.Sequential [8, 3, 32, 32] [8, 10]) := do
 def run (runtime : Session.Config) (o : Opts) : IO Unit := do
   let o := { o with runtime }
   match o.arch with
-  | "mixer" => train o (.crossEntropy 1) mixer fun k =>
+  | "mixer" => train o (crossEntropy 1) mixer fun k =>
       { input := inputAt k, target := targetAt k 10 }
-  | "tcn" => train o (.crossEntropy 1) tcn fun k => { input := inputAt k, target := targetAt k 10 }
-  | "node" => train o (.crossEntropy 1) node fun k =>
+  | "tcn" => train o (crossEntropy 1) tcn fun k => { input := inputAt k, target := targetAt k 10 }
+  | "node" => train o (crossEntropy 1) node fun k =>
       { input := inputAt k, target := targetAt k 10 }
-  | "lstmlm" => train o (.crossEntropy 2) lstmLM fun k =>
+  | "lstmlm" => train o (crossEntropy 2) lstmLM fun k =>
       { input := tokensAt k 64, target := nextTokensAt k 64 32 }
-  | "gcn" => train o (.crossEntropy 1) gcn fun k => { input := inputAt k, target := targetAt k 7 }
-  | "sage" => train o (.crossEntropy 1) sage fun k => { input := inputAt k, target := targetAt k 7 }
-  | "unet" => train o (.crossEntropy 1) unet fun k =>
+  | "gcn" => train o (crossEntropy 1) gcn fun k => { input := inputAt k, target := targetAt k 7 }
+  | "sage" => train o (crossEntropy 1) sage fun k => { input := inputAt k, target := targetAt k 7 }
+  | "unet" => train o (crossEntropy 1) unet fun k =>
       { input := inputAt k, target := pixelTargetAt k 10 }
-  | "resnext50" => train o (.crossEntropy 1) resnext50 fun k =>
+  | "resnext50" => train o (crossEntropy 1) resnext50 fun k =>
       { input := inputAt k, target := targetAt k 10 }
-  | "convnext_t" => train o (.crossEntropy 1) convnextT fun k =>
+  | "convnext_t" => train o (crossEntropy 1) convnextT fun k =>
       { input := inputAt k, target := targetAt k 10 }
-  | "perceiver" => train o (.crossEntropy 1) perceiver fun k =>
+  | "perceiver" => train o (crossEntropy 1) perceiver fun k =>
       { input := inputAt k, target := targetAt k 10 }
-  | "t5" => train o (.crossEntropy 2) t5 fun k =>
+  | "t5" => train o (crossEntropy 2) t5 fun k =>
       { input := tokensAt k 64, target := targetAt k 64 }
-  | "swin_t" => train o (.crossEntropy 1) swinT fun k =>
+  | "swin_t" => train o (crossEntropy 1) swinT fun k =>
       { input := inputAt k, target := targetAt k 10 }
   | other => throw <| IO.userError s!"{exeName}: unknown architecture {other}"
 
 /-- `bench_heldout`. It trains on CUDA: `--device` defaults to `cuda` and accepts nothing else. -/
 def main (args : List String) : IO UInt32 :=
   CLI.Training.runWithParser exeName args parse
-    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some .cuda })
+    (fun _ => s!"{exeName} (device=cuda)") run pure (requirements := { device? := some cuda })
 
 end TorchLeanExamples.Bench.HeldOut

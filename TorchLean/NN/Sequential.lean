@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Layer
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 public import TorchLean.NN.Loss
 public import TorchLean.NN.Module.Objective
 
@@ -85,11 +85,6 @@ def init : {σ τ : Shape} → (m : Sequential σ τ) → Init.Plan (stateShapes
 def initState {σ τ : Shape} (m : Sequential σ τ) : TorchLean.TensorPack Float (stateShapes m) :=
   (init m).value
 
-/-- The initial state of a model with a first layer is the first layer's, then the rest's. -/
-theorem initState_cons {σ τ υ : Shape} (l : Layer σ τ) (rest : Sequential τ υ) :
-    initState (.cons l rest) = l.initState.append (initState rest) :=
-  Init.Plan.value_append l.init (init rest)
-
 /-- Whether any layer in the sequence updates buffers in a training forward: whether any layer's
 `nn.BufferEffect` is not `none`. -/
 def isBufferUpdating : {σ τ : Shape} → Sequential σ τ → Bool
@@ -148,14 +143,16 @@ def forward {σ τ : Shape} (model : Sequential σ τ) (mode : Mode := .eval)
         forwardState (model := model) (α := α) (m := m) mode ps x)
 
 /--
-The checked pure call of `model` in `mode`, evaluation by default, at any scalar, with `params`
-the values of all of its state (parameters and buffers): `validate model`, then `forwardState`
-under the checked pure interpreter `Ops (Except String) α` (`functionalCall_of_validate`). The call
-returns an error for a model that fails its checks, so `Sequential.invalid` never computes its
-placeholder zeros here. It also returns an error for an operator with no rule at the scalar, such
-as a `custom` node, whose program only a graph stores, and for an argument outside the domain of
-an operator's rule, as the eager CPU tape does. Proofs state their results over the total meaning
-`forwardState (m := Id)`. Each operation that succeeds returns the meaning's outputs
+The checked pure call of `model` in `mode`, evaluation by default, at any scalar, with `params` the
+values of all of its state (parameters and buffers): `validate model`, then `forwardState` under the
+checked pure interpreter with a random stream, `Ops.Stream (Except String)`, from the start of the
+stream (`functionalCall_of_validate`). So in training mode the `k`-th random call of the forward, a
+dropout's mask among them, draws at the key `Random.keyOf seed k` of its seed, as in a fresh eager
+session. The call returns an error for a model that fails its checks, so `Sequential.invalid` never
+computes its placeholder zeros here. It also returns an error for an operator with no rule at the
+scalar, such as a `custom` node, whose program only a graph stores, and for an argument outside the
+domain of an operator's rule, as the eager CPU tape does. Proofs state their results over the total
+meaning `forwardState (m := Id)`. Each operation that succeeds returns the meaning's outputs
 (`Ops.checkedApplyAll_eq_ok`), and a one-operator layer that passes its checks returns its rule's
 output under both interpreters (`forwardState_fromLayer_op_checked`). No theorem identifies the
 result of the call with the meaning of a whole model, however: the forward of a layer is a program
@@ -167,7 +164,7 @@ def functionalCall {σ τ : Shape} (model : Sequential σ τ) {α : Type}
     (params : TorchLean.TensorPack α (stateShapes model)) (x : Tensor α σ)
     (mode : Mode := .eval) : Except String (Tensor α τ) := do
   validate model
-  forwardState (m := Except String) model mode params x
+  (forwardState (m := Ops.Stream (Except String)) model mode params x).run'
 
   /-!
   ## Graph lowering
@@ -300,7 +297,7 @@ model's data inputs, checked by `validateInput`, followed by the target's as its
 packs are separate, data inputs never receive gradients and are never reinterpreted in the model's
 floating-point element type; the target's data share the element type `β` of the model's. The
 target shapes are independent of the output shape `τ`, so the loss may compare the prediction with
-labels in another representation. Training mode is the default, so pass `mode := nn.Mode.eval` when
+labels in another representation. Training mode is the default, so pass `mode := eval` when
 evaluating a mode-sensitive model.
 -/
 def fromLoss {ins dataIns : List Shape} {β : Type} [Storage β] {τ : Shape}

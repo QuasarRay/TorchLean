@@ -20,10 +20,10 @@ casts of a context `l ++ s` that grows by one entry, `SnocList.append_toList_sno
 `SnocList.toList_append` lists it. A literal is written `[a, b, c]ₛ`, the chain
 `((nil.snoc a).snoc b).snoc c`.
 
-The typed graphs of registered operators (`TorchLean.IR.OpGraph`) are indexed by the snoc list of
-the ports of their values, and the typed graphs of `autograd` (`TorchLean.SnocGraph`) by the snoc
-list of the shapes of their nodes, so building a graph of `k` values builds `k` cells of index. The
-module imports nothing.
+The snoc graphs (`TorchLean.SnocGraph`) are indexed by snoc lists: the typed graphs of `autograd`
+by the shapes of their nodes, and the typed graphs of registered operators (`TorchLean.IR.OpGraph`)
+by the output ports of their nodes, so building a graph of `k` nodes builds `k` cells of index.
+The module imports nothing.
 -/
 
 @[expose] public section

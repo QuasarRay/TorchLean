@@ -285,6 +285,10 @@ instance [Context α] [InverseTrig α] : Context (ComplexScalar α) where
   isZero z := Algebraic.isZero z.re && Algebraic.isZero z.im
   defaultEpsilon := ofReal (Algebraic.defaultEpsilon (α := α))
   decidableGT := fun x y => (Algebraic.decidableGT) x.re y.re
+  unitBelow d x := Algebraic.unitBelow d x.re
+  unitCut := ⟨fun x => (Algebraic.unitCut (α := α)).val x.re,
+    fun x d hd => (Algebraic.unitCut (α := α)).property x.re d hd⟩
+  binary64Tables := Algebraic.binary64Tables (α := α)
   detach? := (Algebraic.detach? (α := α)).map fun clear z =>
     ⟨clear z.re, clear z.im⟩
   straightThrough? := (Algebraic.straightThrough? (α := α)).map fun f z w =>

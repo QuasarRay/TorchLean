@@ -10,6 +10,7 @@ public import TorchLean.NN.CLI.Parser
 public import TorchLean.NN.Optimizer.Config
 public import TorchLean.NN.Trainer.Scheduler
 public import TorchLean.NN.Loss
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Training-recipe flags
@@ -151,3 +152,5 @@ def target (recipe : RecipeOptions) (classes label k : Nat) : Float :=
 end RecipeOptions
 
 end TorchLean.CLI.Training
+
+plain_options TorchLean.CLI.Training.RecipeOptimizer

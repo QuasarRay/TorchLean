@@ -24,7 +24,7 @@ places the stored VJP into each runtime node's `backward` closure.
 ## Main results
 
 - Forward-pass correspondence: `Tape.GraphData.toTape` produces the same values as
-  `Tape.GraphData.eval`. Its `ctx_eq_eval` and `values_eq` lemmas show that the returned context
+  `Tape.GraphData.eval`. `toTape_ctx_eq_eval` and `toTape_values_eq` show that the returned context
   and runtime tape store those values in the same order.
 - Backward-pass correspondence: `GraphData.backpropAllCtx` of `TorchLean.NN.TypedGraph.Data` is the
   graph's full reverse program, and `BackwardGraph` proves that the runtime dense reverse loop

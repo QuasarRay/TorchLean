@@ -6,7 +6,6 @@ Authors: TorchLean Team
 module
 
 public meta import TorchLean.Tensor.Tactic.Einops
-public meta import TorchLean.Tensor.Einops.Elab.Output.Parallel -- shake: keep
 public import TorchLean.Tensor.Einops.Check.ParseShape -- shake: keep
 public import TorchLean.Tensor.Tactic.Einops
 
@@ -145,12 +144,15 @@ def typeCheckSection
   formatSection "Type checks" <|
     entries.map fun entry => s!"{entry.1}: {entry.2}"
 
-/-- Footer section stating that work estimates use static shapes only and that `einops?` never
-executes or times user terms. -/
-def performanceFooter : List String :=
-  formatSection "Performance note"
-    ["Work estimates use only static shapes; `einops?` never executes or \
-        times user terms."]
+/-- The correctness section of a program: its theorem and the denotation it proves the program
+equal to, or, for a program that is a denotation itself, that fact. -/
+def correctnessSection (correctnessTheorem denotation : String) : List String :=
+  formatSection "Correctness" <|
+    if correctnessTheorem.isEmpty then
+      [s!"The program is {denotation} itself."]
+    else
+      [s!"Theorem: {correctnessTheorem}.",
+       s!"Proven result: the program equals {denotation} for every valid checked plan."]
 
 /-- Render a flat logical-axis list. -/
 def formatAxes (axes : List (Expr × String)) : String :=
@@ -212,9 +214,13 @@ def broadcastDescriptions (shape : List Nat)
           none
     | none => none
 
-/-- Number human-readable lowering stages from the supplied starting index. -/
+/-- Number human-readable program stages from the supplied starting index. -/
 def numberedStageLines (start : Nat) (stages : List String) : List String :=
   stages.mapIdx fun index stage => s!"    {start + index}. {stage}"
+
+/-- The numbered stages of a program, under the heading `Stages`. -/
+def stageSection (stages : List String) : List String :=
+  "  Stages:" :: numberedStageLines 1 stages
 
 
 end TorchLean.Einops.Report

@@ -133,8 +133,8 @@ declared in the linked example source):
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
-      target := .labels tokenShape [] vocabularySize
-      objective := .crossEntropy 2 }
+      target := autograd.Model.Target.labels tokenShape [] vocabularySize
+      objective := autograd.Model.Loss.crossEntropy 2 }
 let trained ← trainer.train
   (Data.fromIndexStream samples)
   { steps := options.training.steps
@@ -174,7 +174,7 @@ reads its trained parameter list into the records of `TorchLean.Transformer`, an
 cached keys and values, while `Decoder.generate` decodes greedily. On a CPU or CUDA session the
 model and one cache per block stay off the tape. `Attention.scaledDotProductAttention_step` proves,
 at every scalar type, that the cached attention of the new rows equals the matching rows of the
-causal attention of the whole sequence, and `TorchLeanTest.Models.Decode` compares every decoded
+causal attention of the whole sequence, and a private test compares every decoded
 logit with the model's forward pass on the whole sequence.
 
 A short CUDA run trains and samples:
@@ -238,8 +238,8 @@ same trainer:
 let trainer := Trainer.create model <|
   { runtime with
       optimizer := optim.adam { lr := options.training.lr }
-      target := .labels inputShape [] vocabularySize
-      objective := .crossEntropy 1 }
+      target := autograd.Model.Target.labels inputShape [] vocabularySize
+      objective := autograd.Model.Loss.crossEntropy 1 }
 let trained ← trainer.train
   (Data.fromIndexStream samples)
   (options.training.toTrainOptions

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Tensor.Op.Table.Rule
+public import TorchLean.Tensor.Op.RuleLemmas
 
 /-!
 # Equation lemmas of the comparisons and logical operators
@@ -14,12 +14,12 @@ public import TorchLean.Tensor.Op.Table.Rule
 Each lemma here states one arm of `Op.rule?` for a comparison (`eq`, `ne`, `lt`, `le`, `gt` and
 `ge`, at the scalar and at integer words), a predicate (`isNaN`, `isInf`, `isFinite`) or a logical
 operator on Boolean tensors.
+
+The lemmas that restate an arm as it is are declared by `rule_lemmas`
+(`TorchLean.Tensor.Op.RuleLemmas`), which reads each statement from the arm and proves it by `rfl`.
 -/
 
 @[expose] public section
-
-open FloatLib.Numerics (MathFunctions)
-open TorchLean.Shape (size size_nil)
 
 namespace TorchLean
 
@@ -29,138 +29,28 @@ variable {α : Type} [Storage α] [Context α]
 
 namespace Op
 
-/-- The rule of `Op.eq`. -/
-theorem rule?_eq [Op.Capabilities α] {s : Shape} :
-    (Op.eq (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.eq xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
+rule_lemmas [Op.Capabilities α] {s : Shape} for eq ne lt le gt ge isNaN isInf isFinite logicalNot
+    logicalAnd logicalOr logicalXor
 
-/-- The rule of `Op.eq` at integer words. -/
-theorem rule?_eq_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.eq (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => decide (x = y)) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.ne`. -/
-theorem rule?_ne [Op.Capabilities α] {s : Shape} :
-    (Op.ne (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.ne xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.ne` at integer words. -/
-theorem rule?_ne_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.ne (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => decide (x ≠ y)) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.lt`. -/
-theorem rule?_lt [Op.Capabilities α] {s : Shape} :
-    (Op.lt (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.lt xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.lt` at integer words, in the type's order. -/
-theorem rule?_lt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.lt (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.isLess signed) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.le`. -/
-theorem rule?_le [Op.Capabilities α] {s : Shape} :
-    (Op.le (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.le xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.le` at integer words, in the type's order. -/
-theorem rule?_le_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.le (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (Word.isAtMost signed) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.gt`. -/
-theorem rule?_gt [Op.Capabilities α] {s : Shape} :
-    (Op.gt (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.gt xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.gt` at integer words, in the type's order. -/
-theorem rule?_gt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.gt (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => Word.isLess signed y x) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.ge`. -/
-theorem rule?_ge [Op.Capabilities α] {s : Shape} :
-    (Op.ge (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.ge xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.ge` at integer words, in the type's order. -/
-theorem rule?_ge_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
-    (Op.ge (s := s) (.integer signed width)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.zipWith (fun x y => Word.isAtMost signed y x) xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.isNaN`. -/
-theorem rule?_isNaN [Op.Capabilities α] {s : Shape} :
-    (Op.isNaN (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.isNaN xs.1, ())
-        backward := fun _ _ => ((), ()) } :=
-  rfl
-
-/-- The rule of `Op.isInf`. -/
-theorem rule?_isInf [Op.Capabilities α] {s : Shape} :
-    (Op.isInf (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.isInf xs.1, ())
-        backward := fun _ _ => ((), ()) } :=
-  rfl
-
-/-- The rule of `Op.isFinite`. -/
-theorem rule?_isFinite [Op.Capabilities α] {s : Shape} :
-    (Op.isFinite (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.isFinite xs.1, ())
-        backward := fun _ _ => ((), ()) } :=
-  rfl
-
-/-- The rule of `Op.logicalNot`. -/
-theorem rule?_logicalNot [Op.Capabilities α] {s : Shape} :
-    (Op.logicalNot (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.logicalNot xs.1, ())
-        backward := fun _ _ => ((), ()) } :=
-  rfl
-
-/-- The rule of `Op.logicalAnd`. -/
-theorem rule?_logicalAnd [Op.Capabilities α] {s : Shape} :
-    (Op.logicalAnd (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.logicalAnd xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.logicalOr`. -/
-theorem rule?_logicalOr [Op.Capabilities α] {s : Shape} :
-    (Op.logicalOr (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.logicalOr xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
-
-/-- The rule of `Op.logicalXor`. -/
-theorem rule?_logicalXor [Op.Capabilities α] {s : Shape} :
-    (Op.logicalXor (s := s)).rule? (α := α) = some
-      { forward := fun xs => (Tensor.logicalXor xs.1 xs.2.1, ())
-        backward := fun _ _ => ((), (), ()) } :=
-  rfl
+rule_lemmas
+  /-- The rule of `Op.eq` at integer words. -/
+  | eq_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.eq (s := s) (.integer signed width)
+  /-- The rule of `Op.ne` at integer words. -/
+  | ne_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.ne (s := s) (.integer signed width)
+  /-- The rule of `Op.lt` at integer words, in the type's order. -/
+  | lt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.lt (s := s) (.integer signed width)
+  /-- The rule of `Op.le` at integer words, in the type's order. -/
+  | le_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.le (s := s) (.integer signed width)
+  /-- The rule of `Op.gt` at integer words, in the type's order. -/
+  | gt_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.gt (s := s) (.integer signed width)
+  /-- The rule of `Op.ge` at integer words, in the type's order. -/
+  | ge_integer [Op.Capabilities α] {signed : Bool} {width : Nat} {s : Shape} :
+      Op.ge (s := s) (.integer signed width)
 
 end Op
 

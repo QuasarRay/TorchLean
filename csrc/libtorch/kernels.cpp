@@ -1,26 +1,41 @@
-// Generated kernels and the GPU runtime (`gpu.h`). The runtime compiler (`compiler.h`: NVRTC for
-// CUDA, hipRTC for ROCm) compiles a kernel's source for the device's own architecture, and the
-// runtime loads it in the device's primary context, torch's context, and launches it on torch's
-// current stream, through the one launcher every generated kernel goes through, for buffers
-// (`run_kernel`) and for rows (`launch_rows`, `enqueue_rows`). The device count, compute
-// capability, memory and synchronization the bridge reports come from the runtime too, and so do
-// the copies between devices (`copy_between_devices`). No other file of the bridge calls the
-// compiler, and the only other callers of the runtime are the replay files, for streams, graphs
-// and events (`replay_log.h`).
+// Generated kernels and the devices that run them: the GPUs, by their runtime (`gpu.h`), and the
+// CPU (`host.h`), the device `host_index` of every function here. The runtime compiler
+// (`compiler.h`: NVRTC for CUDA, hipRTC for ROCm) compiles a kernel's source for the GPU's own
+// architecture, and the runtime loads it in the device's primary context, torch's context, and
+// launches it on torch's current stream, through the one launcher every generated kernel goes
+// through, for buffers (`run_kernel`) and for rows (`launch_rows`, `enqueue_rows`). The device
+// count, compute capability, memory and synchronization the bridge reports come from the runtime
+// too, and so do the copies between devices (`copy_between_devices`). No other file of the bridge
+// calls the compiler, and the only other callers of the runtime are the replay files, for streams,
+// graphs and events (`replay_log.h`). Machine code is kept on disk too (`disk`), so a later process
+// loads a kernel an earlier one compiled.
 #include "torchlean_libtorch.h"
 #include "compiler.h"
+#include "exact.h"
 #include "gpu.h"
+#include "pointwise_kernels.h"
 #include "replay.h"
 #include "unstable.h"
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <functional>
 #include <future>
+#include <thread>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,20 +55,22 @@ void check_driver(gpu::status result) {
 }
 
 // The devices the per-device state of this file has room for, as the replay's device locks
-// (`replay_capture.cpp`). A device index outside them fails the call.
-constexpr size_t device_slots = 256;
+// (`replay_capture.cpp`), and the CPU in the last slot. A device index outside them fails the call.
+constexpr size_t device_slots = 257;
 
 size_t slot_of(int32_t index) {
-  TORCHLEAN_CHECK(index >= 0 && static_cast<size_t>(index) < device_slots, "kernel: device ", index,
-                  " is outside 0 to ", device_slots - 1);
+  if (index == host_index) return device_slots - 1;
+  TORCHLEAN_CHECK(index >= 0 && static_cast<size_t>(index) < device_slots - 1, "kernel: device ",
+                  index, " is outside 0 to ", device_slots - 2);
   return static_cast<size_t>(index);
 }
 
 // Makes the primary context of device `index`, the context of torch's work on it, current on this
 // thread and returns it. Each primary context is retained once, by the first call for its device,
 // and never released, so it lives as long as the process. Later calls take no lock: a call for
-// another device, on another thread, never waits for this one.
+// another device, on another thread, never waits for this one. The CPU has none, the null context.
 gpu::context primary_context(int32_t index) {
+  if (index == host_index) return {};
   struct Contexts {
     std::array<std::once_flag, device_slots> retained;
     std::array<gpu::context, device_slots> context{};
@@ -111,6 +128,7 @@ struct CompiledKernel {
   gpu::context context{};
   gpu::module module = nullptr;
   gpu::function function = nullptr;
+  std::unique_ptr<const host::Library> library;  // the CPU's, in place of the three before
   size_t image = 0;  // the bytes of its machine code
   int block_limit = 0;  // the most threads a block of `function` may have
 
@@ -218,6 +236,241 @@ Source lean_source(b_lean_obj_arg string, KernelText& kept) {
   kept = found->second.text;
   return source_of(kept);
 }
+
+// The disk cache of machine code. A kernel the compiler compiled is kept in a file of `directory()`
+// under its key: the compiler's identity (`compiler::identity`: its version, its options, among
+// them `--fmad=false`, and the bundled header) and the driver's version, or the CPU's
+// (`host::identity`), the device architecture and the source. A later process that needs the same
+// key loads the file instead of compiling. A file holds its whole key and is used only where that
+// key is the lookup's, byte for byte, its name being a hash of the key; it is written under a name
+// of its own and renamed into place, so a reader sees a whole entry or none. Past `max_files`
+// entries or `max_bytes` of them, a write removes the least recently used first, by modification
+// time, which a hit renews. A file that cannot be read, or whose machine code is not of the hash it
+// records, is a miss, and one whose machine code the driver refuses is removed and compiled again
+// (`compile_kernel`); a directory that cannot be made leaves the cache off. Whoever can write the
+// directory can change the kernels a process loads, as whoever can write this library can change
+// it (docs/TRUST_BOUNDARIES.md).
+namespace disk {
+
+constexpr char magic[] = "torchlean kernel cache 1\n";
+constexpr size_t max_files = 4096;
+constexpr uint64_t max_bytes = uint64_t{1} << 30;
+// A partial file older than this is a writer's that stopped, and a write removes it.
+constexpr std::time_t stale_seconds = 3600;
+
+// The directory: `TORCHLEAN_KERNEL_CACHE` where it is set (`off` or the empty string turns the
+// cache off), else `kernels` under the build root `TORCHLEAN_BUILD_ROOT` (`scripts/lake.sh`), else
+// `torchlean/kernels` under `XDG_CACHE_HOME` or `~/.cache`, made with its parents (mode 0700).
+// Empty when the cache is off or the directory cannot be made.
+const std::string& directory() {
+  static const std::string path = []() -> std::string {
+    std::string dir;
+    if (const char* set = std::getenv("TORCHLEAN_KERNEL_CACHE")) {
+      if (!*set || std::string_view(set) == "off") return "";
+      dir = set;
+    } else if (const char* root = std::getenv("TORCHLEAN_BUILD_ROOT"); root && *root) {
+      dir = std::string(root) + "/kernels";
+    } else if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
+      dir = std::string(xdg) + "/torchlean/kernels";
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+      dir = std::string(home) + "/.cache/torchlean/kernels";
+    } else {
+      return "";
+    }
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    for (size_t i = 1; i <= dir.size(); ++i) {
+      if (i < dir.size() && dir[i] != '/') continue;
+      const std::string prefix = dir.substr(0, i);
+      if (::mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST) return "";
+    }
+    struct stat info {};
+    if (::stat(dir.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) return "";
+    return dir;
+  }();
+  return path;
+}
+
+// The driver's version, `0` where it cannot be read.
+int driver() {
+  static const int version = [] {
+    int read = 0;
+    return gpu::driver_version(&read) == gpu::ok ? read : 0;
+  }();
+  return version;
+}
+
+// The key of the machine code of `source` for the `architecture` of device `index`.
+std::string key(int32_t index, const std::string& architecture, const std::string& source) {
+  std::string result = index == host_index ? host::identity() : compiler::identity();
+  if (index != host_index) {
+    result += '\0';
+    result += "driver " + std::to_string(driver());
+  }
+  result += '\0';
+  result += architecture;
+  result += '\0';
+  result += source;
+  return result;
+}
+
+// The FNV-1a hash of `bytes`.
+uint64_t fnv(std::string_view bytes) {
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
+  return hash;
+}
+
+// The file of `key`: its hash in hexadecimal.
+std::string path_of(const std::string& key) {
+  char name[24];
+  std::snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(fnv(key)));
+  return directory() + name;
+}
+
+void put_word(std::string& out, uint64_t word) {
+  for (int b = 0; b < 8; ++b) out += static_cast<char>((word >> (8 * b)) & 0xff);
+}
+
+uint64_t get_word(std::string_view in) {
+  uint64_t word = 0;
+  for (int b = 0; b < 8; ++b) word |= uint64_t{static_cast<unsigned char>(in[b])} << (8 * b);
+  return word;
+}
+
+// A file: `magic`, the key's length and the key, then the machine code's length and hash and the
+// machine code, each length and hash eight bytes, least significant first.
+constexpr size_t head = sizeof magic - 1;
+
+// The machine code of `key`, if its file holds that key and machine code of its recorded hash.
+std::optional<std::string> load(const std::string& key) {
+  if (directory().empty()) return std::nullopt;
+  const std::string path = path_of(key);
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (!file) return std::nullopt;
+  std::string data;
+  char chunk[1 << 16];
+  for (size_t read; (read = std::fread(chunk, 1, sizeof chunk, file)) > 0;)
+    data.append(chunk, read);
+  const bool failed = std::ferror(file) != 0;
+  std::fclose(file);
+  if (failed || data.size() < head + 24 || data.compare(0, head, magic) != 0) return std::nullopt;
+  const std::string_view view(data);
+  const uint64_t key_size = get_word(view.substr(head));
+  if (key_size != key.size() || data.size() - head - 24 < key_size ||
+      view.substr(head + 8, key_size) != key)
+    return std::nullopt;
+  const size_t image_at = head + 24 + key_size;
+  const uint64_t image_size = get_word(view.substr(head + 8 + key_size));
+  const uint64_t image_hash = get_word(view.substr(head + 16 + key_size));
+  if (image_size == 0 || data.size() - image_at != image_size ||
+      fnv(view.substr(image_at)) != image_hash)
+    return std::nullopt;
+  // A hit renews the file's time, which eviction reads.
+  (void)::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+  return data.substr(image_at);
+}
+
+// Remove the file of `key`.
+void remove(const std::string& key) {
+  if (!directory().empty()) (void)::unlink(path_of(key).c_str());
+}
+
+// Take digits of `base` from the front of `rest`, and say whether there was one.
+bool take_digits(std::string_view& rest, int base) {
+  const size_t before = rest.size();
+  while (!rest.empty() && ((rest[0] >= '0' && rest[0] <= '9') ||
+                           (base == 16 && rest[0] >= 'a' && rest[0] <= 'f')))
+    rest.remove_prefix(1);
+  return rest.size() != before;
+}
+
+// What `name` continues with after the name `path_of` gives a file of the cache, 16 hexadecimal
+// digits and `.bin`: nothing for an entry, `.PROCESS.THREAD.tmp` for a partial file of `store`, and
+// no value for any other name, which is not the cache's.
+std::optional<std::string_view> after_entry(std::string_view name) {
+  std::string_view rest = name;
+  if (!take_digits(rest, 16) || name.size() - rest.size() != 16 || !rest.starts_with(".bin"))
+    return std::nullopt;
+  rest.remove_prefix(4);
+  std::string_view suffix = rest;
+  const auto dot = [&] {
+    if (!suffix.starts_with('.')) return false;
+    suffix.remove_prefix(1);
+    return true;
+  };
+  if (rest.empty() || (dot() && take_digits(suffix, 10) && dot() && take_digits(suffix, 16) &&
+                       suffix == ".tmp"))
+    return rest;
+  return std::nullopt;
+}
+
+// Remove the least recently used entries while there are more than `max_files` or `max_bytes`,
+// down to three quarters of each, and the partial files older than `stale_seconds`. Files of other
+// names are not the cache's, count for nothing and stay.
+void bound() {
+  struct Entry {
+    std::time_t time;
+    uint64_t bytes;
+    std::string path;
+  };
+  std::vector<Entry> entries;
+  uint64_t total = 0;
+  DIR* listing = ::opendir(directory().c_str());
+  if (!listing) return;
+  const std::time_t now = std::time(nullptr);
+  while (const dirent* item = ::readdir(listing)) {
+    const auto suffix = after_entry(item->d_name);
+    if (!suffix) continue;
+    const std::string path = directory() + "/" + item->d_name;
+    struct stat info {};
+    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) continue;
+    if (!suffix->empty()) {
+      if (now - info.st_mtime > stale_seconds) (void)::unlink(path.c_str());
+    } else {
+      entries.push_back({info.st_mtime, static_cast<uint64_t>(info.st_size), path});
+      total += static_cast<uint64_t>(info.st_size);
+    }
+  }
+  ::closedir(listing);
+  if (entries.size() <= max_files && total <= max_bytes) return;
+  std::sort(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) { return a.time < b.time; });
+  size_t count = entries.size();
+  for (const auto& entry : entries) {
+    if (count <= max_files / 4 * 3 && total <= max_bytes / 4 * 3) break;
+    if (::unlink(entry.path.c_str()) == 0) {
+      --count;
+      total -= entry.bytes;
+    }
+  }
+}
+
+// Keep `image` as the machine code of `key`. A failed write leaves no file.
+void store(const std::string& key, const std::string& image) {
+  if (directory().empty() || image.empty()) return;
+  std::string data(magic, head);
+  put_word(data, key.size());
+  data += key;
+  put_word(data, image.size());
+  put_word(data, fnv(image));
+  data += image;
+  const std::string path = path_of(key);
+  char suffix[64];
+  std::snprintf(suffix, sizeof suffix, ".%ld.%zx.tmp", static_cast<long>(::getpid()),
+                std::hash<std::thread::id>()(std::this_thread::get_id()));
+  const std::string partial = path + suffix;
+  std::FILE* file = std::fopen(partial.c_str(), "wb");
+  if (!file) return;
+  const bool written = std::fwrite(data.data(), 1, data.size(), file) == data.size();
+  const bool closed = std::fclose(file) == 0;
+  if (!written || !closed || std::rename(partial.c_str(), path.c_str()) != 0) {
+    (void)::unlink(partial.c_str());
+    return;
+  }
+  bound();
+}
+
+}  // namespace disk
 
 // A loaded module's key: its context and its source, by a view of the text and its hash.
 struct ModuleKey {
@@ -331,7 +584,8 @@ std::shared_ptr<CompiledKernel> compile_kernel(const Source& kernel) {
     }
     text = shared ? *shared : std::make_shared<const std::string>(source);
     // The compiler compiles for the device's own architecture.
-    check_driver(gpu::architecture(&architecture, index));
+    if (index == host_index) architecture = "host";
+    else check_driver(gpu::architecture(&architecture, index));
     program_key = architecture + "\n" + *text;
     if (auto found = cubin_of.find(program_key); found != cubin_of.end()) {
       compiled.splice(compiled.begin(), compiled, found->second);
@@ -346,17 +600,35 @@ std::shared_ptr<CompiledKernel> compile_kernel(const Source& kernel) {
     }
   }
   if (awaited) cubin = awaited->get();
+  // The compiler's run, which the profiler counts.
+  const auto compile = [&] {
+    const auto start = std::chrono::steady_clock::now();
+    auto image = std::make_shared<const std::string>(
+        index == host_index ? host::compile(*text) : compiler::compile(*text, architecture));
+    ++profiler::counts.compiles;
+    profiler::counts.compile_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                             start)
+            .count());
+    return image;
+  };
+  // The disk cache's key of the program, and whether its machine code came from there.
+  std::string stored_key;
+  bool from_disk = false;
   if (producing) {
-    // This thread compiles; the others that need the program wait for its result or its error.
+    // This thread compiles, or loads what an earlier process compiled; the others that need the
+    // program wait for its result or its error.
     try {
       keep_source(*text);
-      const auto start = std::chrono::steady_clock::now();
-      cubin = std::make_shared<const std::string>(compiler::compile(*text, architecture));
-      ++profiler::counts.compiles;
-      profiler::counts.compile_ns += static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                               start)
-              .count());
+      stored_key = disk::key(index, architecture, *text);
+      if (auto stored = disk::load(stored_key)) {
+        cubin = std::make_shared<const std::string>(std::move(*stored));
+        from_disk = true;
+        ++profiler::counts.cache_hits;
+      } else {
+        cubin = compile();
+        disk::store(stored_key, *cubin);
+      }
     } catch (...) {
       producing->set_exception(std::current_exception());
       std::lock_guard<std::mutex> guard(lock);
@@ -380,10 +652,38 @@ std::shared_ptr<CompiledKernel> compile_kernel(const Source& kernel) {
   auto result = std::make_shared<CompiledKernel>();
   result->device = index;
   result->context = context;
+  const auto load = [&] {
+    if (index == host_index) result->library = std::make_unique<const host::Library>(*cubin);
+    else check_driver(gpu::load(&result->module, cubin->data()));
+  };
+  try {
+    load();
+    from_disk = false;
+  } catch (const std::exception&) {
+    if (!from_disk) throw;
+  }
+  if (from_disk) {
+    // Machine code from the disk that the driver or the dynamic loader refuses is compiled again,
+    // and its file and this process's copy are replaced.
+    disk::remove(stored_key);
+    cubin = compile();
+    disk::store(stored_key, *cubin);
+    {
+      std::lock_guard<std::mutex> guard(lock);
+      if (auto found = cubin_of.find(program_key); found != cubin_of.end()) {
+        compiled_bytes = compiled_bytes - found->second->second.size() + cubin->size();
+        found->second->second = *cubin;
+      }
+    }
+    load();
+  }
   result->image = cubin->size();
-  check_driver(gpu::load(&result->module, cubin->data()));
-  check_driver(gpu::find(&result->function, result->module, "torchlean_kernel"));
-  check_driver(gpu::block_limit(&result->block_limit, result->function));
+  if (index == host_index) {
+    result->block_limit = host::lane_limit;
+  } else {
+    check_driver(gpu::find(&result->function, result->module, "torchlean_kernel"));
+    check_driver(gpu::block_limit(&result->block_limit, result->function));
+  }
   std::lock_guard<std::mutex> guard(lock);
   // Another thread may have loaded the same kernel on this context meanwhile: its module is kept,
   // and this one unloads when `result` goes.
@@ -405,7 +705,7 @@ std::shared_ptr<CompiledKernel> compile_kernel(const Source& kernel) {
   return result;
 }
 
-// A zeroed error record on CUDA device `index` for launches that do not read theirs back. It is
+// A zeroed error record on device `index` for launches that do not read theirs back. It is
 // never freed.
 Tensor unread_record(int32_t index) {
   struct Records {
@@ -416,14 +716,15 @@ Tensor unread_record(int32_t index) {
   const size_t slot = slot_of(index);
   std::call_once(table->made[slot], [&] {
     table->record[slot] = new Tensor(
-        aten<"zeros">({4}, tensor_options{}.dtype(kLong).device(Device(kCUDA, index))));
+        aten<"zeros">({4}, tensor_options{}.dtype(kLong).device(device(index))));
   });
   return *table->record[slot];
 }
 
 // The grid dimension of device `index` in blocks (`gpu::grid_dimension`), read from the runtime
-// once per device.
+// once per device; the CPU's counts blocks in 32 bits.
 uint64_t grid_dimension(int32_t index) {
+  if (index == host_index) return UINT32_MAX;
   struct Limits {
     std::array<std::once_flag, device_slots> read;
     std::array<uint64_t, device_slots> blocks{};
@@ -439,7 +740,8 @@ uint64_t grid_dimension(int32_t index) {
 // of device `index`, in blocks of `lanes × 1 × 1` threads, skipping launches without threads. A
 // block kernel's guard returns unless `blockDim.x` is its program's lanes, which its source carries
 // (`TorchLean.Kernel.CUDA.Source.lanes`); thread and row kernels run under any width. It returns
-// once they are queued; the caller waits for them or keeps their inputs for the stream.
+// once they are queued, on the CPU once they have run; the caller waits for them or keeps their
+// inputs for the stream.
 void enqueue(const CompiledKernel& kernel, std::vector<launch>& launches, gpu::stream stream,
              int32_t index, uint64_t lanes) {
   const int limit = kernel.block_limit;
@@ -452,29 +754,34 @@ void enqueue(const CompiledKernel& kernel, std::vector<launch>& launches, gpu::s
     const uint64_t blocks = (entry.count + lanes - 1) / lanes;
     TORCHLEAN_CHECK(blocks <= grid, "kernel: the launch exceeds the ", gpu::platform,
                     " grid extent");
+    ++profiler::counts.launches;
+    if (kernel.library) {
+      kernel.library->launch(entry.count, static_cast<unsigned int>(lanes), entry.arguments);
+      continue;
+    }
     pointers.clear();
     for (auto& argument : entry.arguments) pointers.push_back(&argument);
     check_driver(gpu::launch(kernel.function, static_cast<unsigned int>(blocks),
                              static_cast<unsigned int>(lanes), stream, pointers.data()));
-    ++profiler::counts.launches;
   }
 }
 
 }  // namespace
 
 // The process's device count, which cannot change while it runs (the driver fixes the visible
-// devices when it starts), queried once it is known: every buffer move and device selection asks
-// for it. A failed or empty query is not kept, so a driver that starts later is asked again.
+// devices when it starts), queried once: every buffer move and device selection asks for it. A
+// failed query counts no device, as in PyTorch's `c10::cuda::device_count`.
 int device_count() {
-  static std::atomic<int> known{0};
-  if (const int count = known.load(std::memory_order_relaxed); count > 0) return count;
-  int count = 0;
-  if (gpu::count(&count) != gpu::ok) return 0;
-  if (count > 0) known.store(count, std::memory_order_relaxed);
+  static const int count = [] {
+    int devices = 0;
+    return gpu::count(&devices) == gpu::ok ? devices : 0;
+  }();
   return count;
 }
 
+// The capability of a CUDA device, 0 for the CPU.
 uint32_t compute_capability(int32_t index) {
+  if (index == host_index) return 0;
   int major = 0, minor = 0;
   check_driver(gpu::capability(&major, &minor, index));
   return static_cast<uint32_t>(major * 10 + minor);
@@ -504,12 +811,16 @@ void note_capture(std::int32_t index, bool begun) {
 
 uint64_t memory_info(bool total) {
   size_t free_bytes = 0, total_bytes = 0;
+  if (device_index() == host_index)
+    return static_cast<uint64_t>(::sysconf(total ? _SC_PHYS_PAGES : _SC_AVPHYS_PAGES)) *
+           static_cast<uint64_t>(::sysconf(_SC_PAGESIZE));
   primary_context(device_index());
   check_driver(gpu::memory(&free_bytes, &total_bytes));
   return total ? total_bytes : free_bytes;
 }
 
 void synchronize() {
+  if (device_index() == host_index) return;
   primary_context(device_index());
   check_driver(gpu::synchronize());
 }
@@ -599,6 +910,103 @@ Tensor run_kernel(const KernelText& source, const std::vector<Tensor>& inputs, S
   return run_source(source_of(source), inputs, scalar, count, stride, checked, workers, lanes);
 }
 
+// The cache of generated direct-read kernels (`torchlean_libtorch.h`). Each thread keeps the
+// launches it has found in a front of its own, read without a lock, of at most 256 of them (a
+// launch found while it holds that many replaces them all); the shared cache's lock is taken only
+// when the front misses.
+DirectLaunch direct_source(const std::string& owner, const std::string& key,
+                           b_lean_obj_arg generate, ScalarType dtype) {
+  using Entry = std::pair<std::string, DirectLaunch>;
+  constexpr size_t front_size = 256;
+  thread_local std::unordered_map<std::string, DirectLaunch> front;
+  static std::mutex lock;
+  // An LRU cache, most recently used first. It holds at most 1024 kernels and at most `bytes` of
+  // keys and texts, except that the newest kernel is always kept; the least recently used kernel
+  // is evicted first.
+  constexpr size_t bytes = size_t{256} << 20;
+  static std::list<Entry> order;
+  static std::unordered_map<std::string, std::list<Entry>::iterator> found;
+  static size_t held = 0;
+  // The key starts with the owner's length, so distinct (owner, key) pairs give distinct keys.
+  const auto entry = std::to_string(owner.size()) + " " + owner + " " + key;
+  if (auto it = front.find(entry); it != front.end()) return it->second;
+  const auto remember = [&](const DirectLaunch& launch) {
+    if (front.size() >= front_size) front.clear();
+    front.emplace(entry, launch);
+    return launch;
+  };
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    if (auto it = found.find(entry); it != found.end()) {
+      order.splice(order.begin(), order, it->second);
+      return remember(it->second->second);
+    }
+  }
+  lean_inc(const_cast<lean_object*>(generate));
+  struct Release {
+    lean_object* launch;
+    ~Release() { lean_dec(launch); }
+  } launch{lean_apply_1(const_cast<lean_object*>(generate), lean_box(0))};
+  // `Launch` has two object fields, the text and the inputs' extents (an array of boxed `UInt64`),
+  // then three `UInt64` scalar fields, the thread count, the threads of a block and the output
+  // entries, in declaration order.
+  const auto scalars = 2 * sizeof(void*);
+  auto text = string_of(lean_ctor_get(launch.launch, 0));
+  DirectLaunch source{kernel_text(sixteen_bit(dtype) && !text.empty()
+                                      ? exact::sixteen_source(dtype, text) : std::move(text)),
+                      lean_ctor_get_uint64(launch.launch, scalars),
+                      lean_ctor_get_uint64(launch.launch, scalars + sizeof(uint64_t)),
+                      lean_ctor_get_uint64(launch.launch, scalars + 2 * sizeof(uint64_t)),
+                      {}};
+  const auto need = lean_ctor_get(launch.launch, 1);
+  for (size_t i = 0; i < lean_array_size(need); ++i)
+    source.need.push_back(lean_unbox_uint64(lean_array_get_core(need, i)));
+  std::lock_guard<std::mutex> guard(lock);
+  if (found.find(entry) == found.end()) {
+    held += entry.size() + source.kernel.text->size();
+    order.push_front({entry, source});
+    found[entry] = order.begin();
+    while (order.size() > 1024 || (held > bytes && order.size() > 1)) {
+      held -= order.back().first.size() + order.back().second.kernel.text->size();
+      found.erase(order.back().first);
+      order.pop_back();
+    }
+  }
+  return remember(source);
+}
+
+// The index tables of `dtype` on the current device (`torchlean_libtorch.h`). Each device and dtype
+// keeps its longest pair; a request past it makes a longer pair, at least twice as long, and the
+// shorter one stays alive, since a replay may have captured a launch that reads it.
+std::pair<Tensor, Tensor> index_tables(ScalarType dtype, uint64_t length) {
+  TORCHLEAN_CHECK(dtype == kFloat || dtype == kDouble,
+                  "index tables: binary32 or binary64 expected");
+  TORCHLEAN_CHECK(length <= (uint64_t{1} << 32), "index tables: more than 2^32 entries");
+  struct Tables {
+    uint64_t length = 0;
+    const Tensor* high = nullptr;
+    const Tensor* low = nullptr;
+  };
+  static std::mutex lock;
+  static auto* kept = new std::map<std::pair<int32_t, int>, Tables>();  // never destroyed
+  const int32_t index = device_index();
+  std::lock_guard<std::mutex> guard(lock);
+  auto& entry = (*kept)[{index, static_cast<int>(dtype)}];
+  if (entry.length < length) {
+    const uint64_t n = std::max<uint64_t>({length, 2 * entry.length, 1024});
+    const auto ones = aten<"ones">({static_cast<int64_t>(n)}, options().dtype(kLong));
+    const auto positions = sub(aten<"cumsum">(ones, 0), ones);
+    entry.high = new Tensor(aten<"to.dtype">(
+        aten<"bitwise_right_shift.Tensor">(positions, scalar_for(positions, std::int64_t{16})),
+        dtype));
+    entry.low = new Tensor(aten<"to.dtype">(
+        aten<"bitwise_and.Tensor">(positions, scalar_for(positions, std::int64_t{0xffff})),
+        dtype));
+    entry.length = n;
+  }
+  return {*entry.high, *entry.low};
+}
+
 rows_kernel compile_rows(b_lean_obj_arg source) {
   KernelText kept;
   return compile_kernel(lean_source(source, kept));
@@ -610,7 +1018,7 @@ void launch_rows(const rows_kernel& handle, std::vector<launch>& launches) {
   enqueue(*static_cast<const CompiledKernel*>(handle.get()), launches, stream, index,
           thread_lanes);
   // The caller holds the module until the launches have finished.
-  check_driver(gpu::stream_synchronize(stream));
+  if (index != host_index) check_driver(gpu::stream_synchronize(stream));
 }
 
 void enqueue_rows(const KernelText& source, std::vector<launch>& launches,
@@ -623,14 +1031,143 @@ void enqueue_rows(const KernelText& source, std::vector<launch>& launches,
   for (const auto& value : tensors) unstable::record_stream(value.get(), stream, index);
 }
 
+namespace {
+
+// The kernel text for `dtype` of the static sources `sources`, the kernels of `formula` in
+// `pointwise_kernels.h`, which live as long as the library: the binary64 one for binary64, the
+// binary32 one for binary32, and that one over the words of a 16-bit dtype
+// (`exact::sixteen_source`), where a formula without `sixteen` is refused. It is made and hashed
+// once per process, and found afterwards by the source's address in this thread's front of the
+// dtype without a lock.
+const KernelText& static_text(const pointwise::Formula& formula,
+                              const char* const (&sources)[2], ScalarType dtype) {
+  TORCHLEAN_CHECK(native_real(dtype), "pointwise kernel: real operands expected");
+  TORCHLEAN_CHECK(formula.sixteen || !sixteen_bit(dtype), "pointwise kernel: ", formula.name,
+                  " runs on binary32 and binary64 operands only");
+  const char* source = sources[dtype == kDouble ? 1 : 0];
+  const size_t slot = dtype == kHalf ? 1 : dtype == kBFloat16 ? 2 : 0;
+  thread_local std::array<std::unordered_map<const char*, const KernelText*>, 3> fronts;
+  auto& front = fronts[slot];
+  if (const auto found = front.find(source); found != front.end()) return *found->second;
+  static std::mutex lock;
+  static auto* made_texts =
+      new std::array<std::unordered_map<const char*, KernelText>, 3>();  // never destroyed
+  std::lock_guard<std::mutex> guard(lock);
+  auto [entry, made] = (*made_texts)[slot].try_emplace(source);
+  if (made) entry->second = kernel_text(slot ? exact::sixteen_source(dtype, source) : source);
+  // A node of an unordered map keeps its address when the map grows.
+  front.emplace(source, &entry->second);
+  return entry->second;
+}
+
+// Queue the launches of the pointwise kernel `source` on the current stream without waiting, as
+// `enqueue_rows` does, except that the allocator is told of no tensor: a pointwise launch reads and
+// writes tensors of the current stream, as the LibTorch operations it computes the words of do, so
+// their memory goes to no other work on it before the launch has run.
+void enqueue_pointwise(const KernelText& source, std::vector<launch>& launches) {
+  const int32_t index = device_index();
+  const auto kernel = compile_kernel(source_of(source));
+  replay::retain(kernel);
+  enqueue(*kernel, launches, static_cast<gpu::stream>(current_stream(index)), index,
+          thread_lanes);
+}
+
+}  // namespace
+
+Tensor readable(const Tensor& x) {
+  auto value = x.is_contiguous() ? x : aten<"contiguous">(x);
+  if (unstable::identity(value.get()).lazy) value = aten<"resolve_neg">(value);
+  return value;
+}
+
+uint64_t constant_word(double value, ScalarType dtype) {
+  if (dtype == kDouble) return std::bit_cast<uint64_t>(value);
+  return std::bit_cast<uint32_t>(static_cast<float>(value));
+}
+
+Tensor run_pointwise(const pointwise::Formula& formula, std::vector<Tensor> inputs,
+                     const std::vector<uint64_t>& constants) {
+  TORCHLEAN_CHECK(inputs.size() == formula.tensors && constants.size() == formula.constants,
+                  "pointwise kernel: ", inputs.size(), " inputs and ", constants.size(),
+                  " constants for a formula of ", formula.tensors, " and ", formula.constants);
+  TORCHLEAN_CHECK(!inputs.empty(), "pointwise kernel: no input");
+  const auto dtype = inputs[0].scalar_type();
+  const auto& source = static_text(formula, formula.single, dtype);
+  for (auto& input : inputs) {
+    TORCHLEAN_CHECK(input.device() == inputs[0].device() && input.scalar_type() == dtype &&
+                        input.numel() == inputs[0].numel(),
+                    "pointwise kernel: inputs of one dtype, size and device expected");
+    input = readable(input);
+  }
+  auto output = aten<"empty_like">(inputs[0]);
+  const auto n = static_cast<uint64_t>(output.numel());
+  if (n == 0) return output;
+  std::vector<launch> launches{{n, {}}};
+  auto& arguments = launches.front().arguments;
+  arguments.reserve(inputs.size() + 2 + constants.size());
+  for (const auto& input : inputs)
+    arguments.push_back(reinterpret_cast<uint64_t>(input.const_data_ptr()));
+  arguments.push_back(reinterpret_cast<uint64_t>(output.mutable_data_ptr()));
+  arguments.push_back(n);
+  arguments.insert(arguments.end(), constants.begin(), constants.end());
+  enqueue_pointwise(source, launches);
+  return output;
+}
+
+void run_pointwise_parts(const pointwise::Formula& formula, ScalarType dtype,
+                         const std::vector<PointwisePart>& parts, uint64_t total,
+                         const std::vector<uint64_t>& constants) {
+  TORCHLEAN_CHECK(constants.size() == formula.constants,
+                  "pointwise kernel: the constants of the formula expected");
+  const auto& source = static_text(formula, formula.parts, dtype);
+  if (parts.empty() || total == 0) return;
+  const size_t width = formula.tensors + 3;
+  // The table, staged in pinned memory so that no GPU operation reads a host vector and the copy
+  // does not block the host; a replay's graphs keep the staging the replay gives them.
+  auto* staged = replay::pinned(kLong, parts.size() * width);
+  const auto host =
+      staged ? *staged : pinned_host(static_cast<int64_t>(parts.size() * width), kLong);
+  auto* words = static_cast<uint64_t*>(host.mutable_data_ptr());
+  // The layout the kernel's search of the parts relies on: the first part starts at thread 0, and
+  // each part's threads end by the next part's first thread and by `total`.
+  uint64_t next = 0;
+  for (const auto& part : parts) {
+    TORCHLEAN_CHECK(part.inputs.size() == formula.tensors,
+                    "pointwise kernel: a part without the formula's inputs");
+    TORCHLEAN_CHECK((&part == &parts.front() ? part.start == 0 : part.start >= next) &&
+                        part.start <= total && part.length <= total - part.start,
+                    "pointwise kernel: parts that do not start at thread 0, overlap or end past "
+                    "the threads");
+    next = part.start + part.length;
+    *words++ = part.start;
+    *words++ = part.length;
+    *words++ = reinterpret_cast<uint64_t>(part.output);
+    for (const auto* input : part.inputs) *words++ = reinterpret_cast<uint64_t>(input);
+  }
+  const auto table = aten<"empty.memory_format">(
+      {static_cast<int64_t>(parts.size() * width)}, options().dtype(kLong));
+  // An asynchronous copy from pinned memory, after which the pinned allocator keeps the staging
+  // until the copy has run; the table is a tensor of the current stream.
+  aten<"copy_">(table, host, true);
+  std::vector<launch> launches{
+      {total, {reinterpret_cast<uint64_t>(table.const_data_ptr()), parts.size(), total}}};
+  launches.front().arguments.insert(launches.front().arguments.end(), constants.begin(),
+                                    constants.end());
+  enqueue_pointwise(source, launches);
+}
+
 void copy_from_host(const Tensor& destination, const void* source) {
-  TORCHLEAN_CHECK(destination.is_cuda() && destination.is_contiguous(),
+  TORCHLEAN_CHECK(destination.is_contiguous(),
                   "LibTorch: a host copy needs a contiguous device tensor");
-  const int32_t index = destination.get_device_index();
+  const int32_t index = index_of(destination);
   primary_context(index);
   const size_t bytes = static_cast<size_t>(destination.numel()) * destination.element_size();
   if (bytes == 0) return;
   profiler::counts.upload_bytes += bytes;
+  if (index == host_index) {
+    std::memcpy(destination.mutable_data_ptr(), source, bytes);
+    return;
+  }
   check_driver(gpu::copy_from_host(reinterpret_cast<gpu::address>(destination.mutable_data_ptr()),
                                    source, bytes, static_cast<gpu::stream>(current_stream(index))));
 }
@@ -693,9 +1230,12 @@ class Event {
 }  // namespace
 
 Tensor copy_between_devices(const Tensor& source, int32_t target) {
-  const int32_t from = source.get_device_index();
-  TORCHLEAN_CHECK(source.is_cuda() && source.is_contiguous() && from != target,
+  const int32_t from = index_of(source);
+  TORCHLEAN_CHECK(source.is_contiguous() && from != target,
                   "LibTorch: a copy between devices needs a contiguous tensor of another device");
+  // A copy from or to the CPU has run when it returns.
+  if (from == host_index || target == host_index)
+    return aten<"to.dtype_layout">(source, tensor_options{}.device(device(target)), false, true);
   const auto copier = copy_stream(target, from);
   std::optional<Tensor> result;
   {
@@ -704,7 +1244,7 @@ Tensor copy_between_devices(const Tensor& source, int32_t target) {
     const cuda_stream_guard on(copier, target);
     result = aten<"empty.memory_format">(
         {source.numel()},
-        tensor_options{}.dtype(source.scalar_type()).device(Device(kCUDA, target)));
+        tensor_options{}.dtype(source.scalar_type()).device(device(target)));
   }
   const size_t bytes = static_cast<size_t>(source.numel()) * source.element_size();
   if (bytes == 0) return *result;
@@ -755,8 +1295,10 @@ Tensor copy_between_devices(const Tensor& source, int32_t target) {
 
 using namespace torchlean;
 
-// The GPU runtime the bridge is built against and its release, such as `CUDA 13.0`.
+// The GPU runtime the bridge is built against and its release, such as `CUDA 13.0`, or `CPU`
+// for a bridge built for the CPU alone, whose runtime has no release.
 extern "C" LEAN_EXPORT lean_obj_res torchlean_libtorch_platform() {
+  if (gpu::release_major == 0) return lean_io_result_mk_ok(lean_mk_string(gpu::platform));
   const std::string platform = std::string(gpu::platform) + " " +
                                std::to_string(gpu::release_major) + "." +
                                std::to_string(gpu::release_minor);

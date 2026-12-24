@@ -37,7 +37,7 @@ time and in order, so that only one tensor's values are held at once: the values
 widened. A binary32 or binary64 tensor updated on a GPU is read from the device without building a
 host tensor (`ParamList.forFlatValues`). -/
 def forStateValues {α β : Type} [TorchLean.Storage α] [TorchLean.Storage β]
-    [TensorTransfer α]
+    [Context α] [TensorTransfer α]
     {stateShapes inputShapes dataInputShapes : List Shape}
     (module : nn.ObjectiveModule α β stateShapes inputShapes dataInputShapes)
     (visit : FloatArray → IO Unit) : IO Unit :=

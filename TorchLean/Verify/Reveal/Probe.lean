@@ -11,7 +11,7 @@ public import TorchLean.Verify.Reveal.Basic
 /-!
 # Probing a kernel for the meets of its tree
 
-`TorchLean.Reveal.Basic` rebuilds the tree of a sum from labels, the sizes of the smallest
+`TorchLean.Verify.Reveal.Basic` rebuilds the tree of a sum from labels, the sizes of the smallest
 subtrees that hold two entries. This module computes the labels of a kernel from its results on
 probe inputs, and proves that the probes reveal the tree of any fold that reads each entry once,
 from a start value of zero units, with a step that obeys a few laws and runs of at least one entry:
@@ -31,10 +31,10 @@ def oracle (n : Nat) (xs : List (Fin n → Float)) : Id (List Float) :=
   xs.map (ReduceOrder.pairwise.fold n (· + ·) 0)
 
 -- The probes reveal its tree over 6 entries.
-#eval (reveal ((float .binary64).labels (oracle 6)) (List.finRange 6)).run
+#eval (reveal ((float Params.binary64).labels (oracle 6)) (List.finRange 6)).run
 ```
 
-`float .binary64` is the probe of binary64 values (`TorchLean.Reveal.Native`).
+`float Params.binary64` is the probe of binary64 values (`TorchLean.Verify.Reveal.Native`).
 
 ## The probes
 
@@ -213,7 +213,7 @@ private def State (L : p.Laws step) (i j : Fin n) (c : Nat) (s : ReductionTree (
   else if some j ∈ s.leaves then L.IsNegBig x
   else L.Count (s.leaves.countP (isInRun p.chunk i j c)) x
 
-private theorem not_mem_both {a b : ReductionTree (Option (Fin n))}
+private theorem notMem_both {a b : ReductionTree (Option (Fin n))}
     (hnd : ((a.node b).leaves.filterMap id).Nodup) {k : Fin n} (ha : some k ∈ a.leaves)
     (hb : some k ∈ b.leaves) : False := by
   rw [ReductionTree.leaves, List.filterMap_append, List.nodup_append] at hnd
@@ -269,7 +269,7 @@ private theorem state_eval (L : p.Laws step) {start : α} (hstart : L.Count 0 st
         simp only [Bool.and_eq_true, decide_eq_true_eq, and_iff_left_iff_imp]
         exact fun _ hk => hdis k ((meetLeaves_sublist _ _ u).subset hk) hy
     have dis : ∀ k : Fin n, some k ∈ a.leaves → some k ∈ b.leaves → False :=
-      fun k ha hb => not_mem_both hnd ha hb
+      fun k ha hb => notMem_both hnd ha hb
     by_cases hia : some i ∈ a.leaves <;> by_cases hib : some i ∈ b.leaves
     · exact (dis i hia hib).elim
     · by_cases hja : some j ∈ a.leaves
@@ -403,10 +403,10 @@ private theorem countP_outside_add {i j : Option (Fin n)} :
     rw [ReductionTree.leaves, List.filterMap_append, List.nodup_append] at hnd'
     have dis : ∀ y ∈ b.leaves, y.isSome → y ∉ a.leaves := fun y hyb hs hya => by
       obtain ⟨k, rfl⟩ := Option.isSome_iff_exists.1 hs
-      exact not_mem_both hnd hya hyb
+      exact notMem_both hnd hya hyb
     have dis' : ∀ y ∈ a.leaves, y.isSome → y ∉ b.leaves := fun y hya hs hyb => by
       obtain ⟨k, rfl⟩ := Option.isSome_iff_exists.1 hs
-      exact not_mem_both hnd hya hyb
+      exact notMem_both hnd hya hyb
     simp only [meetLeaves, ReductionTree.leaves]
     split
     · have ih := countP_outside_add (i := i) (j := j) a hnd'.1

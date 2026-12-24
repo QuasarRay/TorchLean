@@ -16,8 +16,10 @@ import re
 import sys
 
 #: The name and release of each frontend. The recorded StableHLO modules use operations, such as
-#: `stablehlo.fma`, that the parser of a JAX before 0.12.1 does not read.
-RELEASES = {"torch": ("PyTorch", "2.13.0"), "jax": ("JAX", "0.12.1")}
+#: `stablehlo.fma`, that the parser of a JAX before 0.12.1 does not read. The Hugging Face bridge
+#: reads models through `transformers`.
+RELEASES = {"torch": ("PyTorch", "2.13.0"), "jax": ("JAX", "0.12.1"),
+            "transformers": ("Transformers", "4.57.6")}
 
 # A PEP 440 version: an epoch, the release, a pre-release, a post-release, a development release
 # and a local label, in that order, each but the release optional.

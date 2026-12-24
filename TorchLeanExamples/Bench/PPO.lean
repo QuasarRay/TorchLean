@@ -36,6 +36,8 @@ another framework can repeat every draw.
 
 namespace TorchLeanExamples.Bench.PPO
 open TorchLean
+open TorchLean.Options.Words
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64)
 open TorchLean.RL
 open TorchLeanExamples.Models.RL.PPOCartPole
 
@@ -69,7 +71,7 @@ def run (runtime : Session.Config) (flags : CLI.Training.ReplayOptions) (updates
       if k % updateEpochs == 0 then started.set (← IO.monoNanosNow)
       updateBatch batch
       if k % updateEpochs + 1 == updateEpochs then
-        if runtime.device == .cuda then LibTorch.synchronize
+        if runtime.device == cuda then LibTorch.synchronize
         let update := k / updateEpochs
         metrics.record update (((← IO.monoNanosNow) - (← started.get)).toFloat / 1e6)
         completedRef.set (update + 1)
@@ -95,7 +97,7 @@ def run (runtime : Session.Config) (flags : CLI.Training.ReplayOptions) (updates
 def main (args : List String) : IO UInt32 :=
   CLI.Command.run
     (config := { banner? := some fun runtime => s!"{exeName} (device={runtime.device.cliName})"
-                 printSuccess := true, precision := .binary64 })
+                 printSuccess := true, precision := binary64 })
     exeName args fun runtime rest => do
       -- The budget is `--updates`; `--steps` is left unparsed, so it is rejected as unknown.
       let (flags, rest) ← CLI.orThrow exeName <|

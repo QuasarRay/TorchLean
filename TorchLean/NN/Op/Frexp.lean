@@ -13,6 +13,7 @@ public import TorchLean.NN.Op.Pointwise.ForwardMode
 public import TorchLean.Tensor.ConfiguredBinary
 public import TorchLean.Tensor.Context.Real
 public import TorchLean.Tensor.Op.Table.Elementwise
+public import TorchLean.NN.Op.Generate
 
 /-!
 # The derivative certificates and the reconstruction of `frexp`
@@ -46,26 +47,17 @@ open TorchLean.Tensor
 
 variable {s : Shape}
 
-/-- Where no entry is zero or a power of two in absolute value, the real mantissa of `Op.frexp`
-has the slope map of `1 / 2 ^ e` at the exponents `e` of the entries as derivative, and its
-pullback is the adjoint of the derivative. -/
-@[op_cert TorchLean.Op.frexp derivative]
-theorem frexp_backward_eq_adjoint (x δ : Tensor ℝ s)
-    (hx : ∀ c, x c ≠ 0 ∧ ∀ k : ℤ, |x c| ≠ 2 ^ k) :
-    HasFDerivAt (fun y => (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).forward (y, ())).1)
-        (Tensor.slopeCLM fun c => 1 / 2 ^ frexpExponent (x c)) x ∧
-      (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).backward (x, ()) (δ, (), ())).1 =
-        (fderiv ℝ (fun y => (((Op.frexp (s := s)).rule? (α := ℝ) |>.get rfl).forward
-          (y, ())).1) x).adjoint δ :=
-  pointwise_backward_eq_adjoint _ (fun _ => frexpMantissa)
-    (fun c => 1 / 2 ^ frexpExponent (x c)) x δ _
-    (fun y c => Tensor.map_apply _ y c)
-    (fun c => hasDerivAt_frexpMantissa (hx c).1 (hx c).2)
-    (fun c => by
-      show (Tensor.zipWith _ x δ) c = _
-      simp only [Tensor.zipWith_apply]
-      show δ c * (2 : ℝ) ^ (-frexpExponent (x c)) = _
-      rw [zpow_neg, one_div, mul_comm])
+pointwise_certs
+  /-- Where no entry is zero or a power of two in absolute value, the real mantissa of `Op.frexp`
+  has the slope map of `1 / 2 ^ e` at the exponents `e` of the entries as derivative, and its
+  pullback is the adjoint of the derivative. -/
+  | frexp_backward_eq_adjoint (x δ : Tensor ℝ s) (hx : ∀ c, x c ≠ 0 ∧ ∀ k : ℤ, |x c| ≠ 2 ^ k) :
+      Op.frexp (s := s) x, fun c => 1 / 2 ^ frexpExponent (x c) :=
+      fun c => hasDerivAt_frexpMantissa (hx c).1 (hx c).2 with _, fun c => by
+        show (Tensor.zipWith _ x δ) c = _
+        simp only [Tensor.zipWith_apply]
+        show δ c * (2 : ℝ) ^ (-frexpExponent (x c)) = _
+        rw [zpow_neg, one_div, mul_comm]
 
 /-- At every real input, entry `c` of the stored pullback of `Op.frexp` is `δ c / 2 ^ e` at the
 exponent `e` of `x c`, so `δ c` where `x c` is zero. -/

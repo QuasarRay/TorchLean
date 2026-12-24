@@ -1,0 +1,15 @@
+[package]
+name = "torchlean-check"
+version = "0.1.0"
+edition = "2021"
+description = "Write a run computed in Rust as a TorchLean capture document and check it with TorchLean's checker"
+license = "MIT"
+publish = false
+
+[lib]
+name = "torchlean_check"
+path = "src/lib.rs"
+
+[[bin]]
+name = "torchlean-check"
+path = "src/main.rs"

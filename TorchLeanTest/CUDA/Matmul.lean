@@ -8,6 +8,7 @@ module
 
 public import TorchLeanTest.CUDA.Steps
 public import TorchLeanTest.Harness.Process
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # The generated reproducible matrix product
@@ -427,8 +428,8 @@ def probe (name : String) : IO Unit := do
 /-- Two Adam steps of `Steps.mlp` with the reproducible product, in `precision`. -/
 def train (precision : Precision) : IO (Array UInt64 × UInt64) := do
   let trainer := Trainer.create Steps.mlp
-    { backend := .maintained .cuda, precision, reproducibleMatmul := true, seed := 3
-      deterministic := true, optimizer := optim.adam { lr := 0.01 } }
+    { backend := .maintained (← Harness.Runtime.device), precision, reproducibleMatmul := true
+      seed := 3, deterministic := true, optimizer := optim.adam { lr := 0.01 } }
   let session ← trainer.open
   let mut loss : Float := 0
   for b in [0, 1] do

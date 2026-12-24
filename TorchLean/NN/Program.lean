@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Ops
+public import TorchLean.NN.Program.Ops
 
 /-!
 # Operation-Polymorphic Tensor Programs
@@ -20,8 +20,8 @@ own element type, such as token indices; it takes none by default.
 
 The module imports only the `Ops` interface and its curried references. The operations a program
 calls are in `TorchLean.NN.Functional`, and a client imports the interpreter that runs it:
-`TorchLean.NN.Ops.Pure` evaluates at `Id`, `TorchLean.NN.ScalarTrainer.EagerOps` runs on an eager
-session's tape, `TorchLean.NN.ScalarTrainer.GraphOps` builds a typed graph, and
+`TorchLean.NN.Program.Ops.Pure` evaluates at `Id`, `TorchLean.NN.ScalarTrainer.EagerOps` runs on an
+eager session's tape, `TorchLean.NN.ScalarTrainer.GraphOps` builds a typed graph, and
 `TorchLean.NN.IR.Record` records the verifier IR.
 -/
 

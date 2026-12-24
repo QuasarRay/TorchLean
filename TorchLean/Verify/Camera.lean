@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.Numeric.Interval
+public import TorchLean.Tensor.Numeric.Interval
 public import TorchLean.Verify.Tensor
 
 /-!

@@ -8,7 +8,7 @@ module
 
 public import TorchLean.NN.Dual.Nested
 public import TorchLean.NN.FDeriv.Fold
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Deriv
 
 /-!

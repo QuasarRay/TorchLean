@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Functional
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 
 /-!
 # Squared distances to a set of centres
@@ -30,7 +30,8 @@ open Ops
 
 /-- The squared Euclidean distances `‖x - cᵢ‖²` of a point `x` to the centres `cᵢ`, the rows of
 `centres : k :: event`: `Op.broadcast` of `x` to `k` rows, `Op.sub` of the centres, `Op.square`
-and `sum` (one `Op.reduce`) over the event axes. PyTorch analogue: `torch.cdist(x, c) ** 2`. -/
+and `sum` (one `Op.reduce`, in the left fold) over the event axes. PyTorch analogue:
+`torch.cdist(x, c) ** 2`. -/
 def squaredDistances {α : Type} [Storage α] [Context α]
     {m : Type → Type} [Monad m] [Ops (m := m) (α := α)] {k : Nat} {event : Shape}
     (centres : Ref (m := m) (α := α) (.dim k event)) (x : Ref (m := m) (α := α) event) :
@@ -41,7 +42,7 @@ def squaredDistances {α : Type} [Storage α] [Context α]
   let difference ← Ops.apply (m := m) (α := α) (.sub (s := .dim k event)) (rows, centres, ())
   let squared ← square (m := m) (α := α) difference
   let distances ← sum (m := m) (α := α) squared
-    (some ((Shape.dim k event).otherAxes [⟨0, by simp⟩]))
+    (some ((Shape.dim k event).otherAxes [⟨0, by simp⟩])) (order := .leftFold)
   pure (Ref.cast (Shape.eraseAxes_otherAxes_singleton (.dim k event) ⟨0, by simp⟩) distances)
 
 /-- The pure run of `squaredDistances`: the tensor expression of its four operators. -/

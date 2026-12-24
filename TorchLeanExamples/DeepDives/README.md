@@ -7,7 +7,7 @@ errors in commonly used formulas and check a certificate for one Muon update.
 Most deep dives are single files at the top level. Three subdirectories hold the rest:
 
 - [`Floats/`](Floats/README.md): the `Floats/` files listed below, plus `LibraryBugs.lean`,
-  `LossBugs/`, `ProbBugs/` and `Stable/`.
+  `LossBugs/` and `ProbBugs/`.
 - `Sequential/`: `MLP.lean`, the model that `Sequential.lean` runs.
 - [`Stability/`](Stability/README.md): `RidgeRegression1D.lean`.
 
@@ -74,7 +74,7 @@ and a deep dive stays a small tour of that API.
 ## Documentation
 
 Runtime code configures Muon through the trainer configuration `optim.muon {}`, Newton–Schulz on
-matrix parameters, or through `optim.Optimizer.muon` with `(orthogonalizer := .custom backend)`.
+matrix parameters, or through `optim.Optimizer.muon` with `(orthogonalizer := backend)`.
 [`TorchLean/NN/Optimizer`](../../TorchLean/NN/Optimizer/README.md) describes the optimizers:
 `Update.lean` defines `optim.Muon.State`, `optim.Muon.init` and `optim.Muon.update`, `Muon.lean`
 the Gram conditions, and `Muon/` the QR and Newton–Schulz backends and the step certificates. The

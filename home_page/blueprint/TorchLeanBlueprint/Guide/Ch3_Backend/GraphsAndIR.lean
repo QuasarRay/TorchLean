@@ -59,7 +59,9 @@ not stored data. A `TypedGraph` records one run of a program as shape-indexed SS
 executable forward, JVP and VJP rules; it is the form differentiation uses, and
 {ref "runtime-autograd"}[Runtime and Autograd] develops it. `IR.Graph` is a forward-only graph of
 registered operators whose references are ordinary data, the form that importers produce and
-verifiers read. The principal executable paths between them:
+verifiers read. It is the hub: a model written in Lean lowers to it, every importer writes it (a
+typed program's steps become its nodes by one translation, `IR.Program.Step.toNode`), and specs,
+run checks and certificates are all read on it. The principal executable paths between them:
 
 ```
 -- Follow the executable export route separately from its
@@ -108,6 +110,15 @@ one rule per operator. For `add`, `sub`, `neg`, `mul`, `log`, `sin`, `cos`, `rec
 evaluate to the operator's tangent rule. No theorem relates a whole tangent graph to those rules or
 to a derivative. {ref "ir-and-compilers"}[IR and Compilers] covers these passes together with typed
 programs and imported computations.
+
+Two more transformations change how a graph runs and not what it computes. `Graph.fuse` replaces a
+chain of operators by one custom node that runs as one kernel, and `Graph.eval_fuse` proves that
+wherever the graph evaluates, the fused graph evaluates to the same values. The planner takes a
+proof that the kernels compute the scalar's own arithmetic, which we have for binary32 and binary64.
+The proof of the theorem uses no law of arithmetic, so there the same values means the same bits.
+`Graph.recompute` computes a node again for its later readers instead of keeping it, with
+`Graph.eval_recompute` for its values. And evaluation itself drops each value after its last use, by
+`Graph.eval_eq_evalLive`.
 
 ## The IR And The Autograd Tape
 

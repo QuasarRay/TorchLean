@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Batch
-public import TorchLean.NN.Ops
+public import TorchLean.NN.Program.Ops
 public import TorchLean.NN.Session.Apply
 public import TorchLean.NN.Profiler.LibTorch
 
@@ -35,7 +35,7 @@ open TorchLean.Tensor
 /-- The tags of the operator spans of session `s` (`Profiler.op`): its device, the native dtype of
 its scalar (`host` for a scalar without one), its backend profile, and the compute format of mixed
 precision when it has one. -/
-def Session.profilerTags {α : Type} [Storage α] [TensorTransfer α] (s : Session α) :
+def Session.profilerTags {α : Type} [Storage α] [Context α] [TensorTransfer α] (s : Session α) :
     Profiler.Tags :=
   [(.device, s.options.device.cliName),
     (.dtype, ((TensorTransfer.dtype? (α := α)).map LibTorch.DType.name).getD "host"),
@@ -45,7 +45,7 @@ def Session.profilerTags {α : Type} [Storage α] [TensorTransfer α] (s : Sessi
 /-- The bytes of one scalar of a session over `α` in profiler counters (`Profiler.workTail`): those
 of its native dtype (`LibTorch.DType.bytes`), and `0`, not known, for a scalar without one or an
 encoded dtype. -/
-def Session.profilerScalarBytes (α : Type) [Storage α] [TensorTransfer α] : Nat :=
+def Session.profilerScalarBytes (α : Type) [Storage α] [Context α] [TensorTransfer α] : Nat :=
   ((TensorTransfer.dtype? (α := α)).map LibTorch.DType.bytes).getD 0
 
 /-- The tape node of the first value output among `outs`, if there is one. -/
@@ -88,7 +88,7 @@ def resolve {β : Type} [Storage β] {s : Shape} (session : Session α) (d : Ses
 
 /-- The output of a session at port `p` as data of an `Ops` program: a recorded node, read back
 with `Session.getData` at `p`, or host data. -/
-def ofOutput [TensorTransfer α] : (p : Port) →
+def ofOutput [Context α] [TensorTransfer α] : (p : Port) →
     Port.Slot (fun _ => Unit) (fun _ => Unit) (fun _ => Unit)
       (fun β _ s => Port.FrozenArg (TensorRef β) (Tensor β ·) s) p →
     Port.Slot (fun _ => Unit) (fun _ => Unit) (fun _ => Unit) (Session.Data α) p
@@ -124,7 +124,7 @@ def Session.Args.ofPorts {α : Type} [Storage α] (session : Session α) (ps : L
 
 /-- The outputs of a session as the outputs of an `Ops` program (`Session.Data.ofOutput` at each
 index, Boolean or integer output). -/
-def Session.Outs.toData {α : Type} [Storage α] [TensorTransfer α] (ps : List Port)
+def Session.Outs.toData {α : Type} [Storage α] [Context α] [TensorTransfer α] (ps : List Port)
     (outs : Session.Outs α ps) : Port.Outs (TensorRef α) ps (Session.Data α) :=
   List.TProd.map (fun p x => match p, x with
     | ⟨.value, _⟩, x => x
@@ -192,7 +192,7 @@ instance instOpsSessionM {α : Type} [Storage α] [Context α] [TensorTransfer �
     -- The input in the session's own dtype: under mixed precision it was computed in the
     -- compute format.
     let inputOf : IO (TensorRef α s) := do
-      if session.options.isCUDA && session.options.computeDType?.isSome then
+      if session.options.usesLibTorch && session.options.computeDType?.isSome then
         let v ← session.cudaValue input
         let dtype ← TensorTransfer.dtype (α := α)
         session.record (.device { shape := v.shape, buffer := LibTorch.Buffer.cast v.buffer dtype })
@@ -249,7 +249,7 @@ instance instOpsSessionM {α : Type} [Storage α] [Context α] [TensorTransfer �
             pure (.cons ref reads, hosts)
       let (reads, hosts) ← readsOf refs owners
       runUpdate reads (Std.HashMap.ofList hosts) (← inputOf) fun _ parameter _ result => do
-        if session.options.isCUDA then
+        if session.options.usesLibTorch then
           let v ← session.cudaValue result
           if ← session.replayed.get then
             -- Inside a replay region: note how to undo the write and how to settle it outside.
@@ -301,7 +301,7 @@ instance instOpsSessionM {α : Type} [Storage α] [Context α] [TensorTransfer �
             runUpdate reads (Std.HashMap.ofList hosts) (← session.record x) fun i _ sh result => do
               put i (SomeTensor.ofTensor (← session.getValue (sh := sh) result)) }
   rescaledMoments? := some fun {c n} x mean variance session => do
-    unless session.options.isCUDA do return none
+    unless session.options.usesLibTorch do return none
     let x ← session.cudaValue x
     let mean ← session.cudaValue mean
     let variance ← session.cudaValue variance
@@ -315,26 +315,29 @@ instance instOpsSessionM {α : Type} [Storage α] [Context α] [TensorTransfer �
     | _, _, .detach (s := s), (x, ()) => do
       letI := supported.caps
       let tag := (Op.detach (s := s)).tag
-      Profiler.op tag [.detached s] [.value s] (fun _ => sess.profilerTags)
+      sess.options.withRuntime <| Profiler.op tag [.detached s] [.value s]
+        (fun _ => sess.profilerTags)
         (fun _ => (Op.detach (s := s)).work)
         (do return (← Session.detach (α := α) sess (sh := s) x (name := some tag), ()))
-        (fun (y, ()) => some y.id) (device := sess.options.isCUDA)
+        (fun (y, ()) => some y.id) (device := sess.options.usesLibTorch)
         (scalarBytes := Session.profilerScalarBytes α)
     | ins, outs, op, args => do
         letI := supported.caps
         let tag := op.tag
-        Profiler.op tag ins outs (fun _ => sess.profilerTags) (fun _ => op.work)
+        sess.options.withRuntime <| Profiler.op tag ins outs (fun _ => sess.profilerTags)
+          (fun _ => op.work)
           (do
             let ys ← sess.apply tag op (← Session.Args.ofPorts sess ins args)
             return Session.Outs.toData outs ys)
-          (Port.Outs.firstNode outs) (device := sess.options.isCUDA)
+          (Port.Outs.firstNode outs) (device := sess.options.usesLibTorch)
           (scalarBytes := Session.profilerScalarBytes α)
   applyRandom := fun {ins s} op seed args sess => do
     letI : Op.Capabilities α := Op.Need.Supplied.empty.caps
     let tag := (op.at 0).tag
-    Profiler.op tag ins [.value s] (fun _ => sess.profilerTags) (fun _ => (op.at 0).work)
+    sess.options.withRuntime <| Profiler.op tag ins [.value s] (fun _ => sess.profilerTags)
+      (fun _ => (op.at 0).work)
       (do return (← sess.applyRandom tag op.at seed (← Session.Args.ofPorts sess ins args)).1)
-      (fun y => some y.id) (device := sess.options.isCUDA)
+      (fun y => some y.id) (device := sess.options.usesLibTorch)
       (scalarBytes := Session.profilerScalarBytes α)
   atomic := fun act sess => Session.atomic sess (act sess)
   fail := fun message _ => throw (IO.userError message)

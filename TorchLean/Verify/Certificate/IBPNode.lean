@@ -8,6 +8,7 @@ module
 
 public import TorchLean.Verify.Certificate.NodeReplay
 public import TorchLean.Verify.Certificate.Report
+public import TorchLean.NN.IR.Order
 public import TorchLean.Verify.CROWN.Op.Exec
 public import TorchLean.Verify.CROWN.BoundOps.Binary32
 
@@ -35,6 +36,7 @@ Certificate JSON format:
 
 ```json
 {
+  "format": "torchlean.ibp-nodes", "version": 1,
   "ibp": [
     null,
     { "lo": [...], "hi": [...] },
@@ -42,6 +44,9 @@ Certificate JSON format:
   ]
 }
 ```
+
+A file without this `"format"` and `"version"`, or with another field, is refused
+(`DecimalJson.readCertificateFile`).
 
 The array has one entry per operator-graph node, indexed by node id, so its length is
 `G.nodes.size`. At a node whose output `0` is at a scalar port the entry must be an object whose
@@ -78,7 +83,7 @@ open TorchLean.Tensor
 /-- Read an IBP node certificate for graph `G` from JSON on disk. -/
 def read (G : IR.Graph) (path : String) :
     IO (Array (Option (FlatBox (ExecFloat.Binary 8 23)))) := do
-  let top ← DecimalJson.readObjectFile path
+  let top ← DecimalJson.readCertificateFile path "torchlean.ibp-nodes" ["ibp"]
   let arr ← IO.ofExcept <| top.field "ibp" "top-level" >>= (·.array "top-level.ibp")
   parsePerNode (G.nodes.map outputSize) "ibp" arr parseFlatBox?
 
@@ -128,7 +133,9 @@ The report accepts the certificate iff `G` passes `Graph.check`, `inputs` passes
 `BoundRun.isValidInputList`, every constant node has its payload constant, and every node's
 certificate entry passes `checkNode` against the trace recomputed from trusted inputs and constants.
 A rejected certificate's report has a line for each failing entry. Acceptance is containment of
-Lean's binary32 trace (`Claim.referenceReplay`), with no theorem about the real graph.
+Lean's binary32 trace (`Claim.referenceReplay`), with no theorem about the real graph. The trace is
+of the graph in the left fold (`IR.Graph.withLeftFold`), which runs over `ℝ` as the graph does in
+its own orders (`IR.Graph.run_withLeftFold_real`).
 -/
 def check (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     (inputs : List (FlatBox (ExecFloat.Binary 8 23))) (path : String) : IO Report := do
@@ -141,6 +148,7 @@ def check (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     let reason := "[IBPNode] a constant node has no payload constant at its port"
     return .rejected reason #[]
   let cert ← read G path
+  let G := G.withLeftFold
   let authoritative := CROWN.Op.runIBP G P (CROWN.Op.inputSeeds G inputs)
   let failures := (Array.range G.nodes.size).filterMap (checkNode G authoritative cert)
   if failures.isEmpty then

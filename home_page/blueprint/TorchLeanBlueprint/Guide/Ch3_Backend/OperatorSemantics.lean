@@ -9,7 +9,7 @@ import TorchLean.Verify.NumericalCertificate.Enclosure
 -- The CUDA tables, the generated kernels and their emitter.
 import TorchLean.NN.LibTorch.Generated
 -- The `roundoff` analysis of TorchLean's tensors.
-import TorchLean.Verify.RuntimeApprox.Roundoff
+import TorchLean.Verify.Roundoff.Analysis
 -- The `forward` certificate of `matmul`, so that the certificate counts below see every
 -- registration of the library.
 import TorchLean.NN.Autograd.Frontend
@@ -366,7 +366,7 @@ evaluated at 1 input
   computed value  -1.0000000e30
   reference       -1.0000001e30 (exact)
   error           6.177e22
-  bound           1.192e23 (bound / error = 1.93)
+  bound           1.193e23 (bound / error = 1.93)
   premises        2 hold, 0 do not, 0 not evaluated
   bound / |reference| = 1.19e-7: the bound fixes the sign of the result.
   This is a report at the inputs above, not a proof.
@@ -379,7 +379,7 @@ $`10^{-10}` and $`10^{-20}`, which is why it differs from $`-10^{30}` in the eig
 The library runs this analysis on every route of the arm, for absolute and mixed bounds in the
 configured formats and for absolute bounds in native `Float32` and in the rounded reals
 `Rounded .binary32`:
-{src "TorchLean/Verify/Coverage/Elementwise/Arithmetic.lean"}[the coverage module of the
+{src "TorchLean/Verify/Roundoff/Coverage/Elementwise/Arithmetic.lean"}[the coverage module of the
 arithmetic operators] lists `Op.reciprocal` in its `#roundoff_coverage` command.
 {ref "runtime-approximation"}[Runtime Approximation] explains how the coverage classifies each
 route.
@@ -447,12 +447,12 @@ value and for the pullback:
 ```leanOutput semContracts (whitespace := lax)
 libtorch.inv: TorchLean.Backend.TrustLevel.checked
   TorchLean.Backend.VJPMode.torchLeanTape
-  value: testSuite(TorchLeanTest.CUDA.Elementwise)
-  VJP: testSuite(TorchLeanTest.CUDA.Elementwise)
+  value: testSuite(TorchLeanTest.CUDA.Parity)
+  VJP: testSuite(TorchLeanTest.CUDA.Parity)
 generated.reciprocal: TorchLean.Backend.TrustLevel.checked
   TorchLean.Backend.VJPMode.torchLeanTape
-  value: testSuite(TorchLeanTest.CUDA.Generated)
-  VJP: testSuite(TorchLeanTest.CUDA.Generated)
+  value: testSuite(TorchLeanTest.CUDA.Parity)
+  VJP: testSuite(TorchLeanTest.CUDA.Parity)
 ```
 
 The trust level `checked` means that the forward value and the pullback each have a retained CUDA
@@ -461,11 +461,14 @@ ATen's kernel to the rule.
 
 The generated entry has more. `Kernel.Program.of` builds its kernels from the rule's scalar
 function, at binary32 and binary64, and the emitter turns them into CUDA or HIP source when the
-entry first runs. The binary32 forward kernel is:
+entry first runs. In binary16 and bfloat16 the binary32 kernel runs with each operation rounded to
+the format, and `narrow` takes the rounding of the parameters a kernel captures, which this one has
+none of. The binary32 forward kernel is:
 
 ```lean (name := semKernel)
 #eval do
-  let program := LibTorch.Generated.reciprocal.float32
+  let program :=
+    LibTorch.Generated.reciprocal.narrow Float.toFloat32
   match Kernel.Launch.ofScalar program.scalar 1
       program.expression with
   | .ok launch => IO.println launch.source
@@ -501,11 +504,12 @@ states that the kernels' reference function, at binary32 and at binary64, is the
 ```
 
 ```leanOutput semReference (whitespace := lax)
-LibTorch.Generated.reciprocal_reference : (LibTorch.Generated.reciprocal.float64.reference =
+LibTorch.Generated.reciprocal_reference : ∀ (round : Float → Float32),
+  (LibTorch.Generated.reciprocal.float64.reference =
       fun read i => do
       let x ← read 0 i
       pure (Context.reciprocal x)) ∧
-  LibTorch.Generated.reciprocal.float32.reference = fun read i => do
+  (LibTorch.Generated.reciprocal.narrow round).reference = fun read i => do
     let x ← read 0 i
     pure (Context.reciprocal x)
 ```
@@ -514,8 +518,8 @@ LibTorch.Generated.reciprocal_reference : (LibTorch.Generated.reciprocal.float64
 function at every index, and `Kernel.Program.eval_emitLower_eq_reference` that the statements the
 emitter lowers it to compute the same value in the same order. These theorems are about the kernel
 language and its lowering. The runtime compiler (NVRTC, or hipRTC in a ROCm build), the device's
-arithmetic and the launch are trusted; the test suite `TorchLeanTest.CUDA.Generated` named in the
-contract compares every generated entry with the CPU tape. The planner offers LibTorch's entry
+arithmetic and the launch are trusted; the test suite `TorchLeanTest.CUDA.Parity` named in the
+contract compares every generated entry with the CPU session. The planner offers LibTorch's entry
 first and the generated one where LibTorch has none or where its capsule is refused.
 {ref "gpu-and-cuda"}[GPU Execution] describes the contracts and the planner.
 
@@ -600,7 +604,7 @@ roundoff: 0 operators, 0 certificates
 enclosure: 9 operators, 9 certificates
 forward: 1 operators, 1 certificates
 no certificate: 35 operators
-69 derivative certificates have no domain premise
+62 derivative certificates have no domain premise
 ```
 
 The kinds differ in what `op_cert` checks. A `derivative` certificate is matched against

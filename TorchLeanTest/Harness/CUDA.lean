@@ -16,10 +16,11 @@ public import TorchLean.CUDA.LibTorch.Controls
 
 Helpers for the CUDA kernel-coverage tests. They compare results of the CPU eager tape (`Tape` over
 `Float`) with those of the CUDA eager tape (`Tape LibTorch.SomeBuffer`). The conversions here
-create the device buffers in float32.
+create the device buffers in binary32.
 
 The default build does not link LibTorch, and the curated runner skips this GPU suite there. Native
-coverage needs a CUDA build and a visible device, and a CUDA build without one fails the run.
+coverage needs a CUDA build and a visible device, or a build for the CPU alone, and a CUDA build
+without a device fails the run.
 -/
 
 @[expose] public section
@@ -30,6 +31,10 @@ namespace TorchLeanTest
 open TorchLean
 namespace Harness.CUDA
 
+/-- Whether the CUDA checks run on the CPU (`Harness.Runtime.cudaChecks`), which has no replays, no
+device allocator and no limit on a kernel's parameters. -/
+def onCPU : IO Bool := return (← LibTorch.currentDevice) == LibTorch.host
+
 /-- The result of `act` and the bytes it downloaded from and uploaded to the device on the calling
 thread (`LibTorch.NativeCounter.downloadBytes`, `uploadBytes`). -/
 def traffic {β : Type} (act : IO β) : IO (β × Nat × Nat) := do
@@ -38,6 +43,15 @@ def traffic {β : Type} (act : IO β) : IO (β × Nat × Nat) := do
   let result ← act
   pure (result, (← LibTorch.nativeCounter .downloadBytes) - downloaded,
     (← LibTorch.nativeCounter .uploadBytes) - uploaded)
+
+/-- The native dtypes that the checks of every dtype run in. -/
+def dtypes : List LibTorch.DType := [.float32, .float64, .float16, .bfloat16]
+
+/-- The words of a buffer, each `width` bytes, little-endian. -/
+def bufferWords (width : Nat) (buffer : LibTorch.Buffer) : IO (Array UInt64) := do
+  let bytes ← buffer.toBytesIO
+  pure <| (Array.range (bytes.size / width)).map fun i =>
+    (TorchLean.Bytes.wordFromLE bytes (i * width) width).toUInt64
 
 /-- The result of `act` and the bytes it uploaded to the device on the calling thread. -/
 def uploadedBy {β : Type} (act : IO β) : IO (β × Nat) := do
@@ -69,7 +83,7 @@ def record {ins : List Port} {s : Shape}
   let (id, ()) ← IO.ofExcept result
   pure (t, id)
 
-/-- Convert a spec tensor to a CUDA buffer (row-major, cast to float32). -/
+/-- Convert a spec tensor to a CUDA buffer (row-major, cast to binary32). -/
 def tensorToBuffer {s : Shape} (t : Tensor Float s) : LibTorch.Buffer :=
   LibTorch.Buffer.ofFloatArray (t.to FloatArray)
 

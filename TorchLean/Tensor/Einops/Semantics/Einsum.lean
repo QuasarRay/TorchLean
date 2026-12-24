@@ -171,6 +171,11 @@ theorem contractedAxes_subset_globalAxes (checked : Einsum) :
         axis ∈ checked.globalAxes :=
   fun _ hAxis => (List.mem_filter.mp hAxis).1
 
+/-- Contracted axes inherit duplicate-freedom from the checked global axis list. -/
+theorem contractedAxes_nodup (checked : Einsum) :
+    checked.contractedAxes.Nodup :=
+  checked.globalAxes_nodup.filter _
+
 /--
 The fiber of an output coordinate is equivalent to the assignments of every global logical axis
 absent from the output, which are the contracted axes.
@@ -373,6 +378,18 @@ theorem contraction_eq_sum {R : Type u} [AddCommMonoid R]
       rfl
   | dim length shape =>
       rw [contraction, Shape.Coord.foldl_add_eq_add_sum, zero_add]
+
+/--
+Move factors that do not vary with the contracted coordinate out of both ends of a contraction.
+
+Multiplication order is unchanged, so this law applies to noncommutative semirings as well as
+ordinary numeric scalar types.
+-/
+theorem mul_contraction_mul {R : Type u} [Semiring R]
+    (shape : Shape) (left right : R) (values : Coord shape → R) :
+    left * contraction shape values * right =
+      contraction shape (fun coordinate => left * values coordinate * right) := by
+  rw [contraction_eq_sum, contraction_eq_sum, Finset.mul_sum, Finset.sum_mul]
 
 /--
 In a commutative monoid, the product with one factor replaced by `replacement` is `replacement`

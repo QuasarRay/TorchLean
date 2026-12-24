@@ -28,9 +28,12 @@ relative-error assumption is made at subnormal values.
 We also decode the zero literal, finite minimum and maximum, and rounded dyadics, and state when
 an addition absorbs its second operand. In binary32, `1 + 2^-149` returns `1`
 (`one_add_min_subnormal`, over the reals `roundAt_one_add_min_subnormal`), and `1 / +0` raises
-divide-by-zero and not invalid (`one_div_zero_status`). The half-ULP error of a finite arithmetic
-result follows from its rounding equality, such as FloatLib's
-`ExecFloat.Binary.toReal_sub_eq_roundAt`, and `Model.abs_roundAt_sub_le`.
+divide-by-zero and not invalid (`one_div_zero_status`). In every format the largest finite value
+is at least `2 ^ k` for each `k` up to the largest normal exponent (`two_pow_le_posMaxFinite`). The
+half-ULP error of a finite arithmetic result follows from its rounding equality, such as FloatLib's
+`ExecFloat.Binary.toReal_sub_eq_roundAt`, and `Model.abs_roundAt_sub_le`. For addition,
+`add_local` states it as the local error that the error theorems of reduction trees take: a finite
+sum has finite operands and is within `u · (|x| + |y|)` of the exact sum.
 
 `toRounded x hx` reads a finite configured value `x` as a point of `Rounded format`, the rounded
 reals of the same grid; a NaN or an infinity has no rounded real. With a finite result it commutes
@@ -40,7 +43,7 @@ square root (`toRounded_add` and the rest), whose operands are then finite
 commutes with the maximum of finite operands (`toRounded_max`), as a finite maximum can have an
 infinite operand: `max (-∞) 1 = 1`. A configured evaluation with finite intermediates therefore
 reads, step by step, as the same evaluation in `Rounded format`, where error theorems such as those
-of `RuntimeApprox.NF` apply. `UniversalApproximation.toReal_hingeFun` composes the steps for the
+of `TorchLean.NF` apply. `UniversalApproximation.toReal_hingeFun` composes the steps for the
 hinge network.
 
 `min` and `max` run FloatLib's `minimum` and `maximum`, the operations that IEEE 754-2019 recommends
@@ -147,6 +150,15 @@ theorem toReal_maximum_eq_max {x y : Value}
     (toModel (max x y)).toReal = max (toModel x).toReal (toModel y).toReal := by
   rw [ExecFloat.Binary.toModel_max]
   exact Model.toReal_maximum_eq_max_of_isFinite (toModel x) (toModel y) hx hy
+
+/-- In every format, `2 ^ k` is at most the largest finite value when `k` is at most the largest
+normal exponent: FloatLib's `Model.bpow_maxNormalExponent_le_toReal_posMaxFinite` at a natural
+exponent. For a given format `decide` proves the premise. -/
+theorem two_pow_le_posMaxFinite {k : ℕ} (hk : (k : ℤ) ≤ format.maxNormalExponent) :
+    (2 : ℝ) ^ k ≤ Model.toReal (Model.posMaxFinite format) := by
+  rw [← Model.bpow_natCast]
+  exact (Model.bpow_le_bpow_of_le hk).trans
+    (Model.bpow_maxNormalExponent_le_toReal_posMaxFinite format)
 
 /-- If the encoded rounding of a dyadic `d` is finite, its real value is the nearest-even rounding
 of `d` in the format. -/
@@ -273,6 +285,26 @@ theorem toReal_sqrt_eq_round {x : Value}
           exact hbad.symm.trans (Model.isFinite_invalidResult hformat)
   rw [ExecFloat.Binary.toModel_sqrt x .nearest]
   exact Model.toReal_sqrt_eq_roundAt (fmt := format) (toModel x) hformat hxfinite hdomain
+
+/-- One addition in an IEEE format of FloatLib's configured binary family: a finite sum has finite
+operands, and its real value is within `u · (|x| + |y|)` of the exact sum, `u` the unit roundoff of
+the format, with no absolute term. This is the local error that the error theorems of reduction
+trees ask of each addition, as in `abs_fold_add_sub_sum_le`, `abs_fold_wide_sub_le` and
+`abs_kernelEntry_sub_le`. -/
+theorem add_local [cap : ExecFloat.Add (Configured.Family format code plan)]
+    [ExecFloat.Capability.HasSpec cap Configured.Spec.add] {x y : Value}
+    (h : isFinite (x + y) = true) (hformat : format.isIEEE = true := by ieee_format) :
+    isFinite x = true ∧ isFinite y = true ∧
+      |(toModel (x + y)).toReal - ((toModel x).toReal + (toModel y).toReal)| ≤
+        Model.unitRoundoffAt format * (|(toModel x).toReal| + |(toModel y).toReal|) := by
+  obtain ⟨hx, hy⟩ := ExecFloat.Binary.isFinite_of_isFinite_add h hformat
+  refine ⟨hx, hy, ?_⟩
+  have hmodel : Model.isFinite (Model.add (toModel x) (toModel y)) = true := by
+    unfold ExecFloat.Binary.isFinite at h
+    rwa [ExecFloat.Binary.toModel_hAdd] at h
+  rw [ExecFloat.Binary.toModel_hAdd]
+  exact (Model.abs_toReal_add_sub_le_unitRoundoffAt _ _ hformat hmodel).trans
+    (mul_le_mul_of_nonneg_left (abs_add_le _ _) (Model.unitRoundoffAt_pos format).le)
 
 /-- Whether adding the second value leaves the first encoded value unchanged, including its zero
 sign. `roundAt_add_eq_left_of_isAddAbsorbed` turns this into a statement about real rounding when

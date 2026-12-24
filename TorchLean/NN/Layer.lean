@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Autograd.Program
 public import TorchLean.NN.Init
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Layers
@@ -29,7 +30,7 @@ shapes by hand.
 - `nn.Layer.axisFirst` and `axisBack` move one axis of a reference first and back, one
   `Op.permute` each (`BatchNorm.toChannelFirst` and `ofChannelFirst` on references).
 
-Sequential models (`TorchLean.nn.Sequential`) and their scalar objectives (`TorchLean.nn.Objective`)
+Sequential models (`TorchLean.nn.Sequential`) and their scalar objectives (`TorchLean.ObjectiveDef`)
 are in `TorchLean.NN.Sequential`.
 
 ## PyTorch analogies
@@ -327,3 +328,6 @@ end Layer
 
 end nn
 end TorchLean
+
+plain_options TorchLean.nn.BufferEffect
+plain_options TorchLean.nn.Mode

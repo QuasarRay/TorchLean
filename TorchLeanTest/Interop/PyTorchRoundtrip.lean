@@ -112,7 +112,7 @@ def mixedSignature : List PyTorch.StateEntry :=
 /-- The document `torchlean.state.document` writes for the binary32 weights `1.0` and `-0.0`, the
 counter `-1` and the mask `true, false`. -/
 def mixedDocument : String :=
-  "{\"format\": \"torchlean.state\", \"entries\": {" ++
+  "{\"format\": \"torchlean.state\", \"version\": 1, \"entries\": {" ++
     "\"fc.weight\": {\"dtype\": \"float32\", \"shape\": [2], " ++
     "\"words\": [1065353216, 2147483648]}, " ++
     "\"bn.num_batches_tracked\": {\"dtype\": \"int64\", \"shape\": [], " ++

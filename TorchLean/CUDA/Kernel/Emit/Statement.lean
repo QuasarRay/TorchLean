@@ -29,6 +29,8 @@ namespace TorchLean.Kernel.CUDA
 
 open Kernel
 
+variable {vendor : Bool}
+
 /-- Finite execution of an unsigned `for` loop, with its guard re-evaluated at every step.
 
 The counter is scoped to the loop: the guard and the body see its current value, and after the
@@ -298,7 +300,7 @@ theorem Statement.denotes_render_assign (format : Format) (arithmetic : Arithmet
       read operand index = if index ≥ size operand then
         .error (.bounds operand index (size operand).toNat) else .ok (load operand index))
     {t : Ty} (assignment : Assignment format.Value t) {text : String}
-    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
       (.assign assignment) loads = .ok text) :
     Statement.Denotes format arithmetic inputs size load text
       (loads.run ((Statement.assign assignment).eval arithmetic read)) := by
@@ -313,26 +315,27 @@ theorem Statement.denotes_render_seq (format : Format) (arithmetic : Arithmetic 
     (read : Reader format.Value) (inputs : Nat) (loads : Loads) (size : Nat → UInt64)
     (load : Nat → UInt64 → format.Value) (first second : Statement format.Value)
     (hFirst : ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits)) inputs first loads =
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs first loads =
         .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (first.eval arithmetic read)))
     (hSecond : ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits)) inputs second loads =
+      render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs second loads =
         .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (second.eval arithmetic read)))
     {text : String}
-    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
       (.seq first second) loads = .ok text) :
     Statement.Denotes format arithmetic inputs size load text
       (loads.run ((Statement.seq first second).eval arithmetic read)) := by
-  cases hf : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+  cases hf : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
       first loads with
   | error error =>
       simp [render, hf, bind, Except.bind] at h
   | ok firstText =>
-      cases hs : render (.native format (fun x => (Literal.ofValue format x).bits))
+      cases hs : render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
           inputs second loads with
       | error error =>
           simp [render, hf, hs, bind, Except.bind] at h
@@ -363,30 +366,31 @@ theorem Statement.denotes_render_branch (format : Format) (arithmetic : Arithmet
     (condition : Atom format.Value Name .predicate) (yes no : Statement format.Value)
     (y n : Name t)
     (hYes : ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits)) inputs yes loads =
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs yes loads =
         .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (yes.eval arithmetic read)))
     (hNo : ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits)) inputs no loads =
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs no loads =
         .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (no.eval arithmetic read)))
     {text : String}
-    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
       (.branch name condition yes y no n) loads = .ok text) :
     Statement.Denotes format arithmetic inputs size load text
       (loads.run ((Statement.branch name condition yes y no n).eval arithmetic read)) := by
-  cases hp : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) condition with
+  cases hp : Atom.render
+      (.native format (fun x => (Literal.ofValue format x).bits) vendor) condition with
   | error error =>
       simp [render, hp, bind, Except.bind] at h
   | ok conditionText =>
-      cases hy : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+      cases hy : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
           yes loads with
       | error error =>
           simp [render, hp, hy, bind, Except.bind] at h
       | ok yesText =>
-          cases hn : render (.native format (fun x => (Literal.ofValue format x).bits))
+          cases hn : render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
               inputs no loads with
           | error error =>
               simp [render, hp, hy, hn, bind, Except.bind] at h
@@ -414,22 +418,23 @@ theorem Statement.denotes_render_branch (format : Format) (arithmetic : Arithmet
                 (Format.parseType_typeName format (fun x => (Literal.ofValue format x).bits) t)
                 (Name.parse_render name) _
                 (Name.parse_render y) (Name.parse_render n) (hYes hy) (hNo hn)
-              have hparse := Atom.parse_render format condition
+              have hparse := Atom.parse_render (vendor := vendor) format condition
               simp only [hp, Except.toOption, Option.bind_some] at hparse
               exact hparse
 
 /-- Rendered declarations decode to the declared locals and values. -/
 theorem Declarations.denotes_declarationsWith (format : Format) :
     ∀ (initial : List (Name .scalar × Atom format.Value Name .scalar)) {text : String},
-      declarationsWith (Dialect.native format (fun x => (Literal.ofValue format x).bits))
+      declarationsWith (Dialect.native format (fun x => (Literal.ofValue format x).bits) vendor)
         initial = .ok text →
       Declarations.Denotes format text initial
   | [], text, h => by
       cases h
       exact Declarations.Denotes.nil
   | (name, atom) :: rest, text, h => by
-      have hParse := Atom.parse_render format atom
-      cases ha : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) atom with
+      have hParse := Atom.parse_render (vendor := vendor) format atom
+      cases ha : Atom.render
+          (.native format (fun x => (Literal.ofValue format x).bits) vendor) atom with
       | error error =>
           simp only [Atom.render] at ha
           simp [declarationsWith, ha, bind, Except.bind] at h
@@ -438,7 +443,7 @@ theorem Declarations.denotes_declarationsWith (format : Format) :
           simp only [Except.toOption, Option.bind_some] at hParse
           simp only [Atom.render] at ha
           cases hr : declarationsWith
-              (Dialect.native format (fun x => (Literal.ofValue format x).bits)) rest with
+              (Dialect.native format (fun x => (Literal.ofValue format x).bits) vendor) rest with
           | error error => simp [declarationsWith, ha, hr, bind, Except.bind] at h
           | ok restText =>
               simp only [declarationsWith, ha, hr, bind, Except.bind, pure,
@@ -446,7 +451,7 @@ theorem Declarations.denotes_declarationsWith (format : Format) :
               injection h with h
               subst text
               have ht : Format.parseType format
-                  (Dialect.native format (fun x => (Literal.ofValue format x).bits)).scalar =
+                  (Dialect.native format (fun x => (Literal.ofValue format x).bits) vendor).scalar =
                   some .scalar := by
                 cases format <;> rfl
               exact Declarations.Denotes.cons name atom ht (Name.parse_render name) hParse
@@ -483,25 +488,26 @@ theorem Statement.denotes_render_loop (format : Format)
         count.eval (Statement.assignAll after
           (Statement.copying copies)).get = count.eval locals.get)
     (hBody : ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits)) inputs body loads =
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs body loads =
         .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (body.eval arithmetic read)))
     {text : String}
-    (h : render (.native format (fun x => (Literal.ofValue format x).bits)) inputs
+    (h : render (.native format (fun x => (Literal.ofValue format x).bits) vendor) inputs
       (.loop counter count initial body copies) loads = .ok text) :
     Statement.Denotes format arithmetic inputs size load text
       (loads.run ((Statement.loop counter count initial body copies).eval arithmetic
         read)) := by
-  cases hc : Atom.render (.native format (fun x => (Literal.ofValue format x).bits)) count with
+  cases hc : Atom.render
+      (.native format (fun x => (Literal.ofValue format x).bits) vendor) count with
   | error error => simp [render, hc, bind, Except.bind] at h
   | ok countText =>
       cases hd : declarationsWith
-          (Dialect.native format (fun x => (Literal.ofValue format x).bits)) initial with
+          (Dialect.native format (fun x => (Literal.ofValue format x).bits) vendor) initial with
       | error error =>
           simp [render, hc, hd, bind, Except.bind] at h
       | ok declarations =>
-          cases hb : render (.native format (fun x => (Literal.ofValue format x).bits))
+          cases hb : render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
               inputs body loads with
           | error error =>
               simp [render, hc, hd, hb, bind, Except.bind] at h
@@ -511,7 +517,7 @@ theorem Statement.denotes_render_loop (format : Format)
                 Except.pure] at h
               injection h with htext
               subst text
-              have hCountParse := Atom.parse_render format count
+              have hCountParse := Atom.parse_render (vendor := vendor) format count
               simp only [hc, Except.toOption, Option.bind_some] at hCountParse
               refine Statement.Denotes.loop counter count initial copies
                 (Declarations.denotes_declarationsWith format initial hd)
@@ -545,7 +551,7 @@ theorem Statement.denotes_lower (format : Format) (arithmetic : Arithmetic forma
     (hNames : ∀ {s : Ty} (v : Var Γ s), (names.get v).Before first) :
     let ((statement, _), _) := (lower names block).run first
     ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits))
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
         inputs statement loads = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (loads.run (statement.eval arithmetic read)) := by
@@ -576,7 +582,7 @@ theorem Statement.denotes_lower (format : Format) (arithmetic : Arithmetic forma
   | branch p yes no ihYes ihNo =>
       change let ((yc, y), ny) := (lower names yes).run (first + 1)
         let ((nc, n), _) := (lower names no).run ny
-        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits))
+        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
           inputs (.branch (.temporary first) (Atom.map names.get p) yc y nc n) loads = .ok text →
           Statement.Denotes format arithmetic inputs size load text
             (loads.run ((Statement.branch (.temporary first) (Atom.map names.get p) yc y nc
@@ -599,7 +605,7 @@ theorem Statement.denotes_lower (format : Format) (arithmetic : Arithmetic forma
   | bind value body ihValue ihBody =>
       change let ((vc, v), nv) := (lower names value).run first
         let ((bc, _), _) := (lower (names.push v) body).run nv
-        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits))
+        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
           inputs (.seq vc bc) loads = .ok text →
             Statement.Denotes format arithmetic inputs size load text
               (loads.run ((Statement.seq vc bc).eval arithmetic read))
@@ -623,7 +629,7 @@ theorem Statement.denotes_lower (format : Format) (arithmetic : Arithmetic forma
       change let ((bc, next), _) := (lower
           ((names.push (.temporary (first + 1) : Name .index)).push
             (.temporary first : Name .scalar)) body).run (first + 2)
-        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits))
+        ∀ {text : String}, render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
           inputs (.loop (.temporary (first + 1)) (Atom.map names.get count)
             [(.temporary first, Atom.map names.get initial)] bc [(.temporary first, next)])
             loads = .ok text →
@@ -686,7 +692,8 @@ theorem Statement.denotes_lower (format : Format) (arithmetic : Arithmetic forma
                 Locals.get_set_fresh _ _ _ _ (hNames v) hCounter]
 
 /-- **The checked emitter.** Text rendered with every read checked (`Loads.checked`) denotes the
-named statements' evaluation itself, as `Statement.denotes_lower` gives at `loads := .checked`. -/
+named statements' evaluation itself, as `Statement.denotes_lower` gives at
+`loads := checked`. -/
 theorem Statement.denotes_lower_checked (format : Format) (arithmetic : Arithmetic format.Value)
     (read : Reader format.Value) (inputs : Nat) (size : Nat → UInt64)
     (load : Nat → UInt64 → format.Value)
@@ -698,7 +705,7 @@ theorem Statement.denotes_lower_checked (format : Format) (arithmetic : Arithmet
     (hNames : ∀ {s : Ty} (v : Var Γ s), (names.get v).Before first) :
     let ((statement, _), _) := (lower names block).run first
     ∀ {text : String},
-      render (.native format (fun x => (Literal.ofValue format x).bits))
+      render (.native format (fun x => (Literal.ofValue format x).bits) vendor)
         inputs statement .checked = .ok text →
       Statement.Denotes format arithmetic inputs size load text
         (statement.eval arithmetic read) :=

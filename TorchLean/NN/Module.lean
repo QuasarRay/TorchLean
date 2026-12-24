@@ -345,7 +345,7 @@ def withConfiguredOptimizer {α Result : Type}
     (continuation : optim.Optimizer α stateShapes → IO Result) :
     IO Result := do
   IO.ofExcept (config.validateFor (α := α))
-  if runtime.isCUDA then
+  if runtime.usesLibTorch then
     IO.ofExcept (config.validateFor (α := Float32) (scalarName := "binary32"))
   continuation
     (optim.Optimizer.ofAlgorithm ((optim.Config.toView config).map (ofFloat (α := α))))

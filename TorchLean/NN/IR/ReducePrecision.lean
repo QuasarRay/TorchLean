@@ -12,7 +12,8 @@ public import FloatLib.Floats.Formats.BinaryInterchange.DirectedSemantics.Positi
 /-!
 # `reduce_precision` rounds once
 
-The JAX import (`python/torchlean/jaxpr.py`, `_Builder.reduce_precision`) rounds an operand `x` of
+The JAX import (`languages/python/torchlean/jaxpr.py`, `_Builder.reduce_precision`) rounds an
+operand `x` of
 a format `fmt` to `m` mantissa bits, where `m` is below the format's fraction width, to nearest,
 ties to even. Where `exponent_bits` is narrower than the format's exponent field, a range step of
 selections follows the rounding. Each conversion is the IR's `Binary.cast`, which is FloatLib's

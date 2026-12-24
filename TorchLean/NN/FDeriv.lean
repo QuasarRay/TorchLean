@@ -12,7 +12,7 @@ public import TorchLean.Tensor.Algebra.Real
 public import TorchLean.Tensor.Elementwise.Real
 public import TorchLean.Tensor.LinearAlgebra.Norm
 public import TorchLean.NN.Vec
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 public import TorchLean.Tensor.Contract
 
 /-!

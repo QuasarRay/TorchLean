@@ -22,22 +22,38 @@ File names that do not start with `TorchLean/` or `TorchLeanExamples/` are relat
   [Geometry3D example](../TorchLeanExamples/Verification/Geometry3D/README.md) reads these
   certificates from JSON.
 - `Capture.lean` and `Capture/`: the checks of the `ir` command, which check a captured typed IR
-  artifact and can run supplied arguments or compare reference outputs. `checkErrorBound`
-  (`Capture/Error.lean`) re-executes two captured programs on the reference runtime of the
-  operator IR and checks a rational absolute error budget at their supplied arguments.
+  artifact and can run supplied arguments, compare reference outputs or certify them.
+  `Capture/Compare.lean` holds the comparison that `compare` and `certify` share and what an empty
+  report means (`Capture.compareResult_match`). `checkErrorBound` (`Capture/Error.lean`)
+  re-executes two captured programs on the reference runtime of the operator IR and checks a
+  rational absolute error budget at their supplied arguments; it and `checkPredictionStable` are
+  FloatLib `Certificate`s (`Capture.errorBound`, `Capture.predictionStable`).
+  `Capture/Settings.lean` is the format of the settings a run records. The reference runtime
+  these checks run reads words by a shift, builds each step's dictionaries once, and runs binary32
+  and binary64 with FloatLib's fixed-format kernels and configured comparisons on the encodings,
+  each through a `@[csimp]` theorem, so the results of these checks are those of the definitions.
+- `Witness.lean` and `Witness/`: the check behind `certify`. `Witness/Check.lean` runs a program
+  at the orders, schedules and outputs of a witness under resolved choices (`IR.Choices`), and
+  `Witness.lean` proves what a pass means (`Witness.check_sound`, `Witness.checkDocument_sound`)
+  and that it isn't vacuous (`Witness.check_eval`).
+- `Conformance.lean`: the conformance kit (`Conformance.parts`), capture documents with the report
+  each must get, which `torchlean_check --kit` writes and `TorchLeanTest.Conformance` runs
+  ([below](#the-conformance-kit)).
 - `Certificate/`: JSON certificate formats and executable recomputation checkers, including IBP and
   α-CROWN local node artifacts. `CROWNNode.check` decides a CROWN node certificate with
   `FiniteArtifact.isAccepted` (`Certificate/FiniteArtifact.lean`), which checks its binary32 affine
-  bounds for linear/ReLU chains against exact rational transfers, and
+  bounds for linear/ReLU chains against exact rational transfers (`Rational.checkTable`, the table
+  check of the graph passes, which works on every graph), and
   `FiniteArtifact.isAccepted_graph_sound` proves the requested output inequalities for the original
   graph under the exact real values of its binary32 parameters. `CROWNNode.replayDiagnostic` lists
   where the certificate differs from Lean's binary32 α-CROWN replay, with ReLU phases that IBP
   already implies and no beta multipliers or branch splits. It is a diagnostic, not a safety
   verdict. Both are library APIs with no `scripts/lake.sh exe verify` command.
-- `Coverage/`: the `#roundoff_coverage` runs over the operator specifications, by family
+- `Roundoff/Coverage/`: the `#roundoff_coverage` runs over the operator specifications, by family
   (elementwise, indexing, layers, losses, ordering, pointwise, tensor composites and tensor
   operations), for the structure specifications and tape operations, and for the scalar and
-  tensor functions of `TorchLean/NN/RL/` and `TorchLean/NN/Optimizer/` (`Coverage/Training.lean`).
+  tensor functions of `TorchLean/NN/RL/` and `TorchLean/NN/Optimizer/`
+  (`Roundoff/Coverage/Training.lean`).
   Each run declares a theorem for every route it proves.
 - [`Floats/`](../TorchLean/Verify/Floats/README.md): the rounded reals `Rounded format` of a binary
   format and finite configured arithmetic read as rounded reals and for reduction proofs
@@ -51,14 +67,21 @@ File names that do not start with `TorchLean/` or `TorchLeanExamples/` are relat
 - `Monotonicity.lean` and `Monotonicity/`: exact nonnegative-weight certificates for linear/ReLU
   chains, with a theorem from JSON text acceptance to global componentwise monotonicity over real
   inputs.
-- `Numeric/`: absolute-tolerance comparisons for artifact replay (`Numeric/ApproxEq.lean`) and
-  exact endpoint interval addition (`Numeric/Interval.lean`).
+- `TorchLean/Tensor/Numeric/`: absolute-tolerance comparisons for artifact replay (`ApproxEq.lean`)
+  and exact endpoint interval addition (`Interval.lean`).
 - `NumericalCertificate.lean` and `NumericalCertificate/`: numerical certificates of a graph,
   linked to the backend kernel plan. `NumericalCertificate.check` rebuilds a certificate's range
   rows and kernel-plan audit from the graph and accepts it only when both match.
 - `ODE.lean`: the real corridor theory of scalar ODEs (`TorchLean.ODE`): a solution of the clamped
   ODE stays between a sub- and a super-solution and solves the original ODE, on `[0, T]` and with
   the walls held constant after `T`, and a continuous decoded binary trajectory is constant.
+- `Reading/`: the readings of translated code (`TorchLean.Reading`). `Reads ρ τ` names the type
+  `τ` in which values of a translator's model type `ρ` are read, with `Rel` and its rules for
+  Booleans, propositions, pairs, options and functions, and the reader proves
+  `f.reads : Rel f f.spec` for a translated definition `f` from the readings tagged `reading`. At
+  function types a reading is a refinement of FloatLib's core (`Reading.rel_fn_iff`). Nothing in it
+  depends on a source language, and the [Rust bridge](../languages/rust/README.md) adds Aeneas's
+  types and Rust's readings.
 - `Reveal/`: the tree that a kernel adds its entries along, rebuilt from its results on probe
   inputs after FPRev (Xie, Gao, Wang and Xue), for a kernel whose source does not say which tree it
   uses (`TorchLean.Reveal`). For a fold in Lean the reconstruction is proved (`reveal_fold`, and
@@ -68,30 +91,60 @@ File names that do not start with `TorchLean/` or `TorchLeanExamples/` are relat
   addition in an order with the record's tree at the record's depth. `torchlean reveal_order` and
   `#reveal_order` reveal a kernel at several counts, and
   [ROUNDOFF.md](ROUNDOFF.md#tensors-in-roundoff) has the details.
-- [`Robustness/`](../TorchLean/Verify/Robustness/README.md): Lipschitz bounds for linear layers and
-  two-layer ReLU MLPs, and margin lemmas that keep an `argmax` classifier stable under small ℓ∞
+- [`TorchLean/NN/Robustness/`](../TorchLean/NN/Robustness/README.md): Lipschitz bounds for linear
+  layers and two-layer ReLU MLPs, and margin lemmas that keep an `argmax` classifier stable under small ℓ∞
   perturbations. A CROWN margin proof for a small MLP is in the
   [Robustness examples](../TorchLeanExamples/Verification/README.md).
-- `RuntimeApprox.lean` and [`RuntimeApprox/`](../TorchLean/Verify/RuntimeApprox/README.md): the
+- `Roundoff.lean` and [`Roundoff/`](../TorchLean/Verify/Roundoff/README.md): the
   approximation predicates `ApproxScalar` and `ApproxTensor`, and rounding-error theorems for
   runtime operators, reductions, graphs and optimizers.
 - `Stable/`: when a program's result is informative, a mixed relative and absolute error bound
   whose radius stays below the result's magnitude (`Stable/Criterion.lean`), certificates that a
   program meets such a bound in every format of a set (`Stable/Certificate.lean`), and programs
   that round a real target once in a configured binary format (`Stable/Once.lean`).
-- `UniversalApproximation/` and [`Approximation/`](../TorchLean/Verify/Approximation/README.md):
+- [`UniversalApproximation/`](../TorchLean/Verify/UniversalApproximation/README.md):
   ReLU approximation bounds under rounded and configured binary arithmetic, and the interval
-  semantics of ReLU networks in configured binary formats (`Approximation/FloatInterval/`).
+  semantics of ReLU networks in configured binary formats (`FloatInterval/`).
 - `VNNLib.lean`: VNN-LIB unsafe regions (`TorchLean.VNNLib`), disjunctions of conjunctions of
   linear rows over a network's outputs, and `Property.refutedBy`, which refutes one with any row
   bounds, such as the box bounds `RowBound.ofBox`. For every scalar with lawful bound operations,
   `Property.refutedBy_ofBox` proves that a property it refutes has no unsafe output in the box. The
   [VNN-COMP example](../TorchLeanExamples/Verification/VNNComp/README.md) also supplies CROWN
-  objective row bounds.
+  objective row bounds. `VNNLib/Text.lean` reads the text of a VNN-LIB file (`Document.parse`),
+  states what it means over the reals (`Document.Holds`) and splits it into input boxes with the
+  unsafe outputs of each (`Document.regions`, `Document.regions_sound`).
 - `Report.lean`: the request vocabulary of `trained.verify` (`Algorithm`, `Property`) and the
   `Report` it returns.
 - `Trainer.lean`: `trained.verify` (`Trainer.TrainedModel.verify`), which lowers its named arguments
   to a verifier input region and returns a validated report.
+- `Axioms.lean`: `Axioms.check roots`, which fails unless every theorem of the imported modules
+  under `roots`, private and generated ones included, depends on at most `propext`,
+  `Classical.choice` and `Quot.sound`. `scripts/lake.sh lint` runs it on TorchLean's libraries, and
+  `languages/rust/scripts/Axioms.lean` on the Rust bridge.
+- `Casing.lean`: `Casing.check roots`, which fails on each constructor of an inductive proposition
+  of the imported modules under `roots` whose name is not snake_case, and gives its snake_case
+  form. Such constructors are proofs, named as `Or.inl` and `Relation.ReflTransGen.tail` are.
+  `scripts/lake.sh lint` runs it on TorchLean's libraries.
+- `Dispatch.lean`: `Dispatch.check`, which reads the implementation tables, such as LibTorch's, and
+  fails on an alternative that picks a kernel for an operator without reading its reduction order
+  or its softmax schedule. `scripts/lake.sh lint` runs it on TorchLean's libraries.
+- `Injectivity.lean`: `Injectivity.check roots`, which reads each theorem of the imported modules
+  under `roots`, and of the current file when its module is under one, whose name's conclusion
+  (the words of its last component before the first `of`, without primes and subscript digits)
+  ends in `inj` or `injective`, the two names Mathlib's naming conventions keep for injectivity.
+  It fails on each whose conclusion, after its binders and hypotheses, as written or with
+  reducible definitions unfolded, is not what the name says: an iff for `inj`; for `injective`, a
+  predicate named `Injective` or `Injective2` or an iff whose left side is one; or a head that
+  another word of the name (a connective, as `iff` or `not`, or a predicate written first, as
+  `exists`) or its namespace gives, never an equation. It says which name the conclusion takes.
+  It reads the theorems of the imported modules that the environment has: from a file that is not a
+  module, every module the file imports, directly or not, with its private theorems; from a module,
+  the public theorems of the modules it imports and of those these reach by `public import`, and the
+  private ones too of a module it imports with `import all`, whose own imports count as its own, but
+  none of a module that it reaches only through another module's plain `import`. A module exports a
+  public theorem as an axiom (unless the theorem was added with `forceExpose`), which the check
+  reads as the theorem it was declared as. `scripts/lake.sh lint` runs it, from a file that is not a
+  module, on TorchLean's libraries.
 - `DecimalRounding.lean`, `JSON.lean` and `Tensor.lean`: the helpers the checkers share. They round
   an exact JSON decimal once, in a chosen direction, into a binary format, read the rationals,
   boxes and `format` fields of certificates, and load tensors from JSON payloads of checked shape.
@@ -129,22 +182,21 @@ A trained model is checked over the L∞ ball of radius `r` around `center` with
 `trained.verify center (radius := r)`, which returns a `Verification.Report` holding the bounds and
 the choices that produced them. The bounds concern the recorded verifier graph, so applying a
 report to the original finite-precision execution needs a source correspondence argument for the
-complete model. A result that carries no lowered model, such as the result of a `.cpu α` session,
+complete model. A result that carries no lowered model, such as the result of a session in a scalar type `α`,
 makes `trained.verify` throw a user error.
 
 The defaults are the `crown` algorithm, directed CROWN (`CROWN.Op.outputBoxCROWN?`), and the
-`outputBounds` property. `(algorithm := .ibp)` selects interval bound propagation.
-`(algorithm := .alphaCROWN)` is rejected with an error: the α-CROWN forward pass
-`CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra `LawfulContext α`, which `trained.verify`
-does not ask for. Call it directly at an exact scalar.
-`(property := .topLabel label)` checks that output `label` stays strictly above every other output:
+`outputBounds` property. `(algorithm := ibp)` selects interval bound propagation.
+The α-CROWN forward pass `CROWN.Op.outputBoxAlphaCROWN?` needs the exact algebra `LawfulContext α`,
+which `trained.verify` does not ask for. Call it directly at an exact scalar.
+`(property := topLabel label)` checks that output `label` stays strictly above every other output:
 
 ```lean
 -- Inside a `do` block, with a `trainer`, a `dataset` and an input `center`:
 let trained ← trainer.train dataset { steps := 120 }
 let report ← trained.verify center
   (radius := 0.10)
-  (property := .topLabel 0)
+  (property := topLabel 0)
 report.printSummary
 ```
 
@@ -208,15 +260,16 @@ diagnostics.
 | Verdict (`verify` command) | Path | Theorem or reason |
 | --- | --- | --- |
 | `Certificate.CROWNQuery.check`, `CROWNQuery.isJsonAccepted`, `CROWNQuery.checkText` and `isTextAccepted` (`crown-query`) | A | `CROWNQuery.check_sound`, `isJsonAccepted_sound`, `isTextAccepted_sound` |
+| `Certificate.Branch.verify`, `Branch.Network.verify` (`certificate`) | A, about `ℝ` and about a binary format | `Branch.verify_sound_real`, `Branch.verify_sound_binary`, `Branch.verify_argmax_binary`, `Branch.Network.verify_sound`, `Branch.Network.verify_argmax` |
 | `CROWNNode.check`, `CROWNNode.verdict`, `FiniteArtifact.isAccepted` | A | `CROWNNode.verdict_isAccepted_iff`, `FiniteArtifact.isAccepted_sound`, `FiniteArtifact.isAccepted_graph_sound` |
 | `Monotonicity.Certificate.check`, `Certificate.isAcceptedJson`, `Monotonicity.checkText` and `Certificate.isAcceptedText` | A | `Certificate.check_sound`, `Certificate.isAcceptedJson_sound`, `Certificate.isAcceptedText_sound` |
 | `Json.isAccepted`, `Json.checkText` | A, given a sound check | `Json.isAccepted_sound`, `Json.checkText_sound` |
-| `Distillation.isWithinTolerance` | A | `isWithinTolerance_sound` |
 | `Capture.checkErrorBound`, `Capture.checkPredictionStable` | A, about the binary reference runtime, not `ℝ` | `checkErrorBound_sound`, `checkPredictionStable_sound` |
 | `IBPNode.check` | C | binary32 has no `LawfulBoundOps` instance, so `Op.Directed.encloses_of_run` does not apply |
 | `IBP.check` (`ibp-cert`) | C | host `Float` |
 | `AbCROWNLeaf.check` (`abcrown-leaf`) | C | exact rational consistency of the leaves only, as the format has no graph |
-| `Capture.check` (`ir`, Python `torchlean.verify`) | C | types and runs on the reference runtime |
+| `Capture.check`'s `certify`, `Witness.checkDocument` (`ir … certify`) | A, about the binary reference runtime, not `ℝ` | `Witness.checkDocument_sound`, `Witness.check_sound` |
+| `Capture.check`'s `types`, `execute` and `compare` (`ir`, Python `torchlean.verify`) | C | types and runs on the reference runtime |
 | `Trainer.TrainedModel.verify`, `Verification.forLowered`, `Verification.Result.fromBounds` (`torchlean-mlp-workflow`) | C | host `Float` bounds, read outward from the runtime scalar (`EndpointRead`) |
 | `NumericalCertificate.check` | C | IEEE execution in the certificate's format with no real enclosure |
 | `camera-box3d-cert`, `pinn-cert`, `pinn-cli`, `pinn-dataset-check`, `spline-cert`, `ode`, `vnncomp-mnistfc` | C | host `Float`, binary32 or unproved exact rational checks |
@@ -233,9 +286,65 @@ diagnostics.
   artifacts.
 - `TorchLean.Verify.Certificate.CROWNQuery.JSON`: exact dense/ReLU CROWN output-query checker and
   acceptance-to-safety theorems.
+- `TorchLean.Verify.Certificate.Branch.Load`, `TorchLean.Verify.Certificate.Branch.Proof`: the exact
+  check of VNN-LIB properties of imported networks from branch-and-bound proofs, with its theorems
+  over the reals and in a binary format.
 - `TorchLean.Verify.Monotonicity.JSON`: exact monotonicity decoder, checker, and soundness theorems.
 
 ## Commands
+
+### VNN-LIB properties from branch-and-bound proofs
+
+`verify -- certificate` checks a VNN-LIB property of an ONNX network from the proof of a complete
+verifier. The proof splits the region of inputs into leaves, by input values or by the phases of
+ReLUs, and gives slopes and multipliers for the bound of each leaf. The checker trusts none of it:
+it checks that the leaves cover the region and recomputes every bound in exact integer arithmetic.
+
+```bash
+PYTHONPATH=languages/python python3 -m torchlean.onnx net.onnx net.json
+scripts/lake.sh exe verify -- certificate --network net.json --property p.vnnlib --system s
+python3 scripts/verification/branch/prove.py --system s --output proof.json --device cuda
+scripts/lake.sh exe verify -- certificate --network net.json --property p.vnnlib --proof proof.json
+```
+
+The second command writes the system of affine and ReLU equations that the checker bounds, and
+`prove.py` (PyTorch) searches for a proof on it. The search can start from the leaves of
+α,β-CROWN: `scripts/verification/abcrown/record_leaves.py` runs that verifier and records them, and
+`prove.py --leaves` reads the file. Without options the command checks a bundled network, and
+without `--proof` it tries each region as one leaf with the slopes of CROWN.
+
+The command prints one JSON line per arithmetic. An accepted line for the `reals` means that the
+real network has no unsafe output on the region (`Branch.verify_sound_real`). One for the network's
+own format, such as `float32`, means the same of every run of its graph in that format on finite
+inputs of the region, with every entry of the output finite (`Branch.Network.verify_sound`), and
+where the property calls unsafe every output at which class `c` is not strictly the largest, that
+the `argmax` of the output is `c` (`Branch.Network.verify_argmax`). The network can compute in any
+one IEEE binary format, and `--arithmetic reals`, the format's name or `both` chooses the checks.
+The check in the format adds to every entry of the graph an unknown for its rounding error, bounded
+by a theorem from the boxes of its operands, so both arithmetics share one checker and one proof.
+
+A property combines linear inequalities by `and` and `or`, and every case of it bounds each input
+(`VNNLib.Document`). Operators that are polynomials, ReLUs, maxima, quotients or square roots of
+their operands are bounded by their formula. For another operator with an interval rule the reals
+use its box, and the check in the format refuses it by name. An operator with neither is refused by
+name in both.
+
+`"margin"` is the least amount by which an unsafe conjunction fails. A refusal gives a reason: the
+operator, the leaves that do not cover the region, or how many leaves have no positive margin. It
+does not mean that the property is false.
+
+We've tried this on one instance from each of 17 VNN-COMP benchmark families. The checker accepts 15
+of them, over the reals and in binary32. It refuses `carvana_unet` by name, since the network converts
+between element types, and we didn't have the network of `vggnet16`. The largest accepted one is a CIFAR-100
+ResNet with 342,564 unknowns, which takes 163 s over the reals and 228 s in binary32 on 8 threads.
+
+![Seconds to check a certificate against the unknowns of the network's system, for 15 networks over the reals and in binary32, next to the time in which α,β-CROWN proved the property on an A100. Most checks take under a minute, binary32 costs about 1.4 times as much, and α,β-CROWN takes between 1.5 and 14 seconds.](../home_page/assets/media/figures/certificate-times.svg)
+
+α,β-CROWN finds these proofs in 1.5 to 14 s on a GPU. On the small networks the check takes less time
+than that (0.1 s for ACAS Xu, against 1.9), and on the large ones quite a bit more, since the checker
+computes exactly, on the CPU. Checking time grows with the number of leaves as well: `robot` has only
+577 unknowns, but its proof has 79,111 leaves and takes about three minutes. These are single
+instances. Whole benchmark families come next.
 
 ### Exact CROWN output queries
 
@@ -269,9 +378,9 @@ multiple of `2⁻ᵇ` and the bias is the larger of the gaps that keep the line 
 and at `u`. `null` keeps every slope exact. A slope that is already such a multiple is kept, so
 small dyadic examples get the exact chord. With exact slopes the bit length of the bounds grows
 geometrically with the number of ReLU layers, and with rounded ones it grows by about `b` plus the
-bits of the weights per layer: a chain of five hidden ReLU layers of width 16 is checked in 0.24 s,
-and in 31 s with exact slopes. A rounded chord lies on or above the exact one, so a query whose
-bound is the exact CROWN bound to the last bit needs `null`.
+bits of the weights per layer: a chain of five hidden ReLU layers of width 16 is checked about 130
+times faster than with exact slopes. A rounded chord lies on or above the exact one, so a query
+whose bound is the exact CROWN bound to the last bit needs `null`.
 
 Parameters and endpoints are exact integer/fraction strings. Unsupported operations, malformed
 dimensions, invalid fractions, reversed boxes, empty input/output/query dimensions, repeated
@@ -285,10 +394,13 @@ neither proved nor tested, since the loops of `Lean.Json.parse` are `partial` de
 equations.
 
 `CROWNQuery.check_sound`, `isJsonAccepted_sound`, and `isTextAccepted_sound` prove that acceptance
-implies every decoded output inequality for every real input in the decoded box. The inequalities
+implies every decoded output inequality for every real input in the decoded box. The checker runs
+the forward pass of the graph passes (`CROWN.Op.runForward`) over `ℚ` on the network's graph
+(`Monotonicity.Certificate.graph`), so a query and every other graph share one propagation, and the
+graph evaluates to the network's model (`Monotonicity.Certificate.run_graph`). The inequalities
 are a `CROWNQuery.Inequalities`, whose `check` and `check_sound` are also the last stage of
 `FiniteArtifact.Decoded.check`, on the supplied bounds instead of recomputed ones. The model is an
-`nn.Sequential` of `nn.Layer.linear` and `nn.Layer.op .relu` layers, evaluated over the reals by
+`nn.Sequential` of `nn.Layer.linear` and `nn.Layer.op Op.relu` layers, evaluated over the reals by
 the total pure interpreter `nn.Sequential.forwardState (m := Id)`. These theorems require no
 producer-soundness, local-transfer, or graph-coverage hypothesis.
 
@@ -326,6 +438,37 @@ componentwise order (`PreservesOrder`). `Certificate.isAcceptedJson_sound` and
 real inputs. None of the three needs a producer-soundness or local-transfer hypothesis. They concern
 the model recorded in the document, and its correspondence to an ONNX file, deployment arithmetic or
 CROWN/branch-and-bound certificates is outside this format.
+
+### The conformance kit
+
+A case of the kit is a capture document, the checks to request with their NaN policy and resolved
+choices, and the verdict and statuses the report must have. The kit has four parts: every pointwise
+operator of the op table at binary16, bfloat16, binary32 and binary64 on FloatLib's probes, each with
+one output moved one step and then witnessed; a binary32 sum whose program says left fold, checked
+at the pairwise order and at a tree that reads the start value twice; an `exp` and a sum whose
+`exp` outputs are one step up; and nine mutations of a valid document that `types` must refuse.
+
+```bash
+scripts/lake.sh build torchlean_check
+.lake/build/bin/torchlean_check --kit kit                # every part
+.lake/build/bin/torchlean_check --kit kit orders trace   # the parts named
+```
+
+Every case runs before it is written, so the kit passes on the checker that wrote it, and
+`kit/index.json` lists the cases and what the kit leaves out: the word operators have no form at a
+binary format. Another checker conforms when each `kit/<name>.json` gets its verdict and statuses
+on its document. One document is certified under resolved choices with
+
+```bash
+.lake/build/bin/torchlean_check --choices choices.json document.json certify
+```
+
+and from Python with `torchlean.verify(..., checks=["certify"], choices=...)`, through the
+executable or the package's extension.
+
+The orders and trace cases are runs written as Lean terms (`Conformance.order`,
+`Conformance.traced`); `TorchLeanTest/Verification/Kernel.lean` proves both certified in Lean's kernel
+by `decide +kernel` on the same run check.
 
 ### Other verification workflows
 

@@ -100,7 +100,7 @@ inline size_t checked_mul_size(size_t a, size_t b, const char* msg) {
 // The names of namespace `torchlean` are hidden, like torch's stable types, except those marked
 // `TORCHLEAN_API`, which the library exports: what `invoke` and `io` use, since the native tests
 // and a downstream package's native exports have their own copies of these templates, what such
-// exports are written with (`tensor`, `box`, `on`, `run_kernel`, `kernel_text`, `matmul_source`,
+// exports are written with (`tensor`, `box`, `on`, `run_kernel`, `kernel_text`, `direct_source`,
 // `finite`), and what the macros that mark them replayable call (`replay::call`, `replay::guard`).
 //
 // They are C++: they take and give `Tensor`, `std::string`, `std::vector`, `std::optional`,
@@ -306,12 +306,18 @@ TORCHLEAN_API extern constinit thread_local Counts counts;
 namespace torchlean __attribute__((visibility("hidden"))) {
 
 TORCHLEAN_API void initialize();
-// The index of the CUDA device of the running operation: that of the buffers it has read so far,
-// else the device selected for the calling thread, else the process's (`controls.cpp`). New
-// tensors are made there.
+// The device of the running operation, a CUDA index or `host_index`: that of the buffers it has
+// read so far, else the device selected for the calling thread, else the process's
+// (`controls.cpp`). New tensors are made there.
 TORCHLEAN_API std::int32_t device_index();
 
-inline Device device() { return Device(kCUDA, device_index()); }
+inline Device device(std::int32_t index = device_index()) {
+  return index == host_index ? Device(kCPU) : Device(kCUDA, index);
+}
+// The device index of `x`, `host_index` for a tensor on the CPU.
+inline std::int32_t index_of(const Tensor& x) {
+  return x.is_cpu() ? host_index : x.get_device_index();
+}
 
 // One export's run on this thread. An export runs on the device of its buffers: the first buffer
 // it reads (`tensor`, or `on` for a handle read directly) makes that device current, so the
@@ -329,15 +335,11 @@ class TORCHLEAN_API Operation {
  private:
   int outer_device_;
   CUDAGuardHandle outer_guard_;
-  CUDAGuardHandle guard_ = nullptr;
 };
-// The running export reads a buffer on CUDA device `index`.
+// The running export reads a buffer on device `index`.
 TORCHLEAN_API void on(std::int32_t index);
-// The running export reads `value`, which must be a CUDA tensor.
-inline void on(const Tensor& value) {
-  TORCHLEAN_CHECK(value.is_cuda(), "LibTorch: expected a CUDA buffer");
-  on(value.get_device_index());
-}
+// The running export reads `value`.
+inline void on(const Tensor& value) { on(index_of(value)); }
 
 // The calling thread's floating-point environment while an export runs (`invoke`, `io` and
 // `attempt` set it): rounding to nearest even, every exception masked with its flag clear and, on
@@ -511,26 +513,30 @@ inline uint64_t byte_size(const Tensor& x) {
   return static_cast<uint64_t>(x.numel()) * static_cast<uint64_t>(x.element_size());
 }
 
+/// Counts the copy of `x` to the host, where it is on the selected device.
+inline void count_download(const Tensor& x) {
+  if (index_of(x) != device_index()) return;
+  profiler::counts.download_bytes += byte_size(x);
+  ++profiler::counts.host_reads;
+}
+
 /// `x.to(kCPU, dtype).contiguous()`: a contiguous host copy of `x`, in `dtype` if one is given.
 inline Tensor host_copy(const Tensor& x, std::optional<ScalarType> dtype = std::nullopt) {
-  if (x.is_cuda()) {
-    profiler::counts.download_bytes += byte_size(x);
-    ++profiler::counts.host_reads;
-  }
+  count_download(x);
   return aten<"contiguous">(aten<"to.dtype_layout">(x, tensor_options{dtype, Device(kCPU)}));
 }
 
 // Lean passes and receives scalar words as little-endian bytes (`Bytes.pushWordLE`,
-// `Bytes.wordFromLE`). `host_words` and `word_bytes` copy them to and from tensors byte for byte,
-// so the native backend builds only for little-endian hosts, as every host of a CUDA device is.
+// `Bytes.wordFromLE`). `host_words` and `word_bytes` read and write them as tensors in place, so the native backend builds only for little-endian hosts, as every host of a CUDA device is.
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
-              "the native backend copies Lean's little-endian words in host byte order");
+              "the native backend reads Lean's little-endian words in host byte order");
 
-// A contiguous host tensor of `dtype` whose elements are the little-endian words of `bytes`, one
-// per `element_size(dtype)` bytes. `what` names the block in the error for a partial word.
+// The borrowed `bytes` as a contiguous host tensor of `dtype`, whose elements are their
+// little-endian words, one per `element_size(dtype)` bytes: a view, to be read while the caller
+// holds `bytes` and never written. `what` names the block in the error for a partial word.
 Tensor host_words(b_lean_obj_arg bytes, ScalarType dtype, const char* what);
 // The elements of `x`, converted to `dtype` if one is given, as a byte array of little-endian
-// words.
+// words, copied from `x`'s memory into the array itself.
 lean_obj_res word_bytes(const Tensor& x, std::optional<ScalarType> dtype = std::nullopt);
 
 /// `host.to(options().dtype(dtype), false, true)`: a copy of `host` on the selected device in
@@ -663,6 +669,77 @@ void launch_rows(const rows_kernel& kernel, std::vector<launch>& launches);
 void enqueue_rows(const KernelText& source, std::vector<launch>& launches,
                   const std::vector<Tensor>& tensors);
 
+// The device scalars of `dtype`, a kernel's text: its storage type `S`, the type `C` it is computed
+// in, `load` and `store` between them, and what the normalization kernels add (`torchlean.cpp`).
+std::string kernel_scalars(ScalarType dtype);
+// The source of the kernel that applies the C function `name` of `arity` operands to each entry of
+// tensors of `dtype`, and its output on `inputs`, tensors of one size and of that dtype.
+TORCHLEAN_API std::string math_source(std::string_view name, size_t arity, ScalarType dtype);
+TORCHLEAN_API Tensor run_math(const KernelText& source, const std::vector<Tensor>& inputs);
+
+// The C math function `Name` of the device at each entry of `x`, or of `x` and `y...` together:
+// the CUDA Math API's on a GPU and the C library's scalar function on the CPU, at every position of
+// a tensor of any length, so the library's error bound holds at every entry; `sqrt` is rounded
+// once. A 16-bit dtype is computed in binary32 and rounded once to the dtype. ATen's CPU kernels
+// take a vector library's function in full vectors and another in the entries left over, and
+// document a bound for neither.
+template <detail::fixed_string Name, std::same_as<Tensor>... Rest>
+Tensor math_function(const Tensor& x, const Rest&... y) {
+  const auto dtype = x.scalar_type();
+  return run_math(kernel_text_of<32>(static_cast<size_t>(dtype), [&] {
+    return math_source(Name.view(), 1 + sizeof...(Rest), dtype);
+  }), {x, y...});
+}
+
+// `run(x)` in the dtype of `x`: a 16-bit one is computed in binary32 and rounded once.
+template <typename Run>
+Tensor through_binary32(const Tensor& x, const Run& run) {
+  const auto dtype = x.scalar_type();
+  if (!sixteen_bit(dtype)) return run(x);
+  return aten<"to.dtype">(run(aten<"to.dtype">(x, kFloat)), dtype);
+}
+
+namespace pointwise {
+struct Formula;
+}
+
+// One part of a launch of a pointwise kernel over a table of parts (`run_pointwise_parts`): its
+// first thread, its entries, where it writes them and its tensor inputs, `length` entries each. The
+// threads from its first to the next part's first compute it, and those past its length write `+0`.
+struct PointwisePart {
+  uint64_t start;
+  uint64_t length;
+  void* output;
+  std::vector<const void*> inputs;
+};
+
+// `x` as a generated kernel reads its memory: contiguous and with any lazy negation resolved,
+// `x` itself when it already is.
+Tensor readable(const Tensor& x);
+
+// The word by which a pointwise kernel over `dtype` reads the constant `value`, a value of the
+// dtype: its binary64 word for binary64, and its binary32 word, which holds it exactly, for the
+// others.
+uint64_t constant_word(double value, ScalarType dtype);
+
+// The output of the pointwise formula `formula` (`pointwise_kernels.h`) on `inputs`, CUDA tensors
+// of one real dtype, size and device, with the words of its constants: a new
+// buffer, computed by one launch on the current stream without waiting (`kernels.cpp`). The
+// inputs are tensors of the current stream, as for the LibTorch operations whose words the formula
+// gives, so the allocator is not told of them.
+Tensor run_pointwise(const pointwise::Formula& formula, std::vector<Tensor> inputs,
+                     const std::vector<uint64_t>& constants);
+
+// The formula over `parts` of `dtype` in one launch of `total` threads. The first part starts at
+// thread 0 and each part's threads end by the next part's first thread and by `total`, which the
+// function checks; the threads from a part's length to the next part's first write `+0` past its
+// entries, so its output must have room up to there. The table of parts is staged in pinned
+// memory and copied to the device first. The parts read and write tensors of the current stream,
+// as for `run_pointwise`.
+void run_pointwise_parts(const pointwise::Formula& formula, ScalarType dtype,
+                         const std::vector<PointwisePart>& parts, uint64_t total,
+                         const std::vector<uint64_t>& constants);
+
 // `run_kernel` of the source `source.text`, which the module cache keeps shared rather than
 // copied. The cache is one for the process, with a front of up to 256 kernels for each thread,
 // which the thread reads without a lock (`kernels.cpp`). A launch whose source the calling
@@ -681,10 +758,10 @@ TORCHLEAN_API Tensor run_kernel(const KernelText& source, const std::vector<Tens
                                 std::optional<uint64_t> workers = std::nullopt,
                                 uint64_t lanes = thread_lanes);
 
-// A generated kernel of the reproducible product, its thread count, the threads of its blocks, the
-// output entries its threads store once each and the scalars each input must hold
-// (`TorchLean.Kernel.Matmul.Launch`).
-struct MatmulLaunch {
+// A generated direct-read kernel, the reproducible product's or a kernel family's: its text, its
+// thread count, the threads of its blocks, the output entries its threads store once each and the
+// scalars each input must hold (`TorchLean.Kernel.CUDA.Direct`).
+struct DirectLaunch {
   KernelText kernel;
   uint64_t threads = 0;
   uint64_t lanes = 0;
@@ -692,22 +769,34 @@ struct MatmulLaunch {
   std::vector<uint64_t> need;
 };
 
-// The kernel of the reproducible product kept under `owner` and `key`, from `generate`, a Lean
-// `Unit → TorchLean.Kernel.Matmul.Launch`, when none is kept (`matmul.cpp`). The kernel is a
-// function of the key (dtype, the operands' shapes and layouts, and the variant Lean chose), so
-// Lean generates it about once per call shape rather than once per call; concurrent misses or an
-// eviction can generate it again, with the same result. The kernel's text is hashed once, when
+// The generated direct-read kernel kept under `owner` and `key`, from `generate`, a Lean
+// `Unit → TorchLean.Kernel.CUDA.Direct`, when none is kept (`kernels.cpp`). The kernel is a
+// function of the key (for the reproducible product: dtype, the operands' shapes and layouts, and
+// the variant Lean chose; for a kernel family: the family, its dtype and its parameters), so Lean
+// generates it about once per call shape rather than once per call; concurrent misses or an
+// eviction can generate it again, with the same result. For a 16-bit `dtype` the text is the binary32
+// one Lean gives over the dtype's words (`exact::sixteen_source`), so the key must name the dtype.
+// The kernel's text is hashed once, when
 // Lean generates it, and the launch shares it with the module cache, so the launch of a kept kernel
 // by `run_kernel` that the module cache holds for the device's context copies and hashes none of
 // the text (the `run_kernel` of a `KernelText` says when it compares the text's characters and
 // what a launch that the module cache misses copies). The cache keeps up to 1024 kernels and
 // 256 MiB of their texts, or its newest kernel alone. It is one for the process, shared by every
 // caller that launches such a kernel with `run_kernel`, and callers of different owners (the
-// bridge's own products are under "torchlean") never share an entry, whatever their keys. Each
+// bridge's own products are under "torchlean", its kernel families under "families") never share
+// an entry, whatever their keys. Each
 // thread also keeps the kernels it has found, at most 256, and finds them again without the
 // cache's lock, also after the cache has evicted them.
-TORCHLEAN_API MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
-                                         b_lean_obj_arg generate);
+TORCHLEAN_API DirectLaunch direct_source(const std::string& owner, const std::string& key,
+                                         b_lean_obj_arg generate, ScalarType dtype = kFloat);
+
+// The index tables of `dtype`, binary32 or binary64, on the current device, each at least `length`
+// entries long, `length` at most 2^32: entry `i` of the first is `i / 2^16` and of the second
+// `i % 2^16`, both exact numbers of `dtype`. A generated kernel that compares an index with a
+// number it stored reads the index's two halves from them (`TorchLean.LibTorch.Families`). They
+// are made on the device once for each length they grow to, and never freed, so a replay that
+// captured a launch reading them reads them still.
+std::pair<Tensor, Tensor> index_tables(ScalarType dtype, uint64_t length);
 
 // The number of visible CUDA devices, 0 when the driver cannot be initialized.
 int device_count();

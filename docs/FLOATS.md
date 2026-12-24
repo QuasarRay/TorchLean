@@ -29,16 +29,20 @@ encodings instead.
 
 - `Rounded.lean`: the rounded reals `TorchLean.Rounded format` of a binary format.
 - `IEEE754.lean`: finite rounding equalities for configured IEEE arithmetic, in
-  `TorchLean.IEEE754`, and the reading `toRounded` of configured values as rounded reals.
+  `TorchLean.IEEE754`, the local error of one addition that the reduction bounds take
+  (`add_local`), a power of two below the largest finite value of every format
+  (`two_pow_le_posMaxFinite`), and the reading `toRounded` of configured values as rounded reals.
 - `IEEE754/Expressions.lean`: a scalar expression AST over any configured IEEE format and its
   finite-evaluation refinement `Expr.toReal_eval`.
 - `IEEE754/Reductions.lean`: FloatLib's `ReductionTree` schedules evaluated with configured
   operations, and their error enclosures.
 - `IEEE754/Order.lean`: the rounding error of a sum in a `Tensor.ReduceOrder`
   (`abs_fold_add_sub_le`, and `abs_fold_pairwise_sub_le` for `pairwise`).
-- `IEEE754/ZeroStart.lean`: the rounding error of a sum in any order from a start value whose real
+- `IEEE754/Family.lean`: the rounding error of a sum in any order from a start value whose real
   value is zero, with no coverage premise, so that the start value may sit at several leaves, as in
-  a kernel whose blocks each start from zero (`abs_fold_add_sub_sum_le`).
+  a kernel whose blocks each start from zero, at the depth of the order's tree without its start
+  leaves (`abs_fold_add_sub_sum_le`, `Tensor.ReduceOrder.pruneDepth`), and of every order at
+  exponent `n` (`abs_fold_add_sub_le_count`, `abs_fold_add_sub_sum_le_count`).
 - `IEEE754/BlockedDot.lean`: the rounding error of FloatLib's blocked dot product with fused
   multiply-add (`BlockedDot.kernelEntry`), the entry of the reproducible matrix product and
   convolution (`abs_kernelEntry_sub_le`).
@@ -84,6 +88,15 @@ Other precisions use `ExecFloat.Binary` with other parameters, and FloatLib prov
 configured arithmetic, rational conversion, rounding modes and status APIs. A wider carrier does
 not make a conversion through native `Float` exact, so code that needs more than binary64
 precision must keep its values in the configured carrier and use that carrier's exact conversions.
+
+FloatLib compares configured values, and takes IEEE `maximum` and `minimum`, on their decoded
+models. Compiled code does these on the encodings, in every format descriptor:
+`ConfiguredBinary.compareValues` is FloatLib's comparison code of the two words, in `UInt64`
+arithmetic for a format of at most 64 bits, and `==`, `<`, `≤`, `max` and `min` run on it with
+IEEE's NaN and signed-zero rules (`max (-0) (+0) = +0`, `min (+0) (-0) = -0`, a quiet NaN where an
+operand is a NaN). Each is a `@[csimp]` theorem in `TorchLean.Tensor.ConfiguredBinary`
+(`instComparisonFamily_eq_comparisonFast`, `instMaxFamily_eq_maxFast`, `instMinFamily_eq_minFast`
+and the decidable `<` and `≤`), so proofs read FloatLib's definitions.
 
 ## Native `Float32` and `Float`
 
@@ -139,7 +152,7 @@ uses all six on IEEE formats, as `ConfiguredBinary.exp_of_isIEEE`, `log_of_isIEE
 In `TorchLean/Tensor/ConfiguredBinary/InverseTrigonometric.lean`, TorchLean's own
 `ConfiguredBinary.InverseTrigonometric.atan`, `asin`, `acos` and `atan2` round the real function
 once in every IEEE format, and their `ConfiguredBinary` versions form the `InverseTrig` instance of
-every configured format. `TorchLean/Verify/RuntimeApprox/InverseTrigonometric.lean` proves the
+every configured format. `TorchLean/Verify/Roundoff/InverseTrigonometric.lean` proves the
 rounding, the finiteness of results at finite inputs in the domain, and the special values. Square
 root is part of FloatLib's configured arithmetic and needs no transcendental import.
 `TorchLean.Tensor.Numeric` supplies the native scalar instances, including a `NatCast Float32` that

@@ -98,9 +98,9 @@ theorem offers_filter {a : Availability} {impls : Array Implementation} {ins out
 /-- Availability of a CPU-only build: the CPU device with the reference and TorchLean providers. -/
 def cpu : Availability := {}
 
-/-- Availability of a LibTorch CUDA build: `cpu` plus the CUDA device and the LibTorch provider. -/
+/-- Availability of a LibTorch build: `cpu` plus LibTorch's devices and the LibTorch provider. -/
 def cuda : Availability :=
-  { devices := #[.cpu, .cuda]
+  { devices := #[.cpu, .cuda, .libTorch]
     providers := #[.reference, .torchLean, .libTorch] }
 
 end Availability

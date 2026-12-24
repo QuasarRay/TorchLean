@@ -9,16 +9,15 @@ public import TorchLean.Tensor.Einops.Semantics.Transform.RearrangeExpand -- sha
 public import TorchLean.Tensor.Einops.Semantics.Transform.Reduction -- shake: keep
 
 /-!
-# Fused lowering for expand
+# Direct lowering for expand
 
-A checked expand is executed by one row-major output fill. For each output
-flat index, the checked axis projection computes the corresponding input
-coordinate after forgetting every introduced axis. The kernel then reads that
-entry from the input tensor's storage.
+`Lowering.expand` fills the row-major output of a checked expand in one pass. For each output flat
+index, the checked axis projection computes the corresponding input coordinate after forgetting
+every introduced axis, and the entry is read from the input tensor's storage.
 
-The kernel allocates no singleton reshape, broadcast tensor, or permutation tensor. Its
-correctness theorem compares the flat-index kernel with the independent coordinate denotation
-for every scalar type, rank, and checked expand pattern.
+Its correctness theorem compares this fill with the independent coordinate denotation for every
+scalar type, rank, and checked expand pattern. The syntax runs the expand on the operator table
+(`OpTable.expand`).
 -/
 
 @[expose] public section
@@ -30,8 +29,7 @@ universe u
 namespace Lowering
 
 /--
-Expand a tensor by filling one native output buffer from the certified
-output-to-input coordinate map.
+Expand a tensor by filling one output buffer from the certified output-to-input coordinate map.
 -/
 def expand {α : Type u} [Storage α]
     (checked : Transform .expand)
@@ -43,8 +41,7 @@ def expand {α : Type u} [Storage α]
         (Shape.Coord.unlinearize outputFlatIndex)
 
 /--
-The fused row-major expand kernel equals the independent coordinate
-denotation.
+The row-major expand fill equals the independent coordinate denotation.
 -/
 @[grind =, einops =, einops_simps] theorem expand_eq_denoteExpand {α : Type u}
     [Storage α]

@@ -54,28 +54,27 @@ abbrev conv3 (outChannels stride : Nat) : nn.Conv.Config 2 :=
 /-- Zeros of the input's shape, `x - x`, with no state. -/
 def zerosLike (s : Shape) : nn.Sequential s s :=
   nn.Sequential.fromLayer <| nn.Layer.combineBranches "Zeros" (.id s) (.id s)
-    fun {α} _ _ {m} _ _ a b => Ops.apply (m := m) (α := α) (.sub (s := s)) (a, b, ())
+    fun {α} _ _ {m} _ _ a b => Ops.apply (m := m) (α := α) (Op.sub (s := s)) (a, b, ())
 
-/-- `conv3 c stride` then batch normalization, from `c₀` channels on an `n × n` grid to `c` on
+/-- `conv` then batch normalization, from `c₀` channels on an `n × n` grid to the convolution's on
 `n' × n'`. -/
-def convBN (batch c₀ c n n' stride : Nat)
-    (h : (conv3 c stride).convOutputSpatial ([n, n] : Tensor Nat [2]) =
-      ([n', n'] : Tensor Nat [2])) :
-    nn.Builder (nn.Sequential [batch, c₀, n, n] [batch, c, n', n']) := do
-  let conv ← nn.conv ([n, n] : Tensor Nat [2]) (conv3 c stride) [batch] (inChannels := c₀)
-    (outSpatial := ([n', n'] : Tensor Nat [2]))
-    (hOut := h)
-  let norm ← nn.batchNorm (channels := c) ([n', n'] : Tensor Nat [2]) (batchShape := [batch])
-  pure (nn.compose![conv, norm])
+def normalized (batch c₀ n n' : Nat) (conv : nn.Conv.Config 2)
+    (h : conv.convOutputSpatial ([n, n] : Tensor Nat [2]) = ([n', n'] : Tensor Nat [2])) :
+    nn.Builder (nn.Sequential [batch, c₀, n, n] [batch, conv.outChannels, n', n']) := do
+  let convolution ← nn.conv ([n, n] : Tensor Nat [2]) conv [batch] (inChannels := c₀)
+    (outSpatial := ([n', n'] : Tensor Nat [2])) (hOut := h)
+  let norm ← nn.batchNorm (channels := conv.outChannels) ([n', n'] : Tensor Nat [2])
+    (batchShape := [batch])
+  pure (nn.compose![convolution, norm])
 
 /-- A basic block that keeps `c` channels on an `n × n` grid, with the identity shortcut. -/
 def block (batch c n : Nat)
     (h : (conv3 c 1).convOutputSpatial ([n, n] : Tensor Nat [2]) = ([n, n] : Tensor Nat [2])) :
     nn.Builder (nn.Sequential [batch, c, n, n] [batch, c, n, n]) := do
-  let first ← convBN batch c c n n 1 h
-  let relu ← nn.activation (s := [batch, c, n, n]) .relu
-  let second ← convBN batch c c n n 1 h
-  let out ← nn.activation (s := [batch, c, n, n]) .relu
+  let first ← normalized batch c n n (conv3 c 1) h
+  let relu ← nn.activation (s := [batch, c, n, n]) Op.relu
+  let second ← normalized batch c n n (conv3 c 1) h
+  let out ← nn.activation (s := [batch, c, n, n]) Op.relu
   pure (nn.compose![nn.addBranches (nn.compose![first, relu, second]) (.id _), out])
 
 /-- The first block of a stage that doubles `c` channels on an `n × n` grid to `c + c` on `m × m`,
@@ -86,9 +85,9 @@ def downBlock (batch c n m : Nat)
     (hPool : ({ kernel := ![1, 1], stride := ![2, 2] } : Shape.Window 2).poolOutputSpatial
       ([n, n] : Tensor Nat [2]) false = ([m, m] : Tensor Nat [2])) :
     nn.Builder (nn.Sequential [batch, c, n, n] [batch, c + c, m, m]) := do
-  let first ← convBN batch c (c + c) n m 2 h₁
-  let relu ← nn.activation (s := [batch, c + c, m, m]) .relu
-  let second ← convBN batch (c + c) (c + c) m m 1 h₂
+  let first ← normalized batch c n m (conv3 (c + c) 2) h₁
+  let relu ← nn.activation (s := [batch, c + c, m, m]) Op.relu
+  let second ← normalized batch (c + c) m m (conv3 (c + c) 1) h₂
   let pool ← nn.avgPool (channels := c) ([n, n] : Tensor Nat [2])
     { kernel := ![1, 1], stride := ![2, 2] } [batch]
   have hShape : [batch] ++ Shape.dim c
@@ -99,13 +98,13 @@ def downBlock (batch c n m : Nat)
   let shortcut : nn.Sequential [batch, c, n, n] [batch, c + c, m, m] :=
     nn.concatBranches (batchShape := [batch]) (s := [m, m]) pool
       (nn.compose![pool, zerosLike [batch, c, m, m]])
-  let out ← nn.activation (s := [batch, c + c, m, m]) .relu
+  let out ← nn.activation (s := [batch, c + c, m, m]) Op.relu
   pure (nn.compose![nn.addBranches (nn.compose![first, relu, second]) shortcut, out])
 
 /-- ResNet-20 on minibatches of `batch` images of `3 × 32 × 32`. -/
 def model (batch : Nat) : nn.Builder (nn.Sequential [batch, 3, 32, 32] [batch, 10]) := do
-  let stem ← convBN batch 3 16 32 32 1 (by rfl)
-  let stemRelu ← nn.activation (s := [batch, 16, 32, 32]) .relu
+  let stem ← normalized batch 3 32 32 (conv3 16 1) (by rfl)
+  let stemRelu ← nn.activation (s := [batch, 16, 32, 32]) Op.relu
   let s1a ← block batch 16 32 (by rfl)
   let s1b ← block batch 16 32 (by rfl)
   let s1c ← block batch 16 32 (by rfl)

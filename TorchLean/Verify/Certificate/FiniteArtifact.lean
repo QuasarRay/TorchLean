@@ -20,7 +20,8 @@ read here, each binary32 coefficient as its exact rational value, and an infinit
 rejected. The entries at the weight and bias constants are not read. Agreement with the rounded
 affine replay does not by itself imply an enclosure of the decoded program's real values. Local
 dominance checks in rational arithmetic close that gap: over the input box, each supplied bound must
-dominate the exact transfer of its parent's bound (`Chain.check`).
+dominate the exact transfer of its parent's bound, the forward step of the graph passes at its node
+(`Rational.checkTable` on the decoded program's graph, `Decoded.check`).
 
 The supported fragment is a graph of registered operators (`IR.Graph`) whose nodes are the nonempty
 vector input `0`, value constants, `Op.relu` and `Op.linear`, in any order that `Graph.check`
@@ -63,16 +64,6 @@ def decodeBounds (n m : Nat) (b : FlatAffineBounds (ExecFloat.Binary 8 23)) :
       pure (hn ▸ hm ▸ AffineBounds.mk lo hi)
     else none
   else none
-
-/-- The affine difference whose nonpositivity expresses pointwise domination. -/
-def affineDifference {n m : Nat} (left right : Linear ℚ n m) : Linear ℚ n m :=
-  ⟨left.weight - right.weight, left.bias - right.bias⟩
-
-/-- Whether `supplied` dominates `exact` over the box `input`: at every point of the box its lower
-form is at most the exact lower form and its upper form at least the exact upper form. -/
-def isDominating {n m : Nat} (supplied exact : AffineBounds ℚ n m) (input : Box ℚ [n]) : Bool :=
-  checkUpper false (affineDifference supplied.lo exact.lo) input &&
-    checkUpper false (affineDifference exact.hi supplied.hi) input
 
 /-- The graph ids of a certificate's layers: the node each layer is read from, where the
 certificate has its entry. -/
@@ -129,35 +120,30 @@ def Entries.bounds {n : Nat} {s t : Shape} {layers : Monotonicity.Certificate s 
   | .relu a => a.2
   | .comp _ rest => Entries.bounds rest
 
-/-- `dominates` at a vector shape. -/
-def VecBounds.dominates {n : Nat} : {s : Shape} → VecBounds n s → VecBounds n s → Box ℚ [n] →
-    Bool
-  | [_], supplied, exact, input => FiniteArtifact.isDominating supplied exact input
-  | [], b, _, _ | _ :: _ :: _, b, _, _ => PEmpty.elim b
+/-- The bounds of an entry at a vector shape as flat bounds. -/
+def VecBounds.flat {n : Nat} : {s : Shape} → VecBounds n s → FlatAffineBounds ℚ
+  | [m], b => ⟨n, m, b⟩
+  | [], b | _ :: _ :: _, b => PEmpty.elim b
 
-/-- Whether every entry dominates over `input` the exact transfer of the bounds before it, the
-first of them `incoming`, the input of every dense layer is nonempty and every ReLU slope lies in
-`[0, 1]`. -/
-def Entries.check {n : Nat} : {s t : Shape} → {layers : Monotonicity.Certificate s t} →
-    Entries n layers → VecBounds n s → Box ℚ [n] → Bool
-  | _, _, _, .id b, incoming, input => VecBounds.dominates b incoming input
-  | _, _, _, .linear (n := k) (layer := layer) b, incoming, input =>
-      decide (0 < k) && isDominating b (AffineBounds.linear layer.weight layer.bias incoming) input
-  | _, _, _, .relu a, incoming, input =>
-      match VecBounds.relu none incoming input a.1 with
-      | some exact => VecBounds.dominates a.2 exact input
-      | none => false
-  | _, _, _, .comp first rest, incoming, input =>
-      Entries.check first incoming input && Entries.check rest (Entries.bounds first) input
+/-- The tables of a graph's affine bounds and ReLU slopes. -/
+abbrev Tables : Type :=
+  Array (Option (FlatAffineBounds ℚ)) × Array (Option (FlatTensor ℚ))
+
+/-- The entries of the layers written into the tables `T` over the nodes of the layers' graph from
+node `k`, the layers reading their input at `x` (`Monotonicity.Certificate.nodes`): each layer's
+bounds at the node of its output and each ReLU's slopes at its node. -/
+def Entries.write {n : Nat} : {s t : Shape} → (layers : Monotonicity.Certificate s t) →
+    Entries n layers → Nat → IR.Ref → Tables → Tables
+  | _, _, .id _, .id b, _, x, (B, A) => (B.set! x.node (some (VecBounds.flat b)), A)
+  | _, _, .linear (m := m) _, .linear b, k, _, (B, A) => (B.set! (k + 2) (some ⟨n, m, b⟩), A)
+  | _, _, .relu s, .relu a, k, _, (B, A) =>
+      (B.set! k (some (VecBounds.flat a.2)),
+        A.set! k (some ⟨s.size, Tensor.reshape a.1 [_] (Shape.size_vector _).symm⟩))
+  | _, _, .comp first rest, .comp a b, k, x, T =>
+      Entries.write rest b (k + first.nodeCount) (first.output k x) (Entries.write first a k x T)
 
 /-- The entries of `program`'s layers. -/
 abbrev Chain {n m : Nat} (program : Program n m) : Type := Entries n program.layers
-
-/-- Whether the input is nonempty and the chain passes `Entries.check` from the identity bounds at
-the input. -/
-def Chain.check {n m : Nat} {program : Program n m} (chain : Chain program) (input : Box ℚ [n]) :
-    Bool :=
-  decide (0 < n) && Entries.check chain (AffineBounds.identity n) input
 
 /-- Finite parameters and input domain decoded from the graph, without consulting an artifact. -/
 structure DecodedGraph where
@@ -350,14 +336,37 @@ def decode (G : IR.Graph) (P : IR.Payload (ExecFloat.Binary 8 23))
     else none
   else none
 
+/-- The tables of the artifact over the nodes of the decoded program's graph
+(`Monotonicity.Certificate.graph`): each entry's bounds at the node of its layer's output and each
+ReLU's slopes at its node (`Entries.write`). -/
+def Decoded.tables (decoded : Decoded) : Tables :=
+  let size := 1 + decoded.graph.program.layers.nodeCount
+  decoded.artifact.write decoded.graph.program.layers 1 ⟨0, 0⟩
+    (Array.replicate size none, Array.replicate size none)
+
+/-- The artifact's bounds at the output of the decoded program's graph, at the graph's widths. -/
+def Decoded.outputBounds? (decoded : Decoded) :
+    Option (AffineBounds ℚ decoded.graph.inputDim decoded.graph.outputDim) :=
+  (decoded.tables.1[decoded.graph.program.layers.graphOutput.node]?).join >>=
+    (Rational.boundsOf? · decoded.graph.inputDim decoded.graph.outputDim)
+
+/-- Whether every entry of the artifact dominates over the input box the exact forward step at its
+node of the decoded program's graph (`Rational.checkTable`: the step `Op.alphaStep?` on the entries
+before the node, with the artifact's slopes, exact chords and no interval table). -/
+def Decoded.entriesCheck (decoded : Decoded) : Bool :=
+  let layers := decoded.graph.program.layers
+  Rational.checkTable layers.graph layers.payload #[] decoded.tables.2 #[] (some id)
+    ⟨0, decoded.graph.inputDim⟩ ⟨decoded.graph.inputDim, decoded.graph.input⟩ decoded.tables.1
+
 /-- Whether the requested inequalities are well formed over the input box
-(`Inequalities.isWellFormed`), the chain passes `Chain.check`, and the inequalities pass
-`Inequalities.check` on the bounds of its last entry: the last stage of `CROWNQuery.check`, on
+(`Inequalities.isWellFormed`), the entries pass `entriesCheck`, and the inequalities pass
+`Inequalities.check` on the bounds at the graph's output: the last stage of `CROWNQuery.check`, on
 supplied bounds instead of recomputed ones. -/
 def Decoded.check (decoded : Decoded) : Bool :=
-  (decoded.output.isWellFormed decoded.graph.input &&
-    decoded.artifact.check decoded.graph.input) &&
-  decoded.output.check (Entries.bounds decoded.artifact) decoded.graph.input
+  (decoded.output.isWellFormed decoded.graph.input && decoded.entriesCheck) &&
+  match decoded.outputBounds? with
+  | some out => decoded.output.check out decoded.graph.input
+  | none => false
 
 /-- Decode the covered program and run the exact dominance and margin checks of `Decoded.check`.
 Bounds from any producer pass when they dominate the exact transfers, whether or not they match the

@@ -8,7 +8,7 @@ module
 
 public import TorchLean.Verify.Certificate.CROWNQuery
 public import TorchLean.Verify.Certificate.RationalJSON
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 
 /-!
 # JSON acceptance implies output-query safety
@@ -30,13 +30,17 @@ namespace TorchLean.Certificate.CROWNQuery
 
 open Lean RationalJson
 
-/-- Decode the model, input domain, and output property from the same document. -/
+/-- Decode the model, input domain, and output property from the same document. An object with an
+unknown key is refused (`Json.checkKeys`). -/
 def decode (j : Json) : Except String (Σ n m : Nat, CROWNQuery n m) := do
   unless (← (← j.getObjVal? "format").getStr?) == "crown_query_v1" do
     throw "unsupported query format"
+  TorchLean.Json.checkKeys "query document"
+    ["format", "input_dim", "input", "layers", "query", "slope_bits"] j
   let n ← (← j.getObjVal? "input_dim").getNat?
   unless 0 < n do throw "empty input dimension"
   let input ← j.getObjVal? "input"
+  TorchLean.Json.checkKeys "input" ["lo", "hi"] input
   let lo ← decodeVector n (← input.getObjVal? "lo") "input.lo"
   let hi ← decodeVector n (← input.getObjVal? "hi") "input.hi"
   -- A linear layer has at least one output, and a ReLU layer carries its α vector.
@@ -44,11 +48,13 @@ def decode (j : Json) : Except String (Σ n m : Nat, CROWNQuery n m) := do
     unless 0 < b do throw "empty linear layer"
     return ⟨.linear layer, .linear ()⟩
   let relu (a : Nat) (layer : Json) : Except String (Network a a) := do
+    TorchLean.Json.checkKeys "relu layer" ["kind", "alpha"] layer
     return ⟨.relu [a], .relu (← decodeVector a (← layer.getObjVal? "alpha") "alpha")⟩
   let comp {a b c : Nat} (first : Network a b) (rest : Network b c) : Network a c :=
     ⟨.comp first.layers rest.layers, .comp first.slopes rest.slopes⟩
   let ⟨m, network⟩ ← decodeChain linear relu comp n (← (← j.getObjVal? "layers").getArr?).toList
   let query ← j.getObjVal? "query"
+  TorchLean.Json.checkKeys "query" ["weights", "bias", "strict"] query
   let ⟨k, inequalities⟩ ← decodeLinear m query
   let strict ← (← query.getObjVal? "strict").getBool?
   let q : CROWNQuery n m := { network, input := ⟨lo, hi⟩, output := ⟨k, inequalities, strict⟩ }

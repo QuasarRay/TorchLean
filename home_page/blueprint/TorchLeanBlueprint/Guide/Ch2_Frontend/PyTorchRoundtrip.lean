@@ -1,19 +1,19 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +21,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -89,8 +89,8 @@ is defined on the Lean side.
 The checked-in
 {src "TorchLeanExamples/Interop/PyTorch/Roundtrip.lean"}[round-trip program]
 reads three models this way: an MLP, a convolutional network and a transformer encoder block.
-Python writes their state dicts with {src "python/torchlean/state.py"}[`torchlean.state`], and the
-importer is {src "TorchLean/NN/PyTorch/Import/State.lean"}[`PyTorch.loadStateDict`].
+Python writes their state dicts with {src "languages/python/torchlean/state.py"}[`torchlean.state`],
+and the importer is {src "TorchLean/NN/PyTorch/Import/State.lean"}[`PyTorch.loadStateDict`].
 
 ## The Round-Trip Contract
 
@@ -227,7 +227,7 @@ that produced them.
 The complete document is:
 
 ```
-{"format": "torchlean.state", "entries": {
+{"format": "torchlean.state", "version": 1, "entries": {
   "fc1.weight": {"dtype": "float64", "shape": [3, 2],
     "words": [4583967891858128896, 4591940476440936448, 13813967122843303936,
               13813339457396408320, 13809083517394485248, 4583386331274543104]},
@@ -260,7 +260,7 @@ Output (executable `nn` module on CPU, Float):
 ```
 
 The program builds the ordinary `nn` model
-`nn.Sequential![nn.linear 2 3, nn.op .relu, nn.linear 3 1]` and instantiates it with the imported
+`nn.Sequential![nn.linear 2 3, nn.op Op.relu, nn.linear 3 1]` and instantiates it with the imported
 state in place of its seeded initialization. PyTorch finished training at `tensor([[1.0000]])`, and
 Lean's forward pass prints `[1.000000]`. The full value is 0.9999999112061961, the word
 `0x3fefffffd05445c4`, and the trained module converted to float64 computes the same word at this
@@ -272,7 +272,8 @@ input. One output is not a proof that the two programs compute the same function
 meets. It checks, in this order:
 
 - There is one name for each tensor of the state.
-- The keys of the document are `format` and `entries`, and its format is `torchlean.state`.
+- The keys of the document are `format`, `version` and `entries`, its format is `torchlean.state`
+  and its version is 1.
 - The names have no repeats, and they are the keys of `entries`.
 - Each entry has the keys `dtype`, `shape` and `words`.
 - The dtype of each entry is the dtype of the element type, such as `float64` for `Float`.
@@ -314,7 +315,8 @@ document:
 ```lean (name := ptrPayload)
 -- The binary64 words of 1.0, 0.0 and 0.5.
 def ptrPayload : String :=
-  r#"{"format": "torchlean.state", "entries": {
+  r#"{"format": "torchlean.state", "version": 1,
+  "entries": {
   "fc1.weight": {"dtype": "float64", "shape": [2, 2],
     "words": [4607182418800017408, 0, 0,
       4607182418800017408]},
@@ -637,13 +639,15 @@ every projection without an error. A `2 × 2` example shows the effect:
 -- and columns swapped: the words of 1, 2, 3, 4 and of
 -- 1, 3, 2, 4.
 def ptrRowMajor : String :=
-  r#"{"format": "torchlean.state", "entries": {
+  r#"{"format": "torchlean.state", "version": 1,
+  "entries": {
   "w": {"dtype": "float64", "shape": [2, 2],
     "words": [4607182418800017408, 4611686018427387904,
               4613937818241073152, 4616189618054758400]}}}"#
 
 def ptrColMajor : String :=
-  r#"{"format": "torchlean.state", "entries": {
+  r#"{"format": "torchlean.state", "version": 1,
+  "entries": {
   "w": {"dtype": "float64", "shape": [2, 2],
     "words": [4607182418800017408, 4613937818241073152,
               4611686018427387904, 4616189618054758400]}}}"#
@@ -815,24 +819,25 @@ For theorem-oriented work, add `export="Proofs/Model.lean"` to the same call. Th
 capture document and defines `Model.program`, its `torchlean.ir` program. For a capture whose
 artifact is a flow, as from a `torch.cond` on run-time data, a `while_loop` or a `map`, it defines
 `Model.artifact.flow`, its flow of programs, instead. Lean checks its proofs of artifact decoding
-and `Program.check .reference` (of each block's program, for a flow) when the module is opened or
-compiled; export itself doesn't launch a compiler.
+and `Program.check` at the reference runtime (`IR.Program.Machine.reference`) (of each block's
+program, for a flow) when the module is opened or compiled; export itself doesn't launch a compiler.
 The report also validates the constant payload and `declared_types` through `IR.loadFlow`, which is
-`IR.load` for a capture without control flow. The export includes no proof of those load checks.
-The module can then be imported to prove further properties with the tensor semantics and the
-operation lemmas, and those proofs are separate from the check report. Export doesn't capture the
-Python function again, and it never overwrites a file.
-With a `.json` filename, export saves the interchange artifact for inspection instead.
+`IR.load` for a capture without control flow. The export includes no proof of those load checks. The
+module can then be imported to prove further properties with the tensor semantics and the operation
+lemmas, and those proofs are separate from the check report. Export doesn't capture the Python
+function again, and it never overwrites a file. With a `.json` filename, export saves the
+interchange artifact for inspection instead.
 
 ## JAX Capture
 
-The Jaxpr adapter in {src "python/torchlean/jaxpr.py"}[`jaxpr.py`] lowers a static tensor
+The Jaxpr adapter in {src "languages/python/torchlean/jaxpr.py"}[`jaxpr.py`] lowers a static tensor
 computation to the same `torchlean.ir` artifact as the PyTorch capture, in a capture document whose
 frontend is `jaxpr`. The Lean entry point is `TorchLean.JAX.load`, from `TorchLean.NN.JAX`. It
 checks the frontend and loads the artifact with `TorchLean.IR.loadFlow`. The result is a flow of
 programs when the computation holds a `cond` or `while` that the capture doesn't decide and that
 gives a returned value, and one program otherwise. `TorchLean.JAX.load_ok` states that each program
-passes `Program.check .reference` and its payload passes `Payload.check`.
+passes `Program.check` at the reference runtime (`IR.Program.Machine.reference`) and its payload
+passes `Payload.check`.
 
 `torchlean.verify(function, *inputs, frontend="jax")` captures the Jaxpr and translates it to
 TorchLean IR inside the call. Arguments may have different shapes and element types, and the
@@ -894,7 +899,8 @@ The MLP is written with three layers:
 -- Fix the architecture before assigning seeded parameter
 -- values.
 def mlp : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 3, nn.op .relu, nn.linear 3 1]
+  nn.Sequential![
+    nn.linear 2 3, nn.op Op.relu, nn.linear 3 1]
 ```
 
 and `nn.build 0 mlp` turns that description into a model with concrete seeded parameters. The
@@ -1004,7 +1010,8 @@ pure specification forward pass on the Lean side at $`x = (0.5, 0.8)`:
 -- Use the same seed and [out, in] weights as the exported
 -- MLP.
 def ptrArch : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 3, nn.op .relu, nn.linear 3 1]
+  nn.Sequential![
+    nn.linear 2 3, nn.op Op.relu, nn.linear 3 1]
 
 def ptrInput : Tensor Float [2] :=
   Tensor.ofFn fun i => [0.5, 0.8][i.val]!
@@ -1099,7 +1106,8 @@ input:
 -- Read the seed-7 state dict, then compare the output word
 -- as well as the rounded display.
 def ptrTrained : String :=
-  r#"{"format": "torchlean.state", "entries": {
+  r#"{"format": "torchlean.state", "version": 1,
+  "entries": {
   "0.weight": {"dtype": "float64", "shape": [3, 2],
     "words": [4587278371582377984, 13824717008836493312,
               4597280240165715968, 4597161958376996864,

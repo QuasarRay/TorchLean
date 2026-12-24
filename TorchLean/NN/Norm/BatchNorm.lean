@@ -20,7 +20,8 @@ The theorem is independent of a memory layout. The spatial shape is flattened on
 BatchNorm definitions, so one statement covers vectors, images, volumes and higher-rank tensors.
 
 The companion module `TorchLean.NN.Norm.BatchNorm.FDeriv` proves that
-`TorchLean.BatchNorm.jvp` is the Fréchet derivative of `Tensor.batchNorm x 0 gamma beta .batch ε` in
+`TorchLean.BatchNorm.jvp` is the Fréchet derivative of
+`Tensor.batchNorm x 0 gamma beta BatchNorm.Stats.batch ε` in
 `(x, gamma, beta)` where the spatial shape has a single position or every channel of `x` has a
 nonzero sum of its variance and `ε`, which every `0 < ε` gives (`hasFDerivAt_forwardVec`,
 `fderiv_forwardVec_eq_jvp`).

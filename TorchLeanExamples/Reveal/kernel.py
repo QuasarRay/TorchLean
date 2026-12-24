@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A kernel program for `torchlean reveal_order --exec`, which reveals the order of its additions.
 
-The program follows the process protocol of `TorchLean.Reveal.Run`. It writes one line of
+The program follows the process protocol of `TorchLean.Verify.Reveal.Run`. It writes one line of
 tab-separated `key=value` fields that describe the kernel, then answers requests: a request is
 two little-endian 64-bit counts `k` and `n` and `k * n` little-endian binary64 entries, and the
 answer is `k` little-endian binary64 results. A request with `k = n = 0` ends the program.

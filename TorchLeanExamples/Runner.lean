@@ -77,6 +77,7 @@ public import TorchLeanExamples.Bench.Logits
 public import TorchLeanExamples.Bench.Flow
 public import TorchLeanExamples.Bench.FNO
 public import TorchLeanExamples.Bench.ResNet20
+public import TorchLeanExamples.Bench.Apps.Main
 public import TorchLeanExamples.Bench.GAT
 public import TorchLeanExamples.Bench.PPO
 public import TorchLeanExamples.Bench.Pendulum
@@ -84,6 +85,8 @@ public import TorchLeanExamples.Bench.Gemm
 public import TorchLeanExamples.Bench.HeldOut
 public import TorchLeanExamples.Bench.Step.Speed
 public import TorchLeanExamples.Bench.Step.Wide
+public import TorchLeanExamples.Bench.Cost.Command
+public import TorchLeanExamples.Bench.IRScale
 
 /-!
 # TorchLean Example Runner
@@ -356,10 +359,14 @@ def commandGroups : List CommandGroup :=
             TorchLeanExamples.Bench.Gemm.main
         , statusCommand "bench_step" "time one training step of five architectures on CUDA"
             TorchLeanExamples.Bench.Step.Speed.main
-        , statusCommand "bench_wide" "time the seven models of the cross-framework comparison"
+        , statusCommand "bench_wide" "time the models of the cross-framework comparison"
             TorchLeanExamples.Bench.Step.Wide.main
         , statusCommand "bench_heldout" "train twelve architectures written on the public API"
             TorchLeanExamples.Bench.HeldOut.main
+        , statusCommand "bench_apps" "time scientific and numerical programs on the CPU and CUDA"
+            TorchLeanExamples.Bench.Apps.main
+        , unitCommand "bench_ir_scale" "time graph evaluation, prediction and import by depth"
+            TorchLeanExamples.Bench.IRScale.main
         ] }
   , { title := "Profiling"
       commands :=
@@ -367,6 +374,8 @@ def commandGroups : List CommandGroup :=
             TorchLeanExamples.Profiler.Train.main (offersDeviceChoice := true)
         , unitCommand "profile_overhead" "measure the profiler's cost on a training step"
             TorchLeanExamples.Profiler.Overhead.main (offersDeviceChoice := true)
+        , statusCommand "cost" "fit a chip's cost law and predict runs: cost fit|report|predict"
+            TorchLeanExamples.Bench.Cost.main
         , statusCommand "profile" "compare two profiler summaries: profile compare BASE CAND"
             fun args => do
               match ← TorchLean.Profiler.route args with
@@ -411,7 +420,8 @@ def usage : String :=
     , "  --seed N"
     , "  --show-backend"
     , "  --profile[=DIR]                  profile the example into DIR (default profile), as"
-    , "      DIR/trace-N.json and DIR/summary-N.json; TORCHLEAN_PROFILE=DIR does the same"
+    , "      DIR/trace-N.json, DIR/timeline-N.svg and DIR/summary-N.json; TORCHLEAN_PROFILE=DIR"
+    , "      does the same, and TORCHLEAN_PROFILE_KERNELS=1 adds the device's kernels per span"
     , ""
     , "Verification commands live under `scripts/lake.sh exe verify -- list`."
     , "Use `scripts/lake.sh exe torchlean <example> --help` for command-specific flags."
@@ -526,12 +536,13 @@ def runCommand (cmd : String) (args : List String) : IO UInt32 := do
       pure 1
 
 /-- Run `action` under the profiler when `config?` asks for it, print the table of each saved
-capture and say where the files went. -/
+capture, and what the device did when its tracer recorded, and say where the files went. -/
 def profiled (config? : Option TorchLean.Profiler.Config) (action : IO UInt32) : IO UInt32 := do
   let some config := config? | action
   let (code, reports) ← TorchLean.Profiler.run config action
   for report in reports do
     IO.println report.table
+    if !report.activities.isEmpty then IO.println report.attribution
   if let some dir := config.output?.orElse fun _ => config.summary? then
     IO.println s!"profile: {reports.size} captures written to {dir}"
   pure code

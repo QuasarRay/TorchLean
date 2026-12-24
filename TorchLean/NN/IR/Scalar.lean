@@ -39,9 +39,16 @@ Booleans to integers as zero and one, and integers and binary values to Booleans
 
 Element words are unsigned, including signed integer encodings, and Boolean words are zero or
 one. Loading rejects excessive words, invalid descriptors and incompatible tensor sizes, and
-`Reference.read_write` proves that encoding a decoded word gives the word back. The reference
-runtime `TorchLean.IR.Program.Machine.reference` takes the storage, arithmetic and capabilities of
-each element type from `Reference.storage`, `Reference.arithmetic` and `Reference.capabilities`.
+`Reference.read_write` proves that encoding a decoded word gives the word back. A word of `w` bits
+is told apart by a shift (`word >>> w = 0`, `Numeric.shiftRight_eq_zero_iff`) and becomes its value
+without a reduction modulo `2 ^ w`. The reference runtime
+`TorchLean.IR.Program.Machine.reference` takes the storage, arithmetic and capabilities
+of each element type from `Reference.storage`, `Reference.arithmetic` and
+`Reference.capabilities`. Compiled code takes the arithmetic of binary32 and binary64
+with the addition, subtraction, multiplication and division that instance search finds at
+FloatLib's `Binary32` and `Binary64`, its fixed-format kernels, and the configured arithmetic
+at every other format (`Reference.arithmetic_eq_arithmeticFast`, from FloatLib's statements that
+both decode to its model operations).
 -/
 
 @[expose] public section
@@ -50,6 +57,7 @@ namespace TorchLean.IR
 
 open FloatLib.Floats
 open FloatLib.Floats.Formats.BinaryInterchange
+open TorchLean.Numeric (shiftRight_eq_zero_iff)
 
 namespace Binary
 
@@ -96,19 +104,58 @@ def isSupported (dtype : DType) : Bool :=
     | .binary _ | .bool | .integer _ (some _) => true
     | _ => false
 
-/-- Decode one element word. A word with more bits than the element type has is rejected. -/
+/-- Decode one element word. A word with more bits than the element type has is rejected, as the
+shift by the width tells (`Numeric.shiftRight_eq_zero_iff`), and an accepted word is the bit vector
+of its value. -/
 def read : (dtype : DType) → Nat → Except String (Carrier dtype)
   | .binary format, word =>
-      if word < 2 ^ format.bitWidth then pure (ExecFloat.Binary.ofNatBits word)
+      if h : word >>> format.bitWidth = 0 then
+        pure (ExecFloat.Binary.ofModel ⟨BitVec.ofNatLT word (shiftRight_eq_zero_iff.1 h)⟩)
       else throw "reference IR: word exceeds its binary format"
   | .bool, word =>
       if word < 2 then pure (word != 0)
       else throw "reference IR: Boolean word must be zero or one"
   | .integer signed (some width), word => do
       (DType.integer signed (some width)).check
-      if h : word < 2 ^ width then pure (BitVec.ofNatLT word h)
+      if h : word >>> width = 0 then pure (BitVec.ofNatLT word (shiftRight_eq_zero_iff.1 h))
       else throw "reference IR: word exceeds its integer width"
   | dtype, _ => throw s!"reference IR: no word representation for {dtype}"
+
+/-- The bound below which `read dtype` reads a word: `2 ^ bitWidth` at a binary format, 2 at the
+Booleans and `2 ^ width` at a valid integer type of fixed width, and the error `read` gives every
+word at any other element type. A check of many words of one element type computes it once. -/
+def wordBound : DType → Except String Nat
+  | .binary format => pure (2 ^ format.bitWidth)
+  | .bool => pure 2
+  | .integer signed (some width) => do
+      (DType.integer signed (some width)).check
+      pure (2 ^ width)
+  | dtype => throw s!"reference IR: no word representation for {dtype}"
+
+/-- `read` reads a word exactly below the bound of its element type (`wordBound`). -/
+theorem read_isOk {dtype : DType} {word : Nat} :
+    (read dtype word).isOk = true ↔ ∃ bound, wordBound dtype = .ok bound ∧ word < bound := by
+  unfold read wordBound
+  split
+  · rename_i format
+    by_cases h : word >>> format.bitWidth = 0
+    · simp [h, shiftRight_eq_zero_iff.1 h, pure, Except.pure, Except.isOk, Except.toBool]
+    · have : ¬ word < 2 ^ format.bitWidth := fun h' => h (shiftRight_eq_zero_iff.2 h')
+      simp [h, this, throw, throwThe, MonadExceptOf.throw, Except.isOk, Except.toBool, pure,
+        Except.pure]
+  · by_cases h : word < 2 <;>
+      simp [h, throw, throwThe, MonadExceptOf.throw, Except.isOk, Except.toBool, pure, Except.pure]
+  · rename_i signed width
+    cases hc : (DType.integer signed (some width)).check with
+    | error e => simp [hc, bind, Except.bind, Except.isOk, Except.toBool]
+    | ok u =>
+        by_cases h : word >>> width = 0
+        · simp [hc, bind, Except.bind, h, shiftRight_eq_zero_iff.1 h, pure, Except.pure,
+            Except.isOk, Except.toBool]
+        · have : ¬ word < 2 ^ width := fun h' => h (shiftRight_eq_zero_iff.2 h')
+          simp [hc, bind, Except.bind, h, this, throw, throwThe, MonadExceptOf.throw, Except.isOk,
+            Except.toBool, pure, Except.pure]
+  · simp [throw, throwThe, MonadExceptOf.throw, Except.isOk, Except.toBool]
 
 /-- Encode one element as its unsigned word: the bits of a binary value, zero or one for a
 Boolean, and the bit pattern of an integer. -/
@@ -222,7 +269,8 @@ theorem read_write (dtype : DType) (word : Nat) (value : Carrier dtype)
       simp only [read] at h
       split at h
       · cases h
-        simp only [write, ExecFloat.Binary.toNatBits_ofNatBits_of_lt word ‹_›]
+        simp only [write, ExecFloat.Binary.toNatBits, ExecFloat.Binary.toModel_ofModel,
+          Model.toNatBits, BitVec.toNat_ofNatLT]
       · cases h
   | bool =>
       simp only [read] at h
@@ -301,6 +349,45 @@ def storage : (d : DType) → Storage (Carrier d)
 def arithmetic : (d : DType) → Option (Context (Carrier d))
   | .binary format => some (inferInstanceAs (Context (Binary.Scalar format)))
   | _ => none
+
+/-- `arithmetic` with the addition, subtraction, multiplication and division that instance search
+finds at FloatLib's `Binary32` and `Binary64`, its fixed-format kernels, at those two formats, and
+the configured arithmetic at every other format. -/
+def arithmeticFast : (d : DType) → Option (Context (Carrier d))
+  | .binary format =>
+      if h : format = .binary32 then
+        some (h ▸ configuredBinaryContextWith (· + · : Binary32 → _) (· - ·) (· * ·) (· / ·))
+      else if h : format = .binary64 then
+        some (h ▸ configuredBinaryContextWith (· + · : Binary64 → _) (· - ·) (· * ·) (· / ·))
+      else some (inferInstanceAs (Context (Binary.Scalar format)))
+  | _ => none
+
+/-- Compiled code takes the reference arithmetic by `arithmeticFast`: FloatLib's fixed-format
+kernels decode to its model operations, as the configured ones do (`toModel_add` and its
+siblings), so the two dictionaries are equal. -/
+@[csimp] theorem arithmetic_eq_arithmeticFast : @arithmetic = @arithmeticFast := by
+  funext d
+  cases d with
+  | binary format =>
+      dsimp only [arithmeticFast]
+      split
+      · next h =>
+        subst h
+        exact congrArg some (configuredBinaryContextWith_eq
+          (fun x y => ExecFloat.Binary.toModel_add x y .nearest)
+          (fun x y => ExecFloat.Binary.toModel_sub x y .nearest)
+          (fun x y => ExecFloat.Binary.toModel_mul x y .nearest)
+          (fun x y => ExecFloat.Binary.toModel_div x y .nearest)).symm
+      · split
+        · next h =>
+          subst h
+          exact congrArg some (configuredBinaryContextWith_eq
+            (fun x y => ExecFloat.Binary.toModel_add x y .nearest)
+            (fun x y => ExecFloat.Binary.toModel_sub x y .nearest)
+            (fun x y => ExecFloat.Binary.toModel_mul x y .nearest)
+            (fun x y => ExecFloat.Binary.toModel_div x y .nearest)).symm
+        · rfl
+  | _ => rfl
 
 /-- The optional capabilities of the configured binary formats, all absent at every other type. -/
 @[instance_reducible]

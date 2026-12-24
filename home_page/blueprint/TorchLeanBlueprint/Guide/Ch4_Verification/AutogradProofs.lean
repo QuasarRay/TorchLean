@@ -1,19 +1,20 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.Tensor.Einops.Elab.Einsum
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -31,7 +32,7 @@ import TorchLean.NN.Data.Image
 import TorchLean.NN.Softmax.Log
 import TorchLean.NN.Softmax.Correctness
 import TorchLean.NN.Tape.Lowering.FDeriv
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax.FDeriv
+import TorchLean.Verify.Roundoff.OnlineSoftmax.FDeriv
 import TorchLean.NN.Op.Conv
 import TorchLean.NN.Norm.BatchNorm
 import TorchLean.NN.Norm.LayerNorm
@@ -378,9 +379,10 @@ The two theorems above are about analytic vector functions. We define `Tensor.so
 specification layer on tensors, in the numerically stable max-shifted form, so a third file
 (`TorchLean.NN.Softmax.Correctness`) connects them: it identifies each fiber of `Tensor.softmax`
 along an axis with `TorchLean.Vec.softmax` and each fiber of the specification backward rule with
-`softmaxJVP`. `TorchLean.Op.softmax_backward_eq_adjoint` then proves, at every shape and axis, that
-the forward map of the softmax arm has the fiberwise softmax derivative and that its backward rule
-is the vector-Jacobian product. Log-softmax has the analogous theorem, with its backward kernel
+`softmaxJVP`. `TorchLean.Op.softmax_backward_eq_adjoint` then proves, at every shape and axis and
+every order of the normalizer's sum that the operator's check accepts, that the forward map of the
+softmax arm has the fiberwise softmax derivative and that its backward rule is the vector-Jacobian
+product. Log-softmax has the analogous theorem, with its backward kernel
 applied to the saved log-softmax output instead of the input. Without this step, a theorem about
 `TorchLean.Vec.softmax` would say nothing about the kernel the runtime lowers.
 
@@ -391,15 +393,18 @@ applied to the saved log-softmax output instead of the input. Without this step,
 ```
 ```leanOutput agSpecBridge (whitespace := lax)
 @TorchLean.Op.softmax_backward_eq_adjoint : ∀ {s : TorchLean.Shape} (dim : Fin s.rank)
-  (x δ : TorchLean.Tensor ℝ s),
-  HasFDerivAt (fun y => (((TorchLean.Op.softmax dim).rule?.get ⋯).forward (y, ())).1)
-      (fiberwiseCLM (TorchLean.Shape.Coord.axisEquiv ↑dim) fun r =>
-        ((fiberCLM (TorchLean.Shape.Coord.axisEquiv ↑dim) r) x).softmaxDerivCLM)
-      x ∧
-    (((TorchLean.Op.softmax dim).rule?.get ⋯).backward (x, ()) (δ, ())).1 =
-      (ContinuousLinearMap.adjoint (fderiv ℝ (fun y =>
-        (((TorchLean.Op.softmax dim).rule?.get ⋯).forward (y, ())).1) x))
-        δ
+  (x δ : TorchLean.Tensor ℝ s) (denominatorOrder : optParam ReduceOrder ReduceOrder.leftFold),
+  autoParam ((TorchLean.Op.softmax dim denominatorOrder).check = Except.ok ())
+      TorchLean.Op.softmax_backward_eq_adjoint._auto_1 →
+    HasFDerivAt
+        (fun y => (((TorchLean.Op.softmax dim denominatorOrder).rule?.get ⋯).forward (y, ())).1)
+        (fiberwiseCLM (TorchLean.Shape.Coord.axisEquiv ↑dim) fun r =>
+          ((fiberCLM (TorchLean.Shape.Coord.axisEquiv ↑dim) r) x).softmaxDerivCLM)
+        x ∧
+      (((TorchLean.Op.softmax dim denominatorOrder).rule?.get ⋯).backward (x, ()) (δ, ())).1 =
+        (ContinuousLinearMap.adjoint (fderiv ℝ (fun y =>
+          (((TorchLean.Op.softmax dim denominatorOrder).rule?.get ⋯).forward (y, ())).1) x))
+          δ
 ```
 
 `Coord.axisEquiv dim` splits a coordinate into its index along `dim` and the remaining
@@ -780,7 +785,7 @@ def apAdjMap :
     autograd.TensorFunction [3] [3] := fun x => do
   let squared ← nn.functional.square x
   let scaleFactor ← nn.functional.mean squared
-  let curved ← Ops.apply .exp (x, ())
+  let curved ← Ops.apply Op.exp (x, ())
   nn.functional.mul curved scaleFactor
 
 def apAdjPoint : Tensor Float [3] := [0.4, -0.7, 1.1]
@@ -973,9 +978,9 @@ The theorem assumes that the pre-activation is nonzero at every hidden coordinat
 usually leave that condition implicit, and PyTorch chooses a subgradient convention at zero, while
 the real-analysis statement names the differentiability condition.
 
-The theorem proves the ideal real-valued MLP gradient. A float32 training run connects to it
+The theorem proves the ideal real-valued MLP gradient. A binary32 training run connects to it
 through a finite-precision bridge, the subject of {ref "runtime-approximation"}[Runtime
-Approximation] and the {srcDir "TorchLean/Verify/RuntimeApprox/"}[runtime approximation proof API].
+Approximation] and the {srcDir "TorchLean/Verify/Roundoff/"}[runtime approximation proof API].
 
 Nonzero hidden pre-activations are sufficient for composing the ReLU derivative rules, but not
 necessary for every complete model to be differentiable: a later computation could cancel a kink,

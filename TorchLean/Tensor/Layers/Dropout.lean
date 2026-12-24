@@ -13,9 +13,11 @@ public import TorchLean.Tensor.Elementwise
 
 Inverted dropout with drop probability `p` keeps an entry with probability `1 - p` and divides it
 by `1 - p`. The keep mask is an argument, so the specification is deterministic: `Op.dropout`
-derives it from a uniform sample `u` on `[0, 1]` as `u ≥ p` (rounding in binary32 can produce the
-upper endpoint `1`). For a uniform `u` the mask keeps an entry with probability exactly `1 - p`,
-every entry at `p = 0` (even where `u = 0`) and none at a NaN `p`.
+derives it from a sample `u` as `u ≥ p`. For a uniform `u` on `[0, 1]` the mask keeps an entry with
+probability exactly `1 - p`, every entry at `p = 0` (even where `u = 0`) and none at a NaN `p`.
+`nn.functional.dropout` passes the keep mask of `Op.bernoulli` at `1 - p`, zeros and ones, which
+compares each 32-bit draw with `1 - p` as exact numbers, so no rounding of a draw moves an entry
+across `p`.
 
 - Evaluation mode is the identity.
 - `Dropout.masked p mask x` is training mode with the Boolean keep mask `mask`. A kept entry is

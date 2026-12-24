@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Backend
 public import TorchLean.Tensor.Op.Codec
+public import TorchLean.Tensor.Op.Choice
 
 /-!
 # Backend Capsules
@@ -35,6 +36,22 @@ implementation refines the operator's semantics. The assurance policy decides wh
 may rely on (`AssurancePolicy.isEvidenceAccepted`): every policy accepts the first three, and a
 trusted boundary only under `allowTrustedExternal`. `KernelCapsule.isContractAligned` checks that
 each field states the claim it is for, so evidence for one claim cannot pass for another.
+
+## Kernel tables
+
+A run under settings (`TorchLean.Verify.Run`) picks a kernel for each step from its backend's
+kernel table, a list of `KernelRow`s. A row says which operators it serves, the choices its runs of
+an operator take (`Honors`: any choice the plan gives, as TorchLean's evaluator runs one; exactly
+one choice, as a kernel with a fixed order; or some choice of a family, as a kernel whose order is
+its own), the backend settings it runs under, the trusted items it rests on, and its evidence
+(`KernelEvidence`): a claim with its proof; a claim proved for a Lean model of the kernel, with the
+kernel's agreement with the model a trusted premise checked on fixtures; or no claim, the kernel's
+behavior a trusted premise, in which case every run that uses the kernel is checked. A claim is a
+proposition and the evidence a proof of it, so a row's name proves nothing. `KernelTable.pick`
+takes, among the rows a node's settings admit, one with the strongest evidence, the first in table
+order among equals (`List.min?` of the ranks, then `List.find?`), and `pick_mem`, `pick_ok` and
+`pick_best` say so. The capsules, the registry and `chooseCapsuleFor?` are unchanged: only runs
+under a spec read a kernel table.
 -/
 
 @[expose] public section
@@ -135,32 +152,10 @@ structure Contract.Descriptor where
 instance : Repr Contract.Descriptor where
   reprPrec d _ := Std.Format.text s!"Contract.Descriptor({repr d.claim}, {repr d.evidence})"
 
-namespace Contract.Descriptor
-
-/-- A contract claim enforced by a named runtime guard. -/
-def guarded (claim : Claim) (summary guard : String) : Descriptor :=
-  { claim, summary, evidence := .runtimeGuard guard }
-
-/-- A contract claim covered by a named regression suite. -/
-def tested (claim : Claim) (summary suite : String) : Descriptor :=
-  { claim, summary, evidence := .testSuite suite }
-
-/-- A contract claim delegated to a trusted boundary, recorded with the reason for trusting it. -/
-def trusted (claim : Claim) (summary reason : String) : Descriptor :=
-  { claim, summary, evidence := .trustedBoundary reason }
-
-/-- Record that a forward-only capsule intentionally has no reverse-mode implementation. -/
-def vjpUnavailable (op : Op.Wire) (summary : String) : Descriptor :=
-  { claim := .vjpUnavailable op
-    summary
-    evidence := .notApplicable }
-
-end Contract.Descriptor
-
 /-- Ordering contract for reductions. Different valid orders need not be bitwise equal.
 
 The fixed-left graph certificate propagates a reduction only when the selected capsule promises
-the same left fold as the canonical tensor semantics (`fixed .leftFold`).
+the same left fold as the canonical tensor semantics (`fixed leftFold`).
 -/
 inductive ReductionPolicy where
   /-- The forward folds are in the given order (`Tensor.ReduceOrder`). -/
@@ -168,6 +163,9 @@ inductive ReductionPolicy where
   /-- The forward folds are in the given order unless its checked arithmetic selects exact
   replay. -/
   | fixedOrExact (order : Tensor.ReduceOrder)
+  /-- The forward folds each named order site in its order, the sites holding different orders,
+  with exact replay after range loss where `exact`. -/
+  | sites (orders : List (String × Tensor.ReduceOrder)) (exact : Bool)
   /-- The order is the implementation's own and need not be any `Tensor.ReduceOrder`. -/
   | implementationDefined
   /-- Neither the forward map nor the pullback adds terms, so no order applies. -/
@@ -178,8 +176,8 @@ namespace ReductionPolicy
 
 /-- Stable report label of a reduction order (`Tensor.ReduceOrder`): `left`, `pairwise`,
 `blocked-<width>`, `tree`, `halving`, `split-<width>(<inner>,<outer>)`,
-`stride-<lanes>(<inner>,<outer>)` and `reverse(<order>)`, so that `split 256 halving pairwise`
-reads `split-256(halving,pairwise)`. -/
+`stride-<lanes>(<inner>,<outer>)`, `reverse(<order>)` and `grid-<width>-<blocks>`, so that
+`split 256 halving pairwise` reads `split-256(halving,pairwise)`. -/
 def orderLabel : Tensor.ReduceOrder → String
   | .leftFold => "left"
   | .pairwise => "pairwise"
@@ -189,12 +187,18 @@ def orderLabel : Tensor.ReduceOrder → String
   | .stride lanes inner outer => s!"stride-{lanes}({orderLabel inner},{orderLabel outer})"
   | .halving => "halving"
   | .reverse order => s!"reverse({orderLabel order})"
+  | .grid width blocks => s!"grid-{width}-{blocks}"
 
 /-- Stable report label for reduction order: `fixed-` and the order's `orderLabel`, followed by
-`-or-exact` where checked arithmetic may select exact replay. -/
+`-or-exact` where checked arithmetic may select exact replay; for sites in different orders
+`fixed-` and `site=order` for each site, comma-separated in brackets, as
+`fixed-[mean=left,variance=pairwise]`. -/
 def label : ReductionPolicy → String
   | .fixed order => s!"fixed-{orderLabel order}"
   | .fixedOrExact order => s!"fixed-{orderLabel order}-or-exact"
+  | .sites orders exact =>
+    s!"fixed-[{",".intercalate (orders.map fun (s, o) => s!"{s}={orderLabel o}")}]" ++
+      if exact then "-or-exact" else ""
   | .implementationDefined => "implementation-defined"
   | .notApplicable => "n/a"
 
@@ -525,7 +529,7 @@ Pick an admissible capsule for a registered operator from the capsules the imple
 for it, in implementation order.
 
 `.auto` and `.only` return the first admissible candidate, and under `.only` admissibility already
-excludes every other provider. `.prefer provider` first searches that provider's admissible
+excludes every other provider. `prefer provider` first searches that provider's admissible
 capsules and then falls back to the first admissible candidate, so an admissible capsule of the
 preferred provider wins wherever it sits in the implementation order.
 -/
@@ -539,6 +543,154 @@ def chooseCapsuleFor? (policy : KernelPolicy) {ins outs : List Port} (op : Op in
         capsules.find? eligible
   | .auto | .only _ =>
       capsules.find? eligible
+
+/-! ## Kernel tables -/
+
+/-- **The choices a kernel's runs of an operator take**:
+* `any`: the choice the plan gives it, as TorchLean's evaluator runs an operator at any choice
+  (`Op.invokeAt`);
+* `exactly c`: the one choice `c`, as a kernel with a fixed order runs, its outputs within
+  `c.steps` words of those computed at `c`;
+* `family rule steps fma`: some choice whose orders `rule` admits at the operator, at the operator's
+  own schedules, with its partial sums in the result's format, its outputs within `steps` words of
+  those computed at it and its products fused only where `fma`, as a kernel whose order is its own
+  (`ReductionPolicy.implementationDefined`) runs. -/
+inductive Honors where
+  /-- The choice the plan gives. -/
+  | any
+  /-- Exactly this choice. -/
+  | exactly (choice : Op.Choice)
+  /-- Some choice of the family. -/
+  | family (rule : Op.OrderRule) (steps : Nat) (fma : Bool)
+  deriving DecidableEq, Repr, Inhabited
+
+namespace Honors
+
+/-- **The choices a kernel may run the operator `op` at**: every choice under `any`, the choice
+itself under `exactly`, and under `family` the choices whose orders the rule admits at `op`, which
+keep the operator's own schedules and the result's format for their partial sums, take no shortcut
+(`Op.Choice.shortcuts`), lie within the steps and fuse products only where the family does. -/
+def admits {ins outs : List Port} (op : Op ins outs) : Honors → Op.Choice → Prop
+  | .any, _ => True
+  | .exactly c, c' => c' = c
+  | .family rule steps fma, c => rule.admits op c = true ∧
+      (op.withChoice c).schedules = op.schedules ∧ c.accumulate = [] ∧ c.shortcuts = [] ∧
+      c.steps ≤ steps ∧ (c.fma = true → fma = true)
+
+end Honors
+
+/-- **The evidence for a kernel**, by strength: a proof of its claim; a proof of the claim for a
+Lean model of the kernel, with the kernel's agreement with the model a trusted premise checked on
+the fixtures `agreement` names; or no claim, the kernel's behavior being the trusted premise
+`premise`, so that every run that uses the kernel is checked. A claim is a proposition and its
+evidence a proof of it, so a row's name or text proves nothing. -/
+inductive KernelEvidence : Type where
+  /-- A proof of the kernel's claim. -/
+  | proved (claim : Prop) (h : claim)
+  /-- A proof of the claim for a Lean model of the kernel, whose agreement with the kernel is
+  checked. -/
+  | model (claim : Prop) (h : claim) (agreement : String)
+  /-- No claim: the kernel's behavior is a trusted premise, and each run that uses it is
+  checked. -/
+  | checked (premise : String)
+
+-- Lean's equation for two proofs of claims, which proof irrelevance leaves to the claims, is one
+-- that simp proves.
+attribute [nolint simpNF] KernelEvidence.proved.injEq
+
+namespace KernelEvidence
+
+/-- The strength of evidence, the strongest first: `0` for a proof, `1` for a proved model, `2`
+for a checked kernel. -/
+def rank : KernelEvidence → Nat
+  | .proved .. => 0
+  | .model .. => 1
+  | .checked _ => 2
+
+/-- How reports name the evidence. -/
+def label : KernelEvidence → String
+  | .proved .. => "proved"
+  | .model _ _ agreement => s!"proved for its Lean model, its agreement with the model checked \
+      on {agreement}"
+  | .checked premise => s!"checked on each run, trusting {premise}"
+
+end KernelEvidence
+
+/-- **A row of a backend's kernel table**: a kernel, the operators it serves, the choice the
+backend's entry is called at to run it, the choices its runs of an operator take, the settings of
+the backend it runs under (by the names the backend gives them, each with its value), the trusted
+items it rests on beyond its evidence, and its evidence. A backend selects its entry by the
+operator it is handed, so a kernel that runs an operator in an order of its own is reached by
+calling the entry of the operator at another order (`launch`); what the runs are is `honors`,
+stated of the operator itself. -/
+structure KernelRow where
+  /-- The kernel's name in plans and reports. -/
+  name : String
+  /-- Whether the kernel runs the operator. -/
+  serves : {ins outs : List Port} → Op ins outs → Bool
+  /-- The choice at which the backend's entry of an operator is called to run the kernel: the
+  operator as it is, unless the row says otherwise. -/
+  launch : {ins outs : List Port} → Op ins outs → Op.Choice := fun _ => {}
+  /-- The choices its runs of an operator take. -/
+  honors : {ins outs : List Port} → Op ins outs → Honors
+  /-- The backend settings the kernel runs under, each with its value. -/
+  settings : List (String × Bool) := []
+  /-- The trusted items the kernel rests on beyond its evidence, such as the compiler that turns a
+  proved source into the launched kernel. -/
+  trusted : List String := []
+  /-- The evidence for the kernel. -/
+  evidence : KernelEvidence
+
+/-- A backend's kernel table: its rows, in the order in which rows of equal evidence are
+preferred. -/
+abbrev KernelTable : Type := List KernelRow
+
+namespace KernelTable
+
+/-- **The row a node takes**: among the rows of `table` that `ok` accepts (rows that serve the
+node's operator and whose choices the node's settings admit), one with the strongest evidence, the
+first in table order among equals; `none` where `ok` accepts none. -/
+def pick (table : KernelTable) (ok : KernelRow → Bool) : Option KernelRow :=
+  let rows := table.filter ok
+  (rows.map fun k => k.evidence.rank).min?.bind fun r => rows.find? (·.evidence.rank == r)
+
+/-- A picked row is a row of the table that `ok` accepts. -/
+theorem pick_mem {table : KernelTable} {ok : KernelRow → Bool} {k : KernelRow}
+    (h : pick table ok = some k) : k ∈ table ∧ ok k = true := by
+  simp only [pick, Option.bind_eq_some_iff] at h
+  obtain ⟨_, -, hk⟩ := h
+  exact List.mem_filter.mp (List.mem_of_find?_eq_some hk)
+
+/-- A picked row's evidence is at least as strong as that of every row `ok` accepts. -/
+theorem pick_best {table : KernelTable} {ok : KernelRow → Bool} {k k' : KernelRow}
+    (h : pick table ok = some k) (hk' : k' ∈ table) (hok : ok k' = true) :
+    k.evidence.rank ≤ k'.evidence.rank := by
+  simp only [pick, Option.bind_eq_some_iff] at h
+  obtain ⟨r, hr, hk⟩ := h
+  have hrank : k.evidence.rank = r := by simpa using List.find?_some hk
+  rw [hrank]
+  exact (List.min?_eq_some_iff.mp hr).2 _
+    (List.mem_map.mpr ⟨k', List.mem_filter.mpr ⟨hk', hok⟩, rfl⟩)
+
+/-- A node takes some row exactly where `ok` accepts a row of the table. -/
+theorem pick_ok {table : KernelTable} {ok : KernelRow → Bool} :
+    (pick table ok).isSome ↔ ∃ k ∈ table, ok k = true := by
+  constructor
+  · intro h
+    obtain ⟨k, hk⟩ := Option.isSome_iff_exists.mp h
+    exact ⟨k, pick_mem hk⟩
+  · rintro ⟨k, hk, hok⟩
+    have hne : ((table.filter ok).map fun k => k.evidence.rank) ≠ [] := by
+      simp only [ne_eq, List.map_eq_nil_iff, List.filter_eq_nil_iff, not_forall, not_not]
+      exact ⟨k, hk, hok⟩
+    obtain ⟨r, hr⟩ := Option.isSome_iff_exists.mp (List.isSome_min?_of_ne_nil hne)
+    obtain ⟨k₀, hk₀, hrk⟩ := List.mem_map.mp (List.min?_mem hr)
+    have hfind : ((table.filter ok).find? (·.evidence.rank == r)).isSome :=
+      List.find?_isSome.mpr ⟨k₀, hk₀, by simp [hrk]⟩
+    obtain ⟨k₁, hk₁⟩ := Option.isSome_iff_exists.mp hfind
+    simp only [pick, hr, Option.bind_some, hk₁, Option.isSome_some]
+
+end KernelTable
 
 end Backend
 end TorchLean

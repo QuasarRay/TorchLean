@@ -34,7 +34,7 @@ run Python or train, and it does not compare its output with PyTorch's.
 
 Each folder's README lists its PyTorch names and shapes. The script beside each fixture trains or
 initializes the PyTorch module and writes the float64 copy of its `state_dict()` with
-`python/torchlean/state.py`, overwriting the fixture.
+`languages/python/torchlean/state.py`, overwriting the fixture.
 
 A fixture is a `torchlean.state` document holding, for each name, the dtype, the shape and the
 binary word of every element. The importer, `TorchLean.PyTorch.loadStateDict` in

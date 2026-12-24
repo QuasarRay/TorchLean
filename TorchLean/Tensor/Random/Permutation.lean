@@ -19,8 +19,8 @@ walks up from position `0`, and step `i` swaps position `i` with one of the `n -
 or after it. Stopping after `count` steps leaves `count` distinct indices, a sample without
 replacement, as feature sampling requires. Step `i` draws `sampleNat key i (n - i)` and so
 carries the modulo bias of `sampleNat`. No theorem says the result is a permutation.
-`TorchLeanTest.Models.Trees` checks one full permutation of five, and the feature draws of
-`RandomForest.sampleFeatures`, against a Python copy in `scripts/checks/classical_reference.py`.
+The private test suite checks one full permutation of five, and the feature draws of
+`RandomForest.sampleFeatures`, against a Python copy in its reference script.
 
 ## References
 

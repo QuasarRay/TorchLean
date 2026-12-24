@@ -90,14 +90,6 @@ theorem abs_kernelEntry_sub_le [fmaCap : ExecFloat.Fma (Configured.Family format
     rw [hround]
     exact (Model.abs_roundAt_sub_le_unitRoundoffAt format _).trans
       (add_le_add (mul_le_mul_of_nonneg_left (abs_add_le _ _) hu) le_rfl)
-  · intro x y h
-    obtain ⟨hx, hy⟩ := ExecFloat.Binary.isFinite_of_isFinite_add h hformat
-    refine ⟨hx, hy, ?_⟩
-    have hmodel : Model.isFinite (Model.add (toModel x) (toModel y)) = true := by
-      unfold ExecFloat.Binary.isFinite at h
-      rwa [ExecFloat.Binary.toModel_hAdd] at h
-    rw [ExecFloat.Binary.toModel_hAdd]
-    exact (Model.abs_toReal_add_sub_le_unitRoundoffAt _ _ hformat hmodel).trans
-      (le_add_of_le_of_nonneg (mul_le_mul_of_nonneg_left (abs_add_le _ _) hu) hη)
+  · exact fun _ _ h => (add_local h hformat).imp_right (.imp_right (le_add_of_le_of_nonneg · hη))
 
 end TorchLean.IEEE754

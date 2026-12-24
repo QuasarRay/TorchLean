@@ -88,9 +88,9 @@ QUICK = ["qs_mlp_ieee", "gpt2", "crown_query"]
 ELAB = [
     ("elab_op_table", "TorchLean/Tensor/Op/Table/Rule.lean",
      "the rules of the registered operator table"),
-    ("elab_online_softmax", "TorchLean/Verify/RuntimeApprox/OnlineSoftmax.lean",
+    ("elab_online_softmax", "TorchLean/Verify/Roundoff/OnlineSoftmax.lean",
      "the online softmax error proofs"),
-    ("elab_softmax_shift", "TorchLean/Verify/RuntimeApprox/Roundoff/SoftmaxShift.lean",
+    ("elab_softmax_shift", "TorchLean/Verify/Roundoff/Analysis/SoftmaxShift.lean",
      "the roundoff automation"),
 ]
 LEAN_OPTIONS = ["-Dpp.unicode.fun=true", "-DautoImplicit=false", "-DrelaxedAutoImplicit=false",

@@ -1,4 +1,6 @@
 {
+  "format": "torchlean.pinn",
+  "version": 1,
   "model": {
     "layers.0.weight": [
       [

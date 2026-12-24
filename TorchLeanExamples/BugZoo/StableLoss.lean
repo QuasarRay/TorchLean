@@ -33,8 +33,9 @@ failures: invalid domains for `log`, `sqrt`, division, `exp`, and related math A
   https://doi.org/10.1145/3551349.3559561
 
 TorchLean cannot repair an arbitrary hand-written unstable loss. It provides stable primitives and
-domain-aware variants as named spec definitions. For logits, use `crossEntropy .logits`. Its
-log-probabilities come from `Tensor.logSoftmax x dim .twoLevel`: by default the one-level
+domain-aware variants as named spec definitions. For logits, use
+`crossEntropy Loss.CrossEntropy.InputKind.logits`. Its
+log-probabilities come from `Tensor.logSoftmax x dim twoLevel`: by default the one-level
 log-softmax `LogSoftmax.vec` of `Tensor.logSoftmax`, and the two-level normalizer when
 `LogSoftmax.isTwoLevelCandidate` holds: another class exists, neither the largest logit nor the
 runner-up is infinite, the computed sum of the exponentials of the classes other than the largest is
@@ -61,7 +62,7 @@ loss = -(target * torch.log_softmax(logits, dim=-1)).sum()
 TorchLean equivalent:
 
 ```lean
-Tensor.crossEntropy .logits logits target dim
+Tensor.crossEntropy Loss.CrossEntropy.InputKind.logits logits target dim
 ```
 
 For division/domain bugs:
@@ -89,6 +90,7 @@ open FloatLib.Numerics (MathFunctions)
 
 namespace TorchLeanExamples.BugZoo.StableLoss
 open TorchLean
+open TorchLean.Options.Words
 
 open TorchLean.Tensor
 
@@ -100,12 +102,12 @@ before the logarithm. It tests the upper clamp as `1 - x > epsilon` and computes
 drops its term (`Loss.weightedLog`), so a correct one-hot prediction has loss zero even at
 `epsilon = 0`, where the other logarithms are `-∞`.
 
-Logits go to `crossEntropy .logits`, and this form is for probabilities.
+Logits go to `crossEntropy Loss.CrossEntropy.InputKind.logits`, and this form is for probabilities.
 -/
 theorem crossEntropy_probabilities {s : Shape} (dim : Fin s.rank)
     {α : Type} [Storage α] [Context α]
     (predicted target : Tensor α s) (epsilon : α) :
-    Tensor.crossEntropy (.probabilities epsilon) predicted target dim =
+    Tensor.crossEntropy (Loss.CrossEntropy.InputKind.probabilities epsilon) predicted target dim =
       let logClamped := fun x : α =>
         let x := if x > epsilon then x else epsilon
         if (1 : α) - x > epsilon then MathFunctions.log x else Context.log1p (-epsilon)

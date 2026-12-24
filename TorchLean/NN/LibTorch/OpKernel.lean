@@ -85,11 +85,11 @@ def hostScalar (t : Tape SomeBuffer) :
   | .ref id => ExceptT.run do pure (← readFloat t id []).item
 
 /-- The buffer of the Boolean node `id` at shape `s`. A node that does not hold Boolean data
-(`SomeBuffer.bool`) is an error, as a Boolean port of the CPU tape reads only a Boolean node. -/
+(`SomeBuffer.contents`) is an error, as a Boolean port of the CPU tape reads only a Boolean node. -/
 def requireBool (t : Tape SomeBuffer) (id : Nat) (s : Shape) : Result Buffer := do
   if let some value := t.getValue? id then
-    unless value.bool do
-      throw "autograd: cuda: a value node where Boolean data is expected"
+    unless value.contents = .bool do
+      throw "autograd: cuda: a node of other data where Boolean data is expected"
   requireValue t id s
 
 /-- The buffer of a Boolean input in `dtype`, `1` where it holds and `0` elsewhere, and whether it
@@ -104,13 +104,14 @@ def requireMask {s : Shape} (t : Tape SomeBuffer)
     if Buffer.dtype b == dtype then pure (b, false) else pure (Buffer.cast b dtype, true)
   | .data m => pure (uploadMask m dtype, true)
 
-/-- The host data of an index or integer input. Such data has no device form on this tape, so a
-tape node, which no entry appends, is an error. -/
+/-- The host data of an index or integer input. An index node reaches an entry read back
+(`OpKernel.onHostIndices`) and integer data has no device form on this tape, so a tape node is an
+error. -/
 def hostData {β : Type} [Storage β] {s : Shape} (name : String) :
     Port.FrozenArg (fun _ => Nat) (Tensor β ·) s → Result (Tensor β s)
   | .data x => pure x
   | .ref _ =>
-    throw s!"autograd: cuda: {name}: index or integer data at a tape node has no device form"
+    throw s!"autograd: cuda: {name}: index or integer data at a tape node was not read back"
 
 end Tape
 
@@ -118,8 +119,8 @@ end Tape
 (`Tape.Args (Tensor Float ·)`) are a tape node for a value or detached port, and a tape node or
 host data (`Port.FrozenArg`, a host tensor of `Float` for a frozen port) for a frozen, index,
 Boolean or integer port. Its outputs (`Tape.Outs`) are a tape node for a value port, and a tape node
-for a Boolean output on the device or host data for an index, Boolean or integer output computed on
-the host. -/
+for a Boolean or index output on the device, or host data for an index, Boolean or integer output
+computed on the host. -/
 structure OpKernel (ins outs : List Port) where
   /-- Record the operator on the tape from its parents under the node label given, reading the
   session's buffer format only where it creates a buffer without inputs. It returns the

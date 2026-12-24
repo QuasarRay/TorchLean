@@ -112,25 +112,27 @@ def Normalization.rowScale {rows cols : Nat} (x : Tensor α [rows, cols]) (epsil
     (Shape.reduce_singleton s ⟨1, Nat.one_lt_two⟩)
 
 /-- The rows of `x` normalized as `Normalization.normalizedRows` normalizes them, with the scale of
-row `i` read from entry `i` of `scale`: the row less its mean, divided by its scale and by
-`std = sqrt (m + stabilizer)` for the mean `m` of the squared scaled row, recentered first when
-`recenter`, every row sum in `order`, with the inverse standard deviation `1 / std / scale` of each
-row. The stabilizer is `epsilon / scale / scale` unless it is given. With that stabilizer, at any
-scale that bounds the row's magnitudes and `sqrt |epsilon|` the scale cancels in real arithmetic
-(`get2_normalizedRows_fst` in `TorchLean.NN.Norm.MatrixEntries`). -/
+row `i` read from entry `i` of `scale`: the row less its mean, divided by its scale and by `std =
+sqrt (m + stabilizer)` for the mean `m` of the squared scaled row, recentered first when `recenter`,
+the row mean summed in `order` and the sums of the variance (the recentering mean and the mean
+square) in `varianceOrder`, which is `order` unless it is given, with the inverse standard deviation
+`1 / std / scale` of each row. The stabilizer is `epsilon / scale / scale` unless it is given. With
+that stabilizer, at any scale that bounds the row's magnitudes and `sqrt |epsilon|` the scale
+cancels in real arithmetic (`get2_normalizedRows_fst` in `TorchLean.NN.Norm.MatrixEntries`). -/
 def Normalization.normalizedRowsWithScale {rows cols : Nat} (x : Tensor α [rows, cols])
     (scale : Tensor α [rows]) (epsilon : α) (recenter : Bool) (order : ReduceOrder := .leftFold)
-    (stabilizer : Tensor α [rows] := (Tensor.full [rows] epsilon / scale) / scale) :
+    (stabilizer : Tensor α [rows] := (Tensor.full [rows] epsilon / scale) / scale)
+    (varianceOrder : ReduceOrder := order) :
     Tensor α [rows, cols] × Tensor α [rows] :=
   let s : Shape := [rows, cols]
-  let rowMean := fun t : Tensor α s => Tensor.map (Algebraic.divNat · cols)
+  let rowMean := fun (order : ReduceOrder) (t : Tensor α s) => Tensor.map (Algebraic.divNat · cols)
     (castShape (reduce .sum t [⟨1, Nat.one_lt_two⟩] false (order := order))
       (Shape.reduce_singleton _ _))
   let spread := fun t : Tensor α [rows] =>
     Tensor.broadcast (s := s.eraseIdx 1) t s _ (s.eraseIdx_broadcastDims 1)
-  let scaled := (x - spread (rowMean x)) / spread scale
-  let deviation := if recenter then scaled - spread (rowMean scaled) else scaled
-  let meanSquare : Tensor α [rows] := rowMean (deviation * deviation)
+  let scaled := (x - spread (rowMean order x)) / spread scale
+  let deviation := if recenter then scaled - spread (rowMean varianceOrder scaled) else scaled
+  let meanSquare : Tensor α [rows] := rowMean varianceOrder (deviation * deviation)
   let std := Tensor.sqrt (meanSquare + stabilizer)
   (scaled / spread std, (Tensor.full _ 1 / std) / scale)
 
@@ -142,9 +144,10 @@ recentered first when `recenter`, every row sum in `order`. The row mean sums th
 overflows for a finite row of large entries, and then the row's scale is not finite. In a row whose
 scale is not finite, an entry of either result that is not finite is that entry of the same
 computation on `x / p`, for `p = 2 ^ (Nat.log2 cols + 2)`, the inverse standard deviation divided by
-`p`, where that is finite (`Tensor.orFiniteWhere`). That computation takes `r = sqrt |epsilon| / p`,
-the larger of `r` and the row's largest centered entry as its scale, and `(r / scale) ^ 2` with the
-sign of `epsilon` in place of `epsilon / scale / scale`, so its scale is positive unless `r` and
+`p`, where that is finite (`Tensor.orFiniteWhere`). The row means sum in `order` and the variance's
+sums in `varianceOrder`, `order` unless it is given. That computation takes `r = sqrt |epsilon| /
+p`, the larger of `r` and the row's largest centered entry as its scale, and `(r / scale) ^ 2` with
+the sign of `epsilon` in place of `epsilon / scale / scale`, so its scale is positive unless `r` and
 every computed centered entry of `x / p` round to zero. At the least subnormal `epsilon` of
 binary16, `epsilon / p ^ 2` rounds to zero, and so does `r` for `2 ^ 11` or more entries: a row of
 2048 entries `2 ^ 15` gives NaN, `0 / 0`. The sum of 4096 entries `64 / p` stops growing at `8`, so
@@ -153,14 +156,15 @@ standard deviation `1 / std / scale` of `x / p` is divided by `p` where that is 
 otherwise `1 / std` is divided by `p` and then by `scale`, since the first overflows where `scale`
 is small: four binary16 entries `40000` at that `epsilon` have `1 / std = 1`, `scale = 2 ^ -16` and
 `p = 16`, and the inverse `4096`. Over `ℝ` both computations agree. A row with a finite scale keeps
-its result, so a negative `epsilon` that leaves a negative variance gives NaN, as binary64
-`[0, 2^-599]` at `epsilon = -2^-1070` does. -/
+its result, so a negative `epsilon` that leaves a negative variance gives NaN, as binary64 `[0,
+2^-599]` at `epsilon = -2^-1070` does. -/
 def Normalization.normalizedRows {rows cols : Nat} (x : Tensor α [rows, cols]) (epsilon : α)
-    (recenter : Bool) (order : ReduceOrder := .leftFold) :
+    (recenter : Bool) (order : ReduceOrder := .leftFold) (varianceOrder : ReduceOrder := order) :
     Tensor α [rows, cols] × Tensor α [rows] :=
   let p := 2 ^ (Nat.log2 cols + 2)
   let scale := Normalization.rowScale x epsilon order
   let normal := Normalization.normalizedRowsWithScale x scale epsilon recenter order
+    (varianceOrder := varianceOrder)
   let rescaled := fun _ : Unit =>
     let x := Tensor.map (Algebraic.divNat · p) x
     let root := Tensor.full [rows]
@@ -168,14 +172,15 @@ def Normalization.normalizedRows {rows cols : Nat} (x : Tensor α [rows, cols]) 
     let scale := Tensor.detach (Tensor.maximum (Normalization.rowScale x 0 order) root)
     let ratio := root / scale
     let s : Shape := [rows, cols]
-    let rowMean := fun t : Tensor α s => Tensor.map (Algebraic.divNat · cols)
-      (castShape (reduce .sum t [⟨1, Nat.one_lt_two⟩] false (order := order))
-        (Shape.reduce_singleton _ _))
+    let rowMean := fun (order : ReduceOrder) (t : Tensor α s) =>
+      Tensor.map (Algebraic.divNat · cols)
+        (castShape (reduce .sum t [⟨1, Nat.one_lt_two⟩] false (order := order))
+          (Shape.reduce_singleton _ _))
     let spread := fun t : Tensor α [rows] =>
       Tensor.broadcast (s := s.eraseIdx 1) t s _ (s.eraseIdx_broadcastDims 1)
-    let scaled := (x - spread (rowMean x)) / spread scale
-    let deviation := if recenter then scaled - spread (rowMean scaled) else scaled
-    let meanSquare : Tensor α [rows] := rowMean (deviation * deviation)
+    let scaled := (x - spread (rowMean order x)) / spread scale
+    let deviation := if recenter then scaled - spread (rowMean varianceOrder scaled) else scaled
+    let meanSquare : Tensor α [rows] := rowMean varianceOrder (deviation * deviation)
     let std := Tensor.sqrt (meanSquare + Tensor.map (Algebraic.copysign · epsilon) (ratio * ratio))
     let inverse := Tensor.full _ 1 / std
     (scaled / spread std, orFinite (Tensor.map (Algebraic.divNat · p) (inverse / scale))
@@ -211,18 +216,20 @@ def Normalization.rowDifferential {rows cols : Nat} (d xHat : Tensor α [rows, c
 
 /-- Backward/VJP of `Tensor.layerNorm` over the last axis of a `(seqLen, embedDim)` matrix, with
 named input, scale, and bias gradients, from the forward's normalized rows (`normalizedRows`) with
-the statistics summed in `order`. The sums of the gradients are left folds. Every extent is allowed:
+the means summed in `order` and the variances in `varianceOrder`, `order` unless it is given. The
+sums of the gradients are left folds. Every extent is allowed:
 with no rows the scale and bias gradients are zero, and with no columns every result is empty. -/
 def LayerNorm.backward
   {seqLen embedDim : Nat}
   (input : Tensor α [seqLen, embedDim])
   (scale : Tensor α [embedDim])
   (outputGradient : Tensor α [seqLen, embedDim])
-  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold) :
+  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold)
+  (varianceOrder : ReduceOrder := order) :
   Normalization.Gradients α [seqLen, embedDim] [embedDim] :=
 
   -- No forward activations are passed in, so the normalized rows are recomputed from `input`.
-  let normalized := Normalization.normalizedRows input epsilon true order
+  let normalized := Normalization.normalizedRows input epsilon true order varianceOrder
   let norm := normalized.1
   let invStd := normalized.2
 
@@ -256,17 +263,19 @@ At each sequence position LayerNorm is the map `y = gamma ⊙ xhat + beta` with
 
 and affine tangents add `xhat ⊙ dgamma + dbeta`. Its reverse-mode counterpart is
 `LayerNorm.backward`, and both take the normalized rows and inverse standard deviations of the
-forward from `normalizedRows`, with the statistics summed in `order`. The sums of the tangents are
-left folds. Every extent is allowed; with no rows or no columns the tangent is empty.
+forward from `normalizedRows`, with the means summed in `order` and the variances in
+`varianceOrder`, `order` unless it is given. The sums of the tangents are left folds. Every extent
+is allowed; with no rows or no columns the tangent is empty.
 -/
 def LayerNorm.jvp
   {seqLen embedDim : Nat}
   (x tangent : Tensor α [seqLen, embedDim])
   (gamma dgamma _beta dbeta : Tensor α [embedDim])
-  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold) :
+  (epsilon : α := normalizationEpsilon) (order : ReduceOrder := .leftFold)
+  (varianceOrder : ReduceOrder := order) :
   Tensor α [seqLen, embedDim] :=
 
-  let normalized := Normalization.normalizedRows x epsilon true order
+  let normalized := Normalization.normalizedRows x epsilon true order varianceOrder
   let norm := normalized.1
   let dnorm := Normalization.rowDifferential tangent norm normalized.2
 

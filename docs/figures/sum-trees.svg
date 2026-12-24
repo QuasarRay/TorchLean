@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="890" height="398" viewBox="0 0 890 398" font-family="Liberation Sans, Arial, Helvetica, sans-serif">
+<title>The left fold and the CUDA tree of a sum of eight entries</title>
+<defs><marker id="tip" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path fill="#898781" d="M0 0L10 5L0 10Z"/></marker></defs>
+<rect width="890" height="398" fill="#fcfcfb"/>
+<text x="50" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₀</text>
+<text x="100" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₁</text>
+<text x="150" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₂</text>
+<text x="200" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₃</text>
+<text x="250" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₄</text>
+<text x="300" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₅</text>
+<text x="350" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₆</text>
+<text x="400" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₇</text>
+<text x="500" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₀</text>
+<text x="550" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₄</text>
+<text x="600" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₂</text>
+<text x="650" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₆</text>
+<text x="700" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₁</text>
+<text x="750" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₅</text>
+<text x="800" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₃</text>
+<text x="850" y="324" font-size="15" fill="#52514e" font-weight="400" text-anchor="middle">x₇</text>
+<path d="M50 300L75 268" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M100 300L75 268" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M75 268L117 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M150 300L117 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M117 236L159 204" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M200 300L159 204" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M159 204L201 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M250 300L201 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M201 172L243 140" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M300 300L243 140" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M243 140L285 108" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M350 300L285 108" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M285 108L327 76" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M400 300L327 76" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M500 300L525.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M550 300L525.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M600 300L625.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M650 300L625.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M700 300L725.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M750 300L725.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M800 300L825.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M850 300L825.0 236" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M525.0 236L575.0 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M625.0 236L575.0 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M725.0 236L775.0 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M825.0 236L775.0 172" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M575.0 172L675.0 108" stroke="#c3c2b7" stroke-width="2"/>
+<path d="M775.0 172L675.0 108" stroke="#c3c2b7" stroke-width="2"/>
+<circle cx="75" cy="268" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="117" cy="236" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="159" cy="204" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="201" cy="172" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="243" cy="140" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="285" cy="108" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="327" cy="76" r="6.5" fill="#eb6834" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="525.0" cy="236" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="625.0" cy="236" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="725.0" cy="236" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="825.0" cy="236" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="575.0" cy="172" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="775.0" cy="172" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<circle cx="675.0" cy="108" r="6.5" fill="#2a78d6" stroke="#fcfcfb" stroke-width="2"/>
+<text x="30" y="32" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="start">Left fold</text>
+<text x="30" y="54" font-size="14" fill="#52514e" font-weight="400" text-anchor="start">one addition after another</text>
+<text x="480" y="32" font-size="18" fill="#0b0b0b" font-weight="700" text-anchor="start">CUDA tree</text>
+<text x="480" y="54" font-size="14" fill="#52514e" font-weight="400" text-anchor="start">lanes added in pairs, at the same time</text>
+<text x="30" y="358" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="start">8 entries: depth 7</text>
+<text x="30" y="380" font-size="15" fill="#52514e" font-weight="400" text-anchor="start">4,099 entries: depth 4,098</text>
+<text x="480" y="358" font-size="15" fill="#0b0b0b" font-weight="700" text-anchor="start">8 entries: depth 3</text>
+<text x="480" y="380" font-size="15" fill="#52514e" font-weight="400" text-anchor="start">4,099 entries: depth 13</text>
+</svg>

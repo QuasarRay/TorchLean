@@ -8,7 +8,7 @@ module
 
 public import TorchLean.NN.Functional
 public import TorchLean.NN.Op.Select
-public import TorchLean.NN.Ops.Pure
+public import TorchLean.NN.Program.Ops.Pure
 
 /-!
 # Message passing along an edge list

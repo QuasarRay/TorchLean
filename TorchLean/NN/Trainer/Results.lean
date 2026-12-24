@@ -127,7 +127,7 @@ opaque state {σ τ : Shape} {indices : Option Nat}
 Save the trained state with `Checkpoint.State.save`.
 
 Restore it with `Session.load` on a session in the same scalar, which for typed state means a
-session opened with `trainer.open (.cpu α)`.
+session opened with `trainer.open α`.
 -/
 opaque save {σ τ : Shape} {indices : Option Nat}
     (result : TrainedModel σ τ α indices) (path : System.FilePath) : IO Unit :=

@@ -6,7 +6,7 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 public import TorchLean.Tensor.Layers.Linear
 
 /-! # Shape-checked decoding of exact rational parameters
@@ -54,6 +54,7 @@ def layerOfJson {Chain : Nat → Nat → Type}
     Except String (Σ m : Nat, Chain n m) := do
   match ← (← j.getObjVal? "kind").getStr? with
   | "linear" =>
+      TorchLean.Json.checkKeys "linear layer" ["kind", "weights", "bias"] j
       let ⟨m, layer⟩ ← decodeLinear n j
       return ⟨m, ← linear layer⟩
   | "relu" => return ⟨n, ← relu n j⟩

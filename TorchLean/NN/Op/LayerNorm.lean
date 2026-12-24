@@ -13,6 +13,7 @@ public import TorchLean.Tensor.Op.Table
 public import TorchLean.Tensor.Euclidean
 public import Mathlib.Analysis.InnerProductSpace.Adjoint
 public import Mathlib.Analysis.InnerProductSpace.ProdL2
+public import TorchLean.NN.IR.Order
 
 /-!
 # The derivative of layer normalization in its input, scale and bias
@@ -105,31 +106,45 @@ open Tensor LayerNorm
 
 /-- With a fixed positive epsilon and normalized axes with entries, the forward of `Op.layerNorm` is
 differentiable in its input, scale and bias on their L2 product, and its backward is the adjoint of
-that derivative, at every leading and normalized shape, the empty leading ones included. -/
+that derivative, at every leading and normalized shape, the empty leading ones included. It holds in
+every order of the sums of `Op.layerNorm`, since over `ℝ` each has the left fold's rule
+(`Op.rule?_real`). -/
 @[op_cert TorchLean.Op.layerNorm derivative 0 1 2]
 theorem layerNorm_prod_backward_eq_adjoint {seqLen embedDim : Nat} (hEmbed : embedDim > 0)
     {lead normalized x : Shape} (hlead : seqLen = lead.size)
     (hnormalized : embedDim = normalized.size) (hx : x = lead ++ normalized) (input : Tensor ℝ x)
     (gamma beta : Tensor ℝ normalized)
-    (epsilon : Tensor ℝ []) (hε : 0 < epsilon.item) (δ : Tensor ℝ x) :
+    (epsilon : Tensor ℝ []) (hε : 0 < epsilon.item) (δ : Tensor ℝ x)
+    (meanOrder varianceOrder : Tensor.ReduceOrder := .leftFold) :
     DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ x ×
           WithLp 2 (Tensor ℝ normalized × Tensor ℝ normalized)) =>
-        (((Op.layerNorm hlead hnormalized hx).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.layerNorm hlead hnormalized hx (mean := meanOrder) (variance := varianceOrder)).rule?
+            (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd, epsilon, ())).1)
       (WithLp.toLp 2 (input, WithLp.toLp 2 (gamma, beta))) ∧
     WithLp.toLp 2
-        ((((Op.layerNorm hlead hnormalized hx).rule? (α := ℝ) |>.get rfl).backward
+        ((((Op.layerNorm hlead hnormalized hx (mean := meanOrder)
+            (variance := varianceOrder)).rule? (α := ℝ) |>.get rfl).backward
           (input, gamma, beta, epsilon, ()) (δ, ())).1,
         WithLp.toLp 2
-          ((((Op.layerNorm hlead hnormalized hx).rule? (α := ℝ) |>.get rfl).backward
+          ((((Op.layerNorm hlead hnormalized hx (mean := meanOrder)
+              (variance := varianceOrder)).rule? (α := ℝ) |>.get rfl).backward
             (input, gamma, beta, epsilon, ()) (δ, ())).2.1,
-          (((Op.layerNorm hlead hnormalized hx).rule? (α := ℝ) |>.get rfl).backward
+          (((Op.layerNorm hlead hnormalized hx (mean := meanOrder)
+              (variance := varianceOrder)).rule? (α := ℝ) |>.get rfl).backward
             (input, gamma, beta, epsilon, ()) (δ, ())).2.2.1)) =
       (fderiv ℝ (fun p : WithLp 2 (Tensor ℝ x ×
           WithLp 2 (Tensor ℝ normalized × Tensor ℝ normalized)) =>
-        (((Op.layerNorm hlead hnormalized hx).rule? (α := ℝ) |>.get rfl).forward
+        (((Op.layerNorm hlead hnormalized hx (mean := meanOrder) (variance := varianceOrder)).rule?
+            (α := ℝ) |>.get rfl).forward
           (p.fst, p.snd.fst, p.snd.snd, epsilon, ())).1)
         (WithLp.toLp 2 (input, WithLp.toLp 2 (gamma, beta)))).adjoint δ := by
+  have e : (Op.layerNorm hlead hnormalized hx (mean := meanOrder)
+      (variance := varianceOrder)).rule? (α := ℝ) = (Op.layerNorm hlead hnormalized hx).rule? (α :=
+          ℝ) :=
+    Op.rule?_real (op := Op.layerNorm hlead hnormalized hx (mean := meanOrder)
+        (variance := varianceOrder)) (.inl rfl)
+  simp only [e]
   have hs : x.size = Shape.size [seqLen, embedDim] := Shape.size_eq_of_append hlead hnormalized hx
   have hp : normalized.size = Shape.size [embedDim] := Shape.size_eq_vector hnormalized
   let pack := (LinearIsometryEquiv.withLpProdCongr 2 (reshapeₗᵢ [seqLen, embedDim] hs)

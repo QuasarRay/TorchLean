@@ -10,6 +10,7 @@ public import TorchLean.NN.RL.MDP
 public import TorchLean.NN.RL.ValueLearning
 public import TorchLean.Tensor.Operations
 public import TorchLean.Tensor.Random
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Tabular Reinforcement Learning
@@ -265,3 +266,6 @@ def train (mdp : MDP α (Fin n) (Fin m) (Fin n)) (rule : Rule) (config : Config 
 end Tabular
 end RL
 end TorchLean
+
+plain_options TorchLean.RL.Tabular.Rule
+plain_options TorchLean.RL.Tabular.State

@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Verify.Camera
-public import TorchLean.Verify.JSON
+public import TorchLean.Verify.Certificate.JSON
 
 /-!
 # Camera box certificates from JSON
@@ -36,7 +36,8 @@ which must be positive and match the number of triples in `corners3d`.
 def certFormat : String := "torchlean.camera.box3d.v2"
 
 /--
-Parse a certificate, rejecting a wrong `format`, malformed tensor dimensions and non-finite values.
+Parse a certificate, rejecting a wrong `format`, an unknown field, malformed tensor dimensions and
+non-finite values. The producer's `source` and `metadata` are not read.
 
 The artifact must declare a positive `point_count` with `corners3d.size = 3 * point_count`. An
 artifact with no points is rejected, since every pointwise condition would hold vacuously.
@@ -46,6 +47,8 @@ def parseJsonCert (j : Lean.Json) : IO (BoxCameraCert Float) := do
   let format ← IO.ofExcept <|
     Json.field "top-level" "format" o >>= Json.string "top-level.format"
   IO.ofExcept <| Json.expectFormat format certFormat
+  IO.ofExcept <| Json.checkKeys "top-level" ["format", "point_count", "image_width", "image_height",
+    "tol", "camera_P", "corners3d", "bbox2d", "source", "metadata"] j
   let pointCount ← match o.get? "point_count" with
     | some count =>
         IO.ofExcept <|

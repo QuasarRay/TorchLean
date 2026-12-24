@@ -121,7 +121,7 @@ def ruleTangent {ins outs : List Port} (op : Op ins outs)
       | some v =>
           let (b, r) := b.input (k + 1 + values.size) v.1
           (b, refs ++ [some r], values.push [some v])
-  match IR.Tangent.rule ({ builder := b, payload := {} } : IR.Tangent.State α) ⟨k, 0⟩
+  match IR.Tangent.rule ({ builder := b, base := {} } : IR.Tangent.State α) ⟨k, 0⟩
       ⟨ins, outs, op⟩ xRefs dRefs with
   | .error e => pure (.error e)
   | .ok (_, none) => pure (.ok none)

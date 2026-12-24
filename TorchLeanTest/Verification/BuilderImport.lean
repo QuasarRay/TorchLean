@@ -286,7 +286,7 @@ def checkTangentConstants : IO Unit := do
   -- The broadcast scalars are the tanh rule's `1`.
   let scalars := (List.range G.nodes.size).filterMap fun i =>
     match (G.nodes[i]? : Option IR.Node) with
-    | some (.op ⟨_, _, .broadcast _ _⟩ refs) =>
+    | some (.op ⟨_, _, .broadcast _ _ .scalar⟩ refs) =>
         refs.toList.head?.bind fun r => (Q.const? r.node).bind entries
     | _ => none
   unless scalars == [#[1]] do

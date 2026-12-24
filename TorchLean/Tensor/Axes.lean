@@ -458,7 +458,7 @@ def valueAt {r : Nat} : List (Fin r) → List Nat → Nat → Fin r → Nat
   | _, _, default, _ => default
 
 /-- An axis that is not listed takes the default value. -/
-theorem valueAt_of_not_mem {r : Nat} {dims : List (Fin r)} {a : Fin r} (h : a ∉ dims)
+theorem valueAt_of_notMem {r : Nat} {dims : List (Fin r)} {a : Fin r} (h : a ∉ dims)
     (values : List Nat) (default : Nat) : valueAt dims values default a = default := by
   induction dims generalizing values with
   | nil => rfl
@@ -514,7 +514,7 @@ takes the default. -/
 theorem valueAt_of_map_val_eq_zero (hd : dims'.map Fin.val = dims.map fun a => a.val + 1)
     (values : List Nat) (default : Nat) {a : Fin r'} (ha : a.val = 0) :
     valueAt dims' values default a = default := by
-  refine valueAt_of_not_mem (fun hm => ?_) values default
+  refine valueAt_of_notMem (fun hm => ?_) values default
   have : a.val ∈ dims'.map Fin.val := List.mem_map_of_mem hm
   rw [hd, List.mem_map] at this
   obtain ⟨b, _, hb⟩ := this

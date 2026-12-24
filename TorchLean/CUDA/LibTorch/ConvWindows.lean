@@ -8,6 +8,7 @@ module
 
 public import TorchLean.CUDA.LibTorch.Kernels
 public import TorchLean.Tensor.Window
+import TorchLean.Tensor.Trust
 
 /-!
 # A convolution as matrix products of its windows
@@ -37,7 +38,7 @@ fixed), and a caller that computes a product in pieces gets the same bits: by ou
 continuing a partial sum over the output features with a start value from a multiple of 32 features
 on (`FloatLib.Numerics.BlockedDot.kernelEntry_continue`; a cut elsewhere changes the blocks and the
 bits). An entry of a group's product in `ConvWindows.forward` is then the entry of
-`TorchLean.Tensor.conv` in the schedule `.reproducible FMA.fma`
+`TorchLean.Tensor.conv` in the schedule `Tensor.ConvSchedule.reproducible FMA.fma`
 (`TorchLean.Tensor.conv_reproducible_apply`), which over a commutative semiring is the convolution
 in the left fold (`TorchLean.Tensor.conv_reproducible_eq`); that the device computes it is tested,
 not proved. `Op.conv`'s CUDA entry records this convolution when `LibTorch.setReproducibleConv`
@@ -58,7 +59,8 @@ an output position holds the group's input features under the kernel there, in t
 row-major order, and zeros at the padding. Every entry is a copy; no arithmetic runs. Without output
 positions, batch elements or input features the buffer is empty; the number of output features does
 not enter. The windows and the padded input must each have fewer than `2 ^ 32` entries. -/
-@[never_extract, extern "torchlean_cuda_buffer_conv_windows"]
+@[never_extract, extern "torchlean_cuda_buffer_conv_windows",
+  trusted device LibTorch.ConvWindows.forward]
 opaque Buffer.convWindows (input : @& Buffer)
     (inputShape kernelShape stride padLow padHigh dilation : @& Array Nat)
     (groups : UInt32) : IO Buffer
@@ -68,7 +70,7 @@ entry's cotangent is added to the input entry it copies, the kernel offsets one 
 row-major order onto zeros, so an input entry adds its terms in the order of the kernel offsets
 that reach it. Cotangents of padding entries are dropped. With an empty cotangent the result is
 zeros. A size the native boundary rejects stops the process, as for every pure primitive. -/
-@[never_extract, extern "torchlean_cuda_buffer_conv_windows_bwd"]
+@[never_extract, extern "torchlean_cuda_buffer_conv_windows_bwd", trusted device Op.conv]
 opaque Buffer.convWindowsBackward (cotangent : @& Buffer)
     (inputShape kernelShape stride padLow padHigh dilation : @& Array Nat)
     (groups : UInt32) : Buffer
@@ -156,7 +158,7 @@ def forward (w : ConvWindows) (product : Nat → Buffer → Buffer) (windows bia
     else Buffer.swapAdjacentAtDepth grouped #[w.groups, w.batch, w.positions, w.features] 0
   let laidOut :=
     Buffer.swapAdjacentAtDepth byBatch #[w.batch, w.groups, w.positions, w.features] 2
-  Buffer.add laidOut (Buffer.broadcastTo bias #[w.groups * w.features] w.outputShape #[0, 1, 0])
+  Buffer.broadcastBinary .add laidOut bias #[w.groups * w.features] w.outputShape #[0, 1, 0]
 
 /-- The output cotangent `(N, O, positions)` by output feature: `(O, N, positions)`, the rows of
 the left factor of the kernel's cotangent. -/

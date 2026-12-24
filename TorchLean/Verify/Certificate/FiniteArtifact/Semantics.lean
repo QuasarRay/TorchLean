@@ -67,13 +67,6 @@ private theorem exactPayload_const_of_decode {P : IR.Payload (ExecFloat.Binary 8
     next => contradiction
   next => contradiction
 
-/-- A constant node at the value port of `s` returns the real evaluator's constant at its id. -/
-private theorem eval_const {P : IR.Payload ℝ} {inputs : List (ErasedValue ℝ)}
-    {earlier : Array (List (ErasedValue ℝ))} {id : Nat} {s : Shape} {t : Tensor ℝ s}
-    (h : P.const? id = some ⟨.value s, t⟩) :
-    (IR.Node.const (.value s)).eval P inputs earlier id = .ok [⟨.value s, t⟩] := by
-  simp [IR.Node.eval, h, Port.read_self, pure, Except.pure, bind, Except.bind]
-
 /-- The real value of a decoded node `k` at the input `x`: its program evaluated at `x`, or the
 exact value of its constant. -/
 noncomputable def Known.value {n : Nat} (x : Tensor ℝ [n]) : Known n → ErasedValue ℝ
@@ -174,7 +167,7 @@ private theorem decodeNode_eval (P : IR.Payload (ExecFloat.Binary 8 23)) {n : Na
       next hv =>
         subst hv
         obtain ⟨q, hq, rfl⟩ := Option.map_eq_some_iff.mp hk
-        exact ⟨eval_const (exactPayload_const_of_decode hq), trivial⟩
+        exact ⟨IR.Node.eval_const (exactPayload_const_of_decode hq), trivial⟩
       next => contradiction
   | op o refs =>
       obtain ⟨refs⟩ := refs

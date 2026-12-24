@@ -34,7 +34,7 @@ Its architecture as an executable `nn.Sequential` is the two-layer chain
 `Autoencoder.forwardState_sequential` (`TorchLean/NN/Models/Autoencoder/Sequential.lean`) proves
 that it evaluates at `MLP.state m.encoder m.decoder` to `m.forward`, for every scalar type and
 activation kind.
-`nn.Generative.autoencoder` (`TorchLean/NN/Models/Generative.lean`) builds a different
+`nn.Generative.autoencoder` (`TorchLeanExamples/Zoo/Generative.lean`) builds a different
 architecture, `x -> hidden -> latent -> hidden -> reconstruction`, with ReLU after the decoder's
 hidden layer as well.
 -/

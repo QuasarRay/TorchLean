@@ -32,7 +32,7 @@ clamp changes no result: the value is the directed rounding of the exact rationa
 format, `toEReal_convertDecimalText_down_le` and `le_toEReal_convertDecimalText_up` bound the
 decimal from below and from above, and FloatLib's `Model.toReal_convertDecimalText_nearest` gives
 the nearest rounding of a finite result.
-`TorchLeanTest.Verification.CertificatePreconditions.signedDecimals` checks binary32 in all six
+The private test suite checks binary32 in all six
 modes: `1e39` and `1e100000` give `0x7F7FFFFF` down and toward zero and `+∞` in the other four,
 and `1e-50` gives the smallest subnormal up and away and `+0` in the rest.
 

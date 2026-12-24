@@ -53,7 +53,7 @@ The conventions:
 `render` gives, for every convention and family, the groups, slots, steps, kept and zero slots and
 mirrors of the checkpoints' layouts, Hugging Face's prefix-free and `gamma`/`beta` names included,
 and ignores, in every convention, the derived buffers and tied aliases of each architecture. The
-maps are checked on values and against the frameworks (`TorchLeanTest.Interop.Safetensors`), not
+maps are checked on values and against the frameworks (in the private test suite), not
 proved.
 -/
 

@@ -11,6 +11,7 @@ public import TorchLean.Tensor.Random
 public import TorchLean.Tensor.Constructors
 public import TorchLean.Tensor.Literal
 public import FloatLib.Floats.Formats.IEEE754.Native.Roundoff
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Deterministic parameter initialization
@@ -143,11 +144,15 @@ Both operands are exactly representable in binary64, so the quotient is the frac
 rounded once, which is `Random.sampleUnit d (2^32)` (`sampleAt.unit_eq_randomSampleUnit`). The
 normal scheme's standard draw `sampleAt.normal` takes its two uniforms the same way and is
 `Random.normalScalar` at `Float` for every key and index (`sampleAt.normal_eq`). So no scheme forms
-a rational per sample. -/
+a rational per sample.
+
+The draws come from the stream's key `Random.keyOf seed 0`, held with its equation as `limit` is,
+and `tensor` builds it once. Computed for every sample it took most of the time at a seed of `2^63`
+or more, a big number in compiled code that `keyOf` reduces into `UInt64`. -/
 def sampleAt (sch : Scheme) (seed idx : Nat)
-    (limit : {limit : Float // limit = sch.limit} := ⟨sch.limit, rfl⟩) : Float :=
-  let key := Random.keyOf seed 0
-  let unit := sampleAt.unit (Random.sampleNat key idx drawCount)
+    (limit : {limit : Float // limit = sch.limit} := ⟨sch.limit, rfl⟩)
+    (key : {key : UInt64 // key = Random.keyOf seed 0} := ⟨Random.keyOf seed 0, rfl⟩) : Float :=
+  let unit := sampleAt.unit (Random.sampleNat key.val idx drawCount)
   match sch with
   | .zeros => 0.0
   | .ones => 1.0
@@ -156,7 +161,7 @@ def sampleAt (sch : Scheme) (seed idx : Nat)
       if width.isFinite || !(lo.isFinite && hi.isFinite) then lo + unit * width
       else (1.0 - unit) * lo + unit * hi
   | .normal mean std =>
-      mean + std * sampleAt.normal key idx
+      mean + std * sampleAt.normal key.val idx
   | .xavierUniform _ _ | .kaimingUniform _ =>
       (-limit.val) + unit * (2.0 * limit.val)
 where
@@ -175,11 +180,11 @@ where
 section Unit
 
 /-- The unit of a draw `d < 2^32` is `Random.sampleUnit d (2^32)`, the fraction `d / 2^32` rounded
-once to binary64 (`Numeric.HostFloat.unitDraw_eq`). -/
+once to binary64 (`Numeric.HostFloat.unitDraw_float`). -/
 theorem sampleAt.unit_eq_randomSampleUnit {d : Nat} (hd : d < 2 ^ 32) :
     sampleAt.unit d = Random.sampleUnit d (2 ^ 32) := by
   show Numeric.HostFloat.unitDraw d = _
-  simpa [Random.sampleUnit] using Numeric.HostFloat.unitDraw_eq hd
+  simpa [Random.sampleUnit] using Numeric.HostFloat.unitDraw_float hd
 
 /-- The standard normal draw of the normal scheme is `Random.normalScalar` at `Float`, for every
 key and index: both uniforms are draws below `2^32`, whose units are their `Random.sampleUnit`
@@ -198,12 +203,18 @@ end Unit
 /--
 Build a tensor from `scheme` in row-major order: flat index `i` receives
 `ofFloat (sampleAt scheme seed i)`. The element type and the shape are normally inferred
-from the expected tensor type.
+from the expected tensor type. The bound and the key are computed once for all the samples, and a
+large tensor's samples in tasks (`Tensor.ofFlatFnTasks`), since each reads the stream at its own
+index.
 -/
 def tensor {α : Type} [TorchLean.Storage α] [FromFloat α] {shape : Shape}
     (scheme : Scheme) (seed : Nat := 0) : Tensor α shape :=
   let limit : {limit : Float // limit = scheme.limit} := ⟨scheme.limit, rfl⟩
-  Tensor.ofFlatFn fun i => ofFloat (sampleAt scheme seed i.val (limit := limit))
+  let key : {key : UInt64 // key = Random.keyOf seed 0} := ⟨Random.keyOf seed 0, rfl⟩
+  -- A sample takes about as long as 64 scalar steps.
+  Tensor.ofFlatFnTasks 64 fun i => ofFloat (sampleAt scheme seed i.val limit key)
 
 end Init
 end TorchLean
+
+plain_options TorchLean.Init.Scheme

@@ -12,6 +12,7 @@ public import TorchLean.Tensor.Layers.Normalization.BatchNorm
 public import TorchLean.Tensor.Layers.Normalization.LayerNorm
 public import TorchLean.Tensor.Layers.Normalization.RMSNorm
 public import TorchLean.Tensor.Reduce.Axes
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # Layer, RMS, batch and group normalization over any axes
@@ -49,14 +50,14 @@ scale, the result is `x / sqrt (mean x^2 + epsilon) * gamma`, as in PyTorch's `F
 along the channel axis `dim`. With `.batch` they are the mean and the population variance over every
 other axis. That variance is the mean of the squared centered entries after their division by
 `Tensor.normalizationScale`, so that, as in `groupNorm`, no unscaled square is summed. With
-`.running mean var` they are supplied, as at inference. A variance plus epsilon that overflows is
-quartered before its root (`BatchNorm.runningStd`), and an entry less its mean that overflows is
-recomputed from halved inputs (`BatchNorm.runningNormalized`). With `.batch` a channel whose sum
-or centered entries overflow falls back as in `layerNorm`. `layerNorm`, `batchNorm` with `.batch`
-and `groupNorm` are one normalization of the fibers over some axes,
+`BatchNorm.Stats.running mean var` they are supplied, as at inference. A variance plus epsilon that
+overflows is quartered before its root (`BatchNorm.runningStd`), and an entry less its mean that
+overflows is recomputed from halved inputs (`BatchNorm.runningNormalized`). With `.batch` a channel
+whose sum or centered entries overflow falls back as in `layerNorm`. `layerNorm`, `batchNorm` with
+`.batch` and `groupNorm` are one normalization of the fibers over some axes,
 `Normalization.normalizedFibers`, which takes the two-pass variance of the scaled fiber for
-`layerNorm` and the mean of its squares for the other two, with the scale and bias on the
-normalized axes, on the channel axis or on the two axes of a group's channels.
+`layerNorm` and the mean of its squares for the other two, with the scale and bias on the normalized
+axes, on the channel axis or on the two axes of a group's channels.
 
 `groupNorm x dim groups gamma beta hGroups epsilon order` splits the channels along `dim` into
 `groups` contiguous groups of `k = s.extent dim / groups` channels, and normalizes the fibers over
@@ -75,34 +76,35 @@ Every sum of a statistic adds in `order` (`Tensor.ReduceOrder`), by default the 
 replays a loop that adds in row-major order. A left fold stalls in a narrow format once its partial
 sum outgrows the entries: in binary16 the left fold of `4096` ones is `2048`, so `rmsNorm` of that
 fiber gives `1.4140625`, where at `.pairwise` the sum is exact and gives `1`. The rounding error of
-a pairwise sum of `n` entries grows with the depth `⌈log₂ (n + 1)⌉` of its tree rather than with
-`n`. Under an associative and commutative addition, as over `ℝ`, every order that covers the fiber
-computes the left fold (`layerNorm_eq_leftFold`, `rmsNorm_eq_leftFold`, `batchNorm_eq_leftFold`,
-`groupNorm_eq_leftFold`). The largest magnitudes of the scales are folds of the IEEE maximum, which
-is exact, in index order. The reverse and tangent rules `LayerNorm.backward`, `LayerNorm.jvp`,
-`BatchNorm.backward` and `BatchNorm.jvp` take the order too and recompute their statistics in it.
+a pairwise sum of `n` entries grows with the depth `⌈log₂ n⌉` of its tree over the entries rather
+than with `n`. Under an associative and commutative addition, as over `ℝ`, every order that covers
+the fiber computes the left fold (`layerNorm_eq_leftFold`, `rmsNorm_eq_leftFold`,
+`batchNorm_eq_leftFold`, `groupNorm_eq_leftFold`). The largest magnitudes of the scales are folds of
+the IEEE maximum, which is exact, in index order. The reverse and tangent rules
+`LayerNorm.backward`, `LayerNorm.jvp`, `BatchNorm.backward` and `BatchNorm.jvp` take the order too
+and recompute their statistics in it.
 
 `TorchLean.BatchNorm.runningBackward` is the reverse rule of `batchNorm` with running statistics,
 which it holds fixed together with epsilon. Its input gradient divides by the forward's denominator
 `BatchNorm.runningStd`, and its scale gradient reads the forward's `BatchNorm.runningNormalized`.
 
-`layerNorm` follows Ba, Kiros and Hinton, "Layer Normalization" (2016, arXiv:1607.06450), with
-the statistics of eq. (3) in Sec. 3 and the gain and bias of eq. (4) in Sec. 3.1. `rmsNorm` is
-eq. (4) of Zhang and Sennrich, "Root Mean Square Layer Normalization" (NeurIPS 2019,
-arXiv:1910.07467), Sec. 4. We typed both in by hand. None of these equations has an epsilon, and
-ours sits where torch's does. `batchNorm` with `.batch` is Algorithm 1 of Ioffe and Szegedy,
-"Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift"
-(2015, arXiv:1502.03167), and `groupNorm` is Wu and He's eqs. (1), (2) and (6) over the sets of
-their eq. (7). Every variance divides by the count, the biased estimate that the forward passes of
-`torch.nn.LayerNorm`, `torch.nn.BatchNorm2d` and `torch.nn.GroupNorm` (PyTorch 2.8 docs) use too.
-The default `normalizationEpsilon` is `1e-5`, torch's `eps` for those three. `torch.nn.RMSNorm`
-defaults to `torch.finfo(x.dtype).eps`, `2^-23` in binary32, so a caller matching it passes that.
-With `.running mean var` the result is step 11 of Ioffe and Szegedy's Algorithm 2 over `ℝ`, and
-`batchNorm` never updates the statistics (torch's training mode does, at `momentum=0.1` by
-default). Every denominator, with either statistics and in each normalization, is the root of
-the sum as it stands, as in torch: NaN where the sum is below zero or NaN in IEEE formats, and over
-`ℝ` the root `0` below zero. An IEEE running variance plus epsilon that overflows is quartered
-before its root (`BatchNorm.runningStd`).
+`layerNorm` follows Ba, Kiros and Hinton, "Layer Normalization" (2016, arXiv:1607.06450), with the
+statistics of eq. (3) in Sec. 3 and the gain and bias of eq. (4) in Sec. 3.1. `rmsNorm` is eq. (4)
+of Zhang and Sennrich, "Root Mean Square Layer Normalization" (NeurIPS 2019, arXiv:1910.07467), Sec.
+4. We typed both in by hand. None of these equations has an epsilon, and ours sits where torch's
+does. `batchNorm` with `.batch` is Algorithm 1 of Ioffe and Szegedy, "Batch Normalization:
+Accelerating Deep Network Training by Reducing Internal Covariate Shift" (2015, arXiv:1502.03167),
+and `groupNorm` is Wu and He's eqs. (1), (2) and (6) over the sets of their eq. (7). Every variance
+divides by the count, the biased estimate that the forward passes of `torch.nn.LayerNorm`,
+`torch.nn.BatchNorm2d` and `torch.nn.GroupNorm` (PyTorch 2.8 docs) use too. The default
+`normalizationEpsilon` is `1e-5`, torch's `eps` for those three. `torch.nn.RMSNorm` defaults to
+`torch.finfo(x.dtype).eps`, `2^-23` in binary32, so a caller matching it passes that. With
+`BatchNorm.Stats.running mean var` the result is step 11 of Ioffe and Szegedy's Algorithm 2 over
+`ℝ`, and `batchNorm` never updates the statistics (torch's training mode does, at `momentum=0.1` by
+default). Every denominator, with either statistics and in each normalization, is the root of the
+sum as it stands, as in torch: NaN where the sum is below zero or NaN in IEEE formats, and over `ℝ`
+the root `0` below zero. An IEEE running variance plus epsilon that overflows is quartered before
+its root (`BatchNorm.runningStd`).
 
 The Python importer builds group norm, and batch norm over batch statistics, from moments.
 
@@ -136,7 +138,8 @@ variable {α : Type} [Storage α] [Context α] {s : Shape}
 broadcast to `s` along `gammaDims` and `betaDims`. Each entry less the mean of its fiber is
 divided by `scale = normalizationScale` of the centered fiber (gradient stopped), then by
 `sqrt (v + epsilon / scale / scale)` for the mean `v` of the squared scaled fiber, which is
-recentered first when `recenter` (its two-pass population variance), every sum in `order`. The
+recentered first when `recenter` (its two-pass population variance), the mean's sums in `order` and
+the variance's in `varianceOrder`, which is `order` unless it is given. The
 scale is not finite where a centered entry or `epsilon` is not finite, as where the fiber's sum or a
 centered entry overflows, and every normalized entry of such a fiber is NaN. There a normalized
 entry is replaced by the entry of the same computation on `x` divided by
@@ -161,7 +164,8 @@ def Normalization.normalizedFibers {sGamma sBeta : Shape} (x : Tensor α s)
     (dims : List (Fin s.rank)) (recenter : Bool) (gamma : Tensor α sGamma) (beta : Tensor α sBeta)
     {gammaDims : Fin sGamma.rank → Fin s.rank} (hGamma : sGamma.BroadcastDims s gammaDims)
     {betaDims : Fin sBeta.rank → Fin s.rank} (hBeta : sBeta.BroadcastDims s betaDims)
-    (epsilon : α) (order : Tensor.ReduceOrder) : Tensor α s :=
+    (epsilon : α) (order : Tensor.ReduceOrder) (varianceOrder : Tensor.ReduceOrder := order) :
+    Tensor α s :=
   let n := Shape.size (s.selectAxes dims)
   let spread := fun t : Tensor α (s.eraseAxes dims) =>
     Tensor.broadcast t s (s.keptAxis dims) (s.broadcastDims_eraseAxes dims)
@@ -173,9 +177,10 @@ def Normalization.normalizedFibers {sGamma sBeta : Shape} (x : Tensor α s)
       (scale stabilizer : Tensor α (s.reduce dims false)) =>
     let scaled := centered / spread scale
     let variance : Tensor α (s.reduce dims false) :=
-      if recenter then Tensor.var scaled dims false (correction := 0) order (rescale := false)
+      if recenter then
+        Tensor.var scaled dims false (correction := 0) varianceOrder (rescale := false)
       else Tensor.map (Algebraic.divNat · (if n = 0 then 1 else n))
-        (Tensor.reduce .sum (scaled * scaled) dims false (order := order))
+        (Tensor.reduce .sum (scaled * scaled) dims false (order := varianceOrder))
     scaled / Tensor.broadcast (Tensor.sqrt (variance + stabilizer)) s (s.keptAxis dims)
       (s.broadcastDims_eraseAxes dims)
   let centered := center x
@@ -196,14 +201,16 @@ def Normalization.normalizedFibers {sGamma sBeta : Shape} (x : Tensor α s)
 /-- Layer normalization of `x` over the axes `dims`: each entry less the mean of its fiber, divided
 by `scale = normalizationScale` of the centered fiber (gradient stopped), then by
 `sqrt (v + epsilon / scale / scale)` for the population variance `v` of the scaled fiber, then
-scaled by `gamma` and shifted by `beta` along `dims`, every sum in `order`, with the fallback of
+scaled by `gamma` and shifted by `beta` along `dims`, the mean's sums in `order` and the variance's
+in `varianceOrder` (`order` unless it is given), with the fallback of
 `Normalization.normalizedFibers` in a fiber whose scale is not finite: binary64 `[2^1023, 2^1023]`
 gives `0`s. -/
 def Tensor.layerNorm (x : Tensor α s) (dims : List (Fin s.rank))
     (gamma beta : Tensor α (s.selectAxes dims)) (epsilon : α := TorchLean.normalizationEpsilon)
-    (order : Tensor.ReduceOrder := .leftFold) : Tensor α s :=
+    (order : Tensor.ReduceOrder := .leftFold) (varianceOrder : Tensor.ReduceOrder := order) :
+    Tensor α s :=
   Normalization.normalizedFibers x dims true gamma beta (s.broadcastDims_selectAxes dims)
-    (s.broadcastDims_selectAxes dims) epsilon order
+    (s.broadcastDims_selectAxes dims) epsilon order varianceOrder
 
 /-- RMS normalization of `x` over the axes `dims`: each fiber divided by its root mean square as
 `Normalization.rmsFibers` divides it, by `scale = maximum (maxAbs fiber) (sqrt |epsilon|)` (IEEE
@@ -259,18 +266,19 @@ mean is divided by `scale = normalizationScale` of the centered channel (gradien
 `sqrt (m + epsilon / scale / scale)` for the mean `m` of its squared scaled entries. An entry
 that is not finite in a channel whose scale is not finite is computed again on the channel divided
 by a power of two, the same fallback, and that entry can still be nonfinite: a channel of 2048
-binary16 entries `2 ^ 15` at the least subnormal `epsilon` gives NaN. The sums of the batch
-statistics add in `order`. With `.running mean var` the entry less `mean` is divided by
+binary16 entries `2 ^ 15` at the least subnormal `epsilon` gives NaN. The sums of the batch mean
+add in `order` and those of the batch variance in `varianceOrder`, `order` unless it is given. With
+`BatchNorm.Stats.running mean var`, which sums nothing, the entry less `mean` is divided by
 `sqrt (var + epsilon)`, the root taken per channel and broadcast, with the fallbacks of
 `BatchNorm.runningStd` and `BatchNorm.runningNormalized`. -/
 def Tensor.batchNorm (x : Tensor α s) (dim : Fin s.rank) (gamma beta : Tensor α [s.extent dim])
     (stats : BatchNorm.Stats α (s.extent dim) := .batch)
-    (epsilon : α := TorchLean.normalizationEpsilon) (order : Tensor.ReduceOrder := .leftFold) :
-    Tensor α s :=
+    (epsilon : α := TorchLean.normalizationEpsilon) (order : Tensor.ReduceOrder := .leftFold)
+    (varianceOrder : Tensor.ReduceOrder := order) : Tensor α s :=
   match stats with
   | .batch =>
       Normalization.normalizedFibers x (s.otherAxes [dim]) false gamma beta
-        (s.broadcastDims_axis dim) (s.broadcastDims_axis dim) epsilon order
+        (s.broadcastDims_axis dim) (s.broadcastDims_axis dim) epsilon order varianceOrder
   | .running mean var =>
       let spread := fun t : Tensor α [s.extent dim] => broadcast t s _ (s.broadcastDims_axis dim)
       BatchNorm.runningNormalized x dim mean var epsilon * spread gamma + spread beta
@@ -330,7 +338,8 @@ the axes before and after `dim`, over its last two axes, with `gamma` and `beta`
 over its channels and every axis after `dim`, less their mean are divided by
 `scale = normalizationScale` of the centered group (gradient stopped), then by
 `sqrt (m + epsilon / scale / scale)` for the mean `m` of the squared scaled group, then scaled by
-`gamma` and shifted by `beta` per channel, every sum in `order`. An entry that is not finite in a
+`gamma` and shifted by `beta` per channel, the mean's sums in `order` and the variance's in
+`varianceOrder` (`order` unless it is given). An entry that is not finite in a
 group whose scale is not finite is computed again on the group divided by a power of two, the
 fallback of `normalizedFibers`, and can still be nonfinite: a group of 2048 binary16 entries
 `2 ^ 15` at the least subnormal `epsilon` gives NaN. With no axis before `dim` there is one batch
@@ -338,12 +347,13 @@ item, and with none after it, one position. A group has no
 entries only when `x` has none. -/
 def Tensor.groupNorm (x : Tensor α s) (dim : Fin s.rank) (groups : Nat)
     (gamma beta : Tensor α [s.extent dim]) (hGroups : groups ∣ s.extent dim)
-    (epsilon : α := TorchLean.normalizationEpsilon) (order : Tensor.ReduceOrder := .leftFold) :
-    Tensor α s :=
+    (epsilon : α := TorchLean.normalizationEpsilon) (order : Tensor.ReduceOrder := .leftFold)
+    (varianceOrder : Tensor.ReduceOrder := order) : Tensor α s :=
   reshape (Normalization.normalizedFibers (reshape x _ (s.size_groupedView dim hGroups))
       (s.groupAxes dim groups) false (reshape gamma _ (s.size_groupChannelAxes dim hGroups))
       (reshape beta _ (s.size_groupChannelAxes dim hGroups))
-      (Shape.broadcastDims_selectAxes _ _) (Shape.broadcastDims_selectAxes _ _) epsilon order) s
+      (Shape.broadcastDims_selectAxes _ _) (Shape.broadcastDims_selectAxes _ _) epsilon order
+      varianceOrder) s
     (s.size_groupedView dim hGroups).symm
 
 end TorchLean
@@ -392,9 +402,11 @@ the quotient is not finite and the scale is not finite either, the quotient is t
 computation on `value` and `xc` divided by `p = 2 ^ (Nat.log2 n + 2)`, with
 `r = sqrt |epsilon| / p`, the larger of `r` and the largest centered entry as the scale, and
 `(r / scale) ^ 2` with the sign of `epsilon` in place of the scaled `epsilon`, where that is finite
-(`Context.orFinite`). The sums add in `order`. -/
+(`Context.orFinite`). The mean's sums add in `order` and the variance's, the recentering mean
+included, in `varianceOrder`, which is `order` unless it is given. -/
 def normalizedEntry (n : Nat) (value : Fin n → α) (xc g b epsilon : α)
-    (order : ReduceOrder := .leftFold) (recenter : Bool := true) : α :=
+    (order : ReduceOrder := .leftFold) (recenter : Bool := true)
+    (varianceOrder : ReduceOrder := order) : α :=
   let meanOf := fun value : Fin n → α =>
     Algebraic.divNat (order.fold n (· + ·) 0 value) (if n = 0 then 1 else n)
   let scaleOf := fun (value : Fin n → α) (mean regularizer : α) =>
@@ -407,14 +419,14 @@ def normalizedEntry (n : Nat) (value : Fin n → α) (xc g b epsilon : α)
     Context.detach
       (Context.maximum largest (MathFunctions.sqrt (Max.max (Algebraic.abs regularizer) 0)))
   let entry := fun (value : Fin n → α) (xc mean scale stabilizer : α) =>
-    let scaledMean := Algebraic.divNat (order.fold n (· + ·) 0 fun i => (value i - mean) / scale)
-      (if n = 0 then 1 else n)
+    let scaledMean := Algebraic.divNat
+      (varianceOrder.fold n (· + ·) 0 fun i => (value i - mean) / scale) (if n = 0 then 1 else n)
     let variance := if recenter then
-        Algebraic.divNat (order.fold n (· + ·) 0 fun i =>
+        Algebraic.divNat (varianceOrder.fold n (· + ·) 0 fun i =>
             let difference := (value i - mean) / scale - scaledMean
             difference * difference)
           (if n = 0 then 1 else n - 0)
-      else Algebraic.divNat (order.fold n (· + ·) 0 fun i =>
+      else Algebraic.divNat (varianceOrder.fold n (· + ·) 0 fun i =>
           (value i - mean) / scale * ((value i - mean) / scale)) (if n = 0 then 1 else n)
     (xc - mean) / scale / MathFunctions.sqrt (variance + stabilizer)
   let mean := meanOf value
@@ -434,18 +446,19 @@ def normalizedEntry (n : Nat) (value : Fin n → α) (xc g b epsilon : α)
 
 /-- An entry of `Normalization.normalizedFibers` is `normalizedEntry` of its fiber, read in the
 row-major order of the axes `dims` and counted by any `n` equal to its size, its entry, and `gamma`
-and `beta` broadcast to it. -/
+and `beta` broadcast to it, in every pair of orders. -/
 theorem Normalization.normalizedFibers_apply {sGamma sBeta : Shape} (x : Tensor α s)
     (dims : List (Fin s.rank)) (recenter : Bool) (gamma : Tensor α sGamma) (beta : Tensor α sBeta)
     {gammaDims : Fin sGamma.rank → Fin s.rank} (hGamma : sGamma.BroadcastDims s gammaDims)
     {betaDims : Fin sBeta.rank → Fin s.rank} (hBeta : sBeta.BroadcastDims s betaDims)
     (epsilon : α) (order : ReduceOrder) {n : Nat} (hn : Shape.size (s.selectAxes dims) = n)
-    (c : s.Coord) :
-    Normalization.normalizedFibers x dims recenter gamma beta hGamma hBeta epsilon order c =
+    (c : s.Coord) (varianceOrder : ReduceOrder := order) :
+    (Normalization.normalizedFibers x dims recenter gamma beta hGamma hBeta epsilon order
+        varianceOrder) c =
       normalizedEntry n (fun i => x (s.reduceSource dims false (keptCoord dims c)
           (Shape.Coord.unlinearize (Fin.cast hn.symm i))))
         (x c) (broadcast gamma s gammaDims hGamma c) (broadcast beta s betaDims hBeta c) epsilon
-        order recenter := by
+        order recenter varianceOrder := by
   subst hn
   by_cases hpos : ∀ d ∈ dims, 0 < s.extent d
   · -- The statistics are broadcast from their shape `s.reduce dims false`.
@@ -458,7 +471,8 @@ theorem Normalization.normalizedFibers_apply {sGamma sBeta : Shape} (x : Tensor 
       dite_eq_left hpos, add_def, mul_def, zipWith_apply, orFiniteWhere_apply] <;>
     simp only [div_def, sub_def, Tensor.maximum, Tensor.sqrt, zipWith_apply] <;>
     simp only [hstd, broadcast_keptAxis_apply, Tensor.map_apply, zipWith_apply,
-      full_apply, var_unscaled_apply, reduce_sum_apply_eq_fold order, reduce_max_apply,
+      full_apply, var_unscaled_apply, reduce_sum_apply_eq_fold order,
+      reduce_sum_apply_eq_fold varianceOrder, reduce_max_apply,
       detach_apply, Tensor.abs, Fin.cast_eq_self, ↓reduceIte, Bool.false_eq_true,
       keptCoord_reduceSource, normalizedEntry, dite_eq_left (Shape.size_selectAxes_pos hpos)]
   · exfalso
@@ -466,15 +480,17 @@ theorem Normalization.normalizedFibers_apply {sGamma sBeta : Shape} (x : Tensor 
     obtain ⟨d, -, hd⟩ := hpos
     exact absurd (Shape.Coord.get c d).isLt (by omega)
 
-/-- An entry of `layerNorm` is `normalizedEntry` of its fiber, entry and parameters. -/
+/-- An entry of `layerNorm` is `normalizedEntry` of its fiber, entry and parameters, in every pair
+of orders. -/
 private theorem layerNorm_apply_entry (x : Tensor α s) (dims : List (Fin s.rank))
     (gamma beta : Tensor α (s.selectAxes dims)) (epsilon : α) (order : ReduceOrder)
-    (c : s.Coord) :
-    layerNorm x dims gamma beta epsilon order c =
+    (c : s.Coord) (varianceOrder : ReduceOrder := order) :
+    (layerNorm x dims gamma beta epsilon order varianceOrder) c =
       normalizedEntry (Shape.size (s.selectAxes dims))
         (fun i => x (s.reduceSource dims false (keptCoord dims c) (Shape.Coord.unlinearize i)))
-        (x c) (gamma (listedCoord dims c)) (beta (listedCoord dims c)) epsilon order := by
-  rw [layerNorm, Normalization.normalizedFibers_apply _ _ _ _ _ _ _ _ _ rfl,
+        (x c) (gamma (listedCoord dims c)) (beta (listedCoord dims c)) epsilon order
+        (varianceOrder := varianceOrder) := by
+  rw [layerNorm, Normalization.normalizedFibers_apply _ _ _ _ _ _ _ _ _ rfl _ varianceOrder,
     broadcast_listedAxis_apply, broadcast_listedAxis_apply]
   rfl
 
@@ -482,19 +498,21 @@ omit [Storage α] in
 /-- `normalizedEntry` depends only on the values it reads. -/
 private theorem normalizedEntry_congr {m n : Nat} (h : m = n) {v : Fin m → α} {w : Fin n → α}
     (hv : ∀ i, v i = w (Fin.cast h i)) {xc xc' g g' b b' : α} (hxc : xc = xc') (hg : g = g')
-    (hb : b = b') (epsilon : α) (order : ReduceOrder) :
-    normalizedEntry m v xc g b epsilon order = normalizedEntry n w xc' g' b' epsilon order := by
+    (hb : b = b') (epsilon : α) (order : ReduceOrder) (varianceOrder : ReduceOrder := order) :
+    normalizedEntry m v xc g b epsilon order (varianceOrder := varianceOrder) =
+      normalizedEntry n w xc' g' b' epsilon order (varianceOrder := varianceOrder) := by
   subst h hxc hg hb
   have : v = w := funext fun i => (hv i).trans (by rw [Fin.cast_eq_self])
   rw [this]
 
 /-- Entry `(i, j)` of layer normalization over the last axis of a matrix is `normalizedEntry` of
-row `i`, its entry `j` and the parameters at column `j`. -/
+row `i`, its entry `j` and the parameters at column `j`, in every pair of orders. -/
 theorem get2_layerNorm_eq_normalizedEntry {m n : Nat} (x : Tensor α [m, n])
-    (gamma beta : Tensor α [n]) (epsilon : α) (order : ReduceOrder) (i : Fin m) (j : Fin n) :
-    get2 (layerNorm x [⟨1, Nat.one_lt_two⟩] gamma beta epsilon order) i j =
+    (gamma beta : Tensor α [n]) (epsilon : α) (order : ReduceOrder) (i : Fin m) (j : Fin n)
+    (varianceOrder : ReduceOrder := order) :
+    get2 (layerNorm x [⟨1, Nat.one_lt_two⟩] gamma beta epsilon order varianceOrder) i j =
       normalizedEntry n (get2 x i) (get2 x i j) (getScalar gamma j) (getScalar beta j)
-        epsilon order := by
+        epsilon order (varianceOrder := varianceOrder) := by
   have hn : Shape.size (Shape.selectAxes [m, n] [⟨1, Nat.one_lt_two⟩]) = n := by
     rw [Shape.selectAxes_singleton, Shape.size_eq_prod, List.prod_singleton]
     rfl
@@ -508,9 +526,10 @@ theorem get2_layerNorm_eq_normalizedEntry {m n : Nat} (x : Tensor α [m, n])
       (Shape.selectAxes [m, n] [⟨1, Nat.one_lt_two⟩]).Coord) = ((j, ()) : Shape.Coord [n]) :=
     Prod.ext (Fin.ext (Shape.Coord.val_unlinearize_vector _)) rfl
   rw [get2_eq_apply, ← Normalization.reduceSource_row o ho j hj]
-  refine (layerNorm_apply_entry x [⟨1, Nat.one_lt_two⟩] gamma beta epsilon order _).trans ?_
+  refine (layerNorm_apply_entry x [⟨1, Nat.one_lt_two⟩] gamma beta epsilon order _
+    varianceOrder).trans ?_
   erw [keptCoord_reduceSource, listedCoord_reduceSource]
-  refine normalizedEntry_congr hn (fun k => ?_) ?_ ?_ ?_ epsilon order
+  refine normalizedEntry_congr hn (fun k => ?_) ?_ ?_ ?_ epsilon order varianceOrder
   · rw [get2_eq_apply]
     exact congrArg x (Normalization.reduceSource_row o ho (Fin.cast hn k) k.isLt)
   · rw [get2_eq_apply, Normalization.reduceSource_row o ho j hj]
@@ -521,21 +540,22 @@ theorem get2_layerNorm_eq_normalizedEntry {m n : Nat} (x : Tensor α [m, n])
 
 /-- Layer normalization over the axes from `axis` on is layer normalization along the rows of the
 matrix view `[(s.take axis).prod, (s.drop axis).prod]` of `x`, reshaped back to `s`. Both compute
-the same operations in the same order. -/
+the same operations in the same order, for every pair of orders. -/
 theorem layerNorm_axesFrom_eq_reshape (x : Tensor α s) {axis : Nat} (haxis : axis ≤ s.rank)
     (gamma beta : Tensor α (s.selectAxes (s.axesFrom axis))) (epsilon : α) (order : ReduceOrder)
     (hx : s.size = Shape.size [(s.take axis).prod, (s.drop axis).prod])
-    (hg : Shape.size (s.selectAxes (s.axesFrom axis)) = Shape.size [(s.drop axis).prod]) :
-    layerNorm x (s.axesFrom axis) gamma beta epsilon order =
+    (hg : Shape.size (s.selectAxes (s.axesFrom axis)) = Shape.size [(s.drop axis).prod])
+    (varianceOrder : ReduceOrder := order) :
+    layerNorm x (s.axesFrom axis) gamma beta epsilon order varianceOrder =
       reshape (layerNorm (reshape x _ hx) [⟨1, Nat.one_lt_two⟩]
           (reshape gamma [(s.drop axis).prod] hg) (reshape beta [(s.drop axis).prod] hg)
-          epsilon order)
+          epsilon order varianceOrder)
         s hx.symm := by
   apply Tensor.ext
   intro c
-  rw [layerNorm_apply_entry, reshape_apply]
+  rw [layerNorm_apply_entry _ _ _ _ _ _ _ varianceOrder, reshape_apply]
   refine Eq.trans ?_ (layerNorm_apply_entry (s := [(s.take axis).prod, (s.drop axis).prod]) _
-    [⟨1, Nat.one_lt_two⟩] _ _ epsilon order _).symm
+    [⟨1, Nat.one_lt_two⟩] _ _ epsilon order _ varianceOrder).symm
   generalize hc2 : Shape.Coord.unlinearize
     (Fin.cast hx (Shape.Coord.linearize c)) = c2
   have hK2 : (Shape.Coord.linearize c2).val = (Shape.Coord.linearize c).val := by
@@ -567,7 +587,7 @@ theorem layerNorm_axesFrom_eq_reshape (x : Tensor α s) {axis : Nat} (haxis : ax
     ⟨F2c.symm, (Shape.Coord.linearize _).isLt⟩
   refine normalizedEntry_congr hn (fun i => ?_) (reshape_apply_of_val x hx c2 c hK2).symm
     (reshape_apply_of_val gamma hg _ _ ?_).symm (reshape_apply_of_val beta hg _ _ ?_).symm epsilon
-    order
+    order varianceOrder
   · symm
     apply reshape_apply_of_val
     have e1 := linearize_val_split haxis
@@ -589,16 +609,16 @@ theorem layerNorm_axesFrom_eq_reshape (x : Tensor α s) {axis : Nat} (haxis : ax
 `s = lead ++ normalized`, is layer normalization along the rows of its matrix view of
 `m = lead.size` rows and `n = normalized.size` columns, reshaped back to `s`, with the scale and
 bias given on `normalized` and read as vectors of length `n`. This is `Op.layerNorm`'s rule. Both
-sides compute the same operations in the same order. -/
+sides compute the same operations in the same order, for every pair of orders. -/
 theorem layerNorm_trailing_eq_reshape {lead normalized : Shape} {m n : Nat} (hm : m = lead.size)
     (hn : n = normalized.size) (hs : s = lead ++ normalized) (x : Tensor α s)
     {ds : List (Fin s.rank)} (hds : ds.map Fin.val = List.range' lead.length normalized.length)
     (gamma beta : Tensor α normalized) (hg : normalized = s.selectAxes ds) (epsilon : α)
-    (order : ReduceOrder) :
-    layerNorm x ds (castShape gamma hg) (castShape beta hg) epsilon order =
+    (order : ReduceOrder) (varianceOrder : ReduceOrder := order) :
+    layerNorm x ds (castShape gamma hg) (castShape beta hg) epsilon order varianceOrder =
       reshape (layerNorm (reshape x [m, n] (Shape.size_eq_of_append hm hn hs))
           [⟨1, Nat.one_lt_two⟩] (reshape gamma [n] (Shape.size_eq_vector hn))
-          (reshape beta [n] (Shape.size_eq_vector hn)) epsilon order) s
+          (reshape beta [n] (Shape.size_eq_vector hn)) epsilon order varianceOrder) s
         (Shape.size_eq_of_append hm hn hs).symm := by
   subst hs
   have haxis : lead.length ≤ (lead ++ normalized).rank := by
@@ -608,16 +628,16 @@ theorem layerNorm_trailing_eq_reshape {lead normalized : Shape} {m n : Nat} (hm 
       (hx : (lead ++ normalized).size = Shape.size [a, b])
       (hg' : normalized.size = Shape.size [b]),
       reshape (layerNorm (reshape x [a, b] hx) [⟨1, Nat.one_lt_two⟩] (reshape gamma [b] hg')
-          (reshape beta [b] hg') epsilon order) _ hx.symm =
+          (reshape beta [b] hg') epsilon order varianceOrder) _ hx.symm =
         reshape (layerNorm (reshape x [m, n] (Shape.size_eq_of_append hm hn rfl))
           [⟨1, Nat.one_lt_two⟩] (reshape gamma [n] (Shape.size_eq_vector hn))
-          (reshape beta [n] (Shape.size_eq_vector hn)) epsilon order) _
+          (reshape beta [n] (Shape.size_eq_vector hn)) epsilon order varianceOrder) _
           (Shape.size_eq_of_append hm hn rfl).symm := by
     intro a b ha hb hx hg'
     subst ha hb
     rfl
   rw [layerNorm_axesFrom_eq_reshape x haxis _ _ epsilon order (Shape.size_eq_size_take_drop _ _)
-    (Shape.size_selectAxes_axesFrom haxis), reshape_castShape, reshape_castShape]
+    (Shape.size_selectAxes_axesFrom haxis) varianceOrder, reshape_castShape, reshape_castShape]
   refine key ?_ ?_ _ _
   · rw [hm, Shape.size_eq_prod]
     simp
@@ -626,29 +646,43 @@ theorem layerNorm_trailing_eq_reshape {lead normalized : Shape} {m n : Nat} (hm 
 
 /-! ## Statistics in an order -/
 
-/-- Under an associative and commutative addition, the normalization of the fibers over `dims` in an
-order that covers a fiber is that normalization in the left fold. -/
-theorem Normalization.normalizedFibers_eq_leftFold {order : ReduceOrder} {sGamma sBeta : Shape}
+/-- Under an associative and commutative addition, the normalization of the fibers in a pair of
+orders that regroup the left fold of the fiber's sums from zero (`ReduceOrder.Folds`: each covers
+the fiber, or zero is a left identity), `order` for the mean and `varianceOrder` for the variance,
+is the normalization in the left fold. -/
+theorem Normalization.normalizedFibers_eq_leftFold {order varianceOrder : ReduceOrder}
+    {sGamma sBeta : Shape}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dims : List (Fin s.rank)) (recenter : Bool) (gamma : Tensor α sGamma)
     (beta : Tensor α sBeta) {gammaDims : Fin sGamma.rank → Fin s.rank}
     (hGamma : sGamma.BroadcastDims s gammaDims) {betaDims : Fin sBeta.rank → Fin s.rank}
     (hBeta : sBeta.BroadcastDims s betaDims) (epsilon : α)
-    (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
-    Normalization.normalizedFibers x dims recenter gamma beta hGamma hBeta epsilon order =
+    (hmean : order.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α))
+    (hvar : varianceOrder.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α)) :
+    Normalization.normalizedFibers x dims recenter gamma beta hGamma hBeta epsilon order
+        varianceOrder =
       Normalization.normalizedFibers x dims recenter gamma beta hGamma hBeta epsilon .leftFold := by
+  have sum (o : ReduceOrder) (h : o.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α))
+      (seed : α) (hseed : ReduceOp.Scalar.seed (op := .sum) (α := α) = some seed) :
+      o.Folds (Shape.size (s.selectAxes dims)) (ReduceOp.Scalar.step (op := .sum)) seed := by
+    obtain rfl : seed = 0 := (Option.some.inj hseed).symm
+    exact h
   simp only [Normalization.normalizedFibers,
-    reduce_eq_leftFold .sum hassoc hcomm _ dims false _ hcov,
-    var_eq_leftFold hassoc hcomm _ dims false _ _ hcov]
+    reduce_eq_leftFold .sum hassoc hcomm _ dims false _ (sum order hmean),
+    reduce_eq_leftFold .sum hassoc hcomm _ dims false _ (sum varianceOrder hvar),
+    var_eq_leftFold hassoc hcomm _ dims false _ _ hvar]
 
-/-- Under an associative and commutative addition, layer normalization in an order that covers the
-fiber is layer normalization in the left fold. -/
-theorem layerNorm_eq_leftFold {order : ReduceOrder}
+/-- Under an associative and commutative addition, layer normalization in a pair of orders that
+regroup the left fold of the fiber's sums, the mean's and the variance's, is layer normalization in
+the left fold. -/
+theorem layerNorm_eq_leftFold {order varianceOrder : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dims : List (Fin s.rank)) (gamma beta : Tensor α (s.selectAxes dims))
-    (epsilon : α) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
-    layerNorm x dims gamma beta epsilon order = layerNorm x dims gamma beta epsilon .leftFold :=
-  Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _ hcov
+    (epsilon : α) (hmean : order.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α))
+    (hvar : varianceOrder.Folds (Shape.size (s.selectAxes dims)) (· + ·) (0 : α)) :
+    layerNorm x dims gamma beta epsilon order varianceOrder =
+      layerNorm x dims gamma beta epsilon .leftFold :=
+  Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _ hmean hvar
 
 /-- Under an associative and commutative addition, RMS normalization in an order that covers the
 fiber is RMS normalization in the left fold. -/
@@ -658,35 +692,61 @@ theorem rmsNorm_eq_leftFold {order : ReduceOrder}
     (epsilon : α) (hcov : order.Covers (Shape.size (s.selectAxes dims))) :
     rmsNorm x dims gamma epsilon order = rmsNorm x dims gamma epsilon .leftFold := by
   simp only [rmsNorm, Normalization.rmsFibers, Normalization.rmsStatistics,
-    reduce_eq_leftFold .sum hassoc hcomm _ dims false _ hcov]
+    reduce_eq_leftFold .sum hassoc hcomm _ dims false _ fun _ _ => .inl hcov]
 
-/-- Under an associative and commutative addition, batch normalization in an order that covers a
-channel is batch normalization in the left fold. -/
-theorem batchNorm_eq_leftFold {order : ReduceOrder}
+/-- Under an associative and commutative addition, batch normalization in a pair of orders that
+regroup the left fold of a channel's sums, the mean's and the variance's, is batch normalization in
+the left fold. -/
+theorem batchNorm_eq_leftFold {order varianceOrder : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dim : Fin s.rank) (gamma beta : Tensor α [s.extent dim])
     (stats : BatchNorm.Stats α (s.extent dim)) (epsilon : α)
-    (hcov : order.Covers (Shape.size (s.selectAxes (s.otherAxes [dim])))) :
-    batchNorm x dim gamma beta stats epsilon order =
+    (hmean : order.Folds (Shape.size (s.selectAxes (s.otherAxes [dim]))) (· + ·) (0 : α))
+    (hvar : varianceOrder.Folds (Shape.size (s.selectAxes (s.otherAxes [dim]))) (· + ·)
+      (0 : α)) :
+    batchNorm x dim gamma beta stats epsilon order varianceOrder =
       batchNorm x dim gamma beta stats epsilon .leftFold := by
   cases stats with
-  | batch => exact Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _ hcov
+  | batch =>
+    exact Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _ hmean hvar
   | running mean var => rfl
 
-/-- Under an associative and commutative addition, group normalization in an order that covers a
-group is group normalization in the left fold. -/
-theorem groupNorm_eq_leftFold {order : ReduceOrder}
+/-- Under an associative and commutative addition, group normalization in a pair of orders that
+regroup the left fold of a group's sums, the mean's and the variance's, is group normalization in
+the left fold. -/
+theorem groupNorm_eq_leftFold {order varianceOrder : ReduceOrder}
     (hassoc : ∀ x y z : α, x + y + z = x + (y + z)) (hcomm : ∀ x y : α, x + y = y + x)
     (x : Tensor α s) (dim : Fin s.rank) (groups : Nat) (gamma beta : Tensor α [s.extent dim])
     (hGroups : groups ∣ s.extent dim) (epsilon : α)
-    (hcov : order.Covers (s.extent dim / groups * Shape.size (s.drop (dim.val + 1)))) :
-    groupNorm x dim groups gamma beta hGroups epsilon order =
+    (hmean : order.Folds (s.extent dim / groups * Shape.size (s.drop (dim.val + 1))) (· + ·)
+      (0 : α))
+    (hvar : varianceOrder.Folds (s.extent dim / groups * Shape.size (s.drop (dim.val + 1)))
+      (· + ·) (0 : α)) :
+    groupNorm x dim groups gamma beta hGroups epsilon order varianceOrder =
       groupNorm x dim groups gamma beta hGroups epsilon .leftFold := by
-  have hgroup : order.Covers (Shape.size ((s.groupedView dim groups).selectAxes
-      (s.groupAxes dim groups))) := by
-    rwa [Shape.size_groupAxes]
-  simp only [groupNorm,
-    Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _ hgroup]
+  have size : Shape.size ((s.groupedView dim groups).selectAxes (s.groupAxes dim groups)) =
+      s.extent dim / groups * Shape.size (s.drop (dim.val + 1)) := Shape.size_groupAxes _ _ _
+  simp only [groupNorm, Normalization.normalizedFibers_eq_leftFold hassoc hcomm _ _ _ _ _ _ _ _
+    (size ▸ hmean) (size ▸ hvar)]
+
+/-- Over `ℝ`, layer normalization in every pair of orders is layer normalization in the left
+fold. -/
+theorem layerNorm_eq_leftFold_real (x : Tensor ℝ s) (dims : List (Fin s.rank))
+    (gamma beta : Tensor ℝ (s.selectAxes dims)) (epsilon : ℝ) (order varianceOrder : ReduceOrder) :
+    layerNorm x dims gamma beta epsilon order varianceOrder =
+      layerNorm x dims gamma beta epsilon .leftFold :=
+  layerNorm_eq_leftFold add_assoc add_comm x dims gamma beta epsilon (.inr zero_add)
+    (.inr zero_add)
+
+/-- Over `ℝ`, batch normalization in every pair of orders is batch normalization in the left
+fold. -/
+theorem batchNorm_eq_leftFold_real (x : Tensor ℝ s) (dim : Fin s.rank)
+    (gamma beta : Tensor ℝ [s.extent dim]) (stats : BatchNorm.Stats ℝ (s.extent dim))
+    (epsilon : ℝ) (order varianceOrder : ReduceOrder) :
+    batchNorm x dim gamma beta stats epsilon order varianceOrder =
+      batchNorm x dim gamma beta stats epsilon .leftFold :=
+  batchNorm_eq_leftFold add_assoc add_comm x dim gamma beta stats epsilon (.inr zero_add)
+    (.inr zero_add)
 
 end TorchLean.Tensor
 
@@ -703,7 +763,7 @@ denominator halved (`BatchNorm.runningNormalized`), times the scale, plus the bi
 theorem batchNorm_running_apply (x : Tensor α s) (dim : Fin s.rank)
     (gamma beta mean var : Tensor α [s.extent dim]) (epsilon : α) (order : ReduceOrder)
     (c : s.Coord) :
-    batchNorm x dim gamma beta (.running mean var) epsilon order c =
+    (batchNorm x dim gamma beta (.running mean var) epsilon order) c =
       Context.orFinite ((x c - mean.getScalar (Shape.Coord.get c dim)) /
           BatchNorm.runningStd (var.getScalar (Shape.Coord.get c dim)) epsilon) (fun _ =>
           (Algebraic.divNat (x c) 2 - Algebraic.divNat (mean.getScalar (Shape.Coord.get c dim)) 2) /
@@ -718,7 +778,7 @@ extent. -/
 theorem batchNorm_running_zero_apply {n : Nat} {t : Shape} (x : Tensor α (.dim n t))
     (h : 0 < (Shape.dim n t).rank) (gamma beta mean var : Tensor α [n]) (epsilon : α)
     (order : ReduceOrder) (c : (Shape.dim n t).Coord) :
-    batchNorm x ⟨0, h⟩ gamma beta (.running mean var) epsilon order c =
+    (batchNorm x ⟨0, h⟩ gamma beta (.running mean var) epsilon order) c =
       Context.orFinite ((x c - mean.getScalar c.1) /
           BatchNorm.runningStd (var.getScalar c.1) epsilon) (fun _ =>
           (Algebraic.divNat (x c) 2 - Algebraic.divNat (mean.getScalar c.1) 2) /
@@ -767,9 +827,9 @@ open TorchLean.Tensor
 
 variable {α : Type} [Storage α] [Context α] {s : Shape}
 
-/-- Reverse rule of `Tensor.batchNorm x dim gamma beta (.running mean var) epsilon`, with the
-running mean, the running variance and epsilon held fixed. Let `g` be the output gradient and
-`spread` the broadcast of a channel vector along `dim`. `std` is the forward's denominator, the
+/-- Reverse rule of `Tensor.batchNorm x dim gamma beta (BatchNorm.Stats.running mean var) epsilon`,
+with the running mean, the running variance and epsilon held fixed. Let `g` be the output gradient
+and `spread` the broadcast of a channel vector along `dim`. `std` is the forward's denominator, the
 broadcast `BatchNorm.runningStd` of each channel: every input of it is fixed, so it contributes no
 derivative factor. `(g * spread gamma) / std` is the input gradient, the product rule's pullback
 followed by the quotient rule's, as `Op.mul` and `Op.div` compose. Over every axis but `dim`, the
@@ -842,3 +902,5 @@ theorem Tensor.batchNorm_running_eq {order : Tensor.ReduceOrder} (x : Tensor α 
   rw [BatchNorm.runningNormalized_eq x dim mean var epsilon finiteStd finite]
 
 end TorchLean
+
+plain_options TorchLean.BatchNorm.Stats

@@ -166,9 +166,9 @@ theorem Certificate.check_sound {α : Type} [Storage α] [Field α] [LinearOrder
   | id s => exact fun _ _ h => h
   | @linear n m layer =>
       change @PreservesOrder α _ context.toLE [n] [m]
-        (@Linear.forward α _ context.toAdd context.toMul context.toZero n m
+        (fun x => @Linear.forward α _ context.toAdd context.toMul context.toZero n m
           ⟨Tensor.map (fun q : ℚ => @Rat.cast α context.toRatCast q) layer.weight,
-            Tensor.map (fun q : ℚ => @Rat.cast α context.toRatCast q) layer.bias⟩)
+            Tensor.map (fun q : ℚ => @Rat.cast α context.toRatCast q) layer.bias⟩ x .leftFold)
       rw [LawfulContext.toLE_eq (context := context), LawfulContext.toAdd_eq (context := context),
         LawfulContext.toMul_eq (context := context), LawfulContext.toZero_eq (context := context),
         LawfulContext.toRatCast_eq (context := context)]

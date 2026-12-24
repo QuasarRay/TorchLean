@@ -2,23 +2,54 @@
 title: Graphs
 ---
 
+TorchLean has two kinds of graphs: the graph of operators that a model becomes, and the graph of
+imports between Lean files. The first one runs, and the second one helps us find our way around.
+
+## Graphs of operators
+
+Every model ends up as one graph of registered operators, whichever framework it came from. Before
+running it we'd like to rewrite it a bit, and the question is always the same: does the graph still
+compute the same thing? In floating point, "the same" had better mean the same bits.
+
+<figure class="media-slab">
+  <img src="{{ '/assets/media/figures/fusion.svg' | relative_url }}" alt="Six operators, add, multiply, subtract, divide, negate and reshape, become one kernel that computes -(((a + b) · c - a) / b) per entry. Graph.eval_fuse proves that the fused graph evaluates to the same values." loading="lazy"/>
+  <figcaption>Figure 1. Six operators fused into one kernel. The theorem covers every graph, not only this one.</figcaption>
+</figure>
+
+- **Fusion.** `Graph.fuse` runs a chain of operators as one kernel: arithmetic, reshapes, broadcasts,
+  permutations, slices, and sums and means over short fibers. `Graph.eval_fuse` proves that the
+  graph's value doesn't change, not even by one bit. It works in binary32 and binary64, and the planner
+  asks for a proof that the kernels compute the scalar's own arithmetic. We prove one fact per operator, so there's no
+  list of patterns to match. [Fused
+  regions](https://github.com/lean-dojo/TorchLean/blob/main/docs/IR.md#fused-regions)
+- **Memory.** Evaluation drops each value after its last use, with a proof that nobody can tell
+  (`Graph.eval_eq_evalLive`). A CNN of 16 blocks and one of 64 blocks both evaluate in about 103 MB.
+  When that's still too much, `Graph.recompute` computes a node again instead of keeping it, and
+  `Graph.eval_recompute` proves that the values are the same. [Memory of
+  evaluation](https://github.com/lean-dojo/TorchLean/blob/main/docs/IR.md#memory-of-evaluation)
+- **Size.** Recording a chain of 32,000 `tanh` operators takes 0.02 s, and importing an MLP of 1,025
+  nodes with its weights takes 0.17 s.
+
+## Imports between Lean files
+
 <div class="graph-actions">
   <a class="primary-link" href="{{ '/importgraph/' | relative_url }}">Open import graph</a>
   <a class="secondary-link" href="{{ '/performance/' | relative_url }}">View build performance</a>
 </div>
 
 We use the import graph to see which modules a Lean file depends on and which files depend on it.
-The [import graph]({{ '/importgraph/' | relative_url }}) draws the four libraries
-`TorchLean.Tensor`, `TorchLean.CUDA`, `TorchLean.NN` and `TorchLean.Verify` from the built
-modules. The explorer below covers every Lean file in the repository, including the examples, the
-tests and the guide's chapters. Following the importers of a file from module to module shows
-which modules a change to it can affect. Modules from other packages, such as FloatLib and
-Mathlib, appear by name.
+The [import graph]({{ '/importgraph/' | relative_url }}) draws the five libraries `TorchLean.Tensor`,
+`TorchLean.CUDA`, `TorchLean.NN`, `TorchLean.Verify` and `TorchLean.Verify.Roundoff.Coverage` from the built
+modules. The explorer below covers every Lean file in the
+repository, including the examples, the tests and the guide's chapters. Following the importers of a
+file from module to module shows which modules a change to it can affect. Modules from other
+packages, such as FloatLib and Mathlib, appear by name.
 
 The explorer's data comes from `scripts/checks/dependency_audit.py`, which reads the import header
 of each file without elaborating it. The same script, run by the lint step, checks that imports go
 in one direction, `TorchLean.Tensor` < `TorchLean.CUDA` < `TorchLean.NN` < `TorchLean.Verify` <
-`TorchLeanExamples` < `TorchLeanTest`: no module imports one from a later library.
+`TorchLean.Verify.Roundoff.Coverage` < `TorchLeanExamples` < `TorchLeanTest`: no module imports one from a
+later library.
 
 <div class="dep-dashboard" id="dep-dashboard">
   <section class="dep-panel dep-summary graph-overview">

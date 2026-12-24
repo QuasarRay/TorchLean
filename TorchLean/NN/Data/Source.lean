@@ -15,6 +15,7 @@ public import TorchLean.NN.Data.CSV -- shake: keep
 public import TorchLean.NN.Data.NPY -- shake: keep
 public import TorchLean.Tensor.Constructors
 public import TorchLean.Tensor.Conversion
+public import TorchLean.Tensor.Options.Words
 
 /-!
 # File-Backed Dataset Sources
@@ -498,3 +499,6 @@ end TabularSupervisedSource
 
 end Data
 end TorchLean
+
+plain_options TorchLean.Data.FileFormat
+plain_options TorchLean.Data.TensorShapeMatch

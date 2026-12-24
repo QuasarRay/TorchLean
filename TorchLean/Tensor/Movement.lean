@@ -12,6 +12,8 @@ public import TorchLean.Tensor.Stride
 public import TorchLean.Tensor.Reduce
 public import TorchLean.Tensor.Conversion
 public import TorchLean.Tensor.Rep.Segment
+public import TorchLean.Tensor.Movement.Positions
+import Mathlib.Tactic.Ring
 
 /-!
 # Data movement on any axes
@@ -49,9 +51,21 @@ is the identity, where `broadcast` and the reduction return their argument (`bro
 
 `reshape` is `Tensor.reshape`, and `reshape_apply` reads it. `permute`, `cat` and `gather` take
 their output shape `out` as an argument with a proof that it is the shape they compute, which the
-`tensor_shape` tactic supplies by default. Compiled code computes `permute` through
-`permute_eq_permuteFast`, one pass over the flat output that reads each entry at its strided flat
-index (`weightedIndex_permute`). `cat` is the family concatenation `Tensor.concatAxis`,
+`tensor_shape` tactic supplies by default. A pull whose source offset is `base` plus a weighted
+sum of the output's indices is the strided pull `pullStrided base w` (`pull_eq_pullStrided`, proved
+once), which writes the output row by row and reads each row at offsets `w[last]` apart. Compiled
+code computes `broadcast`, `permute`, `slice`, `narrow` and `padBackward` as such pulls
+(`broadcast_eq_broadcastFast` with `broadcastWeights` and `linearize_broadcastSource`,
+`permute_eq_permuteFast` with `weightedIndex_permute`, `slice_eq_sliceFast` with `linearize_slice`,
+`narrow_eq_narrowFast` with `linearize_narrow`, `padBackward_eq_padBackwardFast` with
+`linearize_padPosition`), building no coordinate. A pull that sends each axis through a partial map
+of its own is `pullAxes`, which adds up offsets tabulated once per axis and writes a constant where
+an axis gives none (`pullAxes_apply`); compiled code computes `pad`, `sliceBackward` and `flip` so
+(`pad_eq_padFast`, `sliceBackward_eq_sliceBackwardFast`, `flip_eq_flipFast`). It computes `gather`
+through `gather_eq_gatherFast`, which reads each output entry at the outer sum of two position
+tables computed once per call
+(`Shape.GatherValid.linearize_source_outer`).
+`cat` is the family concatenation `Tensor.concatAxis`,
 with the axes before `dim` leading and the axes after it trailing.
 
 The `index_*` lemmas give the indices of the coordinates that `Coord.setEquiv`,
@@ -218,6 +232,277 @@ theorem broadcast_apply_of_extent_eq {t : Shape} (x : Tensor α s) (dims : Fin s
     show 0 = (Shape.Coord.get c (dims i)).val
     omega
   · rfl
+
+/-! ## Strided pulls -/
+
+/-- The offset that a strided pull reads at entry `j` of row `r` is the offset of the flat entry
+`r * n + j`, `n` the last extent, so it is in range. -/
+theorem pullStrided_row_lt {t : Shape} (base : Nat) (w : List Nat)
+    (h : ∀ o : Fin (Shape.size t),
+      base + Shape.weightedIndex (Shape.strideWeights t w) o.val < Shape.size s)
+    (r : Fin (Shape.size t.dropLast)) (j : Fin (t.getLastD 1)) :
+    base + Shape.weightedIndex (Shape.strideWeights t.dropLast w) r.val +
+      j.val * w.getD (t.length - 1) 0 < Shape.size s := by
+  have hn : 0 < t.getLastD 1 := Nat.lt_of_le_of_lt (Nat.zero_le _) j.isLt
+  have hrow : r.val * t.getLastD 1 + j.val < Shape.size t := by
+    have hle : (r.val + 1) * t.getLastD 1 ≤ Shape.size t.dropLast * t.getLastD 1 :=
+      Nat.mul_le_mul_right _ r.isLt
+    have hsz := Shape.size_eq_dropLast_mul t
+    rw [Nat.succ_mul] at hle
+    have := j.isLt
+    omega
+  have hq : (r.val * t.getLastD 1 + j.val) / t.getLastD 1 = r.val := by
+    rw [Nat.add_comm, Nat.add_mul_div_right _ _ hn, Nat.div_eq_of_lt j.isLt, Nat.zero_add]
+  have hm : (r.val * t.getLastD 1 + j.val) % t.getLastD 1 = j.val := by
+    rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt j.isLt]
+  have := h ⟨_, hrow⟩
+  rwa [Shape.weightedIndex_rows t w hrow, hq, hm, ← Nat.add_assoc] at this
+
+/-- A slice of the buffer of `x` appended to another buffer appends the entries of `x` at its flat
+offsets. -/
+theorem toArray_appendSlice_buffer (x : Tensor α s) (b n : Nat)
+    (h : ∀ j : Fin n, b + j.val < Shape.size s)
+    (out : Storage.Buffer α) :
+    Storage.toArray (Storage.appendSlice x.buffer b (b + n) out) =
+      Storage.toArray out ++ Array.ofFn fun j : Fin n => x.getFlat ⟨b + j.val, h j⟩ := by
+  rw [Storage.toArray_appendSlice]
+  congr 1
+  have hsize : (Storage.toArray x.buffer).size = Shape.size s := by
+    rw [Storage.toArray_size, x.size_eq]
+  have hle : n = 0 ∨ b + n ≤ Shape.size s := by
+    rcases Nat.eq_zero_or_pos n with hn | hn
+    · exact .inl hn
+    · have := h ⟨n - 1, by omega⟩
+      simp only at this
+      omega
+  apply Array.ext
+  · simp only [Array.size_extract, Array.size_ofFn, hsize]
+    omega
+  · intro i h₁ h₂
+    rw [Array.getElem_extract, Array.getElem_ofFn]
+    exact Storage.toArray_get _ _ _ _
+
+/-- The buffer of `pullStrided`: the rows of `t` in order, each row's offset computed once from its
+index, and its entries read `w[last]` apart. Rows whose entries are adjacent in `x` are copied as
+one slice each. -/
+def pullStridedBuffer {t : Shape} (base : Nat) (w : List Nat)
+    (h : ∀ o : Fin (Shape.size t),
+      base + Shape.weightedIndex (Shape.strideWeights t w) o.val < Shape.size s)
+    (x : Tensor α s) : Storage.Buffer α :=
+  let step := w.getD (t.length - 1) 0
+  let outer := Shape.strideWeights t.dropLast w
+  let n := t.getLastD 1
+  if step = 1 then
+    Fin.foldl (Shape.size t.dropLast) (fun out r =>
+        let b := base + Shape.weightedIndex outer r.val
+        Storage.appendSlice x.buffer b (b + n) out)
+      (Storage.emptyWithCapacity (Shape.size t))
+  else
+    Fin.foldl (Shape.size t.dropLast) (fun out r =>
+        let b := base + Shape.weightedIndex outer r.val
+        Fin.foldl n
+          (fun out j =>
+            Storage.push out (x.getFlat ⟨b + j.val * step, pullStrided_row_lt base w h r j⟩))
+          out)
+      (Storage.emptyWithCapacity (Shape.size t))
+
+/-- The buffer of `pullStrided` holds the entries of `x` at the strided offsets of the flat indices
+of `t`, in order. -/
+theorem toArray_pullStridedBuffer {t : Shape} (base : Nat) (w : List Nat)
+    (h : ∀ o : Fin (Shape.size t),
+      base + Shape.weightedIndex (Shape.strideWeights t w) o.val < Shape.size s)
+    (x : Tensor α s) :
+    Storage.toArray (pullStridedBuffer base w h x) =
+      Array.ofFn fun o : Fin (Shape.size t) =>
+        x.getFlat ⟨base + Shape.weightedIndex (Shape.strideWeights t w) o.val, h o⟩ := by
+  have hrows : Storage.toArray (pullStridedBuffer base w h x) =
+      Storage.toArray (Storage.emptyWithCapacity (α := α) (Shape.size t)) ++
+        Array.ofFn fun o : Fin (Shape.size t.dropLast * t.getLastD 1) => x.getFlat
+          ⟨base + Shape.weightedIndex (Shape.strideWeights t.dropLast w) (o.val / t.getLastD 1) +
+            o.val % t.getLastD 1 * w.getD (t.length - 1) 0,
+            pullStrided_row_lt base w h
+              ⟨_, Nat.div_lt_of_lt_mul (o.isLt.trans_eq (Nat.mul_comm _ _))⟩
+              ⟨_, Nat.mod_lt _ (Nat.pos_of_ne_zero fun h =>
+                Nat.not_lt_zero _ (o.isLt.trans_eq (by rw [h, Nat.mul_zero])))⟩⟩ := by
+    unfold pullStridedBuffer
+    dsimp only
+    split
+    · next hstep =>
+      have hb (r : Fin (Shape.size t.dropLast)) (j : Fin (t.getLastD 1)) := by
+        simpa only [hstep, Nat.mul_one] using pullStrided_row_lt base w h r j
+      have hcopy : ∀ m (g : Fin m → Fin (Shape.size t.dropLast)) (out : Storage.Buffer α),
+          Storage.toArray (Fin.foldl m (fun out r => Storage.appendSlice x.buffer
+              (base + Shape.weightedIndex (Shape.strideWeights t.dropLast w) (g r).val)
+              (base + Shape.weightedIndex (Shape.strideWeights t.dropLast w) (g r).val +
+                t.getLastD 1) out) out) =
+            Fin.foldl m (fun out r => out ++ Array.ofFn fun j => x.getFlat ⟨_, hb (g r) j⟩)
+              (Storage.toArray out) := by
+        intro m g out
+        induction m with
+        | zero => rfl
+        | succ m ih =>
+          rw [Fin.foldl_succ_last, Fin.foldl_succ_last, toArray_appendSlice_buffer _ _ _ (hb _), ih]
+      refine (hcopy _ id _).trans ?_
+      rw [Storage.fin_foldl_append_ofFn]
+      simp only [id, hstep, Nat.mul_one]
+    · exact Storage.toArray_fin_foldl_rows _ _
+  rw [hrows, Storage.toArray_emptyWithCapacity,
+    Array.emptyWithCapacity_eq, Array.empty_append]
+  apply Array.ext
+  · simp [Shape.size_eq_dropLast_mul t]
+  · intro i h₁ h₂
+    have hi : i < Shape.size t := by simpa using h₂
+    rw [Array.getElem_ofFn, Array.getElem_ofFn]
+    congr 1
+    apply Fin.ext
+    simp only
+    rw [Shape.weightedIndex_rows t w hi, Nat.add_assoc]
+
+/-- `x` pulled back along flat strides: entry `o` of the result is the entry of `x` at the flat
+offset `base + weightedIndex (t.strideWeights w) o`, which `h` bounds. The entries are written row
+by row along the last axis of `t`: the offset of a row is computed once from its index, and the
+entries of the row are `w[last]` apart, so no entry divides its index
+(`Shape.weightedIndex_rows`); a row of adjacent entries is copied as one slice.
+`pullStrided_eq_pullFlat` reads it as the flat pull along its offsets. -/
+def pullStrided {t : Shape} (base : Nat) (w : List Nat)
+    (h : ∀ o : Fin (Shape.size t),
+      base + Shape.weightedIndex (Shape.strideWeights t w) o.val < Shape.size s)
+    (x : Tensor α s) : Tensor α t :=
+  ⟨pullStridedBuffer base w h x, by
+    rw [← Storage.toArray_size, toArray_pullStridedBuffer, Array.size_ofFn]⟩
+
+/-- A strided pull is the flat pull along its offsets. -/
+theorem pullStrided_eq_pullFlat {t : Shape} (base : Nat) (w : List Nat)
+    (h : ∀ o : Fin (Shape.size t),
+      base + Shape.weightedIndex (Shape.strideWeights t w) o.val < Shape.size s)
+    (x : Tensor α s) :
+    pullStrided base w h x =
+      Tensor.pullFlat (fun o => ⟨base + Shape.weightedIndex (Shape.strideWeights t w) o.val, h o⟩)
+        x :=
+  Tensor.mk_eq_ofFlatFn _ _ _ (toArray_pullStridedBuffer base w h x)
+
+/-- The reads of a strided pull whose offsets are those of a coordinate map are in range. -/
+theorem pullStrided_lt {t : Shape} (f : Coord t → Coord s) (base : Nat) (w : List Nat)
+    (hf : ∀ c, (Coord.linearize (f c)).val =
+      base + ∑ q ∈ Finset.range t.length, Coord.index c q * w.getD q 0)
+    (o : Fin (Shape.size t)) :
+    base + Shape.weightedIndex (t.strideWeights w) o.val < Shape.size s := by
+  rw [Shape.weightedIndex_strideWeights, ← hf]
+  exact (Coord.linearize _).isLt
+
+/-- **A pull along an affine coordinate map is a strided pull.** When the source of every output
+coordinate `c` has the flat offset `base` plus the sum over the output axes `q` of the index of `c`
+along `q` times `w[q]`, the pull is `pullStrided` with the output's strides and the weights `w`. -/
+theorem pull_eq_pullStrided {t : Shape} (f : Coord t → Coord s) (base : Nat) (w : List Nat)
+    (hf : ∀ c, (Coord.linearize (f c)).val =
+      base + ∑ q ∈ Finset.range t.length, Coord.index c q * w.getD q 0) (x : Tensor α s) :
+    Tensor.pull f x = pullStrided base w (pullStrided_lt f base w hf) x := by
+  rw [pullStrided_eq_pullFlat]
+  exact (Tensor.pullFlat_eq_pull _ f (fun o => Fin.ext (by
+    simp only [Shape.weightedIndex_strideWeights, hf])) x).symm
+
+/-! ## Pulls along maps of the axes -/
+
+/-- The tensor of shape `t` whose entry at `c` is the entry of `x` at the coordinate with index
+`source d (c d)` along each axis `d`, or `fill` where some axis gives no index: a pull along a
+product of partial maps of the axes. The offset that each index adds is computed once per axis, the
+entries are written in row-major order by `Shape.axisLoop`, and no coordinate is built
+(`pullAxes_apply`). -/
+def pullAxes {t : Shape} (hr : t.rank = s.rank)
+    (source : (d : Fin s.rank) → Fin (t.extent (d.cast hr.symm)) → Option (Fin (s.extent d)))
+    (fill : α) (x : Tensor α s) : Tensor α t :=
+  let size := Shape.size s
+  let offset (d : Fin t.rank) (i : Fin (t.extent d)) : Nat :=
+    (source (d.cast hr) i).elim size fun j => j.val * s.stride (d.cast hr)
+  ⟨Shape.axisLoop (fun i out =>
+        Storage.push out (if h : i < size then x.getFlat ⟨i, h⟩ else fill))
+      (List.ofFn fun d => Array.ofFn (offset d)) 0 (Storage.emptyWithCapacity (Shape.size t)), by
+    rw [← Storage.toArray_size, Shape.axisLoop_eq, Storage.toArray_fin_foldl_push_append]
+    simp [Storage.toArray_emptyWithCapacity]⟩
+
+/-- An entry of `pullAxes`: the entry of `x` at the indices of the axis maps where each gives one,
+and `fill` elsewhere. -/
+theorem pullAxes_apply {t : Shape} (hr : t.rank = s.rank)
+    (source : (d : Fin s.rank) → Fin (t.extent (d.cast hr.symm)) → Option (Fin (s.extent d)))
+    (fill : α) (x : Tensor α s) (c : t.Coord) :
+    pullAxes hr source fill x c =
+      if h : ∀ d, (source d (Coord.get c (d.cast hr.symm))).isSome then
+        x (Coord.ofFun fun d => (source d (Coord.get c (d.cast hr.symm))).get (h d))
+      else fill := by
+  rw [get_eq_toArray_getElem]
+  simp only [pullAxes, Shape.axisLoop_eq, Storage.toArray_fin_foldl_push_append,
+    Storage.toArray_emptyWithCapacity,
+    Array.emptyWithCapacity_eq, Array.empty_append, Array.getElem_ofFn, Fin.eta,
+    Coord.unlinearize_linearize, Nat.zero_add]
+  have hsum : (∑ d : Fin t.rank, (source (d.cast hr) (Coord.get c d)).elim (Shape.size s) fun j =>
+        j.val * s.stride (d.cast hr)) =
+      ∑ d : Fin s.rank, (source d (Coord.get c (d.cast hr.symm))).elim (Shape.size s) fun j =>
+        j.val * s.stride d :=
+    Fin.sum_congr' (fun d => (source d (Coord.get c (d.cast hr.symm))).elim (Shape.size s) fun j =>
+      j.val * s.stride d) hr
+  split
+  · next h =>
+    rw [hsum] at h
+    have hsome : ∀ d, (source d (Coord.get c (d.cast hr.symm))).isSome := fun d => by
+      by_contra hd
+      have hle := Finset.single_le_sum (f := fun d =>
+        (source d (Coord.get c (d.cast hr.symm))).elim (Shape.size s) fun j => j.val * s.stride d)
+        (fun _ _ => Nat.zero_le _) (Finset.mem_univ d)
+      simp only [Option.not_isSome_iff_eq_none.mp hd, Option.elim_none] at hle
+      omega
+    rw [dite_eq_left hsome]
+    refine congrArg x.getFlat (Fin.ext ?_)
+    refine hsum.trans ?_
+    rw [Coord.linearize_val_eq_sum]
+    refine Finset.sum_congr rfl fun d _ => ?_
+    obtain ⟨j, hj⟩ := Option.isSome_iff_exists.mp (hsome d)
+    simp [hj]
+  · next h =>
+    rw [hsum] at h
+    rw [dite_eq_right fun hsome => h ?_]
+    refine lt_of_eq_of_lt ?_ (Coord.linearize (Coord.ofFun fun d =>
+      (source d (Coord.get c (d.cast hr.symm))).get (hsome d))).isLt
+    rw [Coord.linearize_val_eq_sum]
+    refine Finset.sum_congr rfl fun d _ => ?_
+    obtain ⟨j, hj⟩ := Option.isSome_iff_exists.mp (hsome d)
+    simp [hj]
+
+/-! ## Broadcasting on flat strides -/
+
+/-- The weights of the flat offset that `broadcast _ t dims h` reads: along axis `q` of `t`, the
+stride in `s` of the axis placed there, and zero where no axis is or its extent is one. -/
+def broadcastWeights {t : Shape} (dims : Fin s.rank → Fin t.rank) : List Nat :=
+  List.ofFn fun q : Fin t.rank => ∑ i, if dims i = q ∧ s.extent i ≠ 1 then s.stride i else 0
+
+/-- The flat offset of the coordinate that broadcasting reads, as a weighted sum of the output's
+indices. -/
+theorem linearize_broadcastSource {t : Shape} (dims : Fin s.rank → Fin t.rank)
+    (h : Shape.BroadcastDims s t dims) (c : t.Coord) :
+    (Coord.linearize (broadcastSource dims h c)).val =
+      0 + ∑ q ∈ Finset.range t.length, Coord.index c q * (broadcastWeights dims).getD q 0 := by
+  rw [Nat.zero_add, broadcastWeights, ← Shape.rank_eq_length, TorchLean.List.sum_range_getD_ofFn,
+    Coord.linearize_val_eq_sum]
+  simp only [Finset.mul_sum, mul_ite, Nat.mul_zero]
+  rw [Finset.sum_comm]
+  refine Finset.sum_congr rfl fun i _ => ?_
+  rw [Coord.val_get, index_broadcastSource dims h c i.isLt]
+  simp only [Fin.eta]
+  by_cases hi : s.extent i = 1
+  · simp [hi]
+  · simp only [hi, ↓reduceIte, ne_eq, not_false_eq_true, and_true]
+    rw [Finset.sum_ite_eq]
+    simp
+
+/-- `broadcast` on flat strides: entry `o` reads `x` at the weighted index of `o` with the weights
+`broadcastWeights dims`, without building coordinates. -/
+@[inline] def broadcastFast (x : Tensor α s) (t : Shape) (dims : Fin s.rank → Fin t.rank)
+    (h : Shape.BroadcastDims s t dims) : Tensor α t :=
+  pullStrided 0 (broadcastWeights dims) (pullStrided_lt _ 0 _ (linearize_broadcastSource dims h)) x
+
+/-- Compiled code computes `broadcast` with `broadcastFast`. -/
+@[csimp] theorem broadcast_eq_broadcastFast : @broadcast = @broadcastFast := by
+  funext α _ s x t dims h
+  exact pull_eq_pullStrided _ 0 _ (linearize_broadcastSource dims h) x
 
 end TorchLean.Tensor
 
@@ -607,21 +892,24 @@ theorem weightedIndex_permute (σ : Equiv.Perm (Fin s.rank)) (out : Shape)
   rw [Equiv.trans_apply, hk]
   rfl
 
-/-- `permute` as one pass over the flat output: entry `o` reads the input entry at the flat index
-that `weightedIndex_permute` gives, without building coordinates. -/
-def permuteFast {s : Shape} (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank))
+/-- `permute` as one strided pull over the flat output (`pullStrided`): entry `o` reads the input
+entry at the flat index that `weightedIndex_permute` gives, without building coordinates. -/
+@[inline] def permuteFast {s : Shape} (x : Tensor α s) (σ : Equiv.Perm (Fin s.rank))
     (out : Shape) (hout : out = s.permute σ) : Tensor α out :=
-  let axes := List.ofFn fun k : Fin out.rank =>
-    (out.stride k, s.stride (σ (k.cast ((congrArg Shape.rank hout).trans (s.rank_permute σ)))))
-  Tensor.pullFlat (fun o => ⟨Shape.weightedIndex axes o.val, by
-    rw [weightedIndex_permute σ out hout o]
-    exact (Coord.linearize _).isLt⟩) x
+  pullStrided 0 (List.ofFn fun k : Fin out.rank =>
+    s.stride (σ (k.cast ((congrArg Shape.rank hout).trans (s.rank_permute σ)))))
+    (fun o => by
+      rw [Nat.zero_add, Shape.strideWeights_ofFn, weightedIndex_permute σ out hout o]
+      exact (Coord.linearize _).isLt) x
 
 /-- Compiled code computes `permute` with `permuteFast`. -/
 @[csimp] theorem permute_eq_permuteFast : @permute = @permuteFast := by
   funext α _ s x σ out hout
-  exact (Tensor.pullFlat_eq_pull _ _ (fun o => Fin.ext (weightedIndex_permute σ out hout o))
-    x).symm
+  rw [permuteFast, pullStrided_eq_pullFlat]
+  exact (Tensor.pullFlat_eq_pull _ _ (fun o => Fin.ext (by
+    show 0 + _ = _
+    rw [Nat.zero_add, Shape.strideWeights_ofFn]
+    exact weightedIndex_permute σ out hout o)) x).symm
 
 /-! ## Reshaping -/
 
@@ -662,6 +950,44 @@ unlisted axis. -/
         h.add_mul_lt d _⟩) :=
   Tensor.pull_apply _ x c
 
+/-- The start of a slice as a flat offset: the sum over the axes of the start along each axis
+times its stride. -/
+def sliceBase (s : Shape) (dims : List (Fin s.rank)) (starts : List Nat) : Nat :=
+  ∑ d, Shape.valueAt dims starts 0 d * s.stride d
+
+/-- The weights of a slice: along each axis, the step times the stride. -/
+def sliceWeights (s : Shape) (dims : List (Fin s.rank)) (steps : List Nat) : List Nat :=
+  List.ofFn fun d : Fin s.rank => Shape.valueAt dims steps 1 d * s.stride d
+
+/-- The flat offset of the coordinate that `slice` reads. -/
+theorem linearize_slice (dims : List (Fin s.rank)) (starts stops steps : List Nat)
+    (h : Shape.SliceValid s dims starts stops steps) (c : (s.slice dims starts stops steps).Coord) :
+    (Coord.linearize (Shape.Coord.ofFun fun d =>
+      (⟨Shape.valueAt dims starts 0 d + Shape.valueAt dims steps 1 d *
+          (Shape.Coord.get c (d.cast (s.rank_slice dims starts stops steps).symm)).val,
+        h.add_mul_lt d _⟩ : Fin (s.extent d)))).val =
+      sliceBase s dims starts + ∑ q ∈ Finset.range (s.slice dims starts stops steps).length,
+        Coord.index c q * (sliceWeights s dims steps).getD q 0 := by
+  have hr : (s.slice dims starts stops steps).length = s.rank := by
+    rw [← Shape.rank_eq_length, s.rank_slice]
+  rw [hr, sliceWeights, TorchLean.List.sum_range_getD_ofFn, Coord.linearize_val_eq_sum, sliceBase,
+    ← Finset.sum_add_distrib]
+  refine Finset.sum_congr rfl fun d _ => ?_
+  simp only [Shape.Coord.get_ofFun, Coord.val_get, Fin.val_cast]
+  ring
+
+/-- `slice` on flat strides. -/
+@[inline] def sliceFast (x : Tensor α s) (dims : List (Fin s.rank)) (starts stops steps : List Nat)
+    (h : Shape.SliceValid s dims starts stops steps) :
+    Tensor α (s.slice dims starts stops steps) :=
+  pullStrided (sliceBase s dims starts) (sliceWeights s dims steps)
+    (pullStrided_lt _ _ _ (linearize_slice dims starts stops steps h)) x
+
+/-- Compiled code computes `slice` with `sliceFast`. -/
+@[csimp] theorem slice_eq_sliceFast : @slice = @sliceFast := by
+  funext α _ s x dims starts stops steps h
+  exact pull_eq_pullStrided _ _ _ (linearize_slice dims starts stops steps h) x
+
 /-- The pullback of `slice x dims starts stops steps` at `g`: an entry read by the slice receives
 the upstream entry that read it, and every other entry zero. -/
 def sliceBackward [Zero α] (dims : List (Fin s.rank)) (starts stops steps : List Nat)
@@ -680,6 +1006,25 @@ def sliceBackward [Zero α] (dims : List (Fin s.rank)) (starts stops steps : Lis
           Shape.valueAt dims steps 1 (d.cast (s.rank_slice dims starts stops steps)),
           (hc d).2.2⟩)
     else 0
+
+/-- `sliceBackward` along its axis maps (`pullAxes`): the index `j` of axis `d` reads the upstream
+index `(j - start) / step`, where that is an index and the division is exact. -/
+def sliceBackwardFast [Zero α] (dims : List (Fin s.rank)) (starts stops steps : List Nat)
+    (g : Tensor α (s.slice dims starts stops steps)) : Tensor α s :=
+  pullAxes (s.rank_slice dims starts stops steps).symm (fun d j =>
+    let e := d.cast (s.rank_slice dims starts stops steps)
+    let start := Shape.valueAt dims starts 0 e
+    let step := Shape.valueAt dims steps 1 e
+    if h : start ≤ j.val ∧ (j.val - start) % step = 0 ∧
+        (j.val - start) / step < (s.slice dims starts stops steps).extent d then
+      some ⟨(j.val - start) / step, h.2.2⟩ else none) 0 g
+
+/-- Compiled code computes `sliceBackward` with `sliceBackwardFast`. -/
+@[csimp] theorem sliceBackward_eq_sliceBackwardFast : @sliceBackward = @sliceBackwardFast := by
+  funext α _ s _ dims starts stops steps g
+  refine Tensor.ext fun c => ?_
+  rw [sliceBackward, get_ofCoordFn, sliceBackwardFast, pullAxes_apply]
+  simp only [Option.isSome_dite, Option.get_dite]
 
 /-! ## Padding -/
 
@@ -714,6 +1059,22 @@ theorem pad_apply (x : Tensor α s) (low high interior : Fin s.rank → Nat) (va
             (interior d + 1), (h d).2.2⟩)
       else value :=
   Tensor.get_ofCoordFn _ c
+
+/-- `pad` along its axis maps (`pullAxes`): the index `j` of axis `d` reads the input index
+`(j - low d) / (interior d + 1)`, where that is an index and the division is exact. -/
+def padFast (x : Tensor α s) (low high interior : Fin s.rank → Nat) (value : α) :
+    Tensor α (s.pad low high interior) :=
+  pullAxes (s.rank_pad low high interior) (fun d j =>
+    if h : low d ≤ j.val ∧ (j.val - low d) % (interior d + 1) = 0 ∧
+        (j.val - low d) / (interior d + 1) < s.extent d then
+      some ⟨(j.val - low d) / (interior d + 1), h.2.2⟩ else none) value x
+
+/-- Compiled code computes `pad` with `padFast`. -/
+@[csimp] theorem pad_eq_padFast : @pad = @padFast := by
+  funext α _ s x low high interior value
+  refine Tensor.ext fun c => ?_
+  rw [pad_apply, padFast, pullAxes_apply]
+  simp only [Option.isSome_dite, Option.get_dite]
 
 /-- An input index `i` of an axis of extent `n` lands at `low + (interior + 1) * i`, inside the
 padded extent. -/
@@ -775,6 +1136,41 @@ def padBackward (low high interior : Fin s.rank → Nat) (g : Tensor α (s.pad l
     (g : Tensor α (s.pad low high interior)) (c : s.Coord) :
     padBackward low high interior g c = g (padPosition low high interior c) :=
   Tensor.get_ofCoordFn _ c
+
+/-- The weights of the flat offset that `padBackward` reads: along each axis, the interior padding
+plus one times the stride in the padded shape. -/
+def padWeights (s : Shape) (low high interior : Fin s.rank → Nat) : List Nat :=
+  List.ofFn fun d : Fin s.rank =>
+    (interior d + 1) * (s.pad low high interior).stride (d.cast (s.rank_pad low high interior).symm)
+
+/-- The flat offset of the coordinate where `pad` places an entry. -/
+theorem linearize_padPosition (low high interior : Fin s.rank → Nat) (c : s.Coord) :
+    (Coord.linearize (padPosition low high interior c)).val =
+      (∑ d, low d * (s.pad low high interior).stride (d.cast (s.rank_pad low high interior).symm)) +
+        ∑ q ∈ Finset.range s.length,
+          Coord.index c q * (padWeights s low high interior).getD q 0 := by
+  rw [← Shape.rank_eq_length, padWeights, TorchLean.List.sum_range_getD_ofFn,
+    Coord.linearize_val_eq_sum, ← Finset.sum_add_distrib]
+  refine Eq.trans ?_ ((Fin.sum_congr' (fun d : Fin s.rank =>
+    (low d + (interior d + 1) * (Coord.get c d).val) *
+      (s.pad low high interior).stride (d.cast (s.rank_pad low high interior).symm))
+    (s.rank_pad low high interior)).trans ?_)
+  · refine Finset.sum_congr rfl fun d _ => ?_
+    rw [padPosition, Shape.Coord.get_ofFun]
+    rfl
+  · refine Finset.sum_congr rfl fun d _ => ?_
+    rw [Coord.val_get]
+    ring
+
+/-- `padBackward` on flat strides. -/
+@[inline] def padBackwardFast (low high interior : Fin s.rank → Nat)
+    (g : Tensor α (s.pad low high interior)) : Tensor α s :=
+  pullStrided _ _ (pullStrided_lt _ _ _ (linearize_padPosition low high interior)) g
+
+/-- Compiled code computes `padBackward` with `padBackwardFast`. -/
+@[csimp] theorem padBackward_eq_padBackwardFast : @padBackward = @padBackwardFast := by
+  funext α _ s low high interior g
+  exact pull_eq_pullStrided _ _ _ (linearize_padPosition low high interior) g
 
 /-! ## Indices through the coordinate equivalences -/
 
@@ -948,6 +1344,61 @@ theorem narrow_apply (x : Tensor α s) (dim : Fin s.rank) (start length : Nat)
             (Coord.setEquiv dim.val (shape := s) length c).2))) :=
   Tensor.pull_apply _ x c
 
+/-- The flat offset of the coordinate that `narrow` reads: the start along `dim` times its stride,
+plus the weighted index of the output coordinate with the strides of `s`. -/
+theorem linearize_narrow (dim : Fin s.rank) (start length : Nat)
+    (h : start + length ≤ s.extent dim) (c : Coord (s.set dim length)) :
+    (Coord.linearize (Coord.reindexEq (s.set_axisSize dim)
+      ((Coord.setEquiv dim.val (shape := s) (s.axisSize dim)).symm
+        (⟨start + (Coord.setEquiv dim.val (shape := s) length c).1.val,
+            by rw [Shape.axisSize_eq_extent]; omega⟩,
+          (Coord.setEquiv dim.val (shape := s) length c).2)))).val =
+      start * s.stride dim + ∑ q ∈ Finset.range (s.set dim length).length,
+        Coord.index c q * (List.ofFn s.stride).getD q 0 := by
+  have hl : (s.set dim length).length = s.rank := by
+    rw [List.length_set, Shape.rank_eq_length]
+  rw [hl, TorchLean.List.sum_range_getD_ofFn, Coord.linearize_val_eq_sum]
+  rw [← Finset.add_sum_erase _ _ (Finset.mem_univ dim),
+    ← Finset.add_sum_erase _ _ (Finset.mem_univ dim)]
+  have hd : ∀ d : Fin s.rank, (Coord.get (Coord.reindexEq (s.set_axisSize dim)
+      ((Coord.setEquiv dim.val (shape := s) (s.axisSize dim)).symm
+        (⟨start + (Coord.setEquiv dim.val (shape := s) length c).1.val,
+            by rw [Shape.axisSize_eq_extent]; omega⟩,
+          (Coord.setEquiv dim.val (shape := s) length c).2))) d).val =
+      (if d = dim then start else 0) + Coord.index c d := by
+    intro d
+    rw [Coord.val_get, Coord.index_reindexEq, Coord.index_setEquiv_symm]
+    simp only [Coord.val_setEquiv_fst, Coord.index_setEquiv_snd]
+    by_cases h1 : d.val < dim.val
+    · have hne : d ≠ dim := fun e => by rw [e] at h1; omega
+      simp [h1, hne]
+    · by_cases h2 : d.val = dim.val
+      · have he : d = dim := Fin.ext h2
+        subst he
+        simp
+      · have hne : d ≠ dim := fun e => h2 (congrArg Fin.val e)
+        simp only [h1, h2, hne, ↓reduceIte, Nat.zero_add]
+        rw [ite_eq_right (by omega), Nat.sub_add_cancel (by omega)]
+  simp only [hd]
+  rw [Finset.sum_congr rfl (g := fun d : Fin s.rank => Coord.index c d.val * s.stride d)
+    (fun d hd' => by
+    rw [ite_eq_right_iff.mpr (fun e => absurd e (Finset.ne_of_mem_erase hd')), Nat.zero_add])]
+  simp only [ite_true, Nat.add_mul]
+  ring
+
+/-- `narrow` on flat strides: the start along `dim` times its stride as the base and the strides
+of `s` as the weights. -/
+@[inline] def narrowFast (x : Tensor α s) (dim : Fin s.rank) (start length : Nat)
+    (h : start + length ≤ s.extent dim := by simp [Shape.extent]) :
+    Tensor α (s.set dim length) :=
+  pullStrided (start * s.stride dim) (List.ofFn s.stride)
+    (pullStrided_lt _ _ _ (linearize_narrow dim start length h)) x
+
+/-- Compiled code computes `narrow` with `narrowFast`. -/
+@[csimp] theorem narrow_eq_narrowFast : @narrow = @narrowFast := by
+  funext α _ s x dim start length h
+  exact pull_eq_pullStrided _ _ _ (linearize_narrow dim start length h) x
+
 /-! ## Resizing an axis -/
 
 /-- Fit the axis of length `m` that `source` splits off the coordinates of `x` to the length `n` of
@@ -1085,6 +1536,22 @@ extent `n` and the same index elsewhere. -/
       if d ∈ dims then (Shape.Coord.get c d).rev else Shape.Coord.get c d) :=
   Tensor.pull_apply _ x c
 
+/-- `flip` along its axis maps (`pullAxes`): the listed axes reversed. -/
+def flipFast (x : Tensor α s) (dims : List (Fin s.rank)) : Tensor α s :=
+  if h : Shape.size s = 0 then x else
+    pullAxes rfl (fun d j => some (if d ∈ dims then j.rev else j))
+      (x.getFlat ⟨0, Nat.pos_of_ne_zero h⟩) x
+
+/-- Compiled code computes `flip` with `flipFast`. -/
+@[csimp] theorem flip_eq_flipFast : @flip = @flipFast := by
+  funext α _ s x dims
+  refine Tensor.ext fun c => ?_
+  have hs : Shape.size s ≠ 0 := fun h => by
+    have := (Coord.linearize c).isLt
+    omega
+  rw [flip_apply, flipFast, dite_eq_right hs, pullAxes_apply]
+  simp
+
 /-! ## Coordinates -/
 
 /-- The tensor of shape `s` holding at each coordinate its index along `dim` (JAX's `iota`). -/
@@ -1127,6 +1594,38 @@ indexed axes, at `ct` along the batch axes and at `cr` along the remaining axes.
         (Shape.Coord.reindexEq hout c)
       x (h.source (indices parts.1) parts.1 parts.2) :=
   Tensor.pull_apply _ x c
+
+/-- `gather` at flat offsets: output entry `k` reads the operand at the flat offset that entry
+`k / size r` of `Shape.gatherBases` and entry `k % size r` of `Shape.gatherRests` add up to
+(`Shape.GatherValid.linearize_source_outer`), `r` the shape of the remaining axes; both tables are
+computed once per call, and no coordinate is built per entry. -/
+def gatherFast (x : Tensor α s) (dims : List (Fin s.rank)) {t : Shape}
+    (batchDims : List (Fin s.rank × Fin t.rank))
+    (indices : Tensor (Einops.AxisTuple s.extent dims) t) (out : Shape)
+    (h : Shape.GatherValid s t dims batchDims)
+    (hout : out = t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst)) : Tensor α out :=
+  let restSize := Shape.size (s.eraseAxes (dims ++ batchDims.map Prod.fst))
+  let bases := Shape.gatherBases dims batchDims indices
+  let rests := Shape.gatherRests s dims batchDims
+  castShape (Tensor.pullFlat (t := t ++ s.eraseAxes (dims ++ batchDims.map Prod.fst))
+    (fun k => ⟨bases.getD (k.val / restSize) 0 + rests.getD (k.val % restSize) 0, by
+      have e := h.linearize_source_outer indices k
+      simp only at e
+      simp only [restSize, bases, rests]
+      rw [← e]
+      exact (Coord.linearize _).isLt⟩) x) hout.symm
+
+/-- Compiled code runs `gather`, and so `embedding`, as `gatherFast`. -/
+@[csimp] theorem gather_eq_gatherFast : @gather = @gatherFast := by
+  funext α _ s x dims t batchDims indices out h hout
+  subst hout
+  simp only [gatherFast, castShape_self]
+  rw [gather]
+  refine (Tensor.pullFlat_eq_pull _ _ (fun k => Fin.ext ?_) x).symm
+  have e := h.linearize_source_outer indices k
+  simp only at e
+  simp only [Shape.Coord.reindexEq_self]
+  exact e.symm
 
 /-- The index tensor of an index selection along `dim`: each output coordinate holds the entry of
 `indices` at its index along `dim`. -/

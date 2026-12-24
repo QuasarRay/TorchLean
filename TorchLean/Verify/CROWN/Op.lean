@@ -25,8 +25,9 @@ and is none for any other reference, so a rule that needs a constant gives no bo
 parameter. The file also defines the interval box of a permutation of the axes (`permuteBox?`),
 of a convolution in any layout (`convBox?`, through PyTorch's layout, `channelsFirstConvBox?`) and
 the port layouts of a matrix product and a concatenation (`matmulLayout`, `catLayout`). `runValue?`
-is the flat value of a node in a run, and `TopologicallySorted` says that every reference of an
-operator node names an earlier node.
+is the flat value of a node in a run. `IR.Graph.TopologicallySorted`, that every reference of an
+operator node names an earlier node, is the hub's (`TorchLean.NN.IR.Eval`): every graph that passes
+`Graph.check` is sorted.
 
 `tabulate step k` runs a step node by node in order: entry `j` is the step at `j` on the entries
 before it. A step that reads only the entries of earlier nodes has its table as a fixpoint
@@ -170,16 +171,6 @@ def runValue? (values : Array (List (ErasedValue α))) (id : Nat) : Option (Flat
   (values[id]? >>= (·[0]?)) >>= flatOf
 
 end TorchLean.CROWN.Op
-
-namespace TorchLean.IR.Graph
-variable {α : Type} [Storage α] [Context α]
-
-/-- Every reference of an operator node names an earlier node. -/
-def TopologicallySorted (G : IR.Graph) : Prop :=
-  ∀ id, id < G.nodes.size → ∀ (o : IR.Operator) (refs : Array IR.Ref),
-    G.nodes[id]? = some (.op o refs) → ∀ r ∈ refs, r.node < id
-
-end TorchLean.IR.Graph
 
 namespace TorchLean.CROWN.Op
 variable {α : Type} [Storage α] [Context α]

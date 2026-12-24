@@ -36,6 +36,7 @@ other mode is an error.
 
 namespace TorchLeanExamples.Bench.Gemm
 open TorchLean TorchLean.LibTorch
+open TorchLean.Options.Words
 
 /-- Read a little-endian file into a device buffer. -/
 def load (dir : System.FilePath) (name : String) (dtype : DType) : IO (ByteArray × Buffer) := do
@@ -57,7 +58,9 @@ def variants (n : Nat) (tA tB : Bool) : List (String × Kernel.Matmul.Variant) :
   let s := Kernel.Matmul.Problem.batched 1 n n n tA tB
   let g : Kernel.Matmul.Tile :=
     if s.right.outer = 1 then if s.left.outer = 1 then ⟨4, 4⟩ else ⟨4, 2⟩ else ⟨8, 2⟩
-  [("staged", .staged), (s!"tiled{g.rows}x{g.cols}", .tiled g), ("scalar", .scalar)]
+  [("staged", staged),
+    (s!"tiled{g.rows}x{g.cols}", tiled g),
+    ("scalar", Kernel.Matmul.Variant.scalar)]
 
 /-- Make the caller wait for `c`'s handle before its next action. -/
 @[noinline] def force (c : Buffer) (want : Nat) : IO Unit := do

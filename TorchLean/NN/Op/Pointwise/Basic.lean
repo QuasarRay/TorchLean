@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.Op.Cert
-public import TorchLean.NN.Gradients.Activation
+public import TorchLean.NN.FDeriv.Activation
 public import TorchLean.NN.FDeriv.TensorCoordinates
 public import TorchLean.Tensor.Elementwise.Real
 public import TorchLean.Tensor.Euclidean
@@ -47,7 +47,7 @@ epsilon or replacement value held fixed, on these domains, at every entry:
   `softplus` at its smooth tail.
 * Away from zero: `log`, `log2`, `log10`, `reciprocal`, `sqrt` at both policies, `rsqrt`, `abs`
   and `relu`, `leakyReLU` for every coefficient, everywhere at coefficient one, and `elu` for all
-  scalars, everywhere where `alpha * scale * input_scale = scale`. `sqrt .clampNegative` and
+  scalars, everywhere where `alpha * scale * input_scale = scale`. `sqrt clampNegative` and
   `rsqrt` also have a certificate for positive entries, a case of the one away from zero.
 * On other domains: `log1p` away from `-1`, `acosh` above one, `atanh` on `(-1, 1)`, `asin` and
   `acos` away from `-1` and `1`, `tan` where the cosine is nonzero, `safeInv` where `x + ε` is
@@ -88,7 +88,7 @@ At every input, the forward-mode rule `jvp?` of `relu`, `sigmoid`, `tanh`, `exp`
 as an `algebraic` certificate (`relu_jvp_adjoint`, `sigmoid_jvp_adjoint`, `tanh_jvp_adjoint`,
 `exp_jvp_adjoint`, `square_jvp_adjoint`, `log_jvp_adjoint`, `abs_jvp_adjoint`,
 `reciprocal_jvp_adjoint`, `sqrt_jvp_adjoint`, `sqrt_clampNegative_jvp_adjoint`,
-`div_jvp_adjoint`); the first five multiply the tangent and the cotangent by the same slopes
+`div_jvp_adjoint`); the unary ones multiply the tangent and the cotangent by the same slopes
 (`dot_slope_comm`). A tape node of these arms takes that rule as its JVP and needs a derivative
 certificate only where it claims a derivative.
 

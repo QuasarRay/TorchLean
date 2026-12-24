@@ -7,7 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.Tensor.LastAxis
-public import TorchLean.Tensor.AdjacentSwap
+public import TorchLean.Tensor.Movement.AdjacentSwap
 public import TorchLean.Tensor.Sequence
 public import Mathlib.GroupTheory.Perm.Fin
 
@@ -22,7 +22,7 @@ open TorchLean.Shape (size)
 open TorchLean.Shape (rank_eq_length)
 
 /-!
-# Fibers along an axis and slices at a batch coordinate
+# Fibers along an axis
 
 The fiber of a tensor along an axis through a coordinate holds the entries whose coordinates
 differ from it only at that axis. `Tensor.alongAxisEach` moves an axis last in every tensor of a
@@ -33,15 +33,9 @@ map acting on last-axis rows and moves the axis back, as softmax along a dimensi
 coordinate it equals that map applied to the fibers through the coordinate
 (`Tensor.alongAxisEach_apply`, with the cases `Tensor.alongAxis_apply` and
 `Tensor.alongAxis₂_apply` for one and two tensors). The proof compares coordinates
-through their indices.
-
-The slice of a tensor of shape `batch ++ s` at a coordinate of `batch` is a tensor of shape
-`s`. A map defined by recursion on a batch prefix that acts on the outer slices separately, as the
-batched attention products do, equals at each coordinate the map without batch applied to the
-slices at that coordinate's batch index (`Tensor.batchwise_apply`). `Tensor.mapEach_apply` is an
-instance, with the cases `Tensor.mapLeading_apply` and `Tensor.zipEach_apply` for one and two
-tensors, and
-`Tensor.mapLeading_eq_reshape` flattens a leading shape into one batch axis.
+through their indices. The slices at a batch coordinate and the maps over a leading shape
+(`Tensor.batchSlice`, `Tensor.batchwise_apply`, `Tensor.mapEach_apply`) are in
+`TorchLean.Tensor.Sequence`, beside `Tensor.mapEach`.
 -/
 
 namespace TorchLean.Shape
@@ -382,196 +376,5 @@ theorem alongAxis_apply (kernel : ∀ {s : Shape}, Tensor α s → Tensor α s)
       (kernel (x.fiber dim c)).getScalar (Coord.axisEquiv dim (shape := s) c).1 :=
   alongAxisEach_apply (γ := fun _ => α) (fun xs => kernel (xs ())) (fun xs => outer (xs ())) dim
     (fun _ => x) c
-
-/-- The slice of `tensor` at the batch coordinate `b`. -/
-def batchSlice {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord) :
-    Tensor α s :=
-  Tensor.ofCoordFn fun q => tensor ((Coord.appendEquiv batch s).symm (b, q))
-
-/-- Reading a batch slice reads the tensor at the batch coordinate followed by the coordinate. -/
-theorem batchSlice_apply {batch s : Shape} (tensor : Tensor α (batch ++ s)) (b : batch.Coord)
-    (q : s.Coord) :
-    tensor.batchSlice b q = tensor ((Coord.appendEquiv batch s).symm (b, q)) :=
-  Tensor.get_ofCoordFn _ q
-
-/-- Without batch axes the slice is the tensor. -/
-theorem batchSlice_unit {s : Shape} (tensor : Tensor α s) (b : Shape.Coord []) :
-    tensor.batchSlice b = tensor :=
-  Tensor.ext fun q => Tensor.get_ofCoordFn _ q
-
-/-- The slice at `(i, b)` is the slice at `b` of the outer slice `i`. -/
-theorem batchSlice_mk {n : Nat} {batch s : Shape}
-    (tensor : Tensor α ((Shape.dim n batch) ++ s)) (i : Fin n) (b : batch.Coord) :
-    tensor.batchSlice (i, b) = (tensor.unstack i).batchSlice b :=
-  Tensor.ext fun q => by
-    rw [batchSlice_apply, batchSlice_apply, Tensor.unstack_apply]
-    rfl
-
-/-- A map of tensors with a shared batch prefix that acts separately on the slices of the
-outermost batch axis equals, at each coordinate, the map without batch applied to the slices at
-that coordinate's batch index. -/
-theorem batchwise_apply {ι : Type} {β : Type v} [Storage β] {shapes : ι → Shape} {t : Shape}
-    (map : ∀ {batch : Shape}, ((i : ι) → Tensor α (batch ++ (shapes i))) →
-      Tensor β (batch ++ t))
-    (outer : ∀ {n : Nat} {batch : Shape}
-      (inputs : (i : ι) → Tensor α ((Shape.dim n batch) ++ (shapes i))),
-      map inputs = Tensor.stackLeading fun j => map fun i => (inputs i).unstack j)
-    {batch : Shape} (inputs : (i : ι) → Tensor α (batch ++ (shapes i)))
-    (c : (batch ++ t).Coord) :
-    map inputs c =
-      let split := Coord.appendEquiv batch t
-        c
-      map (batch := .scalar) (fun i => (inputs i).batchSlice split.1) split.2 := by
-  induction batch with
-  | scalar =>
-      have h : (fun i => (inputs i).batchSlice PUnit.unit) = inputs :=
-        funext fun i => Tensor.ext fun q => Tensor.get_ofCoordFn _ q
-      exact congrArg (fun inputs => map (batch := .scalar) inputs c) h.symm
-  | dim n batch ih =>
-      rw [outer, Tensor.stackLeading_apply, ih]
-      exact congrArg (fun inputs => map (batch := .scalar) inputs _)
-        (funext fun i => (batchSlice_mk (inputs i) c.1 _).symm)
-
-/-- Reading `mapEach` reads the map on the slices of the family at the leading part of the
-coordinate. -/
-theorem mapEach_apply {ι : Type} {β : Type v} [Storage β] (leading : Shape) {shapes : ι → Shape}
-    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
-    (xs : (i : ι) → Tensor α (leading ++ shapes i)) (c : (leading ++ outShape).Coord) :
-    mapEach leading f xs c =
-      let split := Coord.appendEquiv leading outShape
-        c
-      f (fun i => (xs i).batchSlice split.1) split.2 :=
-  batchwise_apply (fun {batch} inputs => mapEach batch f inputs) (fun _ => rfl) xs c
-
-/-- Reading `mapLeading` reads the map on the slice at the leading part of the coordinate. -/
-theorem mapLeading_apply {β : Type v} [Storage β] (leading : Shape) {inShape outShape : Shape}
-    (f : Tensor α inShape → Tensor β outShape) (x : Tensor α (leading ++ inShape))
-    (c : (leading ++ outShape).Coord) :
-    mapLeading leading f x c =
-      let split := Coord.appendEquiv leading outShape
-        c
-      f (x.batchSlice split.1) split.2 :=
-  mapEach_apply (ι := Unit) (shapes := fun _ => inShape) leading (fun xs => f (xs ()))
-    (fun _ => x) c
-
-/-- Reading `zipEach` reads the map on the slices of both operands at the leading part of the
-coordinate. -/
-theorem zipEach_apply {β : Type v} [Storage β] (leading : Shape) {leftShape rightShape : Shape}
-    (outShape : Shape) (f : Tensor α leftShape → Tensor α rightShape → Tensor β outShape)
-    (left : Tensor α (leading ++ leftShape)) (right : Tensor α (leading ++ rightShape))
-    (c : (leading ++ outShape).Coord) :
-    zipEach leading outShape f left right c =
-      let split := Coord.appendEquiv leading outShape
-        c
-      f (left.batchSlice split.1) (right.batchSlice split.1) split.2 :=
-  mapEach_apply (ι := Bool) (shapes := fun b => cond b leftShape rightShape) leading
-    (fun xs => f (xs true) (xs false)) (fun b => match b with | true => left | false => right) c
-
-/-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
-the row-major views of the inputs and of the result, for any map `f` and any family. -/
-theorem mapEach_eq_reshape {ι : Type} {β : Type v} [Storage β] (L : Shape) {shapes : ι → Shape}
-    {t : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β t)
-    (xs : (i : ι) → Tensor α (L ++ shapes i))
-    (h₁ : ∀ i, (L ++ shapes i).size = Shape.size (L.size :: shapes i))
-    (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
-    mapEach L f xs = reshape (mapEach [L.size] f fun i => reshape (xs i) _ (h₁ i)) _ h₂ := by
-  apply Tensor.ext
-  intro c
-  obtain ⟨⟨b, d⟩, hc⟩ := (Coord.appendEquiv L t).symm.surjective
-    c
-  have hc' : c = ((Coord.appendEquiv L t).symm (b, d)) := by rw [hc]
-  subst hc'
-  let b₀ : Shape.Coord [L.size] := Coord.unlinearize ⟨(Coord.linearize b).val,
-    by
-      rw [Shape.size_vector]
-      exact (Coord.linearize b).isLt⟩
-  have hb₀ : (Coord.linearize b₀).val = (Coord.linearize b).val := by
-    show (Coord.linearize (Coord.unlinearize _)).val = _
-    rw [Coord.linearize_unlinearize]
-  have hout : Coord.unlinearize (Fin.cast h₂.symm (Coord.linearize
-      ((Coord.appendEquiv L t).symm (b, d)))) =
-      ((Coord.appendEquiv [L.size] t).symm (b₀, d)) := by
-    apply Coord.linearize_injective
-    apply Fin.ext
-    simp only [Coord.linearize_unlinearize, Fin.val_cast]
-    rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
-  rw [reshape_apply, hout, mapEach_apply, mapEach_apply]
-  simp only [Equiv.apply_symm_apply]
-  have hslice : (fun i => (xs i).batchSlice b) =
-      fun i => (reshape (xs i) ([L.size] ++ shapes i) (h₁ i)).batchSlice b₀ := by
-    funext i
-    apply Tensor.ext
-    intro q
-    rw [batchSlice_apply, batchSlice_apply, reshape_apply]
-    congr 1
-    apply Coord.linearize_injective
-    apply Fin.ext
-    simp only [Coord.linearize_unlinearize, Fin.val_cast]
-    rw [Coord.linearize_appendEquiv_symm_val, Coord.linearize_appendEquiv_symm_val, hb₀]
-  rw [hslice]
-
-/-- Mapping over the leading shape `L` is mapping over one batch axis of `L.size` slices, between
-the row-major views of the input and of the result, for any map `f`. -/
-theorem mapLeading_eq_reshape {β : Type v} [Storage β] (L : Shape) {s t : Shape}
-    (f : Tensor α s → Tensor β t)
-    (x : Tensor α (L ++ s)) (h₁ : (L ++ s).size = Shape.size (L.size :: s))
-    (h₂ : Shape.size (L.size :: t) = (L ++ t).size) :
-    mapLeading L f x = reshape (mapLeading [L.size] f (reshape x _ h₁)) _ h₂ :=
-  mapEach_eq_reshape (ι := Unit) (shapes := fun _ => s) L (fun xs => f (xs ())) (fun _ => x)
-    (fun _ => h₁) h₂
-
-/-- `mapEach` computed over one batch axis of `L.size` slices of the row-major views
-(`mapEach_eq_reshape`): every block is one contiguous copy out of its input, where the recursion
-of `mapEach` over a leading shape of rank two or more copies the whole outer slice again for every
-inner index. -/
-def mapEachFast {ι : Type} {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
-    {shapes : ι → Shape}
-    {outShape : Shape} (f : ((i : ι) → Tensor α (shapes i)) → Tensor β outShape)
-    (xs : (i : ι) → Tensor α (leading ++ shapes i)) : Tensor β (leading ++ outShape) :=
-  match leading with
-  | .scalar => f xs
-  | .dim n rest => reshape (Tensor.stackLeading fun j : Fin (Shape.size (.dim n rest)) =>
-      f fun i => Tensor.unstack (reshape (xs i) (Shape.size (.dim n rest) :: shapes i)
-        (Shape.size_append _ _)) j) _
-      (Shape.size_append _ _).symm
-
-/-- Compiled code runs `mapEachFast` in place of `mapEach`. -/
-@[csimp] theorem mapEach_eq_mapEachFast : @mapEach = @mapEachFast := by
-  funext ι α _ β _ leading shapes outShape f xs
-  cases leading with
-  | scalar => rfl
-  | dim n rest =>
-      exact mapEach_eq_reshape (.dim n rest) f xs (fun _ => Shape.size_append _ _)
-        (Shape.size_append _ _).symm
-
-/-- `mapLeading` on `mapEachFast`. `mapLeading` and `zipEach` are compiled in `Tensor.Sequence`,
-before `mapEach_eq_mapEachFast` exists, so their own compiled code calls `mapEach`; their `csimp`
-theorems below send every caller compiled after this module to these forms instead. -/
-def mapLeadingFast {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
-    {inShape outShape : Shape} (f : Tensor α inShape → Tensor β outShape)
-    (x : Tensor α (leading ++ inShape)) : Tensor β (leading ++ outShape) :=
-  mapEachFast (ι := Unit) leading (fun xs => f (xs ())) fun _ => x
-
-/-- Compiled code runs `mapLeadingFast` in place of `mapLeading`. -/
-@[csimp] theorem mapLeading_eq_mapLeadingFast : @mapLeading = @mapLeadingFast := by
-  funext α _ β _ leading inShape outShape f x
-  unfold mapLeading mapLeadingFast
-  rw [mapEach_eq_mapEachFast]
-
-/-- `zipEach` on `mapEachFast` (see `mapLeadingFast`). -/
-def zipEachFast {α : Type u} [Storage α] {β : Type v} [Storage β] (leading : Shape)
-    {leftShape rightShape : Shape} (outShape : Shape)
-    (f : Tensor α leftShape → Tensor α rightShape → Tensor β outShape)
-    (left : Tensor α (leading ++ leftShape)) (right : Tensor α (leading ++ rightShape)) :
-    Tensor β (leading ++ outShape) :=
-  mapEachFast (ι := Bool) (shapes := fun b => cond b leftShape rightShape) leading
-    (fun xs => f (xs true) (xs false)) fun b => match b with | true => left | false => right
-
-/-- Compiled code runs `zipEachFast` in place of `zipEach`. -/
-@[csimp] theorem zipEach_eq_zipEachFast : @zipEach = @zipEachFast := by
-  funext α _ β _ leading leftShape rightShape outShape f left right
-  unfold zipEach zipEachFast
-  rw [mapEach_eq_mapEachFast]
-  rfl
 
 end TorchLean.Tensor

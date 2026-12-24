@@ -102,8 +102,29 @@ theorem hasFDerivAt_forward {Δ : Type} {Γ : List Shape} {τ : Shape}
         CtxVec.get_toVec]
       simp only [TensorPack.ofVec_toVec, forward, same]
 
+/-- Where every node of the graph's data has its derivative at the point it runs from `inputs`
+(`Tape.GraphData.FDerivCorrectAt`), the JVP of the selected output along `tangents` is mathlib's
+derivative of the selected output applied to `tangents`. -/
+theorem jvp_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape} (graph : TypedGraph ℝ Γ τ Δ)
+    (inputs tangents : TensorPack ℝ Γ) (data : Δ)
+    (correct : Tape.GraphData.FDerivCorrectAt graph.nodes data (TensorPack.toVec inputs)) :
+    Tensor.toVec (graph.jvp inputs tangents data) =
+      fderiv ℝ (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data))
+        (TensorPack.toVec inputs) (TensorPack.toVec tangents) := by
+  have hD := Tape.GraphData.hasFDerivAt_output graph.nodes data _ correct
+    (CtxVec.getCLM graph.output)
+    (f := fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data)) fun x => by
+      rw [CtxVec.getCLM_apply, ← TensorPack.toVec_ofVec x, Tape.GraphData.evalVec_flattenCtx,
+        CtxVec.get_toVec]
+      simp only [TensorPack.ofVec_toVec, forward]
+  rw [hD.fderiv, ContinuousLinearMap.comp_apply, CtxVec.getCLM_apply,
+    ← Tape.GraphData.jvpVec_eq_fderiv _ _ _ _ correct, Tape.GraphData.jvpVec_flattenCtx,
+    CtxVec.get_toVec]
+  rfl
+
 /-- Under the hypotheses of `hasFDerivAt_forward`, the output tangent of a successful `jvpChecked`
-is mathlib's derivative of the selected output applied to the input direction. -/
+is mathlib's derivative of the selected output applied to the input direction
+(`jvp_eq_fderiv`). -/
 theorem jvpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
     (graph : TypedGraph ℝ Γ τ Δ)
     (proofGraph : Tape.Graph (α := ℝ) Δ Γ graph.nodeShapes)
@@ -116,12 +137,8 @@ theorem jvpChecked_eq_fderiv {Δ : Type} {Γ : List Shape} {τ : Shape}
     Tensor.toVec (TensorPack.getIdx result.2 graph.output) =
       fderiv ℝ (fun x => Tensor.toVec (graph.forward (TensorPack.ofVec x) data))
         (TensorPack.toVec inputs) (TensorPack.toVec tangents) := by
-  rw [TypedGraph.jvpChecked_eq _ _ _ _ _ checked,
-    (hasFDerivAt_forward graph proofGraph same inputs data correct).fderiv,
-    ContinuousLinearMap.comp_apply, CtxVec.getCLM_apply,
-    ← Tape.GraphData.jvpVec_eq_fderiv _ _ _ _ correct, Tape.GraphData.jvpVec_flattenCtx,
-    CtxVec.get_toVec]
-  simp only [same]
+  rw [TypedGraph.jvpChecked_eq _ _ _ _ _ checked]
+  exact jvp_eq_fderiv graph inputs tangents data (same ▸ correct)
 
 /-- With `same` and `correct` as in `hasFDerivAt_forward`, the pure pullback `vjp` is the adjoint
 of mathlib's derivative of the selected output, applied to the seed. -/

@@ -38,6 +38,8 @@ and logged with the bits of its binary64 value. The protocol flags `--save-init`
 namespace TorchLeanExamples.Bench.CharGPT
 open TorchLean
 open TorchLeanExamples.Models.Sequence.CharGPT (modelConfig buildAlphabet)
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- The command's name. -/
 def exeName : String := "bench_gpt"
@@ -114,8 +116,8 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
     { runtime with
       optimizer :=
         if flags.sgd then optim.sgd { lr := flags.lr } else optim.adamW { lr := flags.lr }
-      target := .labels (config.tokenShape [batch]) [] config.vocabularySize
-      objective := .crossEntropy 2 }
+      target := Target.labels (config.tokenShape [batch]) [] config.vocabularySize
+      objective := crossEntropy 2 }
   let encoded := tok.encode text
   let allTokens ← CLI.orThrow exeName <| Tensor.checkIndices vocabularySize (Tensor.from encoded)
   let trainCount := encoded.size * 9 / 10
@@ -123,8 +125,8 @@ def run (runtime : Session.Config) (flags : Flags) : IO Unit := do
   let trainTokens := Tensor.window allTokens trainCount 0 unknown
   let valTokens := Tensor.window allTokens validationCount trainCount unknown
   let windows {count : Nat} (tokens : Tensor (Fin vocabularySize) [count]) (starts : Array Nat) :
-      IO (autograd.Model.Target.Sample Float (config.tokenShape [batch])
-        (.labels (config.tokenShape [batch]) [] config.vocabularySize)
+      IO (Target.Sample Float (config.tokenShape [batch])
+        (Target.labels (config.tokenShape [batch]) [] config.vocabularySize)
         (some config.vocabularySize)) := do
     for s in starts do
       unless s + context < count do

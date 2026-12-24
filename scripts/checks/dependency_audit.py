@@ -12,15 +12,18 @@ does no premise-level extraction. It is a lightweight repository audit that keep
 architecture map aligned with the import graph.
 
 The audit uses only the Python standard library.  It parses Lean import headers,
-builds a module graph, enforces the layering of the six libraries (`layering_gate`:
-TorchLean.Tensor < TorchLean.CUDA < TorchLean.NN < TorchLean.Verify < TorchLeanExamples <
-TorchLeanTest), reports broad imports, and can export JSON for notebooks or later graph
-analysis.
-"""
+builds a module graph, enforces the layering of the libraries (`layering_gate`:
+TorchLean.Tensor < TorchLean.CUDA < TorchLean.NN < TorchLean.Verify <
+TorchLean.Verify.Roundoff.Coverage < TorchLeanExamples < TorchLeanTest) and that no module of the
+libraries imports a module of another package that only imports others but the entry points it
+lists, reports broad imports, and can export JSON for notebooks or later graph analysis.
+`--closure <exe>` prints the modules of the libraries that the root of the executable `exe` of
+lakefile.lean imports, directly or not, by library. """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import pathlib
@@ -123,132 +126,91 @@ def module_name(root: pathlib.Path, path: pathlib.Path) -> str:
 
 # Lexical classes for `mask_comments_and_strings`: a raw string starts with `r`, any number of
 # `#` and a quote, and ends with a quote and the same number of `#`. A character literal is one
-# character or escape between single quotes. Neither starts inside an identifier (`fr"`, `h'`).
+# character or escape between single quotes. Neither starts inside an identifier (`fr"`, `h'`): the
+# character before it is not one that continues an identifier (a letter or digit, `_`, `'`, `!`,
+# `?`, `.` or `»`).
 RAW_STRING_OPEN_RE = re.compile(r'r(#*)"')
 CHAR_LITERAL_RE = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+# Where code can open a comment, a string, a raw string or a character literal. Between two of
+# these the masker copies the text as it is.
+CODE_TOKEN_RE = re.compile(r"""--|/-|"|(?<![\w'!?.»])r#*"|(?<![\w'!?.»])'""")
+# Inside a block comment: the next opener or closer of a nested comment.
+BLOCK_COMMENT_RE = re.compile(r"/-|-/")
+# Inside a string: the next escape, closing quote or newline.
+STRING_STOP_RE = re.compile(r'[\\"\n]')
+NOT_NEWLINE_RE = re.compile(r"[^\n]")
 
 
-def _continues_identifier(ch: str) -> bool:
-    """Whether `ch` can end an identifier, so a following `r` or `'` belongs to it."""
-    return ch.isalnum() or ch in "_'!?.»"
-
-
+@functools.lru_cache(maxsize=None)
 def mask_comments_and_strings(text: str) -> str:
     """Mask Lean comments and strings without changing offsets or line numbers.
 
     Used by the import audit and the repository linter. Nested block comments, escaped string
     characters, raw strings (`r"…"`, `r#"…"#`) and character literals are handled lexically,
-    without a full Lean parser.
+    without a full Lean parser: every character of them but a newline becomes a space. A string
+    ends at its closing quote or, unclosed, at the end of its line, and an escaped newline continues
+    it. The scanner jumps from one place where code can open one of them (`CODE_TOKEN_RE`) to the
+    next, and inside a comment or a string from one delimiter to the next. Each text is masked
+    once per process: the result is kept, since the checks mask the same files several times.
     """
 
-    out = list(text)
+    pieces: list[str] = []
     n = len(text)
+    kept = 0  # the text before `kept` is in `pieces`
     i = 0
 
-    in_line_comment = False
-    block_depth = 0
-    in_string = False
+    def mask(start: int, end: int) -> None:
+        nonlocal kept
+        pieces.append(text[kept:start])
+        pieces.append(NOT_NEWLINE_RE.sub(" ", text[start:end]))
+        kept = end
 
     while i < n:
-        ch = text[i]
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                i += 1
-            else:
-                out[i] = " "
-                i += 1
-            continue
-
-        if block_depth > 0:
-            if text.startswith("/-", i):
-                out[i] = " "
-                if i + 1 < n:
-                    out[i + 1] = " "
-                block_depth += 1
-                i += 2
+        token = CODE_TOKEN_RE.search(text, i)
+        if token is None:
+            break
+        start, kind = token.start(), token.group(0)
+        if kind == "--":
+            end = text.find("\n", start)
+            end = n if end < 0 else end
+        elif kind == "/-":
+            depth, end = 1, start + 2
+            while depth > 0:
+                delimiter = BLOCK_COMMENT_RE.search(text, end)
+                if delimiter is None:
+                    end = n
+                    break
+                depth += 1 if delimiter.group(0) == "/-" else -1
+                end = delimiter.end()
+        elif kind == '"':
+            end = start + 1
+            while True:
+                stop = STRING_STOP_RE.search(text, end)
+                if stop is None:
+                    end = n
+                    break
+                if stop.group(0) == "\\":
+                    if stop.start() + 1 >= n:
+                        end = n
+                        break
+                    end = stop.start() + 2
+                    continue
+                end = stop.end() if stop.group(0) == '"' else stop.start()
+                break
+        elif kind.startswith("r"):
+            hashes = RAW_STRING_OPEN_RE.match(text, start).group(1)
+            close = text.find('"' + hashes, token.end())
+            end = n if close < 0 else close + 1 + len(hashes)
+        else:
+            literal = CHAR_LITERAL_RE.match(text, start)
+            if literal is None:
+                i = start + 1
                 continue
-            if text.startswith("-/", i):
-                out[i] = " "
-                if i + 1 < n:
-                    out[i + 1] = " "
-                block_depth -= 1
-                i += 2
-                continue
-            if ch == "\n":
-                i += 1
-            else:
-                out[i] = " "
-                i += 1
-            continue
-
-        if in_string:
-            # Mask string contents while preserving newlines. Lean strings should
-            # not contain raw newlines, but the scanner stays defensive so a
-            # missing quote does not mask the rest of the file.
-            if ch == "\n":
-                in_string = False
-                i += 1
-                continue
-            if ch == "\\" and i + 1 < n:
-                # Escape sequence: mask both chars.
-                out[i] = " "
-                if text[i + 1] != "\n":
-                    out[i + 1] = " "
-                i += 2
-                continue
-            out[i] = " "
-            if ch == '"':
-                in_string = False
-            i += 1
-            continue
-
-        # Outside comments/strings: detect comment/string starts.
-        if text.startswith("--", i):
-            out[i] = " "
-            if i + 1 < n:
-                out[i + 1] = " "
-            in_line_comment = True
-            i += 2
-            continue
-
-        if text.startswith("/-", i):
-            out[i] = " "
-            if i + 1 < n:
-                out[i + 1] = " "
-            block_depth = 1
-            i += 2
-            continue
-
-        if ch in "r'" and (i == 0 or not _continues_identifier(text[i - 1])):
-            # A raw string may span lines (the embedded Python programs). A character literal
-            # may be a quote, which must not open a string.
-            if ch == "r":
-                match = RAW_STRING_OPEN_RE.match(text, i)
-                end = None
-                if match is not None:
-                    close = text.find('"' + match.group(1), match.end())
-                    end = n if close < 0 else close + 1 + len(match.group(1))
-            else:
-                match = CHAR_LITERAL_RE.match(text, i)
-                end = match.end() if match is not None else None
-            if end is not None:
-                for k in range(i, end):
-                    if text[k] != "\n":
-                        out[k] = " "
-                i = end
-                continue
-
-        if ch == '"':
-            out[i] = " "
-            in_string = True
-            i += 1
-            continue
-
-        i += 1
-
-    return "".join(out)
+            end = literal.end()
+        mask(start, end)
+        i = end
+    pieces.append(text[kept:])
+    return "".join(pieces)
 
 
 def mask_fenced_code_blocks(text: str) -> str:
@@ -316,7 +278,7 @@ def parse_file(root: pathlib.Path, path: pathlib.Path) -> tuple[list[ImportEdge]
 
     raw_text = path.read_text(encoding="utf-8")
     visible_text = mask_comments_and_strings(mask_fenced_code_blocks(raw_text))
-    # `layering_gate` reports what `header_imports` cannot read in the six libraries.
+    # `layering_gate` reports what `header_imports` cannot read in the libraries.
     imports, _ = header_imports(src, rel, visible_text)
     for edge in imports:
         if edge.dst in BROAD_IMPORTS and not suppress_broad_import_warning:
@@ -538,42 +500,62 @@ def header_imports(src: str, rel: str, text: str) -> tuple[list[ImportEdge], lis
     return edges, problems
 
 
-# The layering gate. The six libraries are named by their module roots: the four directories
-# under TorchLean/, then TorchLeanExamples/ and TorchLeanTest/, ranked by the direction of their
-# imports in this order. A module's library is the root that its name starts with. Files outside
-# these directories (scripts/checks, bindings, the guide) are not ranked. Lake has no setting that
-# enforces import direction between libraries. This check enforces it, and `scripts/lake.sh lint`
-# and CI run it.
+# The layering gate. The libraries are named by their module roots: the four directories under
+# TorchLean/ and the coverage modules TorchLean/Verify/Roundoff/Coverage/ after TorchLean/Verify/,
+# then TorchLeanExamples/ and TorchLeanTest/, ranked by the direction of their imports in this
+# order. A module's library is the longest root that its name starts with. Files outside these directories
+# (scripts/checks, bindings, the guide) are not ranked. Lake has no setting that enforces import
+# direction between libraries. This check enforces it, and `scripts/lake.sh lint` and CI run it.
 LIBRARY_ROOTS = (
     "TorchLean.Tensor", "TorchLean.CUDA", "TorchLean.NN", "TorchLean.Verify",
-    "TorchLeanExamples", "TorchLeanTest",
+    "TorchLean.Verify.Roundoff.Coverage", "TorchLeanExamples", "TorchLeanTest",
 )
 LAYER_RANKS = {library: rank for rank, library in enumerate(LIBRARY_ROOTS)}
-# The directories that hold the six libraries.
+# The tests, which may import any library.
+TEST_LIBRARY = "TorchLeanTest"
+# The directories that hold the libraries.
 SOURCE_DIRECTORIES = ("TorchLean", "TorchLeanExamples", "TorchLeanTest")
-# The files of the CPU core's `@[extern]` declarations, implemented in the C files of csrc/cpu/: the
-# tensor kernels, the binary32 rounding of a `FloatArray`, the table of index positions and the
-# checkpoint writer's file sync in torchlean_tensor.c, and the profiler's thread id, cell and
-# capture gate in profiler_thread.c.
+# The files of the CPU core's `@[extern]` declarations, implemented in the C files of csrc/cpu/ and
+# the tracer loader: the tensor kernels, the binary32 rounding of a `FloatArray`, the table of index
+# positions and the checkpoint writer's file sync in torchlean_tensor.c, the profiler's thread id,
+# cell and capture gate in profiler_thread.c, and the profiler's loader of a device tracer in
+# csrc/cupti/loader.c.
 TENSOR_NATIVE_FILES = (
     "TorchLean/Tensor/Storage.lean",
     "TorchLean/Tensor/Native/Pointwise.lean",
-    "TorchLean/Tensor/Native/Transpose.lean",
     "TorchLean/Tensor/Movement/Positions.lean",
     "TorchLean/NN/TensorTransfer.lean",
     "TorchLean/NN/Checkpoint/Format.lean",
     "TorchLean/NN/Profiler/Capture.lean",
+    "TorchLean/NN/Profiler/Tracer.lean",
 )
-CPU_NATIVE_SOURCES = ("csrc/cpu/torchlean_tensor.c", "csrc/cpu/profiler_thread.c")
+CPU_NATIVE_SOURCES = ("csrc/cpu/torchlean_tensor.c", "csrc/cpu/profiler_thread.c",
+                      "csrc/cupti/loader.c")
 CUDA_STUB_SOURCE = "csrc/libtorch/unavailable.c"
 CUDA_SOURCES = tuple(f"csrc/libtorch/{name}.cpp" for name in (
     "buffer", "controls", "kernels", "torchlean", "matmul", "losses", "conv_pool", "tree", "replay",
     "replay_capture", "replay_launch", "exact"))
 LEAN_PACKAGE = "TorchLean"
 # The library check, a file that is not a module: `scripts/lake.sh lint` runs it with `lean` once
-# the libraries are built. A chain of its imports must reach every module of the six libraries but
+# the libraries are built. A chain of imports from it must reach every module of the libraries but
 # the roots of executables.
 LIBRARY_CHECK = "scripts/checks/Library.lean"
+# Gate rule 6. A module of another package of the workspace that declares nothing and only imports
+# (`module_kind` reads it as import-only) brings every module it lists into the build of each
+# library that imports it, the executables and tests included. A module of the libraries imports the
+# modules it uses instead, but for the entry points below, each the module its package documents as
+# the import for one area, with the reason. The packages are those of lake-manifest.json, in
+# `.lake/packages` (or the manifest's `packagesDir`) or at their `dir`.
+ENTRY_POINTS = {
+    "FloatLib.Floats.Formats.BinaryInterchange.Configured":
+        "FloatLib's binary formats, the module its docstring names as their import",
+    "FloatLib.Floats.Formats.Flocq": "FloatLib's Flocq family: its theory and its calculations",
+    "Aesop": "Aesop's root, which registers its attribute, its rule sets and the tactic",
+    "Mathlib.Tactic.FunProp": "the fun_prop tactic, its attribute and its theorems",
+    "Mathlib.Tactic.Positivity": "the positivity tactic and its extensions",
+    "Mathlib.Tactic.Ring": "the ring and ring_nf tactics",
+    "ProofWidgets.Data.Html": "ProofWidgets' HTML values and their `jsx%` syntax",
+}
 
 # Commands of a module that only imports (gate rule 3), after attributes and the modifiers in
 # `COMMAND_MODIFIERS` are stripped. With `export` too, the module only re-exports names.
@@ -598,19 +580,93 @@ DECLARATION_MODIFIERS = COMMAND_MODIFIERS | {
 OPENING_BRACKETS = "([{⦃⟨"
 CLOSING_BRACKETS = ")]}⦄⟩"
 EXTERN_RE = re.compile(r"\bextern\b")
-STRING_LITERAL_RE = re.compile(r'\s*"((?:[^"\\\n]|\\.)*)"')
+# What follows `extern`: the C symbol, or `c inline` and the C expression compiled code reads.
+EXTERN_VALUE_RE = re.compile(r'\s*(c\s+inline\s*)?"((?:[^"\\\n]|\\.)*)"')
 
 
 def library_of(module: str) -> str | None:
-    """The library of a module of the six libraries, `None` for every other module."""
-    for library in LIBRARY_ROOTS:
-        if module.startswith(library + "."):
-            return library
-    return None
+    """The library of a module of the libraries, the longest root its name starts with, `None` for
+    every other module."""
+    roots = [library for library in LIBRARY_ROOTS if module.startswith(library + ".")]
+    return max(roots, key=len) if roots else None
+
+
+def package_directories(root: pathlib.Path) -> list[tuple[str, pathlib.Path, dict]] | None:
+    """The source directory of every package of lake-manifest.json under `root`, with its name and
+    its manifest entry: a git package in the manifest's `packagesDir` (`.lake/packages` by default),
+    a path package at its `dir`, each with its `subDir`. `None` when there is no readable
+    manifest."""
+    try:
+        manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    packages_dir = root / manifest.get("packagesDir", ".lake/packages")
+    found: list[tuple[str, pathlib.Path, dict]] = []
+    for package in manifest.get("packages", []):
+        name = str(package.get("name", "")).strip("«»")
+        directory = (root / package["dir"] if package.get("type") == "path" and "dir" in package
+                     else packages_dir / name)
+        if package.get("subDir"):
+            directory = directory / package["subDir"]
+        found.append((name, directory, package))
+    return found
+
+
+def foreign_import_findings(root: pathlib.Path, edges: list[ImportEdge],
+                            modules: set[str]) -> list[Finding]:
+    """Gate rule 6: the edges, among `edges`, into an import-only module of another package that is
+    no entry point (`ENTRY_POINTS`). A module of `modules` is this repository's; any other is read
+    from the first package directory that has its file, and a module no package has (Lean's own,
+    `Init`, `Std`, `Lean`) is not checked. Without the packages a warning says that the rule did
+    not run."""
+    packages = package_directories(root)
+    if not packages:
+        return []
+    present = [(name, directory) for name, directory, _ in packages if directory.is_dir()]
+    if len(present) < len(packages):
+        missing = sorted(name for name, directory, _ in packages if not directory.is_dir())
+        return [Finding(level="WARN", path="lake-manifest.json", line=1,
+                        message=f"packages not found ({', '.join(missing)}): gate rule 6, on "
+                                "imports of other packages' import-only modules, did not run")]
+    kinds: dict[str, tuple[str, str] | None] = {}
+
+    def kind_of(module: str) -> tuple[str, str] | None:
+        if module not in kinds:
+            kinds[module] = None
+            relative = pathlib.Path(*module.split(".")).with_suffix(".lean")
+            for name, directory in present:
+                path = directory / relative
+                if path.is_file():
+                    masked = mask_comments_and_strings(path.read_text(encoding="utf-8"))
+                    kinds[module] = (name, module_kind(masked))
+                    break
+        return kinds[module]
+
+    findings: list[Finding] = []
+    for e in edges:
+        if e.dst in modules or e.dst in ENTRY_POINTS:
+            continue
+        found = kind_of(e.dst)
+        if found is not None and found[1] in {"empty", "import-only"}:
+            findings.append(Finding(
+                level="ERROR", path=e.path, line=e.line,
+                message=f"`{e.src}` imports `{e.dst}`, a module of the package {found[0]} that "
+                        "declares nothing and only imports others: import the modules it lists "
+                        "that this file uses"))
+    imported = {e.dst for e in edges}
+    for module in sorted(ENTRY_POINTS):
+        found = kind_of(module)
+        if module not in imported or found is None or found[1] != "import-only":
+            why = ("no module of the libraries imports it" if module not in imported
+                   else "no package has it" if found is None else "it declares something")
+            findings.append(Finding(
+                level="ERROR", path="scripts/checks/dependency_audit.py", line=1,
+                message=f"`ENTRY_POINTS` lists `{module}`, but {why}: delete the entry"))
+    return findings
 
 
 def layer_rank(module: str) -> int | None:
-    """The rank of a module of the six libraries, `None` for every other module."""
+    """The rank of a module of the libraries, `None` for every other module."""
     library = library_of(module)
     return None if library is None else LAYER_RANKS[library]
 
@@ -647,7 +703,8 @@ def git_lean_files(root: pathlib.Path, *flags: str) -> set[str] | None:
 def module_commands(masked: str) -> list[tuple[int, str]]:
     """(line, keyword) of each command of a masked module. A command starts on a line whose
     first character is not blank, or on an indented line that starts with a command keyword, an
-    attribute or `#`. Leading attributes and the modifiers of `COMMAND_MODIFIERS` are skipped."""
+    attribute or `#`. Leading attributes, the modifiers of `COMMAND_MODIFIERS` and a leading
+    `set_option … in` or `open … in` are skipped."""
     commands: list[tuple[int, str]] = []
     lines = masked.split("\n")
     for index, line in enumerate(lines):
@@ -678,6 +735,10 @@ def module_commands(masked: str) -> list[tuple[int, str]]:
                     pos += 1
                 continue
             modifier = re.match(r"(public|private|meta|noncomputable)\b\s*", rest[pos:])
+            if modifier is None:
+                # `set_option … in` and `open … in` scope the command after them.
+                modifier = re.match(r"(?:set_option\s+\S+(?:\s+\S+)?|open\s[^\n]*?)\s+in\b\s*",
+                                    rest[pos:])
             if modifier is None:
                 break
             pos += modifier.end()
@@ -801,18 +862,21 @@ def binder_count(masked: str, start: int) -> int:
 
 @dataclass(frozen=True)
 class ExternDeclaration:
-    """One `@[extern "symbol"]` declaration of a library module."""
+    """One `@[extern "symbol"]` or `@[extern c inline "expression"]` declaration of a library
+    module; `value` is the symbol or the expression."""
 
     path: str
     line: int
     name: str
-    symbol: str
+    value: str
+    inline: bool
     arity: int
 
 
 def extern_declarations(rel: str, text: str, masked: str) -> list[ExternDeclaration]:
-    """The `@[extern "symbol"]` declarations of a module, with full names: one pass over its
-    commands (as in `module_commands`) that tracks `namespace`, `section`, `mutual` and `end`."""
+    """The `@[extern "symbol"]` and `@[extern c inline "expression"]` declarations of a module,
+    with full names: one pass over its commands (as in `module_commands`) that tracks `namespace`,
+    `section`, `mutual` and `end`."""
     starts = [0] + [k + 1 for k, ch in enumerate(masked) if ch == "\n"]
     lines = masked.split("\n")
     scopes: list[tuple[str, str]] = []
@@ -850,7 +914,7 @@ def extern_declarations(rel: str, text: str, masked: str) -> list[ExternDeclarat
             name = DECLARATION_NAME_RE.match(masked, p)
             for a, b in spans if name else []:
                 for ext in EXTERN_RE.finditer(masked, a, b):
-                    literal = STRING_LITERAL_RE.match(text, ext.end(), b)
+                    literal = EXTERN_VALUE_RE.match(text, ext.end(), b)
                     if literal is None:
                         continue
                     parts = split_name(name.group(0))
@@ -858,19 +922,21 @@ def extern_declarations(rel: str, text: str, masked: str) -> list[ExternDeclarat
                         c for kind, c in scopes if kind == "namespace"] + parts
                     found.append(ExternDeclaration(
                         path=rel, line=text.count("\n", 0, a) + 1, name=".".join(full),
-                        symbol=literal.group(1), arity=binder_count(masked, name.end()),
+                        value=literal.group(2), inline=literal.group(1) is not None,
+                        arity=binder_count(masked, name.end()),
                     ))
         k = max(k + 1, keyword_line + 1)
     return found
 
 
 def extern_attributes(text: str, masked: str) -> list[tuple[int, str]]:
-    """(line, symbol) of every `extern "symbol"` attribute of a module, in any attribute form."""
+    """(line, value) of every `extern "symbol"` and `extern c inline "expression"` attribute of a
+    module, in any attribute form."""
     found: list[tuple[int, str]] = []
     for ext in EXTERN_RE.finditer(masked):
-        literal = STRING_LITERAL_RE.match(text, ext.end(), min(len(text), ext.end() + 400))
+        literal = EXTERN_VALUE_RE.match(text, ext.end(), min(len(text), ext.end() + 400))
         if literal is not None:
-            found.append((text.count("\n", 0, ext.start()) + 1, literal.group(1)))
+            found.append((text.count("\n", 0, ext.start()) + 1, literal.group(2)))
     return found
 
 
@@ -1069,9 +1135,16 @@ LAKEFILE_BLOCK_RE = re.compile(
 )
 
 
+# The library whose globs leave a part out in lakefile.lean, with its definition: TorchLean.Verify's
+# leave out the coverage modules (`-K compiledCoverage=true`), the library
+# TorchLean.Verify.Roundoff.Coverage.
+SPLIT_GLOBS = {"TorchLean.Verify": "verifyGlobs"}
+
+
 def lakefile_findings(root: pathlib.Path) -> list[Finding]:
-    """Gate rule 2 on lakefile.lean: its libraries are exactly the six, each glob-only, named by
-    its module root."""
+    """Gate rule 2 on lakefile.lean: its libraries are exactly those of the gate, each
+    glob-only, named by its module root; the globs of TorchLean.Verify are the definition that
+    leaves the coverage modules out (`SPLIT_GLOBS`)."""
     path = root / "lakefile.lean"
     if not path.is_file():
         return [Finding(level="ERROR", path="lakefile.lean", line=1,
@@ -1096,19 +1169,23 @@ def lakefile_findings(root: pathlib.Path) -> list[Finding]:
         if name not in LAYER_RANKS:
             findings.append(Finding(
                 level="ERROR", path="lakefile.lean", line=line,
-                message=f"lean_lib `{name}` is not one of the six libraries "
+                message=f"lean_lib `{name}` is not one of the libraries "
                         f"({', '.join(LAYER_RANKS)})",
             ))
             continue
         roots = re.search(r"\broots\s*:=\s*#\[\s*\]", body)
+        split = SPLIT_GLOBS.get(name)
+        expected = split if split is not None else f"#[.submodules `{name}]"
         globs = re.search(
-            r"\bglobs\s*:=\s*#\[\s*\.submodules\s+`" + re.escape(name) + r"\s*\]", body
+            r"\bglobs\s*:=\s*" + (re.escape(split) + r"\b" if split is not None else
+                                    r"#\[\s*\.submodules\s+`" + re.escape(name) + r"\s*\]"),
+            body,
         )
         if roots is None or globs is None:
             findings.append(Finding(
                 level="ERROR", path="lakefile.lean", line=line,
                 message=f"lean_lib `{name}` must declare `roots := #[]` and "
-                        f"`globs := #[.submodules `{name}]`",
+                        f"`globs := {expected}`",
             ))
     for name in LAYER_RANKS:
         if name not in declared:
@@ -1119,27 +1196,60 @@ def lakefile_findings(root: pathlib.Path) -> list[Finding]:
     return findings
 
 
-def executable_roots(root: pathlib.Path) -> set[str]:
-    """The root modules of the `lean_exe` targets of lakefile.lean. Each defines `main`, so one
-    file cannot import two of them."""
+def executable_roots(root: pathlib.Path) -> dict[str, str]:
+    """The root module of each `lean_exe` target of lakefile.lean, by the target's name. Each
+    defines `main`, so one file cannot import two of them."""
     path = root / "lakefile.lean"
     if not path.is_file():
-        return set()
+        return {}
     masked = mask_comments_and_strings(path.read_text(encoding="utf-8"))
     starts = [m.start() for m in LAKEFILE_BLOCK_RE.finditer(masked)] + [len(masked)]
-    roots: set[str] = set()
+    roots: dict[str, str] = {}
     for m in re.finditer(r"(?m)^(?:@\[[^\]]*\]\s*)?lean_exe\s+(«[^»]+»|\S+)", masked):
         body = masked[m.end():min(s for s in starts if s > m.start())]
         named = re.search(r"\broot\s*:=\s*`(«[^»]+»|[A-Za-z0-9_'.]+)", body)
-        roots.add((named or m).group(1).strip("«»"))
+        roots[m.group(1).strip("«»")] = (named or m).group(1).strip("«»")
     return roots
 
 
+def closure(root: pathlib.Path, exe: str) -> tuple[str, dict[str, list[str]], list[str]]:
+    """The import closure of the root of the executable `exe`: its root module, the modules of
+    the libraries that the root imports directly or not (itself included), by library, and the
+    other modules it reaches, by their first component (`FloatLib`, `Mathlib`, `Lean`, ...), each
+    once. It reads the headers of the libraries' modules only, so a module outside
+    them ends the chain."""
+    roots = executable_roots(root)
+    if exe not in roots:
+        raise SystemExit(f"lakefile.lean has no lean_exe `{exe}` (it has {', '.join(sorted(roots))})")
+    imports: dict[str, set[str]] = {}
+    for path in walk_library_sources(root):
+        rel = path.relative_to(root).as_posix()
+        mod = module_name(root, path)
+        edges, _ = header_imports(mod, rel, mask_comments_and_strings(path.read_text(encoding="utf-8")))
+        imports[mod] = {e.dst for e in edges}
+    start = roots[exe]
+    if start not in imports:
+        raise SystemExit(f"the root `{start}` of `{exe}` is no module of the libraries")
+    reached, queue = {start}, [start]
+    while queue:
+        for dst in imports.get(queue.pop(), set()) - reached:
+            reached.add(dst)
+            if dst in imports:
+                queue.append(dst)
+    by_library: dict[str, list[str]] = defaultdict(list)
+    for mod in sorted(reached):
+        if (library := library_of(mod)) is not None:
+            by_library[library].append(mod)
+    outside = sorted({mod.split(".")[0] for mod in reached if library_of(mod) is None})
+    return start, dict(by_library), outside
+
+
 def library_sinks(modules: set[str], edges: list[ImportEdge]) -> list[str]:
-    """The modules of the four libraries that no other module of the four imports."""
+    """The modules of the five libraries under `TorchLean/` that no other module of the five
+    imports."""
     def in_library(module: str) -> bool:
         rank = layer_rank(module)
-        return rank is not None and rank <= LAYER_RANKS["TorchLean.Verify"]
+        return rank is not None and rank <= LAYER_RANKS["TorchLean.Verify.Roundoff.Coverage"]
 
     library = {m for m in modules if in_library(m)}
     imported = {e.dst for e in edges if e.src in library and e.dst != e.src}
@@ -1147,14 +1257,16 @@ def library_sinks(modules: set[str], edges: list[ImportEdge]) -> list[str]:
 
 
 def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
-    """The findings of the five gate rules (rank, ownership, import-only and alias-only modules,
-    natives, the reach of the library check) and the library sinks."""
+    """The findings of the six gate rules (rank, ownership, import-only and alias-only modules,
+    natives, the reach of the library check and the imports of other packages' import-only
+    modules) and the library sinks."""
     findings: list[Finding] = []
     sources = walk_library_sources(root)
     modules: set[str] = set()
     edges: list[ImportEdge] = []
     cuda: dict[str, ExternDeclaration] = {}
     tensor: dict[str, ExternDeclaration] = {}
+    tensor_inline: list[ExternDeclaration] = []
 
     def error(path: str, line: int, message: str) -> None:
         findings.append(Finding(level="ERROR", path=path, line=line, message=message))
@@ -1171,7 +1283,7 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
             continue
         layer = library_of(mod)
         if layer is None:
-            error(rel, 1, f"`{rel}` is outside the directories of the six libraries "
+            error(rel, 1, f"`{rel}` is outside the directories of the libraries "
                           f"({', '.join(name.replace('.', '/') + '/' for name in LIBRARY_ROOTS)})")
             continue
         text = path.read_text(encoding="utf-8")
@@ -1181,7 +1293,7 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         for line, what in problems:
             error(rel, line, f"cannot read the imports of `{mod}`: {what}")
         # Rule 1: no import of a module of higher rank, except by the tests.
-        if layer != "TorchLeanTest":
+        if layer != TEST_LIBRARY:
             for e in mod_edges:
                 rank = layer_rank(e.dst)
                 if rank is not None and rank > LAYER_RANKS[layer]:
@@ -1199,14 +1311,16 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         if layer == "TorchLean.CUDA" or rel in TENSOR_NATIVE_FILES:
             declarations = extern_declarations(rel, text, masked)
             target = cuda if layer == "TorchLean.CUDA" else tensor
-            target.update((ext.symbol, ext) for ext in declarations)
-            for line, symbol in attributes:
-                if not any(ext.symbol == symbol for ext in declarations):
-                    error(rel, line, f"`extern \"{symbol}\"` is not on a declaration this "
+            target.update((ext.value, ext) for ext in declarations if not ext.inline)
+            if target is tensor:
+                tensor_inline.extend(ext for ext in declarations if ext.inline)
+            for line, value in attributes:
+                if not any(ext.value == value for ext in declarations):
+                    error(rel, line, f"`extern \"{value}\"` is not on a declaration this "
                                      f"audit reads (`@[extern \"…\"] def|opaque|…`)")
         else:
-            for line, symbol in attributes:
-                error(rel, line, f"`extern \"{symbol}\"` outside TorchLean/CUDA/ and the "
+            for line, value in attributes:
+                error(rel, line, f"`extern \"{value}\"` outside TorchLean/CUDA/ and the "
                                  f"CPU native modules")
 
     # Rule 2: what Lake's globs compile.
@@ -1258,7 +1372,8 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
         for symbol in sorted(strong - set(tensor)):
             error(source_of[symbol], 1,
                   f"export `{symbol}` has no extern in the CPU native modules")
-        boxed = {lean_symbol(LEAN_PACKAGE, ext.name, boxed=True): ext for ext in tensor.values()}
+        boxed = {lean_symbol(LEAN_PACKAGE, ext.name, boxed=True): ext
+                 for ext in (*tensor.values(), *tensor_inline)}
         for symbol, (weak, arity) in sorted(cpu.items()):
             if not weak or not symbol.startswith(f"lp_{LEAN_PACKAGE}_"):
                 continue
@@ -1270,32 +1385,35 @@ def layering_gate(root: pathlib.Path) -> tuple[list[Finding], list[str]]:
                 error(source_of[symbol], 1, f"weak wrapper `{symbol}` takes {arity} "
                                             f"parameters; `{ext.name}` has {ext.arity}")
 
-    # Rule 5: a chain of imports from the library check reaches every module of the six libraries
-    # but the roots of executables.
+    # Rule 5: a chain of imports from the library check reaches every module of the libraries but the
+    # roots of executables.
     sinks = library_sinks(modules, edges)
     path = root / LIBRARY_CHECK
     if not path.is_file():
         error(LIBRARY_CHECK, 1, f"`{LIBRARY_CHECK}` is missing")
-        return findings, sinks
-    check_edges, problems = header_imports(
-        module_name(root, path), LIBRARY_CHECK,
-        mask_comments_and_strings(path.read_text(encoding="utf-8")))
-    for line, what in problems:
-        error(LIBRARY_CHECK, line, f"cannot read the imports of `{LIBRARY_CHECK}`: {what}")
-    imports: dict[str, set[str]] = {}
-    for e in edges:
-        imports.setdefault(e.src, set()).add(e.dst)
-    reached = {e.dst for e in check_edges}
-    queue = list(reached)
-    while queue:
-        for mod in imports.get(queue.pop(), set()) - reached:
-            reached.add(mod)
-            queue.append(mod)
-    for mod in sorted(modules - reached - executable_roots(root)):
-        if library_of(mod) is not None:
-            error(mod.replace(".", "/") + ".lean", 1,
-                  f"no chain of imports from `{LIBRARY_CHECK}` reaches this module, so the checks "
-                  "of that file skip it: import it there")
+    else:
+        text = mask_comments_and_strings(path.read_text(encoding="utf-8"))
+        check_edges, problems = header_imports(module_name(root, path), LIBRARY_CHECK, text)
+        for line, what in problems:
+            error(LIBRARY_CHECK, line, f"cannot read the imports of `{LIBRARY_CHECK}`: {what}")
+        imports: dict[str, set[str]] = {}
+        for e in edges:
+            imports.setdefault(e.src, set()).add(e.dst)
+        reached = {e.dst for e in check_edges}
+        queue = list(reached)
+        while queue:
+            for mod in imports.get(queue.pop(), set()) - reached:
+                reached.add(mod)
+                queue.append(mod)
+        for mod in sorted(modules - reached - set(executable_roots(root).values())):
+            if library_of(mod) is not None:
+                error(mod.replace(".", "/") + ".lean", 1,
+                      f"no chain of imports from `{LIBRARY_CHECK}` reaches this module, so the "
+                      "checks of that file skip it: import it there")
+
+    # Rule 6: no module of the libraries imports an import-only module of another package but the
+    # entry points.
+    findings.extend(foreign_import_findings(root, edges, modules))
     return findings, sinks
 
 
@@ -1397,13 +1515,13 @@ def render_markdown(report: dict, *, max_findings: int) -> str:
     lines.append("")
     lines.append(
         "The audit also enforces the layering of the libraries: a module of TorchLean.Tensor, "
-        "TorchLean.CUDA, TorchLean.NN, TorchLean.Verify or TorchLeanExamples imports only "
-        "modules of its own or a lower library, in that order, and TorchLeanTest may import "
-        "anything. It checks that the six libraries are glob-only, that every module declares "
-        "something, that the `@[extern]` declarations live in TorchLean.CUDA and the Tensor "
-        "native modules and agree with the C sources, and that a chain of imports from "
-        f"`{LIBRARY_CHECK}` reaches every module of the six libraries but the roots of "
-        "executables."
+        "TorchLean.CUDA, TorchLean.NN, TorchLean.Verify, TorchLean.Verify.Roundoff.Coverage or "
+        "TorchLeanExamples imports only modules of its own or a lower library, in that order, and "
+        "the tests, TorchLeanTest, may import anything. It checks that the libraries are "
+        "glob-only, that every module declares something, that the `@[extern]` declarations live "
+        "in TorchLean.CUDA and the Tensor native modules and agree with the C sources, and that a "
+        f"chain of imports from `{LIBRARY_CHECK}` reaches every module of the libraries but the "
+        "roots of executables."
     )
     lines.append("")
     lines.append(
@@ -1468,10 +1586,24 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--fail-on-error", action="store_true", help="exit nonzero if ERROR findings exist")
     parser.add_argument("--sinks", action="store_true",
                         help="print the library sinks, one per line (for `exe graph --to`)")
+    parser.add_argument("--closure", metavar="EXE",
+                        help="print the modules of the libraries that the root of the lean_exe EXE "
+                             "imports, by library, and the packages outside them it reaches")
     args = parser.parse_args(argv)
 
     if args.sinks:
         print("\n".join(layering_gate(args.root.resolve())[1]))
+        return 0
+    if args.closure:
+        start, by_library, outside = closure(args.root.resolve(), args.closure)
+        for library in LIBRARY_ROOTS:
+            for mod in by_library.get(library, []):
+                print(mod)
+        counts = ", ".join(f"{library} {len(by_library[library])}"
+                           for library in LIBRARY_ROOTS if library in by_library)
+        total = sum(len(mods) for mods in by_library.values())
+        print(f"{args.closure} ({start}): {total} modules of the libraries ({counts}); "
+              f"outside them: {', '.join(outside)}")
         return 0
 
     report = audit(args.root)

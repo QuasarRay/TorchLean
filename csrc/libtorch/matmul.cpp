@@ -1,11 +1,11 @@
 // Matrix products on CUDA buffers.
 //
-// The file has three parts. The first is the cache of kernel sources for the reproducible product,
-// whose CUDA kernel Lean generates (`TorchLean.Kernel.Matmul`). The second is the batched product,
-// computed either by that kernel or by ATen's `bmm`. The third is the scaled batched product,
-// which also returns a range-loss flag for each product of the batch: where the flag is set, the
-// product is recomputed from its original operands exactly and rounded once (`exact.h`), on the
-// device, so no flag is read on the host.
+// The file has two parts. The first is the batched product, computed either by the reproducible
+// product's kernel, which Lean generates (`TorchLean.Kernel.Matmul`) and `direct_source` keeps
+// (`kernels.cpp`), or by ATen's `bmm`. The second is the scaled batched product, which also returns
+// a range-loss flag for each product of the batch: where the flag is set, the product is recomputed
+// from its original operands exactly and rounded once (`exact.h`), on the device, so no flag is
+// read on the host.
 #include "torchlean_libtorch.h"
 #include "exact.h"
 #include "replay.h"
@@ -16,73 +16,6 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
-
-namespace torchlean {
-
-// The kernel-source cache of the reproducible product (`torchlean_libtorch.h`). Each thread keeps
-// the launches it has found in a front of its own, read without a lock, of at most 256 of them (a
-// launch found while it holds that many replaces them all); the shared cache's lock is taken only
-// when the front misses.
-MatmulLaunch matmul_source(const std::string& owner, const std::string& key,
-                           b_lean_obj_arg generate) {
-  using Entry = std::pair<std::string, MatmulLaunch>;
-  constexpr size_t front_size = 256;
-  thread_local std::unordered_map<std::string, MatmulLaunch> front;
-  static std::mutex lock;
-  // An LRU cache, most recently used first. It holds at most 1024 kernels and at most `bytes` of
-  // keys and texts, except that the newest kernel is always kept; the least recently used kernel
-  // is evicted first.
-  constexpr size_t bytes = size_t{256} << 20;
-  static std::list<Entry> order;
-  static std::unordered_map<std::string, std::list<Entry>::iterator> found;
-  static size_t held = 0;
-  // The key starts with the owner's length, so distinct (owner, key) pairs give distinct keys.
-  const auto entry = std::to_string(owner.size()) + " " + owner + " " + key;
-  if (auto it = front.find(entry); it != front.end()) return it->second;
-  const auto remember = [&](const MatmulLaunch& launch) {
-    if (front.size() >= front_size) front.clear();
-    front.emplace(entry, launch);
-    return launch;
-  };
-  {
-    std::lock_guard<std::mutex> guard(lock);
-    if (auto it = found.find(entry); it != found.end()) {
-      order.splice(order.begin(), order, it->second);
-      return remember(it->second->second);
-    }
-  }
-  lean_inc(const_cast<lean_object*>(generate));
-  struct Release {
-    lean_object* launch;
-    ~Release() { lean_dec(launch); }
-  } launch{lean_apply_1(const_cast<lean_object*>(generate), lean_box(0))};
-  // `Launch` has two object fields, the text and the inputs' extents (an array of boxed `UInt64`),
-  // then three `UInt64` scalar fields, the thread count, the threads of a block and the output
-  // entries, in declaration order.
-  const auto scalars = 2 * sizeof(void*);
-  MatmulLaunch source{kernel_text(string_of(lean_ctor_get(launch.launch, 0))),
-                      lean_ctor_get_uint64(launch.launch, scalars),
-                      lean_ctor_get_uint64(launch.launch, scalars + sizeof(uint64_t)),
-                      lean_ctor_get_uint64(launch.launch, scalars + 2 * sizeof(uint64_t)),
-                      {}};
-  const auto need = lean_ctor_get(launch.launch, 1);
-  for (size_t i = 0; i < lean_array_size(need); ++i)
-    source.need.push_back(lean_unbox_uint64(lean_array_get_core(need, i)));
-  std::lock_guard<std::mutex> guard(lock);
-  if (found.find(entry) == found.end()) {
-    held += entry.size() + source.kernel.text->size();
-    order.push_front({entry, source});
-    found[entry] = order.begin();
-    while (order.size() > 1024 || (held > bytes && order.size() > 1)) {
-      held -= order.back().first.size() + order.back().second.kernel.text->size();
-      found.erase(order.back().first);
-      order.pop_back();
-    }
-  }
-  return remember(source);
-}
-
-}  // namespace torchlean
 
 namespace torchlean::operators {
 
@@ -97,7 +30,7 @@ namespace {
 // output, one per tile of entries (`TorchLean.Kernel.Matmul.Tiled`), or a block's lanes per tile
 // staged through shared memory (`TorchLean.Kernel.Matmul.Staged`), in blocks of the launch's lanes,
 // reading the flat storage of `a` and `b` through the address maps of the source.
-Tensor rgemm(const MatmulLaunch& source, const Tensor& a, const Tensor& b,
+Tensor rgemm(const DirectLaunch& source, const Tensor& a, const Tensor& b,
              int64_t batch, int64_t m, int64_t p) {
   TORCHLEAN_CHECK(!sixteen_bit(a.scalar_type()) && !sixteen_bit(b.scalar_type()),
                   "rgemm: the reproducible matrix product supports binary32 and binary64 only; "
@@ -176,7 +109,7 @@ Tensor batched_product(uint8_t reproducible, b_lean_obj_arg generate, b_lean_obj
     const auto shared = sharedA || sharedB ? " shared " + std::to_string(sharedA) + " " +
                                                  std::to_string(sharedB)
                                            : std::string();
-    const auto source = matmul_source(
+    const auto source = direct_source(
         "torchlean", "batched " + string_of(variant) + " " +
             std::to_string(static_cast<int>(a.scalar_type())) + " " +
             std::to_string(batch) + " " + std::to_string(m) + " " + std::to_string(n) + " " +

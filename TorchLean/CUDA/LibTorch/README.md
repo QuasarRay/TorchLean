@@ -42,9 +42,9 @@ operation.
   one, so that the entrywise optimizer step (`Session.entrywiseStepCUDA`) runs one launch per
   operation for all its parameters.
 - `Controls.lean`: device count and compute capability (`getDeviceCapability`), the device
-  selected for the process and for a thread (`setDevice`, `setThreadDevice`, `withDevice`), TF32,
-  determinism, the reproducible matrix product (`setReproducibleMatmul`), SDP, cuDNN and
-  memory-fraction settings and their reads, `synchronize`, `emptyCache` and `version`.
+  selected for the process and for a thread (`setDevice`, `setThreadDevice`, `withDevice`,
+  `withRuntime`), TF32, determinism, the reproducible matrix product (`setReproducibleMatmul`), SDP,
+  cuDNN and memory-fraction settings and their reads, `synchronize`, `emptyCache` and `version`.
 - `Kernels.lean`: ATen softmax, cross-entropy, grouped convolution, reductions, indexing,
   matmul/BMM, normalization, FFT, scans and broadcast.
 - `ConvPool.lean`: float32 and float64 transposed convolution and pooling.
@@ -54,6 +54,11 @@ operation.
 - `Convert.lean`: row-major conversion of Boolean tensor masks to `FloatArray`.
 - `Broadcast.lean`: the `axisMap` of a broadcast for any placement of its axes
   (`Shape.BroadcastDims`).
+- `Pointwise.lean`: the formulas of the buffer operations that compute each entry from their
+  operands' entries at the same index, each a kernel program with its proof, the fused formulas
+  that Lean code of the runtime runs through `Buffer.pointwise` with the compositions the other
+  dtypes keep (`Pointwise.Fused`), and `header`, the C++ header `csrc/libtorch/pointwise_kernels.h`
+  of their kernels, which `scripts/generate/pointwise.lean` writes.
 - `Replay.lean`: regions of native calls captured and replayed as CUDA graphs (`replay.cpp`,
   `replay_capture.cpp`, `replay_launch.cpp`, `replay.h` and `replay_log.h`).
 

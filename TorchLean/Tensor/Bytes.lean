@@ -14,23 +14,30 @@ first: NPY payloads, model and optimizer checkpoints, and the scalar words that 
 computations exchange with the device and write as byte literals into generated source. A word of
 `count` bytes holds a natural number below `256 ^ count`.
 
-`pushWordLE` and `wordFromLE` encode and decode a word of any width, and `pushWords` appends an
-array of words, the one array encoder of the scalar blocks that go to the device (the custom
-computations of `TorchLean.Kernel`, the arenas and the tree kernels). `uint64LE` and `uint32LE`
-read one 8- or 4-byte word without allocating, for payload loops over a byte range the caller has
-already checked. The three readers read each byte with `byteOrZero`, which checks the index and
-gives `0` past the end, so a read past the end of the bytes is zero-extended in compiled code too,
-without the panic of `get!`. `toUInt32?` is the checked conversion from `Nat` to `UInt32`, for the
-element counts and dimensions of the CUDA buffer API.
+`pushWordLE` and `wordFromLE` encode and decode a word of any width as a natural number, and
+`pushWords` appends an array of words, the one array encoder of the scalar blocks that go to the
+device (the custom computations of `TorchLean.Kernel`, the arenas and the tree kernels). Compiled
+code runs both through 64-bit machine words, eight bytes at a time (`pushWordLEFast`,
+`wordFromLEFast`), by `@[csimp]`. A caller that holds a machine word, or wants one, forms no natural
+number: `pushUInt16LE`, `pushUInt32LE` and `pushUInt64LE` append a word, and `uint16LE`, `uint32LE`
+and `uint64LE` read one, for payload loops over a byte range the caller has already checked.
+`lowBitsLE` reads a word of at most 64 bits, and `fits` tells whether a word of any width has no bit
+above it (`toNat_lowBitsLE`, `fits_iff`). The readers read each byte with `byteOrZero`, which checks
+the index and gives `0` past the end, so a read past the end of the bytes is zero-extended in
+compiled code too, without the panic of `get!`. `toUInt32?` is the checked conversion from `Nat` to
+`UInt32`, for the element counts and dimensions of the CUDA buffer API.
 
-All six are proved correct here. `byteOrZero` is `getElem!`, the form of the lemmas below
+All of them are proved correct here. `byteOrZero` is `getElem!`, the form of the lemmas below
 (`byteOrZero_eq_getElem!`). `pushWordLE` appends exactly the `count` low base-256 digits of the
 word (`size_pushWordLE`, `getElem!_pushWordLE_of_lt`, `getElem!_pushWordLE_size_add`), and
 `wordFromLE` reads the base-256 numeral of its bytes (`wordFromLE_succ`, `wordFromLE_lt`) and
-inverts `pushWordLE` (`wordFromLE_pushWordLE`). Word `i` of what `pushWords` appends reads back as
-element `i` (`size_pushWords`, `wordFromLE_pushWords`, and `wordFromLE_foldl_pushWords` for arrays
-appended one after another). The fixed-width readers equal `wordFromLE`
-(`toNat_uint64LE`, `toNat_uint32LE`), and `toUInt32?` succeeds exactly below `2 ^ 32`
+inverts `pushWordLE` (`wordFromLE_pushWordLE`). Both split at any byte (`pushWordLE_add`,
+`wordFromLE_add`), and the machine-word forms equal them for every input
+(`pushWordLE_eq_pushWordLEFast`, `wordFromLE_eq_wordFromLEFast`), as the fixed-width writers and
+readers do at their widths (`pushUInt16LE_eq`, `pushUInt32LE_eq`, `pushUInt64LE_eq`,
+`toNat_uint16LE`, `toNat_uint32LE`, `toNat_uint64LE`). Word `i` of what `pushWords` appends reads
+back as element `i` (`size_pushWords`, `wordFromLE_pushWords`, and `wordFromLE_foldl_pushWords` for
+arrays appended one after another), and `toUInt32?` succeeds exactly below `2 ^ 32`
 (`toUInt32?_eq_some_iff`, `toUInt32?_eq_none_iff`).
 -/
 
@@ -179,6 +186,334 @@ theorem wordFromLE_lt (bytes : ByteArray) (offset count : Nat) :
     simp only [Nat.reducePow, Nat.mod_mod]
     rw [Nat.mul_comm]
 
+/-- `pushWordLE` depends on `word` only through its `count` low bytes. -/
+theorem pushWordLE_congr (out : ByteArray) {count a b : Nat}
+    (h : a % 256 ^ count = b % 256 ^ count) : pushWordLE out count a = pushWordLE out count b := by
+  induction count with
+  | zero => simp
+  | succ n ih =>
+    have hn : a % 256 ^ n = b % 256 ^ n := by
+      have := congrArg (· % 256 ^ n) h
+      simpa only [Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 256 (Nat.le_succ n))] using this
+    have hd : a / 256 ^ n % 256 = b / 256 ^ n % 256 := by
+      rw [← Nat.mod_mul_right_div_self, ← Nat.mod_mul_right_div_self, ← Nat.pow_succ, h]
+    rw [pushWordLE_succ, pushWordLE_succ, ih hn, hd]
+
+/-- The bytes of a word are its `m` low bytes, then the `n` bytes above them. -/
+theorem pushWordLE_add (out : ByteArray) (m n word : Nat) :
+    pushWordLE out (m + n) word = pushWordLE (pushWordLE out m word) n (word / 256 ^ m) := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    rw [← Nat.add_assoc, pushWordLE_succ, pushWordLE_succ, ih, Nat.div_div_eq_div_mul, Nat.pow_add]
+
+/-- A word of `m + n` bytes is its `m` low bytes and, above them, the `n` bytes that follow. -/
+theorem wordFromLE_add (bytes : ByteArray) (offset m n : Nat) :
+    wordFromLE bytes offset (m + n) =
+      wordFromLE bytes offset m + 256 ^ m * wordFromLE bytes (offset + m) n := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    rw [← Nat.add_assoc, wordFromLE_succ, wordFromLE_succ, ih, Nat.pow_add, Nat.mul_add,
+      Nat.add_assoc, Nat.add_assoc offset, Nat.mul_left_comm (256 ^ m)]
+
+/-- A word of `m` bytes and one of the `n ≥ m` bytes at the same offset agree in the bits of the
+first. -/
+theorem wordFromLE_mod_two_pow (bytes : ByteArray) (offset : Nat) {bits m n : Nat}
+    (hbits : bits ≤ 8 * m) (hmn : m ≤ n) :
+    wordFromLE bytes offset n % 2 ^ bits = wordFromLE bytes offset m % 2 ^ bits := by
+  obtain ⟨k, rfl⟩ := Nat.exists_eq_add_of_le hmn
+  have h : 2 ^ bits ∣ 256 ^ m := by
+    rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
+    exact Nat.pow_dvd_pow 2 hbits
+  rw [wordFromLE_add, Nat.add_mod, Nat.mod_eq_zero_of_dvd (Nat.dvd_mul_right_of_dvd h _),
+    Nat.add_zero, Nat.mod_mod]
+
+/-! ## Machine words -/
+
+/-- Append the low `count` bytes of `word` to `out`, shifting the machine word right by one byte a
+step (`pushLow_eq`). -/
+def pushLow (out : ByteArray) : (count : Nat) → (word : UInt64) → ByteArray
+  | 0, _ => out
+  | count + 1, word => pushLow (out.push word.toUInt8) count (word >>> 8)
+
+/-- `pushLow` appends the bytes `pushWordLE` appends. -/
+theorem pushLow_eq (out : ByteArray) (count : Nat) (word : UInt64) :
+    pushLow out count word = pushWordLE out count word.toNat := by
+  induction count generalizing out word with
+  | zero => simp [pushLow]
+  | succ n ih =>
+    have hb : word.toUInt8 = UInt8.ofNat (word.toNat % 256) := by
+      apply UInt8.toNat_inj.mp; simp
+    have hs : (word >>> 8).toNat = word.toNat / 256 := by
+      simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    rw [pushLow, ih, Nat.add_comm n 1, pushWordLE_add, hs, hb]
+    simp [pushWordLE_succ out 0]
+
+/-- Appending `count` bytes whose byte `j` is digit `j` of `word` appends `word`. -/
+theorem fold_push_eq (out : ByteArray) {count word : Nat} {byte : Nat → UInt8}
+    (h : ∀ j < count, byte j = UInt8.ofNat (word / 256 ^ j % 256)) :
+    count.fold (fun j _ out => out.push (byte j)) out = pushWordLE out count word := by
+  induction count with
+  | zero => simp
+  | succ n ih => rw [Nat.fold_succ, ih fun j hj => h j (by omega), h n (by omega), pushWordLE_succ]
+
+/-- Append the two little-endian bytes of `word` to `out`. -/
+@[inline] def pushUInt16LE (out : ByteArray) (word : UInt16) : ByteArray :=
+  (out.push word.toUInt8).push (word >>> 8).toUInt8
+
+/-- Append the four little-endian bytes of `word` to `out`. -/
+@[inline] def pushUInt32LE (out : ByteArray) (word : UInt32) : ByteArray :=
+  pushUInt16LE (pushUInt16LE out word.toUInt16) (word >>> 16).toUInt16
+
+/-- Append the eight little-endian bytes of `word` to `out`. -/
+@[inline] def pushUInt64LE (out : ByteArray) (word : UInt64) : ByteArray :=
+  pushUInt32LE (pushUInt32LE out word.toUInt32) (word >>> 32).toUInt32
+
+/-- `pushUInt16LE` appends the bytes `pushWordLE` appends at width 2. -/
+theorem pushUInt16LE_eq (out : ByteArray) (word : UInt16) :
+    pushUInt16LE out word = pushWordLE out 2 word.toNat := by
+  have h : ∀ n : Nat, (UInt8.ofNat (n % 256)) = UInt8.ofNat n := fun n => by
+    apply UInt8.toNat_inj.mp; simp
+  simp only [pushUInt16LE, pushWordLE_succ, pushWordLE_zero, h]
+  congr 2 <;> apply UInt8.toNat_inj.mp <;> simp [Nat.shiftRight_eq_div_pow]
+
+/-- `pushUInt32LE` appends the bytes `pushWordLE` appends at width 4. -/
+theorem pushUInt32LE_eq (out : ByteArray) (word : UInt32) :
+    pushUInt32LE out word = pushWordLE out 4 word.toNat := by
+  rw [pushUInt32LE, pushUInt16LE_eq, pushUInt16LE_eq, pushWordLE_add out 2 2 word.toNat,
+    pushWordLE_congr out (b := word.toNat) (by simp)]
+  exact pushWordLE_congr _ (by simp [Nat.shiftRight_eq_div_pow])
+
+/-- `pushUInt64LE` appends the bytes `pushWordLE` appends at width 8. -/
+theorem pushUInt64LE_eq (out : ByteArray) (word : UInt64) :
+    pushUInt64LE out word = pushWordLE out 8 word.toNat := by
+  rw [pushUInt64LE, pushUInt32LE_eq, pushUInt32LE_eq, pushWordLE_add out 4 4 word.toNat,
+    pushWordLE_congr out (b := word.toNat) (by simp)]
+  exact pushWordLE_congr _ (by simp [Nat.shiftRight_eq_div_pow])
+
+/-- `pushWordLE` through machine words, eight bytes at a time. Compiled code runs it for
+`pushWordLE` (`pushWordLE_eq_pushWordLEFast`). -/
+def pushWordLEFast (out : ByteArray) (count word : Nat) : ByteArray :=
+  if count ≤ 8 then pushLow out count word.toUInt64
+  else pushWordLEFast (pushUInt64LE out word.toUInt64) (count - 8) (word >>> 64)
+termination_by count
+
+/-- Appending a word through machine words appends the same bytes. -/
+@[csimp] theorem pushWordLE_eq_pushWordLEFast : @pushWordLE = @pushWordLEFast := by
+  funext out count word
+  induction count using Nat.strongRecOn generalizing out word with
+  | _ count ih =>
+    rw [pushWordLEFast]
+    split
+    · next h =>
+      rw [pushLow_eq]
+      refine pushWordLE_congr out ?_
+      have : 256 ^ count ∣ 2 ^ 64 := by
+        rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
+        exact Nat.pow_dvd_pow 2 (by omega)
+      simp [Nat.mod_mod_of_dvd _ this]
+    · next h =>
+      obtain ⟨rest, rfl⟩ : ∃ rest, count = 8 + rest := ⟨count - 8, by omega⟩
+      rw [pushWordLE_add, Nat.add_sub_cancel_left, ← ih rest (by omega), pushUInt64LE_eq,
+        Nat.shiftRight_eq_div_pow]
+      congr 1
+      exact pushWordLE_congr out (by simp)
+
+/-- The little-endian `UInt64` at byte offset `o`, read without allocating. A byte past the end of
+`bs` reads as `0` (`byteOrZero`), so a truncated word is zero-extended. -/
+@[inline] def uint64LE (bs : ByteArray) (o : Nat) : UInt64 :=
+  (byteOrZero bs o).toUInt64
+    ||| ((byteOrZero bs (o + 1)).toUInt64 <<< 8)
+    ||| ((byteOrZero bs (o + 2)).toUInt64 <<< 16)
+    ||| ((byteOrZero bs (o + 3)).toUInt64 <<< 24)
+    ||| ((byteOrZero bs (o + 4)).toUInt64 <<< 32)
+    ||| ((byteOrZero bs (o + 5)).toUInt64 <<< 40)
+    ||| ((byteOrZero bs (o + 6)).toUInt64 <<< 48)
+    ||| ((byteOrZero bs (o + 7)).toUInt64 <<< 56)
+
+/-- The little-endian `UInt32` at byte offset `o`, with the same precondition as `uint64LE`. -/
+@[inline] def uint32LE (bs : ByteArray) (o : Nat) : UInt32 :=
+  (byteOrZero bs o).toUInt32
+    ||| ((byteOrZero bs (o + 1)).toUInt32 <<< 8)
+    ||| ((byteOrZero bs (o + 2)).toUInt32 <<< 16)
+    ||| ((byteOrZero bs (o + 3)).toUInt32 <<< 24)
+
+/-- The little-endian `UInt16` at byte offset `o`, with the same precondition as `uint64LE`. -/
+@[inline] def uint16LE (bs : ByteArray) (o : Nat) : UInt16 :=
+  (byteOrZero bs o).toUInt16 ||| ((byteOrZero bs (o + 1)).toUInt16 <<< 8)
+
+/-- `x ||| y * 2 ^ k` is a sum when the bits of `x` lie below `k`. -/
+private theorem or_mul_two_pow {x : Nat} (y k : Nat) (hx : x < 2 ^ k) :
+    x ||| y * 2 ^ k = x + y * 2 ^ k := by
+  rw [Nat.or_comm, Nat.mul_comm, ← Nat.two_pow_add_eq_or_of_lt hx, Nat.add_comm]
+
+/-- `uint64LE` reads the word `wordFromLE` reads at width 8. -/
+theorem toNat_uint64LE (bs : ByteArray) (o : Nat) : (uint64LE bs o).toNat = wordFromLE bs o 8 := by
+  have h0 := bs[o]!.toNat_lt
+  have h1 := bs[o + 1]!.toNat_lt
+  have h2 := bs[o + 2]!.toNat_lt
+  have h3 := bs[o + 3]!.toNat_lt
+  have h4 := bs[o + 4]!.toNat_lt
+  have h5 := bs[o + 5]!.toNat_lt
+  have h6 := bs[o + 6]!.toNat_lt
+  have h7 := bs[o + 7]!.toNat_lt
+  simp only [uint64LE, wordFromLE_succ, wordFromLE_zero, UInt64.toNat_or, UInt64.toNat_shiftLeft,
+    UInt8.toNat_toUInt64, byteOrZero_eq_getElem!, Nat.shiftLeft_eq, UInt64.reduceToNat,
+    Nat.reduceMod, Nat.add_zero]
+  generalize bs[o]!.toNat = b0 at *
+  generalize bs[o + 1]!.toNat = b1 at *
+  generalize bs[o + 2]!.toNat = b2 at *
+  generalize bs[o + 3]!.toNat = b3 at *
+  generalize bs[o + 4]!.toNat = b4 at *
+  generalize bs[o + 5]!.toNat = b5 at *
+  generalize bs[o + 6]!.toNat = b6 at *
+  generalize bs[o + 7]!.toNat = b7 at *
+  rw [Nat.mod_eq_of_lt (by omega : b1 * 2 ^ 8 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b2 * 2 ^ 16 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b3 * 2 ^ 24 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b4 * 2 ^ 32 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b5 * 2 ^ 40 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b6 * 2 ^ 48 < 2 ^ 64),
+    Nat.mod_eq_of_lt (by omega : b7 * 2 ^ 56 < 2 ^ 64),
+    or_mul_two_pow _ 8 (by omega), or_mul_two_pow _ 16 (by omega), or_mul_two_pow _ 24 (by omega),
+    or_mul_two_pow _ 32 (by omega), or_mul_two_pow _ 40 (by omega), or_mul_two_pow _ 48 (by omega),
+    or_mul_two_pow _ 56 (by omega)]
+  omega
+
+/-- `uint32LE` reads the word `wordFromLE` reads at width 4. -/
+theorem toNat_uint32LE (bs : ByteArray) (o : Nat) : (uint32LE bs o).toNat = wordFromLE bs o 4 := by
+  have h0 := bs[o]!.toNat_lt
+  have h1 := bs[o + 1]!.toNat_lt
+  have h2 := bs[o + 2]!.toNat_lt
+  have h3 := bs[o + 3]!.toNat_lt
+  simp only [uint32LE, wordFromLE_succ, wordFromLE_zero, UInt32.toNat_or, UInt32.toNat_shiftLeft,
+    UInt8.toNat_toUInt32, byteOrZero_eq_getElem!, Nat.shiftLeft_eq, UInt32.reduceToNat,
+    Nat.reduceMod, Nat.add_zero]
+  generalize bs[o]!.toNat = b0 at *
+  generalize bs[o + 1]!.toNat = b1 at *
+  generalize bs[o + 2]!.toNat = b2 at *
+  generalize bs[o + 3]!.toNat = b3 at *
+  rw [Nat.mod_eq_of_lt (by omega : b1 * 2 ^ 8 < 2 ^ 32),
+    Nat.mod_eq_of_lt (by omega : b2 * 2 ^ 16 < 2 ^ 32),
+    Nat.mod_eq_of_lt (by omega : b3 * 2 ^ 24 < 2 ^ 32),
+    or_mul_two_pow _ 8 (by omega), or_mul_two_pow _ 16 (by omega), or_mul_two_pow _ 24 (by omega)]
+  omega
+
+/-- `uint16LE` reads the word `wordFromLE` reads at width 2. -/
+theorem toNat_uint16LE (bs : ByteArray) (o : Nat) : (uint16LE bs o).toNat = wordFromLE bs o 2 := by
+  have h0 := bs[o]!.toNat_lt
+  have h1 := bs[o + 1]!.toNat_lt
+  simp only [uint16LE, wordFromLE_succ, wordFromLE_zero, UInt16.toNat_or, UInt16.toNat_shiftLeft,
+    UInt8.toNat_toUInt16, byteOrZero_eq_getElem!, Nat.shiftLeft_eq, UInt16.reduceToNat,
+    Nat.reduceMod, Nat.add_zero]
+  rw [Nat.mod_eq_of_lt (by omega), or_mul_two_pow _ 8 (by omega)]
+  omega
+
+/-- The low `bits` bits, between 1 and 64 of them, of the little-endian word at byte `offset`. -/
+@[inline] def lowBitsLE (bytes : ByteArray) (offset bits : Nat) : UInt64 :=
+  let shift := UInt64.ofNat (64 - bits)
+  (uint64LE bytes offset <<< shift) >>> shift
+
+/-- `lowBitsLE` is the word of `(bits + 7) / 8` bytes modulo `2 ^ bits`. -/
+theorem toNat_lowBitsLE (bytes : ByteArray) (offset : Nat) {bits : Nat} (h0 : 0 < bits)
+    (h : bits ≤ 64) : (lowBitsLE bytes offset bits).toNat =
+      wordFromLE bytes offset ((bits + 7) / 8) % 2 ^ bits := by
+  have hs : (UInt64.ofNat (64 - bits)).toNat % 64 = 64 - bits := by
+    rw [UInt64.toNat_ofNat_of_lt' (Nat.lt_of_le_of_lt (Nat.sub_le ..) (by decide))]; omega
+  have h2 : 2 ^ 64 = 2 ^ bits * 2 ^ (64 - bits) := by rw [← Nat.pow_add]; congr 1; omega
+  rw [lowBitsLE, UInt64.toNat_shiftRight, UInt64.toNat_shiftLeft, hs, Nat.shiftLeft_eq,
+    Nat.shiftRight_eq_div_pow, h2, Nat.mul_mod_mul_right,
+    Nat.mul_div_cancel _ (Nat.two_pow_pos _), toNat_uint64LE,
+    wordFromLE_mod_two_pow bytes offset (by omega) (by omega : (bits + 7) / 8 ≤ 8)]
+
+/-- Whether the little-endian word of `(bits + 7) / 8` bytes at byte `offset` has no bit above
+`bits`, as its last byte tells (`fits_iff`). -/
+@[inline] def fits (bytes : ByteArray) (offset bits : Nat) : Bool :=
+  bits % 8 = 0 || byteOrZero bytes (offset + bits / 8) >>> UInt8.ofNat (bits % 8) = 0
+
+/-- `fits` compares the word with `2 ^ bits`. -/
+theorem fits_iff {bytes : ByteArray} {offset bits : Nat} :
+    fits bytes offset bits = true ↔ wordFromLE bytes offset ((bits + 7) / 8) < 2 ^ bits := by
+  have hlow := wordFromLE_lt bytes offset (bits / 8)
+  have hpow : 2 ^ bits = 256 ^ (bits / 8) * 2 ^ (bits % 8) := by
+    rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul, ← Nat.pow_add, Nat.div_add_mod]
+  by_cases h : bits % 8 = 0
+  · rw [h, Nat.pow_zero, Nat.mul_one] at hpow
+    simp [fits, h, show (bits + 7) / 8 = bits / 8 by omega, hpow, hlow]
+  · have hs : (UInt8.ofNat (bits % 8)).toNat % 8 = bits % 8 := by
+      rw [UInt8.toNat_ofNat_of_lt' (Nat.lt_trans (Nat.mod_lt _ (by decide)) (by decide))]; omega
+    simp only [fits, h, decide_false, Bool.false_or, decide_eq_true_eq, ← UInt8.toNat_inj,
+      UInt8.toNat_shiftRight, hs, byteOrZero_eq_getElem!, Nat.shiftRight_eq_div_pow,
+      UInt8.toNat_zero, Nat.div_eq_zero_iff_lt (Nat.two_pow_pos _)]
+    rw [show (bits + 7) / 8 = bits / 8 + 1 by omega, wordFromLE_succ, hpow]
+    constructor
+    · intro hb
+      calc _ < 256 ^ (bits / 8) * (bytes[offset + bits / 8]!.toNat + 1) := by
+            rw [Nat.mul_add, Nat.mul_comm (256 ^ _)]; omega
+        _ ≤ _ := Nat.mul_le_mul_left _ hb
+    · intro hb
+      refine Nat.lt_of_mul_lt_mul_left (a := 256 ^ (bits / 8)) (Nat.lt_of_le_of_lt ?_ hb)
+      rw [Nat.mul_comm]; omega
+
+/-- The machine word whose low `count` bytes are those of `bytes` from `offset` on and whose bytes
+above them are `high`, read from the last byte down (`toNat_readLow`). -/
+def readLow (bytes : ByteArray) (offset : Nat) : (count : Nat) → (high : UInt64) → UInt64
+  | 0, high => high
+  | count + 1, high =>
+    readLow bytes offset count ((high <<< 8) ||| (byteOrZero bytes (offset + count)).toUInt64)
+
+/-- `readLow` reads the word `wordFromLE` reads, below `high`, when both fit in 64 bits. -/
+theorem toNat_readLow (bytes : ByteArray) (offset count : Nat) (high : UInt64)
+    (h : (high.toNat + 1) * 256 ^ count ≤ 2 ^ 64) :
+    (readLow bytes offset count high).toNat =
+      wordFromLE bytes offset count + 256 ^ count * high.toNat := by
+  induction count generalizing high with
+  | zero => simp [readLow]
+  | succ n ih =>
+    have hb := bytes[offset + n]!.toNat_lt
+    have hpos : 0 < 256 ^ n := Nat.pow_pos (by decide)
+    have hhigh : (high.toNat + 1) * 256 ≤ 2 ^ 64 :=
+      Nat.le_trans (Nat.mul_le_mul_left _ (by
+        rw [Nat.pow_succ]; exact Nat.le_mul_of_pos_left _ hpos)) h
+    have hword : ((high <<< 8) ||| (byteOrZero bytes (offset + n)).toUInt64).toNat =
+        256 * high.toNat + bytes[offset + n]!.toNat := by
+      rw [UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt8.toNat_toUInt64, byteOrZero_eq_getElem!,
+        show (8 : UInt64).toNat % 64 = 8 from rfl, Nat.shiftLeft_eq,
+        Nat.mod_eq_of_lt (by omega), Nat.mul_comm, ← Nat.two_pow_add_eq_or_of_lt (by omega)]
+    rw [readLow, ih _ (by
+      rw [hword]
+      refine Nat.le_trans (Nat.mul_le_mul_right _ (?_ : _ ≤ (high.toNat + 1) * 256)) ?_
+      · omega
+      · rwa [Nat.mul_assoc, ← Nat.pow_succ']), hword, wordFromLE_succ, Nat.pow_succ,
+      Nat.mul_add, ← Nat.mul_assoc, Nat.mul_comm _ (256 ^ n)]
+    omega
+
+/-- `wordFromLE` through machine words, eight bytes at a time. Compiled code runs it for
+`wordFromLE` (`wordFromLE_eq_wordFromLEFast`). -/
+def wordFromLEFast (bytes : ByteArray) (offset count : Nat) : Nat :=
+  if count ≤ 8 then (readLow bytes offset count 0).toNat
+  else (uint64LE bytes offset).toNat + wordFromLEFast bytes (offset + 8) (count - 8) <<< 64
+termination_by count
+
+/-- Reading a word through machine words reads the same word. -/
+@[csimp] theorem wordFromLE_eq_wordFromLEFast : @wordFromLE = @wordFromLEFast := by
+  funext bytes offset count
+  induction count using Nat.strongRecOn generalizing offset with
+  | _ count ih =>
+    rw [wordFromLEFast]
+    split
+    · next h =>
+      rw [toNat_readLow _ _ _ _ (by
+        rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
+        simpa using Nat.pow_le_pow_right (n := 2) (by decide) (show 8 * count ≤ 64 by omega))]
+      simp
+    · obtain ⟨rest, rfl⟩ : ∃ rest, count = 8 + rest := ⟨count - 8, by omega⟩
+      rw [wordFromLE_add, Nat.add_sub_cancel_left, ← ih rest (by omega), toNat_uint64LE,
+        Nat.shiftLeft_eq, Nat.mul_comm]
+
+/-! ## Arrays of words -/
+
 section Words
 
 variable {β : Type}
@@ -291,82 +626,6 @@ theorem wordFromLE_foldl_pushWords {width n : Nat} {f : β → Nat} :
     rfl
 
 end Words
-
-/-- The little-endian `UInt64` at byte offset `o`, read without allocating. A byte past the end of
-`bs` reads as `0` (`byteOrZero`), so a truncated word is zero-extended. -/
-@[inline] def uint64LE (bs : ByteArray) (o : Nat) : UInt64 :=
-  (byteOrZero bs o).toUInt64
-    ||| ((byteOrZero bs (o + 1)).toUInt64 <<< 8)
-    ||| ((byteOrZero bs (o + 2)).toUInt64 <<< 16)
-    ||| ((byteOrZero bs (o + 3)).toUInt64 <<< 24)
-    ||| ((byteOrZero bs (o + 4)).toUInt64 <<< 32)
-    ||| ((byteOrZero bs (o + 5)).toUInt64 <<< 40)
-    ||| ((byteOrZero bs (o + 6)).toUInt64 <<< 48)
-    ||| ((byteOrZero bs (o + 7)).toUInt64 <<< 56)
-
-/-- The little-endian `UInt32` at byte offset `o`, with the same precondition as `uint64LE`. -/
-@[inline] def uint32LE (bs : ByteArray) (o : Nat) : UInt32 :=
-  (byteOrZero bs o).toUInt32
-    ||| ((byteOrZero bs (o + 1)).toUInt32 <<< 8)
-    ||| ((byteOrZero bs (o + 2)).toUInt32 <<< 16)
-    ||| ((byteOrZero bs (o + 3)).toUInt32 <<< 24)
-
-/-- `x ||| y * 2 ^ k` is a sum when the bits of `x` lie below `k`. -/
-private theorem or_mul_two_pow {x : Nat} (y k : Nat) (hx : x < 2 ^ k) :
-    x ||| y * 2 ^ k = x + y * 2 ^ k := by
-  rw [Nat.or_comm, Nat.mul_comm, ← Nat.two_pow_add_eq_or_of_lt hx, Nat.add_comm]
-
-/-- `uint64LE` reads the word `wordFromLE` reads at width 8. -/
-theorem toNat_uint64LE (bs : ByteArray) (o : Nat) : (uint64LE bs o).toNat = wordFromLE bs o 8 := by
-  have h0 := bs[o]!.toNat_lt
-  have h1 := bs[o + 1]!.toNat_lt
-  have h2 := bs[o + 2]!.toNat_lt
-  have h3 := bs[o + 3]!.toNat_lt
-  have h4 := bs[o + 4]!.toNat_lt
-  have h5 := bs[o + 5]!.toNat_lt
-  have h6 := bs[o + 6]!.toNat_lt
-  have h7 := bs[o + 7]!.toNat_lt
-  simp only [uint64LE, wordFromLE_succ, wordFromLE_zero, UInt64.toNat_or, UInt64.toNat_shiftLeft,
-    UInt8.toNat_toUInt64, byteOrZero_eq_getElem!, Nat.shiftLeft_eq, UInt64.reduceToNat,
-    Nat.reduceMod, Nat.add_zero]
-  generalize bs[o]!.toNat = b0 at *
-  generalize bs[o + 1]!.toNat = b1 at *
-  generalize bs[o + 2]!.toNat = b2 at *
-  generalize bs[o + 3]!.toNat = b3 at *
-  generalize bs[o + 4]!.toNat = b4 at *
-  generalize bs[o + 5]!.toNat = b5 at *
-  generalize bs[o + 6]!.toNat = b6 at *
-  generalize bs[o + 7]!.toNat = b7 at *
-  rw [Nat.mod_eq_of_lt (by omega : b1 * 2 ^ 8 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b2 * 2 ^ 16 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b3 * 2 ^ 24 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b4 * 2 ^ 32 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b5 * 2 ^ 40 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b6 * 2 ^ 48 < 2 ^ 64),
-    Nat.mod_eq_of_lt (by omega : b7 * 2 ^ 56 < 2 ^ 64),
-    or_mul_two_pow _ 8 (by omega), or_mul_two_pow _ 16 (by omega), or_mul_two_pow _ 24 (by omega),
-    or_mul_two_pow _ 32 (by omega), or_mul_two_pow _ 40 (by omega), or_mul_two_pow _ 48 (by omega),
-    or_mul_two_pow _ 56 (by omega)]
-  omega
-
-/-- `uint32LE` reads the word `wordFromLE` reads at width 4. -/
-theorem toNat_uint32LE (bs : ByteArray) (o : Nat) : (uint32LE bs o).toNat = wordFromLE bs o 4 := by
-  have h0 := bs[o]!.toNat_lt
-  have h1 := bs[o + 1]!.toNat_lt
-  have h2 := bs[o + 2]!.toNat_lt
-  have h3 := bs[o + 3]!.toNat_lt
-  simp only [uint32LE, wordFromLE_succ, wordFromLE_zero, UInt32.toNat_or, UInt32.toNat_shiftLeft,
-    UInt8.toNat_toUInt32, byteOrZero_eq_getElem!, Nat.shiftLeft_eq, UInt32.reduceToNat,
-    Nat.reduceMod, Nat.add_zero]
-  generalize bs[o]!.toNat = b0 at *
-  generalize bs[o + 1]!.toNat = b1 at *
-  generalize bs[o + 2]!.toNat = b2 at *
-  generalize bs[o + 3]!.toNat = b3 at *
-  rw [Nat.mod_eq_of_lt (by omega : b1 * 2 ^ 8 < 2 ^ 32),
-    Nat.mod_eq_of_lt (by omega : b2 * 2 ^ 16 < 2 ^ 32),
-    Nat.mod_eq_of_lt (by omega : b3 * 2 ^ 24 < 2 ^ 32),
-    or_mul_two_pow _ 8 (by omega), or_mul_two_pow _ 16 (by omega), or_mul_two_pow _ 24 (by omega)]
-  omega
 
 /-- `n` as a `UInt32`, or `none` when `n` does not fit in 32 bits. -/
 def toUInt32? (n : Nat) : Option UInt32 :=

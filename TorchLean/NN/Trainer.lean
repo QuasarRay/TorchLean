@@ -21,7 +21,7 @@ Create a trainer from a checked model, choose its loss and optimizer, then train
 
 ```lean
 let trainer := Trainer.create model
-  { objective := .mse
+  { objective := mse
     optimizer := optim.adam { lr := 0.03 } }
 let y0 ← trainer.predict x
 let trained ← trainer.train data { steps := 200, samplesPerStep := 16, logEvery := 25 }
@@ -34,7 +34,7 @@ by `arithmetic` and `precision`: binary32 by default, `Float32` for `native` or 
 `ExecFloat.Binary 8 23` for `ieee`. Results record that selection and read the values back to
 `Float` exactly.
 
-For a different scalar, `trainer.open (.cpu α)` keeps inputs, parameters, predictions, and
+For a different scalar, `trainer.open α` keeps inputs, parameters, predictions, and
 losses in `α` throughout a CPU session. Supply `initialState?` with typed state when initialization
 must preserve digits beyond the model's stored seeded `Float` values. Both forms of
 `trainer.open` return a `Trainer.Session`, for programs that drive the optimizer loop themselves.
@@ -64,8 +64,8 @@ Example:
 -- semantics, which helps decide whether a result is a rounding artifact.
 def settings : Trainer.RunConfig :=
   { optimizer := optim.sgd { lr := 0.01, momentum := some 0.9 }
-    arithmetic := .native
-    backend := .maintained .cpu }
+    arithmetic := native
+    backend := cpu }
 ```
 -/
 structure RunConfig extends Session.Config where
@@ -76,7 +76,7 @@ structure RunConfig extends Session.Config where
 
   `native` trains in Lean's `Float32` and `ieee` in FloatLib's `ExecFloat.Binary 8 23` at the
   default binary32 precision, and `Tensor Float` values are converted at the boundary. These
-  methods reject `complex`, while `trainer.open (.cpu α)` runs in the scalar it is given.
+  methods reject `complex`, while `trainer.open α` runs in the scalar it is given.
   -/
   arithmetic : Arithmetic := .native
   /--
@@ -98,15 +98,15 @@ Model-independent options accepted by `Trainer.create`: the run settings of `Run
 training objective.
 
 Managed training runs in the scalar that `arithmetic` and `precision` select and exchanges `Float`
-values with the caller, while `trainer.open (.cpu α)` keeps the scalar it is given in the session
+values with the caller, while `trainer.open α` keeps the scalar it is given in the session
 and its finished result.
 -/
 structure Config (input output : Shape) extends RunConfig where
   /-- The target that the objective compares the model output with (`autograd.Model.Target`): a
-  tensor of the output's shape by default, class indices (`.labels`), which the trainer passes
-  to the loss as data and never converts to the scalar type, or `.none` for an objective of the
-  output alone (`autograd.Model.Loss.custom`), which takes no target input, so nothing is
-  converted or uploaded for it. -/
+  tensor of the output's shape by default, class indices (`Target.labels`), which the trainer
+  passes to the loss as data and never converts to the scalar type, or `Target.none` for an
+  objective of the output alone (`autograd.Model.Loss.custom`), which takes no target input, so
+  nothing is converted or uploaded for it. -/
   target : autograd.Model.Target := .value output
   /-- Training objective attached to this trainer, a loss on the model output and `target`
   (`autograd.Model.Loss`). Against the default target it is mean squared error by default; a
@@ -114,15 +114,18 @@ structure Config (input output : Shape) extends RunConfig where
 
   Example:
   ```lean
+  open autograd.Model (Target)
+  open autograd.Model.Loss (crossEntropy)
+
   -- Regression scores a prediction against a target tensor.
-  def regression : autograd.Model.Loss [1] (.value [1]) := .mse
+  def regression : autograd.Model.Loss [1] (Target.value [1]) := autograd.Model.Loss.mse
 
   -- Classification needs the axis the logits live on, here the only axis of a ten-class output.
-  def classification : autograd.Model.Loss [10] (.value [10]) := .crossEntropy 0
+  def classification : autograd.Model.Loss [10] (Target.value [10]) := crossEntropy 0
 
   -- Class indices of a batch of four samples, each with three classes.
   def labels : Trainer.Config [4, 2] [4, 3] :=
-    { target := .labels [4] [] 3, objective := .crossEntropy 1 }
+    { target := Target.labels [4] [] 3, objective := crossEntropy 1 }
   ```
   -/
   objective : autograd.Model.Loss output target := by exact .mse

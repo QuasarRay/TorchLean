@@ -55,7 +55,7 @@ defaults (no parameters): `nn.functional.sum`.
 PyTorch analogy: `x.sum(dim, keepdim)`, and `x.sum()` at the defaults.
 -/
 def sum {s : Shape} (dims : Option (List (Fin s.rank)) := none) (keepdim : Bool := false)
-    (order : Tensor.ReduceOrder := .leftFold) :
+    (order : Tensor.ReduceOrder := .cudaTree) :
     Layer s (functional.reductionShape s dims keepdim) :=
   { kind := "Sum"
     stateShapes := []
@@ -68,9 +68,9 @@ def sum {s : Shape} (dims : Option (List (Fin s.rank)) := none) (keepdim : Bool 
 /--
 Dropout layer controlled by `Mode`, with the drop probability `p` of its configuration, which
 `validateConfig` requires to be finite and in `[0, 1]`: `nn.functional.dropout x p seed`, in
-training in `Mode.train` and the identity in `Mode.eval`. In training it runs `Op.dropout` on a
-uniform sample drawn under `seed`, and at the two ends it draws no key: at `p = 0` it returns its
-input, and at `p = 1` every entry is `+0`.
+training in `Mode.train` and the identity in `Mode.eval`. In training it runs `Op.dropout` on the
+keep mask of `Op.bernoulli` at `1 - p`, drawn under `seed`, and at the two ends it draws no key: at
+`p = 0` it returns its input, and at `p = 1` every entry is `+0`.
 
 PyTorch analogy: `torch.nn.Dropout(p)` / `torch.nn.functional.dropout(x, p, training=...)`.
 -/
@@ -144,6 +144,20 @@ def forward {α : Type} [Storage α] [Context α]
         .data (Ops.dataConst (m := m) (α := α) (Tensor.scalar (1 : α))), ())
 
 end TorchLean.Activation.Kind
+
+namespace TorchLean
+
+/-- An activation kind without parameters is written as the operator of the op table that
+`Activation.Kind.forward` runs for it, as `activation := Op.relu`; one with parameters by its name,
+as `Activation.Kind.leakyReLU 0.01`. -/
+plain_options Activation.Kind where
+  | Op.relu => .relu
+  | Op.gelu GELUApproximation.tanh => .geluTanh
+  | Op.silu => .silu
+  | Op.tanh => .tanh
+  | Op.sigmoid => .sigmoid
+
+end TorchLean
 
 namespace TorchLean.nn.Layer
 

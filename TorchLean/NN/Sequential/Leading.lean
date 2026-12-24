@@ -75,7 +75,7 @@ over the leading indices.
 Example:
 ```lean
 def perSample : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 8, nn.op .relu, nn.linear 8 1]
+  nn.Sequential![nn.linear 2 8, nn.op Op.relu, nn.linear 8 1]
 
 -- One model, applied at each of five positions of a new leading axis, sharing its parameters.
 def model : nn.Builder (nn.Sequential [5, 2] [5, 1]) := do

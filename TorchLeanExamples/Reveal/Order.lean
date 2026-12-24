@@ -23,6 +23,7 @@ tree, the name of a known order when it is one, and the nodes of more than two c
     torchlean reveal_order --lean foldl --counts 1-64,100
     torchlean reveal_order --cuda sum --dtype float32 --deterministic on --device "NVIDIA A100"
     torchlean reveal_order --cuda matmul --dtype float16 --rows 64 --cols 64 --row 0
+    torchlean reveal_order --libtorch sum --dtype float32
     torchlean reveal_order --counts 1-64 --exec python3 TorchLeanExamples/Reveal/kernel.py \
       --library numpy --op sum --dtype float32
 
@@ -32,7 +33,8 @@ The kernels are examples of the three kinds of `TorchLean.Reveal.Kernel`:
   (`--dtype binary32`): `foldl` and `foldr` of an array, `list-sum`, and the folds of
   `ReduceOrder.pairwise` and `ReduceOrder.blocked W` (`pairwise`, `blocked-W`). Other formats have
   no fold here and are rejected.
-- `--cuda K`: a kernel of the CUDA runtime that the FFI calls (`-Kcuda=true`), one call per probe:
+- `--cuda K`: a kernel of LibTorch that the FFI calls (`-Kcuda=true`), or `--libtorch K` for the
+  same kernel on the CPU, one call per probe:
   `sum`, the flat sum `Buffer.reduceSum`; `sum-rows`, the sums of the rows of a `--rows` by `n`
   buffer (`Buffer.reduceSumAxis`), with the probe in row `--row` and zeros in the others, read at
   that row's sum; and `matmul`, the product of such a buffer with a matrix of ones of `--cols`
@@ -43,10 +45,10 @@ The kernels are examples of the three kinds of `TorchLean.Reveal.Kernel`:
   deterministic mode as off, so after a run with `--deterministic on` such a mode is restored as
   off. A `matmul` record also stores `CUBLAS_WORKSPACE_CONFIG` (`-` when unset), which ATen's
   deterministic product needs, as `kernel.py` does. `--device` sets the device name stored in the
-  record, as given, next to the compute capability that the runtime reports.
-- `--exec PROGRAM ARGS`: a program that follows the process protocol of `TorchLean.Reveal.Run`. The
-  rest of the command line is the program's. `TorchLeanExamples/Reveal/kernel.py` is one, with
-  sums and products of NumPy and PyTorch.
+  record, as given, next to the compute capability that the runtime reports, or to `cpu`.
+- `--exec PROGRAM ARGS`: a program that follows the process protocol of
+  `TorchLean.Verify.Reveal.Run`. The rest of the command line is the program's.
+  `TorchLeanExamples/Reveal/kernel.py` is one, with sums and products of NumPy and PyTorch.
 
 `--counts` lists the counts (default `1-64,100,127,128,129,256,1000,1024,4096`) and `--max-probes`
 bounds the probes of one count. The exit status is 1 when a count has no record.
@@ -61,7 +63,11 @@ public section
 
 namespace TorchLeanExamples.Reveal.Order
 
-open TorchLean TorchLean.Reveal TorchLean.LibTorch
+open TorchLean TorchLean.LibTorch
+open TorchLean.Options.Words
+open TorchLean.Reveal hiding native
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (binary64 binary32 binary16)
+open FloatLib.Floats.Formats.BinaryInterchange.FloatFormat (bfloat16 tf32)
 open TorchLean.Tensor (ReduceOrder)
 
 /-- The options parsed from the command line. -/
@@ -72,8 +78,8 @@ structure Options where
   maxProbes : Nat := defaultMaxProbes
   /-- A fold in Lean, by name. -/
   lean : Option String := none
-  /-- A kernel of the CUDA runtime, by name. -/
-  cuda : Option String := none
+  /-- A kernel of LibTorch, by name, and whether it runs on the CPU instead of a CUDA device. -/
+  libTorch : Option (String × Bool) := none
   /-- The format of the entries. -/
   dtype : Option String := none
   /-- The name of the device, for the record. -/
@@ -114,7 +120,8 @@ def parseArgs : List String → Options → Except String Options
   | "--max-probes" :: v :: rest, o => do
     parseArgs rest { o with maxProbes := ← parseNat "--max-probes" v }
   | "--lean" :: v :: rest, o => parseArgs rest { o with lean := some v }
-  | "--cuda" :: v :: rest, o => parseArgs rest { o with cuda := some v }
+  | "--cuda" :: v :: rest, o => parseArgs rest { o with libTorch := some (v, false) }
+  | "--libtorch" :: v :: rest, o => parseArgs rest { o with libTorch := some (v, true) }
   | "--dtype" :: v :: rest, o => parseArgs rest { o with dtype := some v }
   | "--device" :: v :: rest, o => parseArgs rest { o with device := some v }
   | "--deterministic" :: v :: rest, o => do
@@ -139,7 +146,7 @@ def leanFold? {α : Type} [Add α] [OfNat α 0] (name : String) :
   | "pairwise" => some fun n x => ReduceOrder.pairwise.fold n (· + ·) 0 x
   | _ =>
     match (name.dropPrefix? "blocked-").bind (·.toString.toNat?) with
-    | some w => some fun n x => (ReduceOrder.blocked w).fold n (· + ·) 0 x
+    | some w => some fun n x => (blocked w).fold n (· + ·) 0 x
     | none => none
 
 /-- The canonical name, `binary64`, `binary32`, `binary16` or `bfloat16`, of a format name that
@@ -159,22 +166,22 @@ def runLean (o : Options) (name : String) : IO Bool := do
   match format with
   | "binary64" =>
     let some f := leanFold? (α := Float) name | throw noFold
-    (Kernel.ofFn info (float .binary64) f).report o.counts o.maxProbes
+    (Kernel.ofFn info (float binary64) f).report o.counts o.maxProbes
   | "binary32" =>
     let some f := leanFold? (α := Float32) name | throw noFold
-    (Kernel.ofFn info (float32 .binary32) f).report o.counts o.maxProbes
+    (Kernel.ofFn info (float32 binary32) f).report o.counts o.maxProbes
   | _ =>
     let e := s!"the Lean folds run in binary64 (Float) or binary32 (Float32), not in {format}"
     throw <| IO.userError e
 
-/-! ## Kernels of the CUDA runtime -/
+/-! ## Kernels of LibTorch -/
 
 /-- The runtime's dtype of a format, given by its canonical name from `formatName?`. -/
 def dtype? : String → Option DType
-  | "binary32" => some .float32
-  | "binary64" => some .float64
-  | "binary16" => some .float16
-  | "bfloat16" => some .bfloat16
+  | "binary32" => some binary32
+  | "binary64" => some binary64
+  | "binary16" => some binary16
+  | "bfloat16" => some bfloat16
   | _ => none
 
 /-- The host array of `rows` rows of `n` entries: the probe `x` in row `row` and zeros in the
@@ -204,11 +211,11 @@ def onDevice (dtype : DType) (a : FloatArray) (f : Buffer → IO Buffer) : IO Fl
 def entry (a : FloatArray) (i : Nat) : Float :=
   a[i]?.getD (0 / 0)
 
-/-- The CUDA kernel `name` in `dtype` with the options' shape, called once per probe
+/-- The LibTorch kernel `name` in `dtype` with the options' shape, called once per probe
 (`Kernel.ofCalls` at batch 1) and read at one result. A call is given the count and the host array
 of `rowArray`, the probe in the options' row; the flat sum takes one row. -/
-def cudaKernel (o : Options) (name : String) (info : Info) (dtype : DType) (probe : Probe Float) :
-    Option (Kernel Float) :=
+def libTorchKernel (o : Options) (name : String) (info : Info) (dtype : DType)
+    (probe : Probe Float) : Option (Kernel Float) :=
   let (rows, row) := if name = "sum" then (1, 0) else (o.rows, o.row)
   let calls (result : Nat) (call : Nat × FloatArray → IO FloatArray) :=
     Kernel.ofCalls info probe 1 (fun n xs => (n, rowArray rows row (xs.headD fun _ => 0))) call
@@ -225,21 +232,22 @@ def cudaKernel (o : Options) (name : String) (info : Info) (dtype : DType) (prob
       finally discard <| Buffer.releaseIO ones
   | _ => none
 
-/-- Prints the records of the CUDA kernel `name`, with the runtime's controls set as the options
-ask. Deterministic mode, cuDNN benchmarking, which deterministic mode turns off, and the matrix
-product's precision are restored after the run, also when it fails. -/
-def runCuda (o : Options) (name : String) : IO Bool := do
-  requireNativeRuntime
+/-- Prints the records of the LibTorch kernel `name` on the calling thread's device, the CPU with
+`host`, with the runtime's controls set as the options ask. Deterministic mode, cuDNN benchmarking,
+which deterministic mode turns off, and the matrix product's precision are restored after the run,
+also when it fails. -/
+def runLibTorch (o : Options) (name : String) (host : Bool) : IO Bool := do
   let dtypeName := o.dtype.getD "binary32"
   let some format := formatName? dtypeName | throw <| IO.userError s!"no format named {dtypeName}"
-  let some dtype := dtype? format | throw <| IO.userError s!"no CUDA dtype for {format}"
+  let some dtype := dtype? format | throw <| IO.userError s!"no LibTorch dtype for {format}"
   let some p := Params.ofName? format | throw <| IO.userError s!"no parameters for {format}"
   if name ≠ "sum" ∧ o.rows ≤ o.row then
     throw <| IO.userError s!"the row {o.row} is not one of the {o.rows} rows"
   if name = "matmul" ∧ o.cols = 0 then
     throw <| IO.userError "the column 0 is not one of the 0 columns"
-  let (major, minor) ← getDeviceCapability (← currentDevice)
-  let capability := s!"cuda capability {major}.{minor}"
+  let capability ← if host then pure "cpu" else do
+    let (major, minor) ← getDeviceCapability (← currentDevice)
+    pure s!"cuda capability {major}.{minor}"
   let onOff (b : Bool) := if b then "on" else "off"
   let workspace := (← IO.getEnv "CUBLAS_WORKSPACE_CONFIG").getD "-"
   let shape := if name = "sum" then [] else
@@ -252,14 +260,15 @@ def runCuda (o : Options) (name : String) : IO Bool := do
         (if name = "matmul" then
           [("reproducible", onOff o.reproducible), ("tf32", onOff o.tf32),
             ("workspace", workspace)] else []) ++ shape }
-  let some k := cudaKernel o name info dtype (float p)
-    | throw <| IO.userError s!"no CUDA kernel named {name}"
+  let some k := libTorchKernel o name info dtype (float p)
+    | throw <| IO.userError s!"no LibTorch kernel named {name}"
   let deterministic ← getDeterministic
   let benchmark ← getCuDNNBenchmark
   let precision ← getMatmulPrecision
   try
     if o.deterministic ≠ deterministic then setDeterministic o.deterministic
-    if name = "matmul" then setMatmulPrecision (if o.tf32 then .tf32 else .ieee)
+    if name = "matmul" then
+      setMatmulPrecision (if o.tf32 then tf32 else ieee)
     k.report o.counts o.maxProbes
   finally
     try setMatmulPrecision precision
@@ -282,7 +291,7 @@ def runExec (o : Options) (cmd : String) (args : List String) : IO Bool := do
 /-- The usage line. -/
 def usage : String :=
   "usage: torchlean reveal_order [--counts 1-64,100] [--max-probes N] [--dtype D] \
-    (--lean foldl|foldr|list-sum|pairwise|blocked-W | --cuda sum|sum-rows|matmul \
+    (--lean foldl|foldr|list-sum|pairwise|blocked-W | (--cuda | --libtorch) sum|sum-rows|matmul \
     [--deterministic on|off] [--reproducible on|off] [--tf32 on|off] [--rows R] [--row R] \
     [--cols C] [--device NAME] | --exec PROGRAM ARGS...)"
 
@@ -294,9 +303,11 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln usage
     return 2
   | .ok o =>
-    let ok ← match o.lean, o.cuda, o.exec with
+    let ok ← match o.lean, o.libTorch, o.exec with
       | some name, none, [] => runLean o name
-      | none, some name, [] => runCuda o name
+      | none, some (name, host), [] => do
+        requireNativeRuntime host
+        withRuntime host (runLibTorch o name host)
       | none, none, cmd :: args => runExec o cmd args
       | _, _, _ =>
         IO.eprintln usage
@@ -305,14 +316,14 @@ def main (args : List String) : IO UInt32 := do
 
 /-! ## An order revealed at every build
 
-`#reveal_order` (`TorchLean.Reveal.Command`) reveals the left fold of binary64 values over 100
-entries when this file is built and prints its record; `matches .leftFold` after the counts would
-fail the build unless its tree is that of `ReduceOrder.leftFold`. -/
+`#reveal_order` (`TorchLean.Verify.Reveal.Command`) reveals the left fold of binary64 values over
+100 entries when this file is built and prints its record; `matches .leftFold` after the counts
+would fail the build unless its tree is that of `ReduceOrder.leftFold`. -/
 
 #reveal_order Kernel.ofFn
     { implementation := "foldl", library := "lean", version := Lean.versionString,
       device := "cpu", dtype := "binary64" }
-    (float .binary64) (fun n x => (List.finRange n).foldl (· + x ·) 0)
+    (float binary64) (fun n x => (List.finRange n).foldl (· + x ·) 0)
   at 100
 
 end TorchLeanExamples.Reveal.Order

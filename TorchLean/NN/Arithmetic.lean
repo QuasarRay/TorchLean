@@ -29,7 +29,7 @@ modes: binary32, binary64, binary16, or bfloat16. `Arithmetic` records the choic
 direction and supplies scalar-specific rounding for parameter validation.
 
 `withRuntime` handles all three modes. The runtime-selected `trainer.open` and `trainer.train`
-paths accept only the two real modes, and `trainer.open (.cpu α)` takes its scalar as an argument
+paths accept only the two real modes, and `trainer.open α` takes its scalar as an argument
 and runs on CPU. Complex training uses `autograd.Complex.grad` for a real objective and `nn.sgdStep`
 on complex state, and its predictions and `Checkpoint.State` keep both components.
 
@@ -61,6 +61,10 @@ inductive Arithmetic where
   | ieee
   | complex
   deriving Repr, DecidableEq
+
+/-- The arithmetic modes, written as the words `native`, `ieee` and `complex` where configuration
+code opens the words (`open TorchLean.Options.Words`). -/
+plain_options Arithmetic
 
 namespace Arithmetic
 

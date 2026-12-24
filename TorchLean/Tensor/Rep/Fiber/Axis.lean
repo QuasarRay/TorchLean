@@ -42,6 +42,37 @@ namespace AxisTuple
 
 open Shape (Coord)
 
+/-- Read by axis instead of by position, the tuple that `select` takes from `coordinate` has the
+value of `coordinate` at each selected axis. -/
+theorem val_piCongr_select {ι : Type u} [BEq ι] [LawfulBEq ι] {length : ι → Nat}
+    {source target : List ι} (hSource : source.Nodup) (hTarget : target.Nodup)
+    (hSourceTarget : ∀ axis, axis ∈ source → axis ∈ target)
+    (coordinate : AxisTuple length target) (axis : {axis // axis ∈ source}) :
+    letI := Classical.decEq ι
+    (((hSource.getEquiv source).piCongr (W := fun position => Fin (length (source.get position)))
+        (Z := fun axis => Fin (length axis.1)) fun _ => Equiv.refl _)
+      (select hSourceTarget coordinate) axis).val =
+    (((hTarget.getEquiv target).piCongr (W := fun position => Fin (length (target.get position)))
+        (Z := fun axis => Fin (length axis.1)) fun _ => Equiv.refl _)
+      coordinate ⟨axis.1, hSourceTarget _ axis.2⟩).val := by
+  let := Classical.decEq ι
+  have read {axes : List ι} (hAxes : axes.Nodup) (tuple : AxisTuple length axes)
+      (position : Fin axes.length) :
+      (((hAxes.getEquiv axes).piCongr (W := fun position => Fin (length (axes.get position)))
+          (Z := fun axis => Fin (length axis.1)) fun _ => Equiv.refl _)
+        tuple (hAxes.getEquiv axes position)).val = (tuple position).val :=
+    congrArg Fin.val (Equiv.piCongr_apply_apply _ _ tuple position)
+  obtain ⟨position, rfl⟩ := (hSource.getEquiv source).surjective axis
+  let targetPosition : Fin target.length :=
+    ⟨target.idxOf (source.get position),
+      List.idxOf_lt_length_iff.mpr (hSourceTarget _ (List.get_mem source position))⟩
+  have hAxis : hTarget.getEquiv target targetPosition =
+      ⟨(hSource.getEquiv source position).1,
+        hSourceTarget _ (hSource.getEquiv source position).2⟩ :=
+    Subtype.ext (List.idxOf_get targetPosition.isLt)
+  rw [read hSource, ← hAxis, read hTarget]
+  simp [select, targetPosition]
+
 /--
 For duplicate-free `source` and `target` with every source axis in `target`, the fiber of `select`
 over a source coordinate is equivalent to the tuples over the target axes absent from `source`.
@@ -129,163 +160,25 @@ noncomputable def selectFiberEquiv {ι : Type u} [BEq ι] [LawfulBEq ι]
   have splitTuple_fst (coordinate : AxisTuple length target) :
       (splitTuple coordinate).1 = select hSourceTarget coordinate := by
     apply sourceByAxis.injective
-    funext sourceAxis
-    obtain ⟨sourceIndex, rfl⟩ :=
-      (hSource.getEquiv source).surjective sourceAxis
-    let targetIndex : Fin target.length :=
-      ⟨target.idxOf (source.get sourceIndex),
-        List.idxOf_lt_length_iff.mpr
-          (hSourceTarget _ (List.get_mem source sourceIndex))⟩
-    have hTargetAxis :
-        (hTarget.getEquiv target) targetIndex =
-          ⟨((hSource.getEquiv source) sourceIndex).1,
-            hSourceTarget _
-              ((hSource.getEquiv source) sourceIndex).2⟩ := by
-      apply Subtype.ext
-      exact List.idxOf_get targetIndex.isLt
-    have hTargetValue :
-        ((targetByAxis coordinate)
-          ⟨((hSource.getEquiv source) sourceIndex).1,
-            hSourceTarget _
-              ((hSource.getEquiv source) sourceIndex).2⟩).val =
-          (coordinate targetIndex).val := by
-      have hApply :=
-        @Equiv.piCongr_apply_apply
-          (Fin target.length)
-          {axis // axis ∈ target}
-          (fun targetPosition =>
-            Fin (length (target.get targetPosition)))
-          (fun axis => Fin (length axis.1))
-          (hTarget.getEquiv target)
-          (fun targetPosition : Fin target.length =>
-            Equiv.refl (Fin (length (target.get targetPosition))))
-          coordinate targetIndex
-      have hValueAtIndex :
-          ((targetByAxis coordinate)
-              ((hTarget.getEquiv target) targetIndex)).val =
-            (coordinate targetIndex).val := by
-        calc
-          ((targetByAxis coordinate)
-                ((hTarget.getEquiv target) targetIndex)).val =
-              ((Equiv.refl (Fin (length (target.get targetIndex))))
-                (coordinate targetIndex)).val :=
-            congrArg Fin.val hApply
-          _ = (coordinate targetIndex).val := rfl
-      have hAxisValue :=
-        congrArg
-          (fun axis : {axis // axis ∈ target} =>
-            ((targetByAxis coordinate) axis).val)
-          hTargetAxis
-      exact hAxisValue.symm.trans hValueAtIndex
-    have hSelectedValue :
-        ((sourceByAxis (select hSourceTarget coordinate))
-          ((hSource.getEquiv source) sourceIndex)).val =
-          (coordinate targetIndex).val := by
-      have hApply :=
-        @Equiv.piCongr_apply_apply
-          (Fin source.length)
-          {axis // axis ∈ source}
-          (fun sourcePosition =>
-            Fin (length (source.get sourcePosition)))
-          (fun axis => Fin (length axis.1))
-          (hSource.getEquiv source)
-          (fun sourcePosition : Fin source.length =>
-            Equiv.refl (Fin (length (source.get sourcePosition))))
-          (select hSourceTarget coordinate) sourceIndex
-      have hSelectValue :
-          ((select hSourceTarget coordinate) sourceIndex).val =
-            (coordinate targetIndex).val := by
-        simp [select, targetIndex]
-      simpa only [sourceByAxis] using
-        (congrArg Fin.val hApply).trans hSelectValue
+    funext axis
     apply Fin.ext
     simp only [List.get_eq_getElem, Equiv.coe_fn_mk, Equiv.trans_apply,
       Equiv.piEquivPiSubtypeProd_apply, Equiv.prodCongr_apply, Equiv.coe_trans,
       Equiv.coe_piCongr_symm, Equiv.refl_symm, Equiv.refl_apply, Prod.map_apply,
       Function.comp_apply, Equiv.apply_symm_apply, sourceByAxis, splitTuple,
       splitByMembership, retainedTupleEquiv, retainedAxisEquiv]
-    exact hTargetValue.trans hSelectedValue.symm
+    exact (val_piCongr_select hSource hTarget hSourceTarget coordinate axis).symm
   have splitTuple_snd (coordinate : AxisTuple length target) :
       (splitTuple coordinate).2 = select hIntroducedTarget coordinate := by
     apply introducedByAxis.injective
-    funext introducedAxis
-    obtain ⟨introducedIndex, rfl⟩ :=
-      (hIntroduced.getEquiv introducedAxes).surjective introducedAxis
-    let targetIndex : Fin target.length :=
-      ⟨target.idxOf (introducedAxes.get introducedIndex),
-        List.idxOf_lt_length_iff.mpr
-          (hIntroducedTarget _
-            (List.get_mem introducedAxes introducedIndex))⟩
-    have hTargetAxis :
-        (hTarget.getEquiv target) targetIndex =
-          ⟨((hIntroduced.getEquiv introducedAxes) introducedIndex).1,
-            hIntroducedTarget _
-              ((hIntroduced.getEquiv introducedAxes) introducedIndex).2⟩ := by
-      apply Subtype.ext
-      exact List.idxOf_get targetIndex.isLt
-    have hTargetValue :
-        ((targetByAxis coordinate)
-          ⟨((hIntroduced.getEquiv introducedAxes) introducedIndex).1,
-            hIntroducedTarget _
-              ((hIntroduced.getEquiv introducedAxes) introducedIndex).2⟩).val =
-          (coordinate targetIndex).val := by
-      have hApply :=
-        @Equiv.piCongr_apply_apply
-          (Fin target.length)
-          {axis // axis ∈ target}
-          (fun targetPosition =>
-            Fin (length (target.get targetPosition)))
-          (fun axis => Fin (length axis.1))
-          (hTarget.getEquiv target)
-          (fun targetPosition : Fin target.length =>
-            Equiv.refl (Fin (length (target.get targetPosition))))
-          coordinate targetIndex
-      have hValueAtIndex :
-          ((targetByAxis coordinate)
-              ((hTarget.getEquiv target) targetIndex)).val =
-            (coordinate targetIndex).val := by
-        calc
-          ((targetByAxis coordinate)
-                ((hTarget.getEquiv target) targetIndex)).val =
-              ((Equiv.refl (Fin (length (target.get targetIndex))))
-                (coordinate targetIndex)).val :=
-            congrArg Fin.val hApply
-          _ = (coordinate targetIndex).val := rfl
-      have hAxisValue :=
-        congrArg
-          (fun axis : {axis // axis ∈ target} =>
-            ((targetByAxis coordinate) axis).val)
-          hTargetAxis
-      exact hAxisValue.symm.trans hValueAtIndex
-    have hSelectedValue :
-        ((introducedByAxis (select hIntroducedTarget coordinate))
-          ((hIntroduced.getEquiv introducedAxes) introducedIndex)).val =
-          (coordinate targetIndex).val := by
-      have hApply :=
-        @Equiv.piCongr_apply_apply
-          (Fin introducedAxes.length)
-          {axis // axis ∈ introducedAxes}
-          (fun introducedPosition =>
-            Fin (length (introducedAxes.get introducedPosition)))
-          (fun axis => Fin (length axis.1))
-          (hIntroduced.getEquiv introducedAxes)
-          (fun introducedPosition : Fin introducedAxes.length =>
-            Equiv.refl
-              (Fin (length (introducedAxes.get introducedPosition))))
-          (select hIntroducedTarget coordinate) introducedIndex
-      have hSelectValue :
-          ((select hIntroducedTarget coordinate) introducedIndex).val =
-            (coordinate targetIndex).val := by
-        simp [select, targetIndex]
-      simpa only [introducedByAxis] using
-        (congrArg Fin.val hApply).trans hSelectValue
+    funext axis
     apply Fin.ext
     simp only [List.get_eq_getElem, Equiv.coe_fn_mk, Equiv.trans_apply,
       Equiv.piEquivPiSubtypeProd_apply, Equiv.prodCongr_apply, Equiv.coe_trans,
       Equiv.coe_piCongr_symm, Equiv.refl_symm, Equiv.refl_apply, Prod.map_apply,
       Function.comp_apply, Equiv.apply_symm_apply, introducedByAxis, splitTuple,
       splitByMembership, introducedTupleEquiv, introducedAxisEquiv]
-    exact hTargetValue.trans hSelectedValue.symm
+    exact (val_piCongr_select hIntroduced hTarget hIntroducedTarget coordinate axis).symm
   let fiberEquiv :
       Tensor.Fiber (select (length := length) hSourceTarget) sourceCoordinate ≃
         AxisTuple length introducedAxes :=

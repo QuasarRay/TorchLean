@@ -33,10 +33,10 @@ There are no absolute positional encodings: attention sees positions only throug
 The decoder self-attention is causal. `sourceMask` and `memoryMask` are the padding masks of the
 encoder and the cross-attention, shared by the batch; `true` allows an edge.
 
-`TorchLeanTest.Models.T5` checks the buckets against those of the Hugging Face implementation,
+The private test suite checks the buckets against those of the Hugging Face implementation,
 the forward pass against `transformers.T5ForConditionalGeneration` in binary64 with its binary32
-casts of the RMSNorm statistics and the softmax removed (`scripts/checks/t5_reference.py`), the
-tape gradients against central differences, and trains T5 on the CPU and on CUDA.
+casts of the RMSNorm statistics and the softmax removed (its reference script `t5_reference.py`),
+the tape gradients against central differences, and trains T5 on the CPU and on CUDA.
 
 Where we differ from the reference implementations (Raffel et al.'s TensorFlow code and the
 Hugging Face `transformers` port):

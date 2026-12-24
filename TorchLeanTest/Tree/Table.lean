@@ -13,9 +13,10 @@ public import TorchLeanTest.Tree.Word
 # Unary functions in kernels as checked tables
 
 `run` builds lookup tables for unary functions: FloatLib's correctly rounded `exp`, `expm1`, `log`
-and `logp1` in the configured formats e4m3, e5m2, 12-bit, binary16 and bfloat16 and in the 8-bit
-formats without infinities e4m3fn and e4m3fnuz; TorchLean's correctly rounded `tan`, negation,
-`0 - x`, the identity and a constant in the 8-bit formats; and the reciprocal in e4m3 and e5m2.
+and `logp1` in the configured formats ieee4m3 (four exponent and three fraction bits, with
+infinities), e5m2, 12-bit, binary16 and bfloat16 and in the 8-bit formats without infinities, e4m3
+(FloatLib's, OCP's E4M3) and e4m3fnuz; TorchLean's correctly rounded `tan`, negation, `0 - x`, the
+identity and a constant in the 8-bit formats; and the reciprocal in ieee4m3 and e5m2.
 `Table.make` evaluates the function at every bit pattern of the format, signed zeros, infinities
 and NaN payloads included, and returns a table only if its lookup agrees with the function at
 every one (`Table.Of`). `Table.Of.evalAt_kernel` proves that the table's kernel computes the
@@ -147,12 +148,13 @@ def singles [Numeric.Word α] : List (BTree α) :=
 
 /-- The tables that `run` makes, by format, for `runCUDA`. -/
 structure Tables where
-  /-- The tables in e4m3. -/
-  e4m3 : List (Tabled (ExecFloat.Binary 4 3))
+  /-- The tables in the IEEE-style format with 4 exponent and 3 fraction bits, infinities
+  included (`FloatFormat.ieee 4 3`, which is not FloatLib's `e4m3`). -/
+  ieee4m3 : List (Tabled (ExecFloat.Binary 4 3))
   /-- The tables in e5m2. -/
   e5m2 : List (Tabled (ExecFloat.Binary 5 2))
-  /-- The tables in e4m3fn. -/
-  e4m3fn : List (Tabled (ExecFloat.Binary 4 3 .finiteMaxNaN))
+  /-- The tables in FloatLib's `e4m3`, OCP's E4M3 with no infinity (PyTorch's `float8_e4m3fn`). -/
+  e4m3 : List (Tabled (ExecFloat.Binary 4 3 .finiteMaxNaN))
   /-- The tables in e4m3fnuz. -/
   e4m3fnuz : List (Tabled (ExecFloat.Binary 4 3 .finiteUnsignedZero))
   /-- The tables in the 12-bit format. -/
@@ -166,18 +168,18 @@ structure Tables where
 functions of `arithmeticFunctions` in the four 8-bit formats and of the reciprocal in two, for
 `runCUDA`. -/
 def run : IO Tables := do
-  let e4m3 ← checkTables (α := ExecFloat.Binary 4 3) "e4m3"
+  let ieee4m3 ← checkTables (α := ExecFloat.Binary 4 3) "ieee4m3"
     (withTan ++ withReciprocal (Numeric.Word.ofNatBits 0x38))
   let e5m2 ← checkTables (α := ExecFloat.Binary 5 2) "e5m2"
     (withTan ++ withReciprocal (Numeric.Word.ofNatBits 0x3C))
-  let e4m3fn ← checkTables (α := ExecFloat.Binary 4 3 .finiteMaxNaN) "e4m3fn"
+  let e4m3 ← checkTables (α := ExecFloat.Binary 4 3 .finiteMaxNaN) "e4m3"
     (withTan ++ arithmeticFunctions (Numeric.Word.ofNatBits 0x38))
   let e4m3fnuz ← checkTables (α := ExecFloat.Binary 4 3 .finiteUnsignedZero) "e4m3fnuz"
     (withTan ++ arithmeticFunctions (Numeric.Word.ofNatBits 0x40))
   let twelve ← checkTables (α := ExecFloat.Binary 5 6) "12-bit" correctlyRoundedFunctions
   let binary16 ← checkTables (α := ExecFloat.Binary 5 10) "binary16" correctlyRoundedFunctions
   let bfloat16 ← checkTables (α := ExecFloat.Binary 8 7) "bfloat16" correctlyRoundedFunctions
-  pure { e4m3, e5m2, e4m3fn, e4m3fnuz, twelve, binary16, bfloat16 }
+  pure { ieee4m3, e5m2, e4m3, e4m3fnuz, twelve, binary16, bfloat16 }
 
 /-- The words of `xs` as a kernel input. -/
 def inputWords [Scalar α] (xs : Array α) : ByteArray :=
@@ -291,9 +293,9 @@ functions in seven formats, of the tangent and the functions of `arithmeticFunct
 8-bit formats and of the reciprocal in two, the composite kernels, the edges of a launch and the
 folds of tables over trees, bit for bit. -/
 def runCUDA (tables : Tables) : IO Unit := do
-  checkDeviceTables "e4m3" tables.e4m3
+  checkDeviceTables "ieee4m3" tables.ieee4m3
   checkDeviceTables "e5m2" tables.e5m2
-  checkDeviceTables "e4m3fn" tables.e4m3fn
+  checkDeviceTables "e4m3" tables.e4m3
   checkDeviceTables "e4m3fnuz" tables.e4m3fnuz
   checkDeviceTables "12-bit" tables.twelve
   checkDeviceTables "binary16" tables.binary16

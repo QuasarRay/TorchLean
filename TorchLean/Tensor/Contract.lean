@@ -9,6 +9,7 @@ module
 public import TorchLean.Tensor.LinearAlgebra.Identity
 public import TorchLean.Tensor.Reduce.Backward
 public import TorchLean.Tensor.Sequence
+public import TorchLean.Tensor.Strided
 
 /-!
 # Contraction over paired axes
@@ -47,6 +48,11 @@ products of each entry with that order's tree, as do `matmul`, `matmulCommonBatc
   order, at the output coordinates `Shape.contractOutputLeft` and
   `Shape.ContractValid.contractOutputRight`. `Shape.Coord.restrict` reads the indices of a
   coordinate along a list of axes.
+* Compiled code runs `contract` as `contractStrided` (`contract_eq_contractStrided`) for every
+  `dims`, `batchDims` and order: the flat offsets of the contracted coordinates in each operand
+  once per call, a base offset in each operand per output entry, and the products at their sums.
+  `Shape.linearize_contractLeft` and `Shape.ContractValid.linearize_contractRight` give the flat
+  offset of a read as those parts.
 
 We wrote `contract` by hand from the index form of a contraction, the sum that `torch.tensordot`
 (PyTorch 2.8 docs) computes, with the other axes of `x` before those of `y`. The batch axes come
@@ -666,113 +672,330 @@ theorem contract_matmul_eq_ofFn [Add α] [Mul α] [Zero α] {m n p : Nat} (A : T
         (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * get2 B k c.2.1) 0 :=
   Tensor.ext fun c => by rw [contract_matmul_apply, Tensor.get_ofCoordFn]
 
-/-! ## Compiled matrix products -/
+end TorchLean.Tensor
 
-section
+/-! ## Compiled contractions -/
 
-open Shape (Coord)
+namespace TorchLean.Shape
 
-/-- The entries of `contract`, one fold each: the fallback of `contractFast`. -/
-def contractFold {s t : Shape} [Add α] [Mul α] [Zero α] (x : Tensor α s) (y : Tensor α t)
+variable {s t : Shape}
+
+/-- The index of `contractLeft o r` along an axis of `s` is the index of `r` along a contracted
+axis, of the batch part of `o` along a batch axis, and of the part of `o` for `s` along another
+axis; the other two terms are `0`. -/
+theorem val_get_contractLeft {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (r : Coord ((dims.map Prod.fst).map s.extent)) (a : Fin s.rank) :
+    (Coord.get (s.contractLeft t dims batchDims o r) a).val =
+      (if a ∈ dims.map Prod.fst then Coord.index r ((dims.map Prod.fst).idxOf a) else 0) +
+      (if a ∈ batchDims.map Prod.fst then
+        Coord.index o ((batchDims.map Prod.fst).idxOf a) else 0) +
+      (if a ∈ s.otherAxes ((batchDims ++ dims).map Prod.fst) then
+        Coord.index o ((batchDims.map Prod.fst).length +
+          (s.otherAxes ((batchDims ++ dims).map Prod.fst)).idxOf a) else 0) := by
+  have hdis : ∀ a, a ∈ dims.map Prod.fst → a ∉ batchDims.map Prod.fst := by
+    intro a ha hb
+    have hnd := h.nodup_left
+    rw [List.map_append] at hnd
+    exact List.disjoint_of_nodup_append hnd hb ha
+  unfold contractLeft
+  rw [Coord.get_ofFun]
+  by_cases ha : a ∈ dims.map Prod.fst
+  · have hb := hdis a ha
+    have hc : a ∉ s.otherAxes ((batchDims ++ dims).map Prod.fst) := by
+      simp only [mem_otherAxes, List.map_append, List.mem_append, not_or, not_and, not_not]
+      exact fun _ => ha
+    simp only [ha, hb, hc, dite_true, ite_true, ite_false, Nat.add_zero]
+  · by_cases hb : a ∈ batchDims.map Prod.fst
+    · have hc : a ∉ s.otherAxes ((batchDims ++ dims).map Prod.fst) := by
+        simp only [mem_otherAxes, List.map_append, List.mem_append, not_or, not_and, not_not]
+        exact fun h' => absurd hb h'
+      simp only [ha, hb, hc, dite_true, dite_false, ite_true, ite_false, Nat.zero_add,
+        Nat.add_zero]
+      have hk : (batchDims.map Prod.fst).idxOf a < (batchDims.map Prod.fst).length :=
+        List.idxOf_lt_length_iff.mpr hb
+      rw [Coord.index_appendEquiv_fst _ _ _ _ (by simpa using hk)]
+      exact Coord.index_appendEquiv_fst
+        ((batchDims.map Prod.fst).map s.extent ++ s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+        (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) o _
+        (by simp only [List.length_append, List.length_map] at hk ⊢; omega)
+    · have hc : a ∈ s.otherAxes ((batchDims ++ dims).map Prod.fst) := by
+        simp only [mem_otherAxes, List.map_append, List.mem_append, not_or]
+        exact ⟨hb, ha⟩
+      simp only [ha, hb, hc, dite_false, ite_true, ite_false, Nat.zero_add]
+      have hk : (s.otherAxes ((batchDims ++ dims).map Prod.fst)).idxOf a <
+          (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length :=
+        List.idxOf_lt_length_iff.mpr hc
+      rw [Coord.index_appendEquiv_snd]
+      have := Coord.index_appendEquiv_fst
+        ((batchDims.map Prod.fst).map s.extent ++ s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+        (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) o
+        ((s.otherAxes ((batchDims ++ dims).map Prod.fst)).idxOf a +
+          ((batchDims.map Prod.fst).map s.extent).length)
+        (by simp only [List.length_append, List.length_map, eraseAxes] at hk ⊢; omega)
+      rw [this]
+      congr 1
+      simp only [List.length_map]
+      omega
+
+
+/-- The index of `contractRight o r` along an axis of `t` is the index of `r` along a contracted
+axis, of the batch part of `o` along a batch axis, and of the part of `o` for `t` along another
+axis; the other two terms are `0`. -/
+theorem ContractValid.val_get_contractRight {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (r : Coord ((dims.map Prod.fst).map s.extent)) (b : Fin t.rank) :
+    (Coord.get (h.contractRight o r) b).val =
+      (if b ∈ dims.map Prod.snd then Coord.index r ((dims.map Prod.snd).idxOf b) else 0) +
+      (if b ∈ batchDims.map Prod.snd then
+        Coord.index o ((batchDims.map Prod.snd).idxOf b) else 0) +
+      (if b ∈ t.otherAxes ((batchDims ++ dims).map Prod.snd) then
+        Coord.index o ((batchDims.map Prod.fst).length +
+          (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length +
+          (t.otherAxes ((batchDims ++ dims).map Prod.snd)).idxOf b) else 0) := by
+  have hdis : ∀ b, b ∈ dims.map Prod.snd → b ∉ batchDims.map Prod.snd := by
+    intro b ha hb
+    have hnd := h.nodup_right
+    rw [List.map_append] at hnd
+    exact List.disjoint_of_nodup_append hnd hb ha
+  unfold ContractValid.contractRight
+  rw [Coord.get_ofFun]
+  by_cases ha : b ∈ dims.map Prod.snd
+  · have hb := hdis b ha
+    have hc : b ∉ t.otherAxes ((batchDims ++ dims).map Prod.snd) := by
+      simp only [mem_otherAxes, List.map_append, List.mem_append, not_or, not_and, not_not]
+      exact fun _ => ha
+    simp only [ha, hb, hc, dite_true, ite_true, ite_false, Nat.add_zero]
+  · by_cases hb : b ∈ batchDims.map Prod.snd
+    · have hc : b ∉ t.otherAxes ((batchDims ++ dims).map Prod.snd) := by
+        simp only [mem_otherAxes, List.map_append, List.mem_append, not_or, not_and, not_not]
+        exact fun h' => absurd hb h'
+      simp only [ha, hb, hc, dite_true, dite_false, ite_true, ite_false, Nat.zero_add,
+        Nat.add_zero]
+      have hk : (batchDims.map Prod.snd).idxOf b < (batchDims.map Prod.snd).length :=
+        List.idxOf_lt_length_iff.mpr hb
+      rw [Coord.index_appendEquiv_fst _ _ _ _ (by simpa using hk)]
+      exact Coord.index_appendEquiv_fst
+        ((batchDims.map Prod.fst).map s.extent ++ s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+        (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) o _
+        (by simp only [List.length_append, List.length_map] at hk ⊢; omega)
+    · have hc : b ∈ t.otherAxes ((batchDims ++ dims).map Prod.snd) := by
+        simp only [mem_otherAxes, List.map_append, List.mem_append, not_or]
+        exact ⟨hb, ha⟩
+      simp only [ha, hb, hc, dite_false, ite_true, ite_false, Nat.zero_add]
+      have := Coord.index_appendEquiv_snd
+        ((batchDims.map Prod.fst).map s.extent ++ s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+        (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) o
+        ((t.otherAxes ((batchDims ++ dims).map Prod.snd)).idxOf b)
+      rw [this]
+      congr 1
+      simp only [List.length_append, List.length_map, eraseAxes]
+      omega
+
+
+/-- The weighted index of the leading part of a flat index of `l ++ m`. -/
+theorem linearize_contractLeft {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (r : Coord ((dims.map Prod.fst).map s.extent)) :
+    (Coord.linearize (s.contractLeft t dims batchDims o r)).val =
+      ∑ q ∈ Finset.range (dims.map Prod.fst).length,
+          Coord.index r q * ((dims.map Prod.fst).map s.stride).getD q 0 +
+        ∑ q ∈ Finset.range (batchDims.map Prod.fst).length,
+          Coord.index o q * ((batchDims.map Prod.fst).map s.stride).getD q 0 +
+        ∑ q ∈ Finset.range (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length,
+          Coord.index o ((batchDims.map Prod.fst).length + q) *
+            ((s.otherAxes ((batchDims ++ dims).map Prod.fst)).map s.stride).getD q 0 := by
+  have hnd := h.nodup_left
+  rw [List.map_append] at hnd
+  rw [Coord.linearize_val_eq_sum]
+  simp only [val_get_contractLeft h, Nat.add_mul, ite_mul, Nat.zero_mul, Finset.sum_add_distrib]
+  rw [TorchLean.List.sum_ite_mem_idxOf _ (List.nodup_append.mp hnd).2.1
+      (fun q a => Coord.index r q * s.stride a),
+    TorchLean.List.sum_ite_mem_idxOf _ (List.nodup_append.mp hnd).1
+      (fun q a => Coord.index o q * s.stride a),
+    TorchLean.List.sum_ite_mem_idxOf _ (nodup_otherAxes _ _)
+      (fun q a => Coord.index o ((batchDims.map Prod.fst).length + q) * s.stride a),
+    TorchLean.List.sum_fin_getElem, TorchLean.List.sum_fin_getElem,
+    TorchLean.List.sum_fin_getElem _ _
+      (fun q => Coord.index o ((batchDims.map Prod.fst).length + q))]
+
+/-- **The flat offset of a read of `y` in a contraction**: the sum, over the contracted axes, the
+batch axes and the other axes of `t`, of the index that `contractRight` takes there times the
+stride of the axis, read from `r` and from the batch and free parts of `o`. -/
+theorem ContractValid.linearize_contractRight {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (r : Coord ((dims.map Prod.fst).map s.extent)) :
+    (Coord.linearize (h.contractRight o r)).val =
+      ∑ q ∈ Finset.range (dims.map Prod.snd).length,
+          Coord.index r q * ((dims.map Prod.snd).map t.stride).getD q 0 +
+        ∑ q ∈ Finset.range (batchDims.map Prod.snd).length,
+          Coord.index o q * ((batchDims.map Prod.snd).map t.stride).getD q 0 +
+        ∑ q ∈ Finset.range (t.otherAxes ((batchDims ++ dims).map Prod.snd)).length,
+          Coord.index o ((batchDims.map Prod.fst).length +
+            (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length + q) *
+            ((t.otherAxes ((batchDims ++ dims).map Prod.snd)).map t.stride).getD q 0 := by
+  have hnd := h.nodup_right
+  rw [List.map_append] at hnd
+  rw [Coord.linearize_val_eq_sum]
+  simp only [h.val_get_contractRight, Nat.add_mul, ite_mul, Nat.zero_mul, Finset.sum_add_distrib]
+  rw [TorchLean.List.sum_ite_mem_idxOf _ (List.nodup_append.mp hnd).2.1
+      (fun q a => Coord.index r q * t.stride a),
+    TorchLean.List.sum_ite_mem_idxOf _ (List.nodup_append.mp hnd).1
+      (fun q a => Coord.index o q * t.stride a),
+    TorchLean.List.sum_ite_mem_idxOf _ (nodup_otherAxes _ _)
+      (fun q a => Coord.index o ((batchDims.map Prod.fst).length +
+        (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length + q) * t.stride a),
+    TorchLean.List.sum_fin_getElem, TorchLean.List.sum_fin_getElem,
+    TorchLean.List.sum_fin_getElem _ _ (fun q => Coord.index o ((batchDims.map Prod.fst).length +
+        (s.otherAxes ((batchDims ++ dims).map Prod.fst)).length + q))]
+
+end TorchLean.Shape
+
+namespace TorchLean.Tensor
+
+variable {α : Type} [Storage α] {s t : Shape}
+
+/-- `contract` at flat offsets, for every `dims`, `batchDims` and order: the offsets of the
+contracted coordinates in each operand (`xOffsets`, `yOffsets`) once per call, the base offsets of
+an output entry in each operand from its flat index (`Shape.weightedIndex` with the strides and
+the weights of its batch and free parts), and the products at base plus offset, added from zero by
+the left fold's loop or by `order.fold`. Each entry is the fold of `contract`, step for step
+(`contract_eq_contractStrided`). -/
+-- The definition reads neither proof; it takes them to have the signature of `contract`.
+@[nolint unusedArguments]
+def contractStrided [Add α] [Mul α] [Zero α] (x : Tensor α s) (y : Tensor α t)
     (dims batchDims : List (Fin s.rank × Fin t.rank)) (out : Shape)
-    (h : Shape.ContractValid s t dims batchDims)
-    (hout : out = s.contract t dims batchDims) : Tensor α out :=
-  Tensor.ofCoordFn fun o =>
-    (List.finRange (Shape.size ((dims.map Prod.fst).map s.extent))).foldl
-      (fun acc i =>
-        acc + x (s.contractLeft t dims batchDims (Shape.Coord.reindexEq hout o)
-            (Coord.unlinearize i)) *
-          y (h.contractRight (Shape.Coord.reindexEq hout o) (Coord.unlinearize i)))
-      0
-
-/-- The matrix-vector product as its loop over the shared axis (`Fin.foldl`, which allocates no
-list of indices per entry). -/
-def matvecLoop [Add α] [Mul α] [Zero α] {m n : Nat} (A : Tensor α [m, n]) (v : Tensor α [n]) :
-    Tensor α [m] :=
-  Tensor.ofCoordFn fun c =>
-    Fin.foldl n (fun sum k => sum + get2 A c.1 k * v.getScalar k) 0
-
-/-- `matvecLoop` is the left fold over the shared axis. -/
-theorem matvecLoop_eq [Add α] [Mul α] [Zero α] {m n : Nat} (A : Tensor α [m, n])
-    (v : Tensor α [n]) :
-    matvecLoop A v = Tensor.ofCoordFn fun c : Shape.Coord [m] =>
-      (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * v.getScalar k) 0 := by
-  simp only [matvecLoop, Fin.foldl_eq_finRange_foldl]
-
-/-- The vector-matrix product as its loop over the shared axis (`Fin.foldl`). `A` is not
-transposed: the product is computed once per vector, often once per row of a batch against the
-same `A`, where a transpose per call would cost as much as the product. -/
-def vecmatLoop [Add α] [Mul α] [Zero α] {m n : Nat} (v : Tensor α [m]) (A : Tensor α [m, n]) :
-    Tensor α [n] :=
-  Tensor.ofCoordFn fun c =>
-    Fin.foldl m (fun sum i => sum + v.getScalar i * get2 A i c.1) 0
-
-/-- `vecmatLoop` is the left fold over the shared axis. -/
-theorem vecmatLoop_eq [Add α] [Mul α] [Zero α] {m n : Nat} (v : Tensor α [m])
-    (A : Tensor α [m, n]) :
-    vecmatLoop v A = Tensor.ofCoordFn fun c : Shape.Coord [n] =>
-      (List.finRange m).foldl (fun sum i => sum + v.getScalar i * get2 A i c.1) 0 := by
-  simp only [vecmatLoop, Fin.foldl_eq_finRange_foldl]
-
-/-- The matrix product as its loop over the shared axis. `B` is transposed once, so each entry
-reads a contiguous row of `A` and of the transpose, and `Fin.foldl` allocates no list of indices
-per entry. -/
-def matmulLoop [Add α] [Mul α] [Zero α] {m n p : Nat} (A : Tensor α [m, n]) (B : Tensor α [n, p]) :
-    Tensor α [m, p] :=
-  let Bt : Tensor α [p, n] := Tensor.ofCoordFn fun c => get2 B c.2.1 c.1
-  Tensor.ofCoordFn fun c =>
-    Fin.foldl n (fun sum k => sum + get2 A c.1 k * get2 Bt c.2.1 k) 0
-
-/-- `matmulLoop` is the left fold over the shared axis. -/
-theorem matmulLoop_eq [Add α] [Mul α] [Zero α] {m n p : Nat} (A : Tensor α [m, n])
-    (B : Tensor α [n, p]) :
-    matmulLoop A B = Tensor.ofCoordFn fun c : Shape.Coord [m, p] =>
-      (List.finRange n).foldl (fun sum k => sum + get2 A c.1 k * get2 B k c.2.1) 0 := by
-  simp only [matmulLoop, Fin.foldl_eq_finRange_foldl, get2_eq_apply, Tensor.get_ofCoordFn]
-
-/-- `contract` in the left fold with the matrix-vector, vector-matrix and matrix products computed
-by their loops over the shared axis, and every other contraction by `contractFold`. Each arm also
-proves that it is `contract`, so `contract_eq_contractFast` needs no case split on that match. In
-another order it is `contract` itself. -/
-def contractFast {s t : Shape} [Add α] [Mul α] [Zero α] (x : Tensor α s) (y : Tensor α t)
-    (dims batchDims : List (Fin s.rank × Fin t.rank)) (out : Shape)
-    (h : Shape.ContractValid s t dims batchDims)
-    (hout : out = s.contract t dims batchDims) (order : ReduceOrder := .leftFold) :
+    (_h : Shape.ContractValid s t dims batchDims)
+    (_hout : out = s.contract t dims batchDims) (order : ReduceOrder := .leftFold) :
     Tensor α out :=
+  let batch : Shape := (batchDims.map Prod.fst).map s.extent
+  let freeX : Shape := s.eraseAxes ((batchDims ++ dims).map Prod.fst)
+  let freeY : Shape := t.eraseAxes ((batchDims ++ dims).map Prod.snd)
+  let pairs : Shape := (dims.map Prod.fst).map s.extent
+  let n := Shape.size pairs
+  let xPairs := pairs.strideWeights ((dims.map Prod.fst).map s.stride)
+  let yPairs := pairs.strideWeights ((dims.map Prod.snd).map t.stride)
+  let xOffsets : Array Nat := Array.ofFn fun k : Fin n => Shape.weightedIndex xPairs k.val
+  let yOffsets : Array Nat := Array.ofFn fun k : Fin n => Shape.weightedIndex yPairs k.val
+  let xBatch := batch.strideWeights ((batchDims.map Prod.fst).map s.stride)
+  let yBatch := batch.strideWeights ((batchDims.map Prod.snd).map t.stride)
+  let xFree := freeX.strideWeights ((s.otherAxes ((batchDims ++ dims).map Prod.fst)).map s.stride)
+  let yFree := freeY.strideWeights ((t.otherAxes ((batchDims ++ dims).map Prod.snd)).map t.stride)
+  let sizeFreeX := Shape.size freeX
+  let sizeFreeY := Shape.size freeY
+  let sizeX := Shape.size s
+  let sizeY := Shape.size t
   match order with
-  | .leftFold =>
-    (match s, t, x, y, dims, batchDims, h, hout with
-    | [_, n], [n'], x, y, [(⟨1, _⟩, ⟨0, _⟩)], [], h, hout =>
-        ⟨castShape (matvecLoop x (castShape y (congrArg (fun k => [k])
-          (h.extent_eq _ (List.mem_singleton_self _)).symm))) hout.symm, by
-          obtain ⟨⟩ : n = n' := h.extent_eq _ (List.mem_singleton_self _)
-          subst hout
-          exact (matvecLoop_eq _ _).trans (contract_matvec_eq_ofFn x y).symm⟩
-    | [m], [m', _], x, y, [(⟨0, _⟩, ⟨0, _⟩)], [], h, hout =>
-        ⟨castShape (vecmatLoop (castShape x (congrArg (fun k => [k])
-          (h.extent_eq _ (List.mem_singleton_self _)))) y) hout.symm, by
-          obtain ⟨⟩ : m = m' := h.extent_eq _ (List.mem_singleton_self _)
-          subst hout
-          exact (vecmatLoop_eq _ _).trans (contract_vecmat_eq_ofFn x y).symm⟩
-    | [_, n], [n', p], x, y, [(⟨1, _⟩, ⟨0, _⟩)], [], h, hout =>
-        ⟨castShape (matmulLoop x (castShape y (congrArg (fun k => [k, p])
-          (h.extent_eq _ (List.mem_singleton_self _)).symm))) hout.symm, by
-          obtain ⟨⟩ : n = n' := h.extent_eq _ (List.mem_singleton_self _)
-          subst hout
-          exact (matmulLoop_eq _ _).trans (contract_matmul_eq_ofFn x y).symm⟩
-    | _, _, x, y, dims, batchDims, h, hout => ⟨contractFold x y dims batchDims out h hout, rfl⟩ :
-      {r : Tensor α out // r = contract x y dims batchDims out h hout}).1
-  | order => contract x y dims batchDims out h hout order
+  | .leftFold => Tensor.ofFlatFnTasks n fun o =>
+      let lead := o.val / sizeFreeY
+      let xBase := Shape.weightedIndex xBatch (lead / sizeFreeX) +
+        Shape.weightedIndex xFree (lead % sizeFreeX)
+      let yBase := Shape.weightedIndex yBatch (lead / sizeFreeX) +
+        Shape.weightedIndex yFree (o.val % sizeFreeY)
+      Fin.foldl n (fun acc k => acc + x.getFlatOr sizeX rfl 0 (xBase + xOffsets.getD k 0) *
+        y.getFlatOr sizeY rfl 0 (yBase + yOffsets.getD k 0)) 0
+  | order => Tensor.ofFlatFnTasks n fun o =>
+      let lead := o.val / sizeFreeY
+      let xBase := Shape.weightedIndex xBatch (lead / sizeFreeX) +
+        Shape.weightedIndex xFree (lead % sizeFreeX)
+      let yBase := Shape.weightedIndex yBatch (lead / sizeFreeX) +
+        Shape.weightedIndex yFree (o.val % sizeFreeY)
+      order.fold n (· + ·) 0 fun k => x.getFlatOr sizeX rfl 0 (xBase + xOffsets.getD k 0) *
+        y.getFlatOr sizeY rfl 0 (yBase + yOffsets.getD k 0)
 
-end
+omit [Storage α] in
+/-- The flat offset that `contractStrided` reads in `x` at the output coordinate `o` and the
+contracted index `k` is the offset of the coordinate of `x` that `contract` reads there. -/
+theorem contractStrided_xOffset {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : Shape.ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (k : Fin (Shape.size ((dims.map Prod.fst).map s.extent))) :
+    Shape.weightedIndex (Shape.strideWeights ((batchDims.map Prod.fst).map s.extent)
+          ((batchDims.map Prod.fst).map s.stride))
+        ((Shape.Coord.linearize o).val /
+            Shape.size (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) /
+          Shape.size (s.eraseAxes ((batchDims ++ dims).map Prod.fst))) +
+      Shape.weightedIndex (Shape.strideWeights (s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+          ((s.otherAxes ((batchDims ++ dims).map Prod.fst)).map s.stride))
+        ((Shape.Coord.linearize o).val /
+            Shape.size (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) %
+          Shape.size (s.eraseAxes ((batchDims ++ dims).map Prod.fst))) +
+      (Array.ofFn fun k : Fin (Shape.size ((dims.map Prod.fst).map s.extent)) =>
+        Shape.weightedIndex (Shape.strideWeights ((dims.map Prod.fst).map s.extent)
+          ((dims.map Prod.fst).map s.stride)) k.val).getD k 0 =
+    (Shape.Coord.linearize
+      (s.contractLeft t dims batchDims o (Shape.Coord.unlinearize k))).val := by
+  have e1 := Shape.weightedIndex_div_div ((batchDims.map Prod.fst).map s.extent)
+    (s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+    (t.eraseAxes ((batchDims ++ dims).map Prod.snd))
+    o rfl ((batchDims.map Prod.fst).map s.stride)
+  have e2 := Shape.weightedIndex_div_mod ((batchDims.map Prod.fst).map s.extent)
+    (s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+    (t.eraseAxes ((batchDims ++ dims).map Prod.snd))
+    o rfl ((s.otherAxes ((batchDims ++ dims).map Prod.fst)).map s.stride)
+  rw [e1, e2, Array.getD_eq_getD_getElem?,
+    Array.getElem?_ofFn, dite_eq_left k.isLt, Option.getD_some,
+    Shape.weightedIndex_strideWeights, Shape.linearize_contractLeft h]
+  simp only [List.length_map, Shape.eraseAxes, Fin.eta]
+  omega
 
-/-- Compiled code computes `contract` with `contractFast`, which runs the matrix products in the
-left fold as their loops over the shared axis. -/
-@[csimp] theorem contract_eq_contractFast : @contract = @contractFast := by
+
+omit [Storage α] in
+/-- The flat offset that `contractStrided` reads in `y` at the output coordinate `o` and the
+contracted index `k` is the offset of the coordinate of `y` that `contract` reads there. -/
+theorem contractStrided_yOffset {dims batchDims : List (Fin s.rank × Fin t.rank)}
+    (h : Shape.ContractValid s t dims batchDims) (o : (s.contract t dims batchDims).Coord)
+    (k : Fin (Shape.size ((dims.map Prod.fst).map s.extent))) :
+    Shape.weightedIndex (Shape.strideWeights ((batchDims.map Prod.fst).map s.extent)
+          ((batchDims.map Prod.snd).map t.stride))
+        ((Shape.Coord.linearize o).val /
+            Shape.size (t.eraseAxes ((batchDims ++ dims).map Prod.snd)) /
+          Shape.size (s.eraseAxes ((batchDims ++ dims).map Prod.fst))) +
+      Shape.weightedIndex (Shape.strideWeights (t.eraseAxes ((batchDims ++ dims).map Prod.snd))
+          ((t.otherAxes ((batchDims ++ dims).map Prod.snd)).map t.stride))
+        ((Shape.Coord.linearize o).val %
+          Shape.size (t.eraseAxes ((batchDims ++ dims).map Prod.snd))) +
+      (Array.ofFn fun k : Fin (Shape.size ((dims.map Prod.fst).map s.extent)) =>
+        Shape.weightedIndex (Shape.strideWeights ((dims.map Prod.fst).map s.extent)
+          ((dims.map Prod.snd).map t.stride)) k.val).getD k 0 =
+    (Shape.Coord.linearize (h.contractRight o (Shape.Coord.unlinearize k))).val := by
+  have e1 := Shape.weightedIndex_div_div ((batchDims.map Prod.fst).map s.extent)
+    (s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+    (t.eraseAxes ((batchDims ++ dims).map Prod.snd))
+    o rfl ((batchDims.map Prod.snd).map t.stride)
+  have e2 := Shape.weightedIndex_mod
+    ((batchDims.map Prod.fst).map s.extent ++ s.eraseAxes ((batchDims ++ dims).map Prod.fst))
+    (t.eraseAxes ((batchDims ++ dims).map Prod.snd))
+    o rfl ((t.otherAxes ((batchDims ++ dims).map Prod.snd)).map t.stride)
+  rw [e1, e2, Array.getD_eq_getD_getElem?,
+    Array.getElem?_ofFn, dite_eq_left k.isLt, Option.getD_some,
+    Shape.weightedIndex_strideWeights, h.linearize_contractRight]
+  simp only [List.length_map, List.length_append, Shape.eraseAxes, Fin.eta]
+  omega
+
+/-- Compiled code runs `contract` as `contractStrided`, in every order. -/
+@[csimp] theorem contract_eq_contractStrided : @contract = @contractStrided := by
   funext α _ s t _ _ _ x y dims batchDims out h hout order
+  subst hout
+  apply Tensor.ext
+  intro o
   cases order
-  · exact Eq.symm (Subtype.property (p := (· = contract x y dims batchDims out h hout)) _)
-  all_goals rfl
+  case leftFold =>
+    rw [contract_apply]
+    simp only [contractStrided, Tensor.ofFlatFnTasks_eq_ofFlatFn, Tensor.get_ofFlatFn,
+      Fin.foldl_eq_finRange_foldl,
+      Shape.Coord.reindexEq_self]
+    congr 1
+    funext acc k
+    rw [Tensor.getFlatOr_linearize x 0 _ (contractStrided_xOffset h o k),
+      Tensor.getFlatOr_linearize y 0 _ (contractStrided_yOffset h o k)]
+  all_goals
+    simp only [contract, contractStrided, Tensor.ofFlatFnTasks_eq_ofFlatFn, Tensor.get_ofFlatFn,
+      Tensor.get_ofCoordFn,
+      Shape.Coord.reindexEq_self]
+    congr 1
+    funext k
+    rw [Tensor.getFlatOr_linearize x 0 _ (contractStrided_xOffset h o k),
+      Tensor.getFlatOr_linearize y 0 _ (contractStrided_yOffset h o k)]
 
 end TorchLean.Tensor
 

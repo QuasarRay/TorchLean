@@ -8,6 +8,7 @@ module
 
 public import TorchLean.NN.Dual
 public import TorchLean.Tensor.Op.Table.Elementwise
+public import TorchLean.NN.Op.Generate
 
 /-!
 # Dual numbers against the forward-mode rules
@@ -26,13 +27,14 @@ at `sigmoid`, `tanh`, `exp`, `abs`, `sin`, `cos`, `log`, `detach`, `straightThro
 `sub`, `mul` and `square` (`Op.dualTangent_sigmoid`, `Op.dualTangent_tanh`, `Op.dualTangent_exp`,
 `Op.dualTangent_abs`, `Op.dualTangent_sin`, `Op.dualTangent_cos`, `Op.dualTangent_log`,
 `Op.dualTangent_detach`, `Op.dualTangent_straightThrough`, `Op.dualTangent_neg`,
-`Op.dualTangent_add`, `Op.dualTangent_sub`, `Op.dualTangent_mul` and `Op.dualTangent_square`, one
-tactic proving each). The other arms are not covered here. At `relu`, `softplus`, `silu`,
-`reciprocal` and `maximum` the dual instances compute the same derivative by a different program
-(the dual quotient `1 / x` against `-x' / x / x`, the dual `max` against `reluDeriv`), so the two
-agree only up to rounding or away from a kink; the remaining arms (reductions, movement, linear
-algebra, convolution, normalization, attention, losses) carry tensor-level rules that this file does
-not reduce.
+`Op.dualTangent_add`, `Op.dualTangent_sub`, `Op.dualTangent_mul` and `Op.dualTangent_square`,
+declared by `dual_tangents` (`TorchLean.NN.Op.Generate`) from the list of operators, each by
+comparing one entry of the two sides). The other arms are not covered here. At `relu`, `softplus`,
+`silu`, `reciprocal` and `maximum` the dual instances compute the same derivative by a different
+program (the dual quotient `1 / x` against `-x' / x / x`, the dual `max` against `reluDeriv`), so
+the two agree only up to rounding or away from a kink; the remaining arms (reductions, movement,
+linear algebra, convolution, normalization, attention, losses) carry tensor-level rules that this
+file does not reduce.
 -/
 
 @[expose] public section
@@ -89,109 +91,12 @@ def Op.Rule.DualTangent {α : Type} [Storage α] [Context α] {ins outs : List P
 namespace Op
 
 variable {α : Type} [Storage α] [Context α] [Op.Capabilities α] [Op.Capabilities (Dual α)]
-  {s : Shape}
 
-/-- `Op.Rule.DualTangent` at a pointwise arm with one or two inputs: destructures the inputs and
-their tangents, unfolds `Op.rule?` once (`simp` with it would build every equation lemma of the
-definition) and compares one coordinate. -/
-local macro "dual_tangent" : tactic => `(tactic| (
-  first
-  | refine ⟨_, rfl, fun ⟨x, ()⟩ ⟨dx, ()⟩ => ?_⟩
-  | refine ⟨_, rfl, fun ⟨x, y, ()⟩ ⟨dx, dy, ()⟩ => ?_⟩
-  unfold Op.rule?
-  simp only [Option.get, Port.Values.dualize, Port.Values.tangents, Port.dualize, Port.tangentOf]
-  congr 1
-  apply Tensor.ext
-  intro c
-  simp [DualTensor.tangent, DualTensor.withTangents, Tensor.sigmoidBackward,
+dual_tangents {s : Shape} for sigmoid tanh exp abs sin cos log detach straightThrough neg add sub
+    mul square using DualTensor.tangent, DualTensor.withTangents, Tensor.sigmoidBackward,
     Tensor.tanhBackward, Tensor.squareBackward, Tensor.exp, Tensor.sin, Tensor.cos, Tensor.abs,
     Tensor.log, Tensor.neg, Tensor.sign, Tensor.detach, Algebraic.detach?, Tensor.straightThrough,
-    Algebraic.straightThrough?, Algebraic.square, Dual.ofPrimal]
-  try rfl))
-
-/-- The dual forward of `sigmoid` computes its `jvp?`. -/
-theorem dualTangent_sigmoid :
-    (((Op.sigmoid (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.sigmoid (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `tanh` computes its `jvp?`. -/
-theorem dualTangent_tanh :
-    (((Op.tanh (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.tanh (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `exp` computes its `jvp?`. -/
-theorem dualTangent_exp :
-    (((Op.exp (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.exp (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `abs` computes its `jvp?`. -/
-theorem dualTangent_abs :
-    (((Op.abs (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.abs (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `sin` computes its `jvp?`. -/
-theorem dualTangent_sin :
-    (((Op.sin (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.sin (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `cos` computes its `jvp?`. -/
-theorem dualTangent_cos :
-    (((Op.cos (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.cos (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `log` computes its `jvp?`. -/
-theorem dualTangent_log :
-    (((Op.log (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.log (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `detach` computes its `jvp?`. -/
-theorem dualTangent_detach :
-    (((Op.detach (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.detach (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `straightThrough` computes its `jvp?`. -/
-theorem dualTangent_straightThrough :
-    (((Op.straightThrough (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.straightThrough (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `neg` computes its `jvp?`. -/
-theorem dualTangent_neg :
-    (((Op.neg (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.neg (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `add` computes its `jvp?`. -/
-theorem dualTangent_add :
-    (((Op.add (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.add (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `sub` computes its `jvp?`. -/
-theorem dualTangent_sub :
-    (((Op.sub (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.sub (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `mul` computes its `jvp?`. -/
-theorem dualTangent_mul :
-    (((Op.mul (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.mul (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
-
-/-- The dual forward of `square` computes its `jvp?`. -/
-theorem dualTangent_square :
-    (((Op.square (s := s)).rule? (α := Dual α)).get rfl).DualTangent
-      (((Op.square (s := s)).rule? (α := α)).get rfl) := by
-  dual_tangent
+    Algebraic.straightThrough?, Algebraic.square, Dual.ofPrimal
 
 end Op
 

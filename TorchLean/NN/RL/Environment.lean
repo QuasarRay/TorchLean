@@ -10,7 +10,7 @@ module
 # Reinforcement-Learning Environments
 
 A small pure environment interface modeled on Gym/Gymnasium. `reset` returns an initial
-observation and state, and `stepGym` returns `(observation, reward, terminated, truncated, state)`.
+observation and state, and `step` returns the next state with the reward and the two episode flags.
 Helper functions build array-backed state traces and transition rollouts from an action sequence,
 applying every action in turn without stopping at a terminated or truncated step.
 
@@ -21,7 +21,7 @@ We wrote it by hand from Gymnasium's `Env.reset` and `Env.step`. Their `reset` t
 `options` and returns `(observation, info)`. Ours takes neither and always starts from
 `initialState`, Sutton and Barto's reset "to a standard starting state". A seed would have nothing
 to act on, since `step` is a function and any randomness has to live in the latent state. That
-state also fills the slot where Gymnasium returns `info`, in `reset` and in `stepGym`.
+state also fills the slot where Gymnasium returns `info` in `reset`.
 Gym v0.26 took the single `done` out of the step result in favor of `terminated` and `truncated`,
 because they answer two questions: whether the environment resets, and whether a value target may
 bootstrap from the next state. `EpisodeBoundary` holds the two flags, and every step, observation,
@@ -98,13 +98,6 @@ structure Env (State : Type u) (Action : Type v) (Observation : Type w) (Reward 
 /-- Gym-style reset: return the initial observation and latent state. -/
 def Env.reset (env : Env State Action Observation Reward) : Observation × State :=
   (env.observe env.initialState, env.initialState)
-
-/-- Gym-style step result:
-`(nextObservation, reward, terminated, truncated, nextState)`. -/
-def Env.stepGym (env : Env State Action Observation Reward) (state : State) (action : Action) :
-    Observation × Reward × Bool × Bool × State :=
-  let out := env.step state action
-  (env.observe out.state, out.reward, out.terminated, out.truncated, out.state)
 
 /-- State reached after the first `n` actions, or after every available action when `n` is larger.
 -/

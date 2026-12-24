@@ -1,19 +1,20 @@
 import VersoManual
-import TorchLean.NN.LoRA
+import TorchLean.Tensor.Einops.Elab.Transform
+import TorchLean.NN.Models.LoRA
 import TorchLean.NN.Autograd.Function
 import TorchLean.NN.Autograd.Frontend
 import TorchLean.NN.Autograd.Differential
 import TorchLean.NN.Autograd.Complex
 import TorchLean.NN.CLI.Training.Command
 import TorchLean.NN.Data.CausalLM
-import TorchLean.NN.Models.KAN
-import TorchLean.NN.Models.CNN
-import TorchLean.NN.Models.ResNet
-import TorchLean.NN.Models.UNet
-import TorchLean.NN.Models.Recurrent
-import TorchLean.NN.Models.CausalTransformer.LanguageModel
-import TorchLean.NN.Models.Mamba
-import TorchLean.NN.Models.MaskedPatchReconstructor
+import TorchLeanExamples.Zoo.KAN
+import TorchLeanExamples.Zoo.CNN
+import TorchLeanExamples.Zoo.ResNet
+import TorchLeanExamples.Zoo.UNet
+import TorchLeanExamples.Zoo.Recurrent
+import TorchLeanExamples.Zoo.CausalTransformer.LanguageModel
+import TorchLeanExamples.Zoo.Mamba
+import TorchLeanExamples.Zoo.MaskedPatchReconstructor
 import TorchLean.NN.Models.Diffusion.NoisePredictor
 import TorchLean.NN.Models.FNO
 import TorchLean.NN.Models.PPO
@@ -21,7 +22,7 @@ import TorchLean.NN.Builder.MoE
 import TorchLean.NN.Sequential.Training
 import TorchLean.NN.RL.CLI
 import TorchLean.NN.RL.PPO.ActorCritic
-import TorchLean.NN.SelfSupervised
+import TorchLean.NN.Models.SelfSupervised
 import TorchLean.NN.Text.Vocabulary
 import TorchLean.NN.Text.GPT2BPE
 import TorchLean.NN.Text.Generation
@@ -47,6 +48,7 @@ import TorchLean.Verify.Trainer
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
 open TorchLean
+open TorchLean.Options.Words
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
 open FloatLib.Floats (ExecFloat)
@@ -81,8 +83,12 @@ TorchLean's Lean code is in four libraries, each importing only the ones listed 
   recursive functions over trees level by level.
 - `TorchLean.NN`: the runtime and autograd tape, the model and training interface, the IR with
   its importers and exporters, and their proofs.
-- `TorchLean.Verify`: interval bound propagation, CROWN, certificate checkers and the
-  floating-point error proofs.
+- `TorchLean.Verify`: interval bound propagation, CROWN, certificate checkers, the
+  floating-point error proofs, and runs under settings with the check of what they recorded.
+
+Specs of TorchLean's programs, which say what a computation may do and what must hold of every
+result, are written in SpecLib's words and elaborate to TorchLean's settings (see
+{ref "ch-writing-specs"}[Writing Specs]).
 
 The worked examples are in `TorchLeanExamples` and the tests in `TorchLeanTest`. Specifications
 over the reals are stated against Mathlib {Informal.citep mathlib2020}[], and the executable
@@ -115,7 +121,7 @@ def model :
     nn.Builder (nn.Sequential [2] [1]) :=
   nn.Sequential![
     nn.linear 2 8,
-    nn.op .relu,
+    nn.op Op.relu,
     nn.linear 8 1
   ]
 ```
@@ -136,7 +142,7 @@ and `Trainer.create` pairs the builder with an objective, an optimizer and a see
 -- No training step happens here.
 def trainer :=
   Trainer.create model
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam
         { lr := 0.03 }
       seed := 2026 }
@@ -736,15 +742,16 @@ We compute $`a \cdot a + b` with separate operations and with a fused operation:
 -- Compare the two rounding schedules by equality, by their
 -- encodings and by their scaled difference.
 #eval (ovA * ovA + ovB) ==
-  ExecFloat.Binary.fma ovA ovA ovB .nearest
+  ExecFloat.Binary.fma ovA ovA ovB
+    Model.IEEERoundingMode.nearest
 #eval (ExecFloat.Binary.toBits32 (ovA * ovA + ovB),
   ExecFloat.Binary.toBits32
     (ExecFloat.Binary.fma
-      ovA ovA ovB .nearest))
+      ovA ovA ovB Model.IEEERoundingMode.nearest))
 #eval
   ((ExecFloat.Binary.toFloat32
       (ExecFloat.Binary.fma
-        ovA ovA ovB .nearest)).toFloat
+        ovA ovA ovB Model.IEEERoundingMode.nearest)).toFloat
     - (ExecFloat.Binary.toFloat32
       (ovA * ovA + ovB)).toFloat) * 1000000000.0
 ```

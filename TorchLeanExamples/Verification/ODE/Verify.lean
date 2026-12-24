@@ -14,6 +14,7 @@ public import TorchLean.NN.IR.Lowering
 public import TorchLean.Verify.CROWN.Op.ExecCROWN
 public import TorchLeanExamples.Verification.PINN.PyTorch.Model
 public import TorchLean.NN.IR.Tangent
+public import TorchLean.Verify.Certificate.JSON
 
 /-!
 # ODE Enclosure Verification
@@ -62,6 +63,7 @@ open FloatLib.Floats.Formats.BinaryInterchange (Model FloatFormat)
 
 namespace TorchLeanExamples.Verification.ODE.Verify
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Verification.ODE.AST
 open TorchLeanExamples.Verification.PINN.PyTorch.Load
 open TorchLeanExamples.Verification.ODE.Parse
@@ -128,8 +130,9 @@ private def CorridorModel.ofGraph {α : Type} [Storage α] [Context α] (G : IR.
     (P : IR.Payload α) (inDim : Nat) : IO (CorridorModel α) := do
   unless G.outputs.size = 1 do
     throw <| IO.userError s!"ODE corridor graph: expected one output, got {G.outputs.size}"
-  let (b, P, one) :=
-    (⟨G.nodes⟩ : IR.Graph.Builder).constValue P ⟨.value [inDim], Tensor.full [inDim] 1⟩
+  let (b, C, one) :=
+    (⟨G.nodes⟩ : IR.Graph.Builder).constValue #[] ⟨.value [inDim], Tensor.full [inDim] 1⟩
+  let P := P.withConsts C
   let G₀ : IR.Graph := { G with nodes := b.nodes }
   let seed (j : Nat) : Option IR.Ref :=
     match G₀.nodes[j]? with
@@ -144,8 +147,8 @@ center/radius round trip. -/
 private def timeBox {α : Type} [Storage α] [Context α] [FromFloat α]
     (I : FloatLib.Numerics.Interval Float) : FlatBox α :=
   ⟨1,
-    Tensor.full [1] (ofFloat I.lo (mode := .down)),
-    Tensor.full [1] (ofFloat I.hi (mode := .up))⟩
+    Tensor.full [1] (ofFloat I.lo (mode := down)),
+    Tensor.full [1] (ofFloat I.hi (mode := up))⟩
 
 /--
 Bounds on `u(t)` and `du/dt` over the time interval `I`, from IBP on the corridor model's graph
@@ -238,25 +241,25 @@ private def layerChainProgram {α : Type} [Storage α] [Context α] {inDim outDi
           let bR ← Ops.const (m := m) (α := α)
             (s := .dim outD .scalar) l.bias
           Ops.apply (m := m) (α := α)
-              (.linear (lead := []) (inDim := inD) (outDim := outD)) (wR, bR, x, ())
+              (Op.linear (lead := []) (inDim := inD) (outDim := outD)) (wR, bR, x, ())
         | .cons l tail =>
           let wR ← Ops.const (m := m) (α := α)
             (s := .dim _ (.dim _ .scalar)) l.weight
           let bR ← Ops.const (m := m) (α := α)
             (s := .dim _ .scalar) l.bias
           let z ← Ops.apply (m := m) (α := α)
-              (.linear (lead := []) (inDim := inD) (outDim := _)) (wR, bR, x, ())
+              (Op.linear (lead := []) (inDim := inD) (outDim := _)) (wR, bR, x, ())
           let a ←
             match activation with
             | .tanh =>
               Ops.apply (m := m) (α := α)
-                (.tanh (s := .dim _ .scalar)) (z, ())
+                (Op.tanh (s := .dim _ .scalar)) (z, ())
             | .relu =>
               Ops.apply (m := m) (α := α)
-                (.relu (s := .dim _ .scalar)) (z, ())
+                (Op.relu (s := .dim _ .scalar)) (z, ())
             | .sin =>
               Ops.apply (m := m) (α := α)
-                (.sin (s := .dim _ .scalar)) (z, ())
+                (Op.sin (s := .dim _ .scalar)) (z, ())
           evalChain tail a
       evalChain chain x
 
@@ -404,6 +407,7 @@ make comparisons non-finite. -/
 /-- Parse an interval object `{ lo: ..., hi: ... }` from JSON. -/
 private def parseIntervalObj (j : Json) : Except String (FloatLib.Numerics.Interval Float) := do
   let o ← Json.object "interval" j
+  Json.checkKeys "interval" ["lo", "hi"] j
   let lo ← Json.finiteFloat "interval.lo" (← Json.field "interval" "lo" o)
   let hi ← Json.finiteFloat "interval.hi" (← Json.field "interval" "hi" o)
   if hi < lo then throw "interval: hi < lo" else
@@ -415,6 +419,8 @@ private def parseSettings (j : Json) : Except String Settings := do
   let defaults : Settings := {}
   match j with
   | .obj o =>
+    Json.checkKeys "settings"
+      ["maxDepth", "minWidth", "slack", "verbose", "modelBackend", "arithmetic"] j
     let maxDepth ←
       match o.get? "maxDepth" with
       | some value =>
@@ -464,6 +470,7 @@ private def parseSettings (j : Json) : Except String Settings := do
 /-- Parse a single segment object from the certificate JSON. -/
 private def parseSegment (j : Json) : Except String Segment := do
   let o ← Json.object "segment" j
+  Json.checkKeys "segment" ["t0", "t1", "init", "lowerWeights", "upperWeights"] j
   let t0 ← Json.finiteFloat "segment.t0" (← Json.field "segment" "t0" o)
   let t1 ← Json.finiteFloat "segment.t1" (← Json.field "segment" "t1" o)
   let initJ ← Json.field "segment" "init" o
@@ -488,11 +495,13 @@ private def parseSegment (j : Json) : Except String Segment := do
 /--
 Parse the top-level certificate JSON object into a `Certificate`.
 
-Parsing fails closed on an empty segment array, non-finite or unordered interval data, negative or
-non-finite numerical settings, and unrecognized model-backend or arithmetic tags.
+Parsing fails closed on another format or version than `torchlean.ode` of version 1, an empty
+segment array, non-finite or unordered interval data, negative or non-finite numerical settings,
+unrecognized model-backend or arithmetic tags, and a key that no object of the format has, such as a
+misspelled setting.
 -/
 def parseCertificate (j : Json) : Except String Certificate := do
-  let o ← Json.object "ode certificate" j
+  let o ← Json.certificate "ode certificate" "torchlean.ode" ["rhs", "segments", "settings"] j
   let rhs ← Json.string "ode certificate.rhs" (← Json.field "ode certificate" "rhs" o)
   let segArr ← Json.array "ode certificate.segments" <|
     ← Json.field "ode certificate" "segments" o
@@ -554,12 +563,12 @@ private def verifyInterval {α : Type} [Storage α] [Context α] [BoundOps α] [
     (config : Settings) : IO (Bool × String) := do
   let bL ← boundsOn (α := α) mL I
   let bU ← boundsOn (α := α) mU I
-  let slackA : α := ofFloat config.slack (mode := .down)
+  let slackA : α := ofFloat config.slack (mode := down)
   if ¬checkOrder (α := α) bL.u bU.u slackA then
     return (false,
       s!"order failed on {showInterval I}: uL∈{showPair bL.u} not ≤ uU∈{showPair bU.u}")
-  let tBox := (ofFloat (α := α) I.lo (mode := .down),
-    ofFloat (α := α) I.hi (mode := .up))
+  let tBox := (ofFloat (α := α) I.lo (mode := down),
+    ofFloat (α := α) I.hi (mode := up))
   let envL : AST.Env α := { t := tBox, u := bL.u }
   let envU : AST.Env α := { t := tBox, u := bU.u }
   let some fL := rhs.eval (α := α) AST.isRhsOp envL.get?
@@ -624,13 +633,13 @@ private def verifySegmentWith {α : Type} [Storage α] [Context α] [BoundOps α
         s!"lower={seg.lowerWeights}, upper={seg.upperWeights}"
   let mL ← loadModel config.modelBackend seg.lowerWeights
   let mU ← loadModel config.modelBackend seg.upperWeights
-  let slackA : α := ofFloat config.slack (mode := .down)
+  let slackA : α := ofFloat config.slack (mode := down)
   let t0I : FloatLib.Numerics.Interval Float := { lo := seg.t.lo, hi := seg.t.lo }
   let bL0 ← boundsOn (α := α) mL t0I
   let bU0 ← boundsOn (α := α) mU t0I
   let (iLoF, iHiF) := seg.init
-  let iLo : α := ofFloat iLoF (mode := .down)
-  let iHi : α := ofFloat iHiF (mode := .up)
+  let iLo : α := ofFloat iLoF (mode := down)
+  let iHi : α := ofFloat iHiF (mode := up)
   if (Ival.finite? ⟨bL0.u.2, iLo⟩).isNone then
     IO.eprintln s!"[ODE] FAIL initial: uL(t0)∈{showPair bL0.u} not ≤ init.lo={iLoF}"
     return false

@@ -7,6 +7,10 @@ Verso link targets and role arguments must fit on one source line, and many repo
 are too long for a full `https://github.com/...` URL to fit within the 100-column limit that
 the repository lint enforces. These roles build the URL from the repository-relative path, so
 only the path has to appear in the document source.
+
+The role `specLib` and the code block `specSource` do the same for files of SpecLib's repository,
+whose `Repos/TorchLean` has the specs of TorchLean's programs. TorchLean does not depend on SpecLib,
+so a `specSource` block is a listing that the guide does not elaborate.
 -/
 
 open Lean
@@ -30,6 +34,11 @@ def repoDirLink (path : String) (inlines : Array Lean.Doc.VersoInline) :
   let url := repoUrl ++ "tree/main/" ++ path
   let content ← inlines.mapM elabInline
   pure #[← ``(Verso.Doc.Inline.link #[$content,*] $(quote url))]
+
+/-- The URL of `path` in the SpecLib repository on GitHub, whose `Repos/TorchLean` has the specs of
+TorchLean's programs. -/
+def specLibUrl (path : String) : String :=
+  "https://github.com/lean-dojo/SpecLib/blob/main/" ++ path
 
 end TorchLeanBlueprint.Roles
 
@@ -84,3 +93,23 @@ def terminal : CodeBlockExpander
       ``(Verso.Doc.Block.other (terminalBlock $(quote output))
         #[Verso.Doc.Block.code $(quote str.getVersoCodeBlock)])
     pure #[block]
+
+/-- `{specLib "Repos/TorchLean/README.md"}[text]` links `text` to that file of the SpecLib
+repository. -/
+@[role_expander specLib]
+def specLib : RoleExpander
+  | args, inlines => do
+    let path ← ArgParse.run (.positional `path .string) args
+    let content ← inlines.mapM elabInline
+    pure #[← ``(Verso.Doc.Inline.link #[$content,*] $(quote (specLibUrl path)))]
+
+/-- Show code of SpecLib's `Repos/TorchLean` as a listing, under a link to its file: the argument is
+the file's path there, such as `TorchLeanSpecExamples/MLP.lean`. The guide does not elaborate it. -/
+@[code_block_expander specSource]
+def specSource : CodeBlockExpander
+  | args, str => do
+    let file ← ArgParse.run (.positional `file .string) args
+    pure #[← ``(Verso.Doc.Block.para #[Verso.Doc.Inline.text "From ",
+        Verso.Doc.Inline.link #[Verso.Doc.Inline.code $(quote file)]
+          $(quote (specLibUrl ("Repos/TorchLean/" ++ file))), Verso.Doc.Inline.text ":"]),
+      ← ``(Verso.Doc.Block.code $(quote str.getVersoCodeBlock))]

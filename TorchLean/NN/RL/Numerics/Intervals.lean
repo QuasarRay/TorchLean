@@ -11,24 +11,19 @@ public import TorchLean.NN.RL.Numerics.Types
 /-!
 # Interval Diagnostics for RL
 
-This module evaluates the return, TD residual, GAE and PPO formulas of the checked RL numerics in
+This module evaluates the return, TD residual and GAE formulas of the RL specs in
 FloatLib's outward-rounded intervals over a configured binary format. The intervals are
 executable diagnostics. They do not replace the RL specs, but they flag overflow, invalid
 endpoints and unstable recurrences.
 
 The return, TD residual and GAE forms are the `RL.LabelledArithmetic` programs that also define
 their `RL` specs and checked forms, run in `intervalArithmetic`: point intervals for the inputs and
-FloatLib's outward-rounded operations for the arithmetic, branch for branch. The PPO form is
-written by hand and is the one that departs. `Checked.ppoClippedObjective` takes the `min` of the
-two products, and `ppoClippedObjectiveInterval` returns the hull of their enclosures, which covers
-the larger product too. At a ratio of 1.5, an advantage of 1 and `clipEps` 0.2 the objective is
-1.2, and the hull runs from about 1.2 to 1.5.
+FloatLib's outward-rounded operations for the arithmetic, branch for branch.
 
 ## Main declarations
 
 * `intervalArithmetic`: the interval arithmetic of the recurrences.
-* `discountedBackupInterval`, `tdResidualInterval` and `ppoClippedObjectiveInterval`:
-  the interval forms of the scalar formulas.
+* `discountedBackupInterval` and `tdResidualInterval`: the interval forms of the scalar formulas.
 * `discountedReturnsIntervals` and `gaeIntervals`: the interval forms
   of the recurrences.
 * `isReturnVectorEnclosed`: the executable check that computed returns lie in their intervals.
@@ -41,8 +36,6 @@ References:
   http://incompleteideas.net/book/the-book-2nd.html
 - Schulman et al., "High-Dimensional Continuous Control Using Generalized Advantage Estimation"
   (2015), ICLR 2016, Section 3: https://arxiv.org/abs/1506.02438
-- Schulman et al., "Proximal Policy Optimization Algorithms" (2017), arXiv:1707.06347, Section 3:
-  https://arxiv.org/abs/1707.06347
 -/
 
 @[expose] public section
@@ -108,32 +101,6 @@ def tdResidualInterval
   intervalArithmetic.tdResidual "tdResidual" value reward gamma nextValue done
 
 /--
-The hull of the outward-rounded enclosures of `ratio * A` and `clip ratio * A`, which contains the
-PPO clipped surrogate objective, with the thresholds `1 - clipEps` and `1 + clipEps` themselves
-outward-rounded intervals. Clipping is monotone in the ratio and in both thresholds, so its range
-over the threshold intervals is exact at the endpoints, and a NaN input gives `whole`. The
-objective is the summand of eq. (7) in Schulman et al. (2017), arXiv:1707.06347.
--/
-def ppoClippedObjectiveInterval
-    (ratio advantage clipEps : Value) : Interval Value :=
-  let one : Interval Value := Binary.Interval.point (1 : Value)
-  let eps : Interval Value := Binary.Interval.point clipEps
-  let lo : Interval Value := Binary.Interval.sub one eps
-  let hi : Interval Value := Binary.Interval.add one eps
-  let clippedRatio : Interval Value :=
-    Binary.Interval.ofBounds
-      (min hi.lo (max lo.lo ratio))
-      (min hi.hi (max lo.hi ratio))
-  let unclipped : Interval Value :=
-    Binary.Interval.mul
-      (Binary.Interval.point ratio)
-      (Binary.Interval.point advantage)
-  let clipped : Interval Value :=
-    Binary.Interval.mul clippedRatio
-      (Binary.Interval.point advantage)
-  Binary.Interval.hull unclipped clipped
-
-/--
 Outward-rounded intervals for fixed-horizon discounted returns, `RL.discountedReturns` in
 `intervalArithmetic`, built from the point intervals of `gamma`, the rewards and `bootstrap`. With
 `dones := some d` a step `i` where `d[i]` holds is terminal and gets its reward's point interval,
@@ -143,7 +110,7 @@ FloatLib's interval soundness lemmas (`add_sound` and `mul_sound` in
 `FloatLib.Floats.Formats.BinaryInterchange.Configured.Interval.Proof`) take valid operands with
 finite endpoints, so the entries enclose the real return recursion when every leaf is finite and
 every interval of the scan is valid, as `realMem_discountedReturnsIntervals` in
-`TorchLean.Verify.RuntimeApprox.RL.Intervals` proves. A non-finite leaf gives an infinite or
+`TorchLean.Verify.Roundoff.RL.Intervals` proves. A non-finite leaf gives an infinite or
 invalid endpoint, which this executable diagnostic exposes when run alongside
 `Checked.discountedReturns`.
 

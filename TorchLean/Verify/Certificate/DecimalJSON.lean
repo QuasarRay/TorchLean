@@ -466,6 +466,16 @@ def field? (v : Value) (k ctx : String) : Except String (Option Value) :=
   | .obj fields => .ok ((fields.find? (·.1 == k)).map (·.2))
   | _ => .error s!"{ctx}: expected an object"
 
+/-- Check that `v` is an object without a field outside `keys`, so that a misspelt optional field is
+an error and not its default, with `ctx` naming `v` in the error. -/
+def checkKeys (v : Value) (keys : List String) (ctx : String) : Except String Unit :=
+  match v with
+  | .obj fields =>
+      match (fields.toList.map (·.1)).filter (!keys.contains ·) with
+      | [] => .ok ()
+      | unknown => .error s!"{ctx}: unknown keys {unknown}, expected keys among {keys}"
+  | _ => .error s!"{ctx}: expected an object"
+
 /-- The elements of an array, with `ctx` naming `v` in the error. -/
 def array (v : Value) (ctx : String) : Except String (Array Value) :=
   match v with
@@ -547,5 +557,21 @@ def readObjectFile (path : String) : IO Value := do
   match v with
   | .obj _ => pure v
   | _ => throw <| IO.userError s!"{path}: expected a top-level object"
+
+/-- Read the certificate file `path` of version 1 of `format`: a top-level object (`readObjectFile`)
+whose `"format"` is `format`, whose `"version"` is 1 and whose other fields are among `keys`. A
+certificate without one of the two, of another format or of another version, or with an unknown
+field is refused. -/
+def readCertificateFile (path format : String) (keys : List String) : IO Value := do
+  let top ← readObjectFile path
+  let named ← IO.ofExcept (top.field "format" "top-level" >>= (·.string "top-level.format"))
+  unless named = format do
+    throw <| IO.userError s!"{path}: the format is {named}, not {format}"
+  let version ← IO.ofExcept (top.field "version" "top-level" >>= (·.nat "top-level.version"))
+  unless version = 1 do
+    throw <| IO.userError s!"{path}: {format} of version {version}; this checker reads version 1"
+  IO.ofExcept <| (top.checkKeys ("format" :: "version" :: keys) "top-level").mapError
+    fun e => s!"{path}: {e}"
+  pure top
 
 end TorchLean.Certificate.DecimalJson

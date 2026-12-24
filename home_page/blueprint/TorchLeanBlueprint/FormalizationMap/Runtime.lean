@@ -16,7 +16,7 @@ import TorchLean.NN.Models.VQVAE.Autograd
 import TorchLean.NN.Tape.Lowering.BackwardGraph
 import TorchLean.NN.Tape.Apply.Correctness
 import TorchLean.NN.Tape.Lowering.Compiled
-import TorchLean.NN.Ops.Tensor
+import TorchLean.NN.Program.Ops.Tensor
 import TorchLean.NN.Session.Random
 
 open Verso.Genre

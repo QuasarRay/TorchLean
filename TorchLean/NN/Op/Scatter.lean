@@ -9,6 +9,7 @@ module
 public import Mathlib.Analysis.InnerProductSpace.ProdL2
 public import TorchLean.NN.FDeriv.PullbackTensor
 public import TorchLean.NN.FDeriv.Reindex
+public import TorchLean.NN.Op.Extremum
 public import TorchLean.NN.Op.Pointwise.Everywhere
 public import TorchLean.NN.Op.Pointwise.Domain
 public import TorchLean.NN.Op.Pointwise.Binary
@@ -926,21 +927,17 @@ private theorem eventually_lt_scatter
     ∀ᶠ p in 𝓝 x, (∀ c v, x.snd v < x.fst c → p.snd v < p.fst c) ∧
       (∀ c v, x.fst c < x.snd v → p.fst c < p.snd v) ∧
       ∀ v v', x.snd v' < x.snd v → p.snd v' < p.snd v := by
-  have hfst (c : s.Coord) := ((coordinateCLM c).comp
-    (WithLp.fstL 2 ℝ (Tensor ℝ s) (Tensor ℝ (t ++ s.eraseAxes dims)))).continuous.continuousAt
-    (x := x)
-  have hsnd (v : (t ++ s.eraseAxes dims).Coord) := ((coordinateCLM v).comp
-    (WithLp.sndL 2 ℝ (Tensor ℝ s) (Tensor ℝ (t ++ s.eraseAxes dims)))).continuous.continuousAt
-    (x := x)
-  have key {f g : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims)) → ℝ}
-      (hf : ContinuousAt f x) (hg : ContinuousAt g x) :
-      ∀ᶠ p in 𝓝 x, f x < g x → f p < g p := by
-    by_cases hlt : f x < g x
-    · exact (hf.eventually_lt hg hlt).mono fun _ hp _ => hp
-    · exact Eventually.of_forall fun _ hx => absurd hx hlt
-  exact (eventually_all.2 fun c => eventually_all.2 fun v => key (hsnd v) (hfst c)).and
-    ((eventually_all.2 fun c => eventually_all.2 fun v => key (hfst c) (hsnd v)).and
-      (eventually_all.2 fun v => eventually_all.2 fun v' => key (hsnd v') (hsnd v)))
+  have h := TorchLean.eventually_forall_lt_of_lt (x := x)
+    (key := fun (i : s.Coord ⊕ (t ++ s.eraseAxes dims).Coord)
+      (p : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims))) =>
+        Sum.elim (fun c => p.fst c) (fun v => p.snd v) i) fun i => by
+    rcases i with c | v
+    · exact ((coordinateCLM c).comp (WithLp.fstL 2 ℝ (Tensor ℝ s)
+        (Tensor ℝ (t ++ s.eraseAxes dims)))).continuous.continuousAt
+    · exact ((coordinateCLM v).comp (WithLp.sndL 2 ℝ (Tensor ℝ s)
+        (Tensor ℝ (t ++ s.eraseAxes dims)))).continuous.continuousAt
+  exact h.mono fun p hp => ⟨fun c v => hp (.inr v) (.inl c), fun c v => hp (.inl c) (.inr v),
+    fun v v' => hp (.inr v') (.inr v)⟩
 
 /-- At a point `p` near `x`, where every entry of a scatter maximum has a unique largest
 participant, the entry at `c` of the scatter maximum is that of `scatterCLM` with the shares at
@@ -1137,25 +1134,10 @@ theorem not_differentiableAt_scatter_max (includeSelf : Bool) (hP : ∀ j, P j =
       · rcases htie with htie | ⟨v1, hne, hv1, heq⟩
         · exact Or.inl htie
         · exact Or.inr ⟨v1, hv1, by rw [hsnd, ite_eq_right hne, add_zero, heq]⟩
-  have hd0 : DifferentiableAt ℝ (fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims)) =>
-      scatter (.reduce .max includeSelf) p.fst dims P p.snd) (x + (0 : ℝ) • e) := by
-    rwa [zero_smul, add_zero]
-  have hl : DifferentiableAt ℝ (fun τ : ℝ => x + τ • e) 0 := by fun_prop
-  have hg : DifferentiableAt ℝ (fun τ : ℝ => x.snd v0 + max τ 0) 0 :=
-    (DifferentiableAt.fun_comp' (0 : ℝ) (coordinateCLM c).differentiableAt
-      (DifferentiableAt.fun_comp' (f := fun τ : ℝ => x + τ • e) (0 : ℝ) hd0
-        hl)).congr_of_eventuallyEq (Eventually.of_forall fun τ => (hline τ).symm)
-  refine not_differentiableAt_abs_zero ?_
-  have habs : ((fun t => |t|) : ℝ → ℝ) = fun τ => 2 * (x.snd v0 + max τ 0) - 2 * x.snd v0 - τ :=
-    funext fun τ => by
-      rcases le_total 0 τ with hτ | hτ
-      · rw [abs_of_nonneg hτ, max_eq_left hτ]
-        ring
-      · rw [abs_of_nonpos hτ, max_eq_right hτ]
-        ring
-  show DifferentiableAt ℝ (fun t : ℝ => |t|) 0
-  rw [habs]
-  exact ((hg.const_mul 2).sub_const _).sub differentiableAt_id
+  exact not_differentiableAt_of_line_max
+    (f := fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims)) =>
+      scatter (.reduce .max includeSelf) p.fst dims P p.snd c) hline
+    ((coordinateCLM c).differentiableAt.comp x hd)
 
 variable {dims} in
 /-- A scatter minimum, as a map of the base and the updates jointly, is differentiable at `x`
@@ -1164,10 +1146,9 @@ private theorem differentiableAt_scatter_min_iff_max {includeSelf : Bool}
     {x : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims))} :
     DifferentiableAt ℝ (fun p => scatter (.reduce .min includeSelf) p.fst dims P p.snd) x ↔
       DifferentiableAt ℝ (fun p => scatter (.reduce .max includeSelf) p.fst dims P p.snd) (-x) := by
-  simp only [scatter_min_eq_neg, differentiableAt_fun_neg_iff, ← WithLp.neg_fst,
-    ← WithLp.neg_snd]
-  exact (ContinuousLinearEquiv.neg ℝ).comp_right_differentiableAt_iff
-    (f := fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims)) =>
+  simp only [scatter_min_eq_neg, ← WithLp.neg_fst, ← WithLp.neg_snd]
+  exact differentiableAt_neg_comp_neg_iff
+    (g := fun p : WithLp 2 (Tensor ℝ s × Tensor ℝ (t ++ s.eraseAxes dims)) =>
       scatter (.reduce .max includeSelf) p.fst dims P p.snd)
 
 /-- A scatter minimum, as a map of the base and the updates jointly, is not differentiable at an

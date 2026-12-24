@@ -11,11 +11,11 @@ public import TorchLean.Tensor.Tactic.Einops.Report.Decode
 /-!
 # Pack reports
 
-The `einops?` report for a concrete `pack` or `unpack` certificate: segment metadata, native
-execution and the correctness theorem.
-
-Unpack returns a component-indexed function, and its reported totals count one evaluation of each
-component. Each component's buffer is built when that component is evaluated.
+The `einops?` report for a concrete `pack` or `unpack` certificate: the segment metadata, the
+discharged obligations, the stages of the program on the operator table (reshapes and one
+`Tensor.cat` for `pack`, a `Tensor.slice` and a reshape for each component of `unpack`) and the
+correctness theorem. Unpack returns a component-indexed function, which slices a component when it
+is evaluated.
 -/
 
 public meta section
@@ -102,28 +102,16 @@ def concretePack (operation : String)
         {segmentLengths} sum exactly to {segmentLengths.sum}.",
      s!"Output derivation: prefix ++ packed axis ++ suffix gives \
         {outputShape}."]
-  let logicalStages :=
+  let stages :=
     if operation = "pack" then
-      [s!"Tensor.reshape: flatten each star shape \
-          {metadata} to segment lengths \
-          {segmentLengths}, preserving fixed prefix \
-          {leadingShape} and suffix \
-          {trailingShape}.",
-       s!"Tensor.concatAxis: concatenate those segments along the \
-          packed axis, producing {outputShape}."]
+      [s!"Tensor.reshape: each component's star shape in {metadata} to one axis of its \
+          segment length in {segmentLengths}, between the fixed prefix {leadingShape} and \
+          suffix {trailingShape}.",
+       s!"Tensor.cat: the components along the packed axis, producing {outputShape}."]
     else
-      [s!"Tensor.splitAxis: split packed input {outputShape} at \
-          segment lengths {segmentLengths}.",
-       s!"Tensor.reshape: restore component star shapes \
-          {metadata}, producing component shapes \
-          {inputShapes}."]
-  let nativeExecution :=
-    if operation = "pack" then
-      "allocate one packed output buffer and map each flat index directly to \
-        its certified component coordinate."
-    else
-      "allocate each component buffer and map every component flat index \
-        directly to its certified packed coordinate."
+      [s!"Tensor.slice: segment k of the packed axis of {outputShape}, starting at the sum of \
+          the earlier segment lengths in {segmentLengths}.",
+       s!"Tensor.reshape: each segment to its component shape in {inputShapes}."]
   let (correctnessTheorem, denotation) :=
     if operation = "pack" then
       (Report.relativeName LoweringEntry.pack.correctness,
@@ -141,25 +129,6 @@ def concretePack (operation : String)
       s!"  Packed shape: {outputShape}"
     else
       s!"  Component shapes: {inputShapes}"
-  let componentEntries := inputShapes.map List.prod
-  let totalComponentEntries := componentEntries.sum
-  let packedEntries := outputShape.prod
-  let workEstimate :=
-    if operation = "pack" then
-      [s!"Component entries: {componentEntries}; total \
-          {totalComponentEntries}.",
-       s!"Packed output entries: {packedEntries}.",
-       s!"Scalar reads / writes: {totalComponentEntries} / {packedEntries}.",
-       "Result buffers: 1 packed tensor.",
-       "Materialized reshape and concatenation tensors: 0."]
-    else
-      [s!"Packed input entries: {packedEntries}.",
-       s!"Component entries: {componentEntries}; total \
-          {totalComponentEntries}.",
-       s!"Scalar reads / writes: {totalComponentEntries} / \
-          {totalComponentEntries}.",
-       s!"Result buffers: {inputShapes.length}, one per component.",
-       "Materialized split and reshape tensors: 0."]
   return some <| String.intercalate "\n" <|
     [operation] ++
       typeCheckSection typeEntries ++
@@ -169,13 +138,7 @@ def concretePack (operation : String)
        s!"  Star metadata: {metadata}",
        s!"  Segment lengths: {segmentLengths}"] ++
       formatSection "Discharged obligations" obligations ++
-      ["  Verified logical stages:"] ++
-      numberedStageLines 1 logicalStages ++
-      formatSection "Generated execution strategy" [nativeExecution] ++
-      formatSection "Shape-derived work estimate" workEstimate ++
-      formatSection "Correctness"
-        [s!"Theorem: {correctnessTheorem}.",
-         s!"Proven result: the native program equals {denotation}."] ++
-      performanceFooter
+      stageSection stages ++
+      correctnessSection correctnessTheorem denotation
 
 end TorchLean.Einops.Report

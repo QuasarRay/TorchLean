@@ -24,12 +24,13 @@ A NaN result is compared as a NaN only.
 
 The fixtures check values. `checkRevealedTree` checks the whole tree at a few counts: it reveals
 the tree of the native sum from its outputs on probe inputs (`TorchLean.Reveal.Kernel.reveal`) and
-compares it with the tree of `LibTorch.sumOrder`, which `TorchLeanExamples.Reveal.Sum` proves is
-the revealed tree of `LibTorch.reduceSumTree`. Its records hold on the probe inputs only.
+compares it with the tree of `Tensor.ReduceOrder.cudaTree`, which `TorchLeanExamples.Reveal.Sum`
+proves is the revealed tree of `LibTorch.reduceSumTree`. Its records hold on the probe inputs
+only.
 
 `checkLong` sums an input longer than the 65535 blocks of a pass, so that the lanes step through
 it, against `scheduleSum32`, the schedule in the host's binary32 arithmetic, which every fixture
-also checks against `reduceSumTree`. `checkPasses` checks that the sum launches one kernel a pass.
+also checks against `reduceSumTree`. `checkLaunches` checks how many kernels the sum launches.
 -/
 
 @[expose] public section
@@ -104,7 +105,8 @@ def checkFixture (label : String) (xs : Array Float) : IO Unit := do
       s!"{label}: native sum bits {native.toBits} differ from the tree specification {expected}"
 
 /-- Checks that the tree the native binary32 sum reveals over each count is that of
-`LibTorch.sumOrder`: inside one block, at a block and one entry past it, and over several blocks.
+`Tensor.ReduceOrder.cudaTree`: inside one block, at a block and one entry past it, and over several
+blocks.
 The sum is called once per probe (`Reveal.Kernel.ofCalls` at batch 1). -/
 def checkRevealedTree : IO Unit := do
   let kernel := Reveal.Kernel.ofCalls
@@ -114,7 +116,7 @@ def checkRevealedTree : IO Unit := do
     (fun n xs => FloatArray.mk (Array.ofFn (n := n) (xs.headD fun _ => 0))) nativeSum
     fun host => [host[0]!]
   for n in [1, 2, 3, 31, 32, 33, 255, 256, 257, 513] do
-    kernel.expect [n] (sumOrder n)
+    kernel.expect [n] .cudaTree
 
 /-- The native sum of `65535 · 256 + 4097` binary32 values, so that every lane of the first pass
 adds more than one value, has the bits of `scheduleSum32`, which differ from the left fold's. -/
@@ -139,18 +141,19 @@ def checkLong : IO Unit := do
     throw <| IO.userError
       s!"reduce tree: the native sum of {n} values {host.toList} is not the schedule's {expected}"
 
-/-- The native sum launches one kernel for each pass of the schedule over `n` values. -/
-def checkPasses : IO Unit := do
-  for (n, passes) in [(1, 1), (256, 1), (257, 2), (65536, 2), (1048576, 3)] do
+/-- The native sum evaluates the passes of the schedule as one tree, 13 levels a launch along a
+contiguous fiber: one launch up to 8192 values, two up to `2 ^ 24`. -/
+def checkLaunches : IO Unit := do
+  for (n, launches) in [(1, 1), (256, 1), (257, 1), (8192, 1), (8193, 2), (1048576, 2)] do
     let input ← Buffer.ofFloatArrayIO ⟨Array.replicate n 1.0⟩
     -- The first call compiles the kernel, the second is counted.
     discard <| Buffer.toFloatArrayIO (Buffer.reduceSum input)
     let (host, launched, _) ← Harness.CUDA.countOf fun _ =>
       Buffer.toFloatArrayIO (Buffer.reduceSum input)
     discard <| Buffer.releaseIO input
-    unless launched == passes && host.data == #[Float.ofNat n] do
+    unless ((← Harness.CUDA.onCPU) || launched == launches) && host.data == #[Float.ofNat n] do
       throw <| IO.userError
-        s!"reduce tree: the sum of {n} ones launched {launched} kernels, not {passes}, or is \
+        s!"reduce tree: the sum of {n} ones launched {launched} kernels, not {launches}, or is \
           {host.toList}"
 
 /-- The fixtures, run with deterministic algorithms enabled and the previous setting restored. -/
@@ -179,9 +182,10 @@ def run : IO Unit := do
     checkFixture "NaN input" #[1.0, 0.0 / 0.0, 2.0]
     checkRevealedTree
     checkLong
-    checkPasses
+    checkLaunches
     IO.println "  reduce tree: deterministic native sums match LibTorch.reduceSumTree, and their \
-      revealed trees that of LibTorch.sumOrder; a long sum matches the schedule, one launch a pass"
+      revealed trees that of ReduceOrder.cudaTree; a long sum matches the schedule, two \
+      launches a million values"
   finally
     setDeterministic previous
 

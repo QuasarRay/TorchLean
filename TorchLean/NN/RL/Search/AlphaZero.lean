@@ -12,7 +12,7 @@ public import TorchLean.NN.RL.Search
 public import TorchLean.NN.Builder
 public import TorchLean.NN.Module
 public import TorchLean.NN.Random
-public import TorchLean.NN.Training
+public import TorchLean.NN.Trainer.Training
 
 /-!
 # AlphaZero

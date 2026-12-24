@@ -12,15 +12,16 @@ public import TorchLean.NN.Sequential
 /-!
 # Execution of composed models
 
-Sequential composition preserves the order of model state, forward calls, and buffer updates.
-The `forwardState` equations keep the execution monad and scalar backend abstract, so they apply to
-graph recording as well as eager execution without expanding either backend's operation instance.
-At `m := Id` they are the equations of the meaning of a model, and at `m := Except String` those
-of the pure call `nn.Sequential.functionalCall`, which is the checked run on a model that passes
-`validate` (`functionalCall_of_validate`) and returns the validation error on one that does not
-(`functionalCall_of_validate_error`). `forwardState_fromLayer_op` evaluates a one-operator layer
-`Layer.op` by the rule of its operator, and `forwardState_fromLayer_op_checked` shows that the
-checked run returns the same value where the operator's checks pass.
+Sequential composition preserves the order of model state, forward calls, and buffer updates. The
+`forwardState` equations keep the execution monad and scalar backend abstract, so they apply to
+graph recording as well as eager execution without expanding either backend's operation instance. At
+`m := Id` they are the equations of the meaning of a model, and at `m := Except String` those of the
+checked pure interpreter. The pure call `nn.Sequential.functionalCall` is the checked run with a
+random stream on a model that passes `validate` (`functionalCall_of_validate`) and returns the
+validation error on one that does not (`functionalCall_of_validate_error`).
+`forwardState_fromLayer_op` evaluates a one-operator layer `Layer.op` by the rule of its operator,
+and `forwardState_fromLayer_op_checked` shows that the checked run returns the same value where the
+operator's checks pass.
 -/
 
 public section
@@ -122,11 +123,12 @@ theorem forwardState_comp {α : Type} [Storage α] [Context α]
       exact ih second restState secondState y
 
 /-- The pure call of a model that passes `validate` is its forward under the checked pure
-interpreter. -/
+interpreter with a random stream, from the start of the stream. -/
 theorem functionalCall_of_validate {α : Type} [Storage α] [Context α] {σ τ : Shape}
     {model : Sequential σ τ} (h : validate model = .ok ())
     (params : TensorPack α (stateShapes model)) (x : Tensor α σ) (mode : Mode) :
-    functionalCall model params x mode = forwardState (m := Except String) model mode params x := by
+    functionalCall model params x mode =
+      (forwardState (m := Ops.Stream (Except String)) model mode params x).run' := by
   unfold functionalCall
   rw [h]
   rfl

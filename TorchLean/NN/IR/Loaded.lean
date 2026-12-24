@@ -8,6 +8,8 @@ module
 
 public import TorchLean.NN.Json
 public import TorchLean.NN.IR.Artifact
+public import TorchLean.NN.StateRole
+public import Std.Data.HashSet.Basic
 
 /-!
 # Loading capture documents
@@ -17,25 +19,37 @@ artifact of format `torchlean.ir` (`TorchLean.IR.Artifact`: the program's steps,
 scalar and, at a constant, the bit representation of its tensor, and its outputs). `"arguments"` and
 `"reference_outputs"` hold tensors by element type, shape and complete interchange words, and
 `"frontend"` names the capture that wrote it. The words keep every bit of a value, so loading never
-goes through JSON numbers.
+goes through JSON numbers. In a document of version 2 the tensors may be entries of the safetensors
+file beside it (`TorchLean.IR.Tensors`), and every loader below reads them from the tensors it is
+given, none by default, which is all a document of version 1 needs.
+
+Every loader reads the artifact by `documentArtifact`, which refuses a document of a version above
+`documentVersion` (`checkVersion`) and one without an artifact.
 
 `load` decodes the artifact and loads it under the reference runtime with no registered custom
 operations or calls (`TorchLean.IR.Artifact.load`), for a program that runs on a given device, the
-CPU by default, and `load_ok` proves that the program it returns passes `Program.check .reference`
-and its payload passes `Payload.check`. Then `load` checks the document's `"declared_types"`, where
-the PyTorch and JAX captures write one entry per value they typed: the step output holding it and
-the element type and shape the capture recorded. `declaredTypes` reads the entries, and
-`checkDeclared` requires the program's type at each listed output to have that element type and
-shape, so a lowering that changes a listed value's type fails the load. Only the listed values are
-checked, so an empty list passes. A document that names a `"frontend"` must have `"declared_types"`,
-and one that names none and lacks it declares no types. `load_declared` proves that a loaded program
-assigns every declared value its declared element type and shape.
+CPU by default, and `load_ok` proves that the program it returns passes `Program.check` at the
+reference runtime (`IR.Program.Machine.reference`) and its payload passes `Payload.check`. Then
+`load` checks the document's `"declared_types"`, where the PyTorch and JAX captures write one entry
+per value they typed: the step output holding it and the element type and shape the capture
+recorded. `declaredTypes` reads the entries, and `checkDeclared` requires the program's type at each
+listed output to have that element type and shape, so a lowering that changes a listed value's type
+fails the load. Only the listed values are checked, so an empty list passes. A document that names a
+`"frontend"` must have `"declared_types"`, and one that names none and lacks it declares no types.
+`load_declared` proves that a loaded program assigns every declared value its declared element type
+and shape.
 
 `loadFlow` also reads an artifact with control flow (`TorchLean.IR.FlowArtifact`): it loads every
 block and checks each declared value in the block its entry names, and an artifact without a flow
 is the flow of its one block. `loadFlow_ok` proves the same two facts for every block.
-`loadArguments` reads the arguments under a runtime, `loadValue` one tensor, and `words` gives the
-element type, shape and words of a value back.
+`loadPrograms` does the checks of `loadFlow` that a type check needs without decoding the constants
+(`FlowArtifact.loadPrograms`: the count and bounds of each constant's words), and
+`loadPrograms_ok` proves the facts of `loadFlow_ok` about the programs.
+`loadArguments` and `loadOutputs` read the arguments and the reference outputs under a runtime,
+`loadValue` one tensor, `stateInputs` reads the document's `"state"`, the inputs that hold the
+parameters and buffers of a model, and `tensorToJson` writes the element type, shape and words of a
+value (`Program.Value.words`) in the form `loadValue` reads. `loadDevice` reads the device the
+document's `"reference_platform"` names, the CPU when it names none.
 -/
 
 @[expose] public section
@@ -139,51 +153,71 @@ theorem checkDeclared_ok {programs : List Program} :
         · cases hd
       · exact checkDeclared_ok h e he
 
+/-- The `"artifact"` of a capture document, refused where the document's version is not one that the
+loaders read (`checkVersion`) or it has no artifact. -/
+def documentArtifact (document : Json) : Except String Json := do
+  discard (checkVersion document)
+  match document.getObjVal? "artifact" with
+  | .ok artifact => pure artifact
+  | .error _ => throw "IR: the document has no artifact"
+
+/-- The artifact that `documentArtifact` returns is the document's `"artifact"`. -/
+theorem documentArtifact_eq_ok {document artifact : Json}
+    (h : documentArtifact document = .ok artifact) :
+    document.getObjVal? "artifact" = .ok artifact := by
+  unfold documentArtifact at h
+  obtain ⟨_, -, h⟩ := Except.bind_eq_ok_iff.1 h
+  split at h
+  · rename_i ha
+    cases h
+    exact ha
+  · cases h
+
 /-- The program and payload of a capture document's artifact under the reference runtime, with no
-registered custom operations or calls, for a program that runs on `device`, once the program, its
-one block, assigns every value of the document's `declaredTypes` its declared type
-(`checkDeclared`). A document without an `"artifact"` field is rejected. -/
-def load (document : Json) (device : Backend.Device := .cpu) :
+registered custom operations or calls, for a program that runs on `device`, with the constants
+named by entries of `tensors` read from it, once the program, its one block, assigns every value of
+the document's `declaredTypes` its declared type (`checkDeclared`). A document that
+`documentArtifact` refuses is rejected. -/
+def load (document : Json) (device : Backend.Device := .cpu) (tensors : Tensors := ∅) :
     Except String (IR.Program × IR.Program.Payload .reference) := do
-  let some artifact := (document.getObjVal? "artifact").toOption
-    | throw "IR: the document has no artifact"
+  let artifact ← documentArtifact document
   let (p, P) ←
-    (← IR.Artifact.ofJson artifact).load .reference ⟨fun _ => none, fun _ => none⟩ device
+    (← IR.Artifact.ofJson artifact tensors).load .reference ⟨fun _ => none, fun _ => none⟩ device
   checkDeclared [p] (← declaredTypes document)
   pure (p, P)
 
 /-- A loaded document's artifact loads to its program and payload, and the program assigns every
 value of the document's `declaredTypes` its declared type. -/
-theorem load_eq_ok {document : Json} {device : Backend.Device} {p : IR.Program}
-    {P : IR.Program.Payload .reference} (h : load document device = .ok (p, P)) :
-    ∃ artifact a declared, document.getObjVal? "artifact" = .ok artifact ∧
-      IR.Artifact.ofJson artifact = .ok a ∧
+theorem load_eq_ok {document : Json} {device : Backend.Device} {tensors : Tensors}
+    {p : IR.Program} {P : IR.Program.Payload .reference}
+    (h : load document device tensors = .ok (p, P)) :
+    ∃ artifact a declared, documentArtifact document = .ok artifact ∧
+      IR.Artifact.ofJson artifact tensors = .ok a ∧
       a.load .reference ⟨fun _ => none, fun _ => none⟩ device = .ok (p, P) ∧
       declaredTypes document = .ok declared ∧ checkDeclared [p] declared = .ok () := by
   unfold load at h
-  split at h
-  · rename_i artifact hartifact
-    obtain ⟨a, ha, h⟩ := Except.bind_eq_ok_iff.1 h
-    obtain ⟨⟨q, Q⟩, hl, h⟩ := Except.bind_eq_ok_iff.1 h
-    obtain ⟨declared, hd, h⟩ := Except.bind_eq_ok_iff.1 h
-    obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
-    cases h
-    refine ⟨artifact, a, declared, ?_, ha, hl, hd, hc⟩
-    cases hj : document.getObjVal? "artifact" <;> simp_all [Except.toOption]
-  · cases h
+  obtain ⟨artifact, hartifact, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨a, ha, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨⟨q, Q⟩, hl, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨declared, hd, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
+  cases h
+  exact ⟨artifact, a, declared, hartifact, ha, hl, hd, hc⟩
 
-/-- The program of a loaded document passes `Program.check .reference`, and its payload passes
-`Payload.check`. -/
-theorem load_ok {document : Json} {device : Backend.Device} {p : IR.Program}
-    {P : IR.Program.Payload .reference} (h : load document device = .ok (p, P)) :
+/-- The program of a loaded document passes `Program.check` at the reference runtime
+(`IR.Program.Machine.reference`), and its payload passes `Payload.check`. -/
+theorem load_ok {document : Json} {device : Backend.Device} {tensors : Tensors}
+    {p : IR.Program} {P : IR.Program.Payload .reference}
+    (h : load document device tensors = .ok (p, P)) :
     p.check .reference = .ok () ∧ P.check p = .ok () := by
   obtain ⟨_, _, _, -, -, hl, -⟩ := load_eq_ok h
   exact (IR.Artifact.load_ok hl).2
 
 /-- The program of a loaded document assigns every value of the document's `declaredTypes` its
 declared element type and shape. -/
-theorem load_declared {document : Json} {device : Backend.Device} {p : IR.Program}
-    {P : IR.Program.Payload .reference} (h : load document device = .ok (p, P)) :
+theorem load_declared {document : Json} {device : Backend.Device} {tensors : Tensors}
+    {p : IR.Program} {P : IR.Program.Payload .reference}
+    (h : load document device tensors = .ok (p, P)) :
     ∃ declared, declaredTypes document = .ok declared ∧ ∀ e ∈ declared, p.Declares e := by
   obtain ⟨_, _, declared, -, -, -, hd, hc⟩ := load_eq_ok h
   refine ⟨declared, hd, fun e he => ?_⟩
@@ -191,77 +225,177 @@ theorem load_declared {document : Json} {device : Backend.Device} {p : IR.Progra
   cases hb : e.block <;> simp_all
 
 /-- The flow of a capture document's artifact under the reference runtime, with no registered
-custom operations or calls, for a program that runs on `device`, and the fuel of its loops, once
-its blocks assign every value of the document's `declaredTypes` its declared type, each in the block
-it names (`checkDeclared`). An artifact without a `"flow"` field is the flow of its one program
-(`load`), with fuel 0. -/
-def loadFlow (document : Json) (device : Backend.Device := .cpu) :
+custom operations or calls, for a program that runs on `device`, with the constants named by
+entries of `tensors` read from it, and the fuel of its loops, once its blocks assign every value of
+the document's `declaredTypes` its declared type, each in the block it names (`checkDeclared`). An
+artifact without a `"flow"` field is the flow of its one program (`load`), with fuel 0. -/
+def loadFlow (document : Json) (device : Backend.Device := .cpu) (tensors : Tensors := ∅) :
     Except String (Flow (IR.Program × IR.Program.Payload .reference) × Nat) := do
-  let some artifact := (document.getObjVal? "artifact").toOption
-    | throw "IR: the document has no artifact"
+  let artifact ← documentArtifact document
   if (artifact.getObjVal? "flow").toOption.isNone then
-    pure (.block (← load document device), 0)
+    pure (.block (← load document device tensors), 0)
   else
-    let a ← FlowArtifact.ofJson artifact
+    let a ← FlowArtifact.ofJson artifact tensors
     let flow ← a.load .reference ⟨fun _ => none, fun _ => none⟩ device
     checkDeclared (flow.blocks.map (·.1)) (← declaredTypes document)
     pure (flow, a.fuel)
 
-/-- Each block of a loaded flow has a program that passes `Program.check .reference` and a payload
-that passes `Payload.check`, and the block each value of the document's `declaredTypes` names
-assigns it its declared element type and shape. -/
-theorem loadFlow_ok {document : Json} {device : Backend.Device}
+/-- Each block of a loaded flow has a program that passes `Program.check` at the reference runtime
+(`IR.Program.Machine.reference`) and a payload that passes `Payload.check`, and the block each value
+of the document's `declaredTypes` names assigns it its declared element type and shape. -/
+theorem loadFlow_ok {document : Json} {device : Backend.Device} {tensors : Tensors}
     {flow : Flow (IR.Program × IR.Program.Payload .reference)} {fuel : Nat}
-    (h : loadFlow document device = .ok (flow, fuel)) :
+    (h : loadFlow document device tensors = .ok (flow, fuel)) :
     (∀ b ∈ flow.blocks, b.1.check .reference = .ok () ∧ b.2.check b.1 = .ok ()) ∧
       ∃ declared, declaredTypes document = .ok declared ∧
         ∀ e ∈ declared, ∃ p, (flow.blocks.map (·.1))[e.block]? = some p ∧ p.Declares e := by
   unfold loadFlow at h
+  obtain ⟨artifact, -, h⟩ := Except.bind_eq_ok_iff.1 h
   split at h
-  · rename_i artifact _
-    split at h
-    · obtain ⟨⟨p, P⟩, hl, h⟩ := Except.bind_eq_ok_iff.1 h
-      cases h
-      obtain ⟨_, _, declared, -, -, -, hd, hc⟩ := load_eq_ok hl
-      refine ⟨fun b hb => ?_, declared, hd, checkDeclared_ok hc⟩
-      simp only [Flow.blocks, List.mem_singleton] at hb
-      subst hb
-      exact load_ok hl
-    · obtain ⟨a, -, h⟩ := Except.bind_eq_ok_iff.1 h
-      obtain ⟨g, hg, h⟩ := Except.bind_eq_ok_iff.1 h
-      obtain ⟨declared, hd, h⟩ := Except.bind_eq_ok_iff.1 h
-      obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
-      cases h
-      refine ⟨fun b hb => ?_, declared, hd, checkDeclared_ok hc⟩
-      obtain ⟨_, -, -, hb⟩ := FlowArtifact.load_ok hg b hb
-      exact hb
-  · cases h
+  · obtain ⟨⟨p, P⟩, hl, h⟩ := Except.bind_eq_ok_iff.1 h
+    cases h
+    obtain ⟨_, _, declared, -, -, -, hd, hc⟩ := load_eq_ok hl
+    refine ⟨fun b hb => ?_, declared, hd, checkDeclared_ok hc⟩
+    simp only [Flow.blocks, List.mem_singleton] at hb
+    subst hb
+    exact load_ok hl
+  · obtain ⟨a, -, h⟩ := Except.bind_eq_ok_iff.1 h
+    obtain ⟨g, hg, h⟩ := Except.bind_eq_ok_iff.1 h
+    obtain ⟨declared, hd, h⟩ := Except.bind_eq_ok_iff.1 h
+    obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
+    cases h
+    refine ⟨fun b hb => ?_, declared, hd, checkDeclared_ok hc⟩
+    obtain ⟨_, -, -, hb⟩ := FlowArtifact.load_ok hg b hb
+    exact hb
 
-/-- A tensor under the runtime `R` from its declared element type, shape and complete interchange
-words, decoded at the type of that element type and shape (`Program.PortType.decode`). -/
-def loadValue (R : IR.Program.Machine) (value : Json) :
-    Except String (IR.Program.Value R) := do
+/-- The programs of a capture document's flow, with the constants named by entries of `tensors`
+read from it, and the fuel of its loops: the checks of `loadFlow` that a type check of the programs
+needs, without decoding the constants (`FlowArtifact.loadPrograms`), once its blocks assign every
+value of the document's `declaredTypes` its declared type. An artifact without a `"flow"` field is
+the flow of its one program, with fuel 0. -/
+def loadPrograms (document : Json) (tensors : Tensors := ∅) :
+    Except String (Flow (IR.Program × Unit) × Nat) := do
+  let artifact ← documentArtifact document
+  let a ← (if (artifact.getObjVal? "flow").toOption.isNone then
+      (fun b => (⟨.block b, 0⟩ : FlowArtifact)) <$> IR.Artifact.ofJson artifact tensors
+    else FlowArtifact.ofJson artifact tensors)
+  let flow ← a.loadPrograms
+  checkDeclared (flow.blocks.map (·.1)) (← declaredTypes document)
+  pure (flow, a.fuel)
+
+/-- Each program of the flow `loadPrograms` returns passes `Program.check .reference`, and the block
+each value of the document's `declaredTypes` names assigns it its declared element type and
+shape. -/
+theorem loadPrograms_ok {document : Json} {tensors : Tensors} {flow : Flow (IR.Program × Unit)}
+    {fuel : Nat} (h : loadPrograms document tensors = .ok (flow, fuel)) :
+    (∀ b ∈ flow.blocks, b.1.check .reference = .ok ()) ∧
+      ∃ declared, declaredTypes document = .ok declared ∧
+        ∀ e ∈ declared, ∃ p, (flow.blocks.map (·.1))[e.block]? = some p ∧ p.Declares e := by
+  unfold loadPrograms at h
+  obtain ⟨_, -, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨a, -, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨g, hg, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨declared, hd, h⟩ := Except.bind_eq_ok_iff.1 h
+  obtain ⟨⟨⟩, hc, h⟩ := Except.bind_eq_ok_iff.1 h
+  cases h
+  refine ⟨fun b hb => ?_, declared, hd, checkDeclared_ok hc⟩
+  obtain ⟨_, -, -, hb⟩ := FlowArtifact.loadPrograms_ok hg b hb
+  exact hb
+
+/-- The type of a tensor of a capture document: the port type of its `"dtype"` and `"shape"`
+(`Program.PortType.ofDType?`), refused where no port carries the element type. -/
+def tensorType (value : Json) : Except String IR.Program.PortType := do
   let dtype ← DType.ofJson (← value.getObjVal? "dtype")
   let shape ← Json.shape "tensor.shape" (← value.getObjVal? "shape")
-  let words ← Json.nats "tensor.bits" (← value.getObjVal? "bits")
-  let some typed := IR.Program.PortType.ofDType? dtype shape
+  let some type := IR.Program.PortType.ofDType? dtype shape
     | throw s!"IR import: no port carries {dtype}"
-  pure ⟨typed, ← typed.decode R words⟩
+  pure type
+
+/-- A tensor under the runtime `R` from its declared element type and shape (`tensorType`) and its
+complete interchange words, an array of words or the name of an entry of `tensors` that holds the
+type (`Tensors.words`), decoded at the type (`Program.PortType.decode`). -/
+def loadValue (R : IR.Program.Machine) (value : Json) (tensors : Tensors := ∅) :
+    Except String (IR.Program.Value R) := do
+  let type ← tensorType value
+  let words ← tensors.words "tensor.bits" type (← value.getObjVal? "bits")
+  pure ⟨type, ← type.decode R words⟩
+
+/-- One entry of a capture document's `"state"`: a program input that holds a parameter or buffer of
+the model, with its name, its role and its tensor, in the form `loadValue` reads. -/
+structure StateInput where
+  /-- The program input. -/
+  input : Nat
+  /-- The name, an initializer's for an ONNX model. -/
+  name : String
+  /-- Trainable, frozen or a buffer. -/
+  role : StateRole
+  /-- The tensor's element type, shape and words. -/
+  value : Json
+
+/-- The entry of the JSON object with exactly the keys `input`, `name`, `role` (`trainable`,
+`frozen` or `buffer`) and `value`. -/
+def StateInput.ofJson (json : Json) : Except String StateInput := do
+  let ctx := "state"
+  let o ← Json.exactObject ctx ["input", "name", "role", "value"] json
+  pure { input := ← Json.natField ctx "input" o,
+         name := ← Json.string "state.name" (← Json.field ctx "name" o),
+         role := ← match ← Json.string "state.role" (← Json.field ctx "role" o) with
+           | "trainable" => pure .trainable
+           | "frozen" => pure .frozen
+           | "buffer" => pure .buffer
+           | role => throw s!"state: unknown role {role}",
+         value := ← Json.field ctx "value" o }
+
+/-- The `"state"` of a capture document whose program takes `arity` inputs, in the order the
+document lists it, empty where the document has none. An entry at an input the program lacks, and
+two entries at one input, are refused. -/
+def stateInputs (document : Json) (arity : Nat) : Except String (List StateInput) := do
+  let entries ← match document.getObjVal? "state" with
+    | .ok json => (← Json.array "state" json).toList.mapM StateInput.ofJson
+    | .error _ => pure []
+  let mut seen : Std.HashSet Nat := ∅
+  for e in entries do
+    unless e.input < arity do
+      throw s!"state: {e.name} is input {e.input}, and the program has {arity} inputs"
+    if seen.contains e.input then throw s!"state: input {e.input} is listed twice"
+    seen := seen.insert e.input
+  pure entries
+
+/-- The tensors of the array `field` of a capture document under the runtime `R`, in order, read
+from `tensors` where they are entries of the document's tensors file (`loadValue`). -/
+def loadTensors (R : IR.Program.Machine) (field : String) (document : Json)
+    (tensors : Tensors := ∅) : Except String (Array (IR.Program.Value R)) := do
+  (← (← document.getObjVal? field).getArr?).mapM (loadValue R · tensors)
 
 /-- The arguments of a capture document under the runtime `R`, in their positional order. -/
-def loadArguments (R : IR.Program.Machine) (document : Json) :
-    Except String (Array (IR.Program.Value R)) := do
-  (← (← document.getObjVal? "arguments").getArr?).mapM (loadValue R)
+def loadArguments (R : IR.Program.Machine) (document : Json) (tensors : Tensors := ∅) :
+    Except String (Array (IR.Program.Value R)) :=
+  loadTensors R "arguments" document tensors
 
-/-- The element type, shape and complete words of a value under the reference runtime: its
-entries (`Program.Value.entries`) written by `Reference.write`, so a binary value keeps its
-signed zeros and NaN payloads and an integer value its two's-complement words. -/
-def Program.Value.words (v : IR.Program.Value .reference) :
-    Except String (DType × Shape × Array Nat) := do
-  let ⟨d, s, y⟩ ← v.entries
-  let entries := @Tensor.toArray _
-    (IR.Program.Machine.reference.entryStorage d) s y
-  pure (d, s, ← entries.mapM fun x =>
-    Reference.write d (cast (IR.Program.entry_reference d) x))
+/-- The reference outputs of a capture document under the runtime `R`, in order. -/
+def loadOutputs (R : IR.Program.Machine) (document : Json) (tensors : Tensors := ∅) :
+    Except String (Array (IR.Program.Value R)) :=
+  loadTensors R "reference_outputs" document tensors
+
+/-- The device a capture document's `"reference_platform"` names, by its own name
+(`Backend.Device.cliName`), or the CPU where the document records no platform. A name that
+`Backend.Device.parse` reads as a device of another name, such as JAX's `gpu`, is rejected. -/
+def loadDevice (document : Json) : Except String Backend.Device := do
+  let platform := document.getObjValD "reference_platform"
+  if platform.isNull then pure .cpu else
+    let name ← platform.getStr?
+    let device ← Backend.Device.parse name
+    if device.cliName == name then pure device else throw s!"{name} is not a device's own name"
+
+/-- The JSON of a tensor that `loadValue` reads: its element type, shape and words. -/
+def tensorToJson (dtype : DType) (shape : Shape) (words : Array Nat) : Json :=
+  Json.mkObj [("dtype", toJson dtype), ("shape", toJson shape), ("bits", toJson words)]
+
+/-- The JSON of a value of the reference runtime that `loadValue` reads (`tensorToJson` of its
+words, `Program.Value.words`), or an error at a value without words, such as one of index
+tuples. -/
+def valueToJson (v : IR.Program.Value .reference) : Except String Json := do
+  let (d, s, w) ← v.words
+  pure (tensorToJson d s w)
 
 end TorchLean.IR

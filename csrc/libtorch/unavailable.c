@@ -60,7 +60,7 @@ LEAN_EXPORT lean_obj_res torchlean_kernel_run_resident(
 
 // Settings read as off, so reports work in either build; an unknown setting is rejected.
 LEAN_EXPORT lean_obj_res torchlean_libtorch_get_setting(uint32_t setting) {
-  if (setting > 10u) {
+  if (setting > 11u) {
     return lean_io_result_mk_error(
         lean_mk_io_user_error(lean_mk_string("LibTorch: unknown runtime setting")));
   }

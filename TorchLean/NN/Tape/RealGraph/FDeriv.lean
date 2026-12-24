@@ -7,6 +7,7 @@ Authors: TorchLean Team
 module
 
 public import TorchLean.NN.Vec
+public import TorchLean.NN.FDeriv.Pullback
 public import TorchLean.NN.Tape.Graph
 public import Mathlib.Analysis.Calculus.FDeriv.Prod
 public import Mathlib.Analysis.InnerProductSpace.Adjoint
@@ -19,16 +20,22 @@ Analytic correctness (`HasFDerivAt`, `fderiv`) for SSA tapes over `ℝ`.
 against the tensor dot product.
 
 This file proves the analytic statements at a fixed environment `d : Δ`. The proofs flatten every
-context into one Euclidean vector and assume that each node's JVP is the Fréchet derivative of its
-forward map at the point where the node runs (`GraphData.FDerivCorrectAt`). They derive
-`jvp = fderiv` for an executable graph `Tape.GraphData ℝ Δ Γ ss`, and from it
-`backprop = (fderiv eval)†` (`GraphData.backpropVec_eq_fderiv`) where, in addition, each node's
-VJP is the adjoint of its JVP at that point (`GraphData.IsAdjointAt`). A proof-carrying graph
-`Tape.Graph (α := ℝ) Δ Γ ss` satisfies the second hypothesis everywhere
-(`Graph.backpropVec_eq_fderiv`). The certificates of a graph give those of the graph over its
-inputs followed by a block that its nodes do not read (`GraphData.FDerivCorrect.weakenMiddle`),
-each node's derivative composed with the projection that forgets the block
-(`CtxVec.dropMiddleCLM`).
+context into one Euclidean vector. Forward mode assumes that each node's JVP is the Fréchet
+derivative of its forward map at the point where the node runs (`GraphData.FDerivCorrectAt`) and
+derives `jvp = fderiv` for an executable graph `Tape.GraphData ℝ Δ Γ ss`
+(`GraphData.jvpVec_eq_fderiv`). Reverse mode rests on one chain rule: where each node has its
+pullback at the point where it runs, a derivative of its forward map whose adjoint is its VJP
+(`GraphData.HasPullbackAt`), the reverse pass is the adjoint of the derivative of the evaluation
+(`GraphData.HasPullbackAt.backpropVec_eq_fderiv`). The node bridge
+(`NodeData.FDerivCorrectAt.hasPullbackAt`, and `GraphData.FDerivCorrectAt.hasPullbackAt` for every
+node) gives the pullback from a node's derivative and its adjoint law at that point
+(`GraphData.IsAdjointAt`), so `backprop = (fderiv eval)†` under those two hypotheses
+(`GraphData.backpropVec_eq_fderiv`, `GraphData.backpropVec_output_eq_fderiv`) and for a
+proof-carrying graph `Tape.Graph (α := ℝ) Δ Γ ss`, which satisfies the second everywhere
+(`Graph.backpropVec_eq_fderiv`), are corollaries of it. The certificates of a graph give those of
+the graph over its inputs followed by a block that its nodes do not read
+(`GraphData.FDerivCorrect.weakenMiddle`), each node's derivative composed with the projection that
+forgets the block (`CtxVec.dropMiddleCLM`).
 
 ## PyTorch correspondence / citations
 - `backpropVec` corresponds to PyTorch's VJP accumulation pass over a dynamic tape, and
@@ -361,31 +368,39 @@ def vjpVec {Δ : Type} {Γ : List Shape} {τ : Shape} (node : NodeData ℝ Δ Γ
 
 end NodeData
 
+namespace NodeData
+
+/-- The adjoint law of a node at the context `TensorPack.ofVec ctxV` (`NodeData.IsAdjointAt`), read
+on flattened vectors: `⟪jvp(ctx, dctx), δ⟫ = ⟪dctx, vjp(ctx, δ)⟫` at `ctxV`. -/
+theorem IsAdjointAt.inner_eq {Δ : Type} {Γ : List Shape} {τ : Shape} {node : NodeData ℝ Δ Γ τ}
+    {d : Δ} {ctxV : CtxVec Γ} (h : node.IsAdjointAt (TensorPack.ofVec ctxV) d)
+    (dctxV : CtxVec Γ) (δV : Vec (Shape.size τ)) :
+    inner ℝ (node.jvpVec d ctxV dctxV) δV = inner ℝ dctxV (node.vjpVec d ctxV δV) := by
+  have hleft : Tensor.dotProduct (node.jvp (TensorPack.ofVec ctxV) (TensorPack.ofVec dctxV) d)
+      (ofVec (s := τ) δV) = inner ℝ (node.jvpVec d ctxV dctxV) δV := by
+    simp [NodeData.jvpVec, dot_eq_inner_toVec]
+  have hright : TensorPack.dotList (ss := Γ) (TensorPack.ofVec dctxV)
+      (node.vjp (TensorPack.ofVec ctxV) d (ofVec (s := τ) δV)) =
+        inner ℝ dctxV (node.vjpVec d ctxV δV) := by
+    simpa [NodeData.vjpVec] using TensorPack.dotList_eq_inner_toVec (Γ := Γ)
+      (x := TensorPack.ofVec dctxV) (y := node.vjp (TensorPack.ofVec ctxV) d (ofVec (s := τ) δV))
+  rw [← hleft, ← hright]
+  exact h _ _
+
+end NodeData
+
 namespace LawfulNode
 
 /--
 Vectorized form of the adjointness law `LawfulNode.jvp_vjp_adjoint` at the environment `d`:
-`⟪jvp(x,dx), δ⟫ = ⟪dx, vjp(x,δ)⟫`.
+`⟪jvp(x,dx), δ⟫ = ⟪dx, vjp(x,δ)⟫`, the case of `NodeData.IsAdjointAt.inner_eq` where the law holds
+everywhere.
 -/
 theorem jvpVec_vjpVec_adjoint {Δ : Type} {Γ : List Shape} {τ : Shape}
     (node : LawfulNode (α := ℝ) Δ Γ τ) (d : Δ) :
     ∀ (ctxV dctxV : CtxVec Γ) (δV : Vec (Shape.size τ)),
-      inner ℝ (node.jvpVec d ctxV dctxV) δV = inner ℝ dctxV (node.vjpVec d ctxV δV) := by
-  intro ctxV dctxV δV
-  let ctx := TensorPack.ofVec (Γ := Γ) ctxV
-  let dctx := TensorPack.ofVec (Γ := Γ) dctxV
-  let δ := ofVec (s := τ) δV
-  have hdot := node.jvp_vjp_adjoint ctx dctx d δ
-  -- Convert `dot`/`dotList` to inner products.
-  have hleft :
-      Tensor.dotProduct (node.jvp ctx dctx d) δ = inner ℝ (node.jvpVec d ctxV dctxV) δV := by
-    simp [NodeData.jvpVec, ctx, dctx, δ, dot_eq_inner_toVec]
-  have hright :
-      TensorPack.dotList (ss := Γ) dctx (node.vjp ctx d δ) =
-        inner ℝ dctxV (node.vjpVec d ctxV δV) := by
-    simpa [NodeData.vjpVec, ctx, dctx, δ] using
-      (TensorPack.dotList_eq_inner_toVec (Γ := Γ) (x := dctx) (y := node.vjp ctx d δ))
-  simpa [hleft, hright] using hdot
+      inner ℝ (node.jvpVec d ctxV dctxV) δV = inner ℝ dctxV (node.vjpVec d ctxV δV) :=
+  fun _ => (node.jvp_vjp_adjoint.at _ d).inner_eq
 
 end LawfulNode
 
@@ -791,6 +806,142 @@ def CtxVec.snocCLM {Γ : List Shape} {τ : Shape} :
           (Tape.contextSize_snoc Γ τ).symm)).toContinuousLinearEquiv.toContinuousLinearMap.comp
     (EuclideanSpace.finAddEquivProd (𝕜 := ℝ)).symm.toContinuousLinearMap
 
+/-! ### Pullbacks of graphs -/
+
+/-- The inner product against a cast context is the inner product against the context cast back. -/
+theorem CtxVec.inner_cast {Γ₁ Γ₂ : List Shape} (h : Γ₁ = Γ₂) (u : CtxVec Γ₁) (w : CtxVec Γ₂) :
+    inner ℝ (CtxVec.cast h u) w = inner ℝ u (CtxVec.cast h.symm w) := by
+  subst h
+  rfl
+
+/-- `snoc (unsnoc w) = w`. -/
+theorem CtxVec.snoc_unsnoc {Γ : List Shape} {τ : Shape} (w : CtxVec (Γ ++ [τ])) :
+    CtxVec.snoc (CtxVec.unsnoc w).1 (CtxVec.unsnoc w).2 = w := by
+  rw [CtxVec.snoc, CtxVec.unsnoc, Prod.mk.eta, ContinuousLinearEquiv.symm_apply_apply,
+    ← finCongr_symm (Tape.contextSize_snoc Γ τ), ← LinearIsometryEquiv.piLpCongrLeft_symm,
+    LinearIsometryEquiv.symm_apply_apply]
+
+/-- The inner product against an appended context is the sum of the inner products against its
+prefix and its last block. -/
+theorem CtxVec.inner_snoc {Γ : List Shape} {τ : Shape} (a : CtxVec Γ) (b : Vec (Shape.size τ))
+    (w : CtxVec (Γ ++ [τ])) :
+    inner ℝ (CtxVec.snoc a b) w =
+      inner ℝ a (CtxVec.unsnoc w).1 + inner ℝ b (CtxVec.unsnoc w).2 := by
+  conv_lhs => rw [← CtxVec.snoc_unsnoc w]
+  rw [CtxVec.snoc, CtxVec.snoc, LinearIsometryEquiv.inner_map_map, Vec.inner_append]
+
+namespace Tape
+
+/-- At the environment `d`, the node's vectorized forward map has at `xV` a derivative whose
+adjoint is its vectorized VJP there. -/
+def NodeData.HasPullbackAt {Δ : Type} {Γ : List Shape} {τ : Shape} (node : NodeData ℝ Δ Γ τ)
+    (d : Δ) (xV : CtxVec Γ) : Prop :=
+  ∃ D, TorchLean.HasPullbackAt (node.forwardVec d) D (node.vjpVec d xV) xV
+
+/-- At the environment `d`, every node of the graph has its pullback (`NodeData.HasPullbackAt`) at
+the context it reads when the graph is evaluated from `xV`. -/
+def GraphData.HasPullbackAt {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
+    (g : GraphData ℝ Δ Γ ss) (d : Δ)
+    (xV : CtxVec Γ) : Prop :=
+  g.All fun previous node => node.HasPullbackAt d (GraphData.evalVec previous d xV)
+
+namespace GraphData
+
+variable {Δ : Type} {Γ : List Shape}
+
+/-- The chain rule for the reverse pass: where every node has its pullback, the evaluation of the
+graph has at `xV` a derivative whose adjoint is the reverse pass. -/
+theorem HasPullbackAt.evalVec {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ} {xV : CtxVec Γ}
+    (h : g.HasPullbackAt d xV) :
+    ∃ D, TorchLean.HasPullbackAt (g.evalVec d) D (g.backpropVec d xV) xV := by
+  induction g with
+  | nil =>
+      let D : CtxVec Γ →L[ℝ] CtxVec (Γ ++ []) :=
+        (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize
+          (List.append_nil Γ).symm))).toContinuousLinearEquiv.toContinuousLinearMap
+      refine ⟨D, ⟨?_, fun u δ => ?_⟩⟩
+      · change HasFDerivAt D D xV
+        exact D.hasFDerivAt
+      · change inner ℝ (CtxVec.cast (List.append_nil Γ).symm u) δ = _
+        exact CtxVec.inner_cast _ u δ
+  | @snoc ss τ g node ih =>
+      obtain ⟨Dg, hDg⟩ := ih h.1
+      obtain ⟨Dn, hDn⟩ := h.2
+      let Dcast : CtxVec ((Γ ++ ss) ++ [τ]) →L[ℝ] CtxVec (Γ ++ (ss.snoc τ)) :=
+        (LinearIsometryEquiv.piLpCongrLeft 2 ℝ ℝ (finCongr (congrArg Tape.contextSize
+          (SnocList.append_toList_snoc Γ ss τ)))).toContinuousLinearEquiv.toContinuousLinearMap
+      refine ⟨Dcast ∘L CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘L Dg.prod (Dn ∘L Dg), ⟨?_,
+        fun u δ => ?_⟩⟩
+      · change HasFDerivAt (Dcast ∘ CtxVec.snocCLM (Γ := Γ ++ ss) (τ := τ) ∘
+          fun x => (g.evalVec d x, node.forwardVec d (g.evalVec d x))) _ xV
+        exact Dcast.hasFDerivAt.comp xV (CtxVec.snocCLM.hasFDerivAt.comp xV
+          (hDg.hasFDerivAt.prodMk (hDn.hasFDerivAt.comp xV hDg.hasFDerivAt)))
+      · show inner ℝ (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ)
+            (CtxVec.snoc (Dg u) (Dn (Dg u)))) δ =
+          inner ℝ u (g.backpropVec d xV
+            ((CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).1 +
+              node.vjpVec d (g.evalVec d xV)
+                (CtxVec.unsnoc (CtxVec.cast (SnocList.append_toList_snoc Γ ss τ).symm δ)).2))
+        rw [CtxVec.inner_cast, CtxVec.inner_snoc, hDn.inner_eq, ← inner_add_right, hDg.inner_eq]
+
+/-- Where every node has its pullback, the reverse pass of the graph at `xV` is the adjoint of the
+derivative of its evaluation. -/
+theorem HasPullbackAt.backpropVec_eq_fderiv {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss} {d : Δ}
+    {xV : CtxVec Γ} (h : g.HasPullbackAt d xV) (seedV : CtxVec (Γ ++ ss)) :
+    g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
+  obtain ⟨D, hD⟩ := h.evalVec
+  rw [hD.hasFDerivAt.fderiv]
+  exact hD.eq_adjoint seedV
+
+/-- Where every node has its pullback, the reverse pass of a map `f` that reads the evaluated graph
+through a continuous linear map `P` (the output block of a model, say), seeded with `P† δ`, is
+`(fderiv f xV)† δ`. -/
+theorem HasPullbackAt.backpropVec_output_eq_fderiv {F : Type*} [NormedAddCommGroup F]
+    [InnerProductSpace ℝ F] [CompleteSpace F] {ss : SnocList Shape} {g : GraphData ℝ Δ Γ ss}
+    {d : Δ} {xV : CtxVec Γ} (h : g.HasPullbackAt d xV) (P : CtxVec (Γ ++ ss) →L[ℝ] F)
+    {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV)) (δ : F) :
+    g.backpropVec d xV (P.adjoint δ) = (fderiv ℝ f xV).adjoint δ := by
+  obtain ⟨D, hD⟩ := h.evalVec
+  have hfD : HasFDerivAt f (P.comp D) xV := by
+    rw [show f = fun yV => P (g.evalVec d yV) from funext hf]
+    exact P.hasFDerivAt.comp xV hD.hasFDerivAt
+  rw [hfD.fderiv, ContinuousLinearMap.adjoint_comp, ContinuousLinearMap.comp_apply,
+    ← hD.hasFDerivAt.fderiv]
+  exact h.backpropVec_eq_fderiv _
+
+end GraphData
+
+end Tape
+
+namespace Tape
+
+/-- **The node bridge.** A node whose JVP is the derivative of its forward map at `xV`
+(`NodeData.FDerivCorrectAt`) and whose VJP is the adjoint of its JVP at the context there
+(`NodeData.IsAdjointAt`) has its pullback at `xV` (`NodeData.HasPullbackAt`), with the same
+derivative. -/
+theorem NodeData.FDerivCorrectAt.hasPullbackAt {Δ : Type} {Γ : List Shape} {τ : Shape}
+    {node : NodeData ℝ Δ Γ τ} {d : Δ} {xV : CtxVec Γ} (h : node.FDerivCorrectAt d xV)
+    (hadj : node.IsAdjointAt (TensorPack.ofVec xV) d) : node.HasPullbackAt d xV :=
+  ⟨h.deriv, h.hasFDerivAt, fun u δ => by rw [← h.jvp_eq]; exact hadj.inner_eq u δ⟩
+
+/-- The node bridge for every node of a graph: where every node has its derivative
+(`GraphData.FDerivCorrectAt`) and satisfies its adjoint law (`GraphData.IsAdjointAt`) at the value
+that reaches it from `xV`, every node has its pullback there (`GraphData.HasPullbackAt`). -/
+theorem GraphData.FDerivCorrectAt.hasPullbackAt {Δ : Type} {Γ : List Shape} {ss : SnocList Shape}
+    {g : GraphData ℝ Δ Γ ss} {d : Δ} {xV : CtxVec Γ} (hg : GraphData.FDerivCorrectAt g d xV)
+    (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) : g.HasPullbackAt d xV := by
+  induction g with
+  | nil => trivial
+  | snoc g node ih =>
+      refine ⟨ih hg.1 hadj.1, hg.2.hasPullbackAt ?_⟩
+      have he : TensorPack.ofVec (g.evalVec d xV) = g.eval (TensorPack.ofVec xV) d := by
+        conv_lhs => rw [← TensorPack.toVec_ofVec xV]
+        rw [GraphData.evalVec_flattenCtx, TensorPack.ofVec_toVec]
+      rw [he]
+      exact hadj.2
+
+end Tape
+
 namespace Tape
 
 namespace GraphData
@@ -932,14 +1083,8 @@ about the points where the graph runs only. -/
 theorem backpropVec_eq_fderiv {ss : SnocList Shape} (g : GraphData ℝ Δ Γ ss) (d : Δ)
     (xV : CtxVec Γ) (hg : GraphData.FDerivCorrectAt (Γ := Γ) (ss := ss) g d xV)
     (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d) (seedV : CtxVec (Γ ++ ss)) :
-    g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV := by
-  obtain ⟨D, hD, hJ⟩ := hasFDerivAt_evalVec_and_jvp g d xV hg
-  rw [hD.fderiv]
-  -- Both sides have the same inner product against every tangent `dxV`: the adjoint by
-  -- definition, `backpropVec` by tape soundness once `jvpVec` is identified with `D`.
-  refine ext_inner_left ℝ fun dxV => ?_
-  rw [ContinuousLinearMap.adjoint_inner_right, ← hJ dxV]
-  exact (jvpVec_backpropVec_adjoint g d xV hadj dxV seedV).symm
+    g.backpropVec d xV seedV = (fderiv ℝ (g.evalVec d) xV).adjoint seedV :=
+  (hg.hasPullbackAt hadj).backpropVec_eq_fderiv seedV
 
 /-- A map `f` that reads the evaluated graph through a continuous linear map `P` (the output block
 of a model, say) has derivative `P ∘ fderiv evalVec` at `xV` under the graph's certificate there. -/
@@ -963,10 +1108,8 @@ theorem backpropVec_output_eq_fderiv {F : Type*} [NormedAddCommGroup F] [InnerPr
     (hadj : g.IsAdjointAt (TensorPack.ofVec xV) d)
     (P : CtxVec (Γ ++ ss) →L[ℝ] F) {f : CtxVec Γ → F} (hf : ∀ yV, f yV = P (g.evalVec d yV))
     (δ : F) :
-    g.backpropVec d xV (P.adjoint δ) = (fderiv ℝ f xV).adjoint δ := by
-  rw [(hasFDerivAt_output g d xV hg P hf).fderiv, ContinuousLinearMap.adjoint_comp,
-    ContinuousLinearMap.comp_apply]
-  exact backpropVec_eq_fderiv g d xV hg hadj _
+    g.backpropVec d xV (P.adjoint δ) = (fderiv ℝ f xV).adjoint δ :=
+  (hg.hasPullbackAt hadj).backpropVec_output_eq_fderiv P hf δ
 
 end GraphData
 
@@ -984,7 +1127,7 @@ theorem backpropVec_eq_fderiv
         g.toData.backpropVec d xV seedV
           =
         (fderiv ℝ (g.toData.evalVec d) xV).adjoint seedV :=
-  fun xV seedV hg => g.toData.backpropVec_eq_fderiv d xV hg (g.isAdjoint.at _ d) seedV
+  fun _ seedV hg => (hg.hasPullbackAt (g.isAdjoint.at _ d)).backpropVec_eq_fderiv seedV
 
 end Graph
 

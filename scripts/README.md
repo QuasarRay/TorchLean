@@ -5,23 +5,29 @@ produce certificates and publish the website. Pass `--help` to a command to see 
 
 | Path | Purpose |
 | --- | --- |
-| `lake.sh` | Run Lake with separate build caches for each toolchain and CPU/LibTorch profile. |
+| `lake.sh` | Run Lake with separate build caches for each toolchain and CPU/LibTorch profile, with `-R` only when an input of the configuration that Lake does not compare has changed (`lake_inputs.py`). |
+| `lake_inputs.py` | Record what Lake's configuration depends on but does not compare, the `-K` options, the lakefiles and what a lakefile reads while it is elaborated, in its own definitions too (environment variables by name, directories named from `__dir__`), in `.lake/lake-inputs.json`, and say when it changed, which makes `lake.sh` pass `-R`. A lakefile that reads anything else is named, and `-R` is passed on every run. `checks/test_lake_inputs.py` tests it. |
 | `libtorch_build.py` | Build and cache the complete LibTorch C++ backend through SDK CMake. |
 | `checks/repo_lint.py` | Check source hygiene, public interfaces, and documentation references. |
-| `checks/dependency_audit.py` | Inspect imports and check library dependency boundaries. |
+| `checks/test_repo_lint.py` | Test that each banned word of the repository lint (`BANNED_REGEXES`) is refused in code and passes in a comment or a string. `lake.sh lint` runs it after `checks/repo_lint.py`. |
+| `checks/dependency_audit.py` | Inspect imports and check library dependency boundaries and that no module of the libraries imports a module of another package that only imports others, but the entry points it lists. |
+| `checks/test_dependency_audit.py` | Test that the dependency check refuses an import of another package's module that only imports others, and that the check fails on a copy of the repository with an import against the order of the libraries and a module that nothing reaches. `lake.sh lint` runs it before the check. |
 | `checks/libtorch_abi.py` | Check the ATen operator schemas and torch C functions the LibTorch bridge calls against `docs/TRUST_BOUNDARIES.md`, and regenerate `csrc/libtorch/schemas.h`. `lake.sh lint` runs the source checks, and `libtorch_build.py` checks the LibTorch SDK and the built library. |
-| `checks/Library.lean` | Run the environment linters of Batteries and Mathlib (`#lint`) on `TorchLean/`, check that every theorem of the libraries depends on at most `propext`, `Classical.choice` and `Quot.sound` and that the operators have their `#roundoff_coverage` registrations, equation lemmas and routes. `lake.sh lint` runs it. |
-| `checks/TorchLeanLint.lean` | The driver of `lake.sh lint`: it runs `checks/repo_lint.py`, `checks/dependency_audit.py`, `checks/libtorch_abi.py` and `checks/Library.lean` in that order and stops at the first that fails. |
+| `checks/Library.lean` | Run the environment linters of Batteries and Mathlib (`#lint`) on `TorchLean/`, check that every theorem of the libraries depends on at most `propext`, `Classical.choice` and `Quot.sound` and that the operators have their `#roundoff_coverage` registrations, equation lemmas and routes, and that the user-facing files write the options plainly (the options check, `TorchLean.Options.check`, read from the `plain_options` tables and the words). With `TORCHLEAN_STATEMENTS=FILE` it also writes the statement dump that `checks/statements.py` reads, and with `TORCHLEAN_OPTIONS_TABLE=FILE` the table of spellings, type, value and spelling. `lake.sh lint` runs it. |
+| `checks/options-downstream/` | A library that builds on TorchLean, with its own root namespace, words and table: its examples write its words and TorchLean's, and it runs the options check on itself, which passes on the examples and refuses the dotted spellings, the Markdown and the relative open of `Downstream/Wrong` (`#guard_msgs`). Build it with `TORCHLEAN_PACKAGE_ROOT="$PWD/scripts/checks/options-downstream" scripts/lake.sh build Downstream`; CI builds it after the lint. |
+| `checks/statements.py` | Compare the statement dumps of two trees: every public declaration of the first keeps its kind and type in the second unless a rename or an accepted change lists it, and `--duplicates` counts the duplicate theorems (DUPTHM) and definitions (DUPDEF). See [Statement checks](#statement-checks). |
+| `checks/csimp_calls.py` | Check that the C that Lean generated for the libraries, and for the modules of their dependencies that they import, calls no definition that a `@[csimp]` theorem of the libraries replaces. `lake.sh lint` runs it under Lake's environment, after its tests in `checks/test_csimp_calls.py`. |
+| `checks/TorchLeanLint.lean` | The driver of `lake.sh lint`: it runs `checks/repo_lint.py`, `checks/test_repo_lint.py`, `checks/test_dependency_audit.py`, `checks/dependency_audit.py`, `checks/libtorch_abi.py`, `checks/test_lake_inputs.py`, `checks/test_csimp_calls.py`, `checks/csimp_calls.py` and `checks/Library.lean` in that order and stops at the first that fails. |
 | `checks/cuda.sh` | Run GPU `parity` (binary32 vs ATen/C ABI) or `sanitize` (Compute Sanitizer). |
-| `checks/classical_reference.py` | Print the NumPy, scikit-learn and PyTorch values that the classical-model tests under `TorchLeanTest/Models` embed. |
-| `checks/t5_reference.py` | Print the T5 reference values of `TorchLeanTest/Models/T5.lean` from `transformers`. |
 | `checks/test_python_boundary.py` | Test the Python package: its report checker and op tables with stand-in transports, a few live captures when PyTorch or JAX and the built `verify` are available, and the import of the recorded StableHLO modules when JAX and `verify` are available. `lake test` runs it. |
 | `checks/frontends.py` | Name the PyTorch and JAX releases that the live interop checks need and check the installed ones against them in PEP 440 order. `checks/test_python_boundary.py` and `TorchLeanTest/Interop/IRPyTorch.lean` read it. |
 | `checks/stablehlo/` | Small StableHLO modules recorded from JAX 0.12.1, TensorFlow 2.22.0 and PyTorch 2.8.0 with torch_xla 2.8.0, with their arguments and the producer's outputs (`records.json`). `checks/test_python_boundary.py` imports each, runs it in Lean and compares its outputs bit for bit. |
 | `lean_allocator.py`, `checks/allocator.py` | Build the private Linux allocator and check its memory-release behavior. |
+| `figures.py` | Draw the plots of the site and the docs, and the performance page's tables of times, from `home_page/assets/data/bench.json`. Its `--import-…` options first save a run of `bench/apps.py` or `bench/steps.py`, or the counts of `docs/op_coverage.lean` and `docs/import_coverage.py`. Needs matplotlib. |
 | `docs/build_site.sh` | Build the API reference, Lean guide, import graph, and Jekyll website. |
+| `kernels/pointwise.lean` | Write `csrc/libtorch/pointwise_kernels.h`, the kernels of the pointwise formulas of `TorchLean.LibTorch.Pointwise`, after a change to a formula or to the emitter: `scripts/lake.sh build TorchLean.CUDA.LibTorch.Pointwise`, then `scripts/lake.sh env lean --run scripts/generate/pointwise.lean`. `TorchLeanTest.CUDA.Pointwise.checkHeader` fails while the file is not that emission. |
 | `amd/` | Run the GPU checks of a ROCm build on an AMD node. |
-| `bench/` | Measure runtime and elaboration times, compare them between two checkouts, or measure the profiler's overhead on a training step against `torch.profiler` (`profiler_torch.py`, `profiler_compare.py`). |
+| `bench/` | Time tensor programs (`apps.py`) and training steps (`steps.py`) against PyTorch, JAX, TensorFlow, CuPy, SciPy and NetworkX, at scale with [`scale/run.sh`](bench/scale/README.md), measure runtime and elaboration times, compare them between two checkouts, or measure the profiler's overhead on a training step against `torch.profiler` (`profiler_torch.py`, `profiler_compare.py`). |
 | `datasets/` | Download example data and convert tensor files. |
 | `rl/gymnasium_server.py` | Run a Gymnasium environment for a Lean process over standard input and output, or export a seeded rollout with `--out`. |
 | `verification/` | Produce the artifacts that the Lean checkers read. |
@@ -47,16 +53,16 @@ behavior only.
 Install the pinned Python dependencies for CPU interoperability checks:
 
 ```bash
-python3 -m pip install -e python -r scripts/checks/requirements-interop.txt torch==2.13.0 \
+python3 -m pip install -e languages/python -r scripts/checks/requirements-interop.txt torch==2.13.0 \
   jax==0.12.1 'gymnasium>=1.0' transformers==4.57.6
 python3 -c 'import numpy, onnx; print(numpy.__version__, onnx.__version__)'
 scripts/lake.sh -Kcuda=false build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
-  TorchLeanExamples TorchLeanTest verify
+  TorchLean.Verify.Roundoff.Coverage TorchLeanExamples TorchLeanTest verify
 TORCHLEAN_REQUIRE_INTEROP=1 scripts/lake.sh -Kcuda=false test
 scripts/lake.sh -Kcuda=false lint
 ```
 
-`-e python` installs the Python package with PyYAML, which its PyTorch pullback reads. That
+`-e languages/python` installs the Python package with PyYAML, which its PyTorch pullback reads. That
 requirements file pins NumPy (which both checks read), ONNX for the ONNX bridge check and
 `safetensors` for the safetensors check. The PyTorch and JAX cases of
 `checks/test_python_boundary.py` need the releases that the command pins or later ones
@@ -64,8 +70,7 @@ requirements file pins NumPy (which both checks read), ONNX for the ONNX bridge 
 the modules that `PyTorch.emit` writes (`TorchLeanTest/Interop/IRPyTorch.lean`), with the same
 release rule, and otherwise reads recorded captures. Without `TORCHLEAN_REQUIRE_INTEROP=1` a test
 whose package is missing or older than that skips itself, and so does a case without `verify`. With
-it they fail, while the other cases run. The CartPole test needs `gymnasium`, and the safetensors
-test's Hugging Face models `torch` and `transformers`. CI runs `build`,
+it they fail, while the other cases run. CI runs `build`,
 `test` and `lint` on this profile without those packages, so the tests that need them skip
 themselves there.
 
@@ -84,6 +89,31 @@ python3 scripts/checks/allocator.py --lean-prefix "$(lean --print-prefix)" \
 The harness compares the installed and private allocators, including delayed arena purging and
 concurrent allocations. See [Trust boundaries](../docs/TRUST_BOUNDARIES.md#native-host-allocation)
 for the scope of these checks.
+
+## Statement checks
+
+A change that deletes or rewrites a public theorem should say so, and say where its old statement
+is proved now. With `TORCHLEAN_STATEMENTS` set to a path, `lake.sh lint` also writes the public
+declarations of `TorchLean`, `TorchLeanExamples` and `TorchLeanTest`, each with its kind, module and
+type, to that file, and `checks/statements.py` compares two such dumps:
+
+```bash
+TORCHLEAN_STATEMENTS=$PWD/old.tsv scripts/lake.sh lint     # in a checkout of the old tree
+TORCHLEAN_STATEMENTS=$PWD/new.tsv scripts/lake.sh lint     # in a checkout of the new one
+python3 scripts/checks/statements.py old.tsv new.tsv --map MAP.tsv --accept ACCEPT.tsv
+python3 scripts/checks/statements.py --duplicates new.tsv
+```
+
+Every declaration of the old dump has to be in the new one, with the same kind and type. A rename
+goes in a MAP file (old name, new name). A declaration that was deleted or changed on purpose goes
+in an ACCEPT file (name, reason, proof, pin), where the proof names the test that proves its old
+statement, or the decision the change rests on, and can be left out when the reason says it.
+`--write-pins` fills in the pins once everything else passes, so a later change to an accepted
+declaration fails again. `--map` and `--accept` can be given more than once. A move to another
+module is reported and is fine. `--duplicates` counts the theorems that share a statement (DUPTHM)
+and the definitions that share a type and a value (DUPDEF), and with two dumps it fails when either
+count grows. Types are compared as Lean prints them, so a definition whose body changed while its
+type did not passes. The equation lemmas that some proof asked for catch part of that.
 
 ## LibTorch CUDA build
 
@@ -109,7 +139,7 @@ them after a change of the SDK or of the torch runtime.
 ```bash
 export TORCHLEAN_LIBTORCH_HOME=/path/to/torch
 scripts/lake.sh -Kcuda=true build TorchLean.Tensor TorchLean.CUDA TorchLean.NN TorchLean.Verify \
-  TorchLeanExamples TorchLeanTest torchlean verify nn_tests_suite
+  TorchLean.Verify.Roundoff.Coverage TorchLeanExamples TorchLeanTest torchlean verify nn_tests_suite
 TORCHLEAN_REQUIRE_CUDA=1 scripts/lake.sh -Kcuda=true test
 scripts/lake.sh -Kcuda=true lint
 ```
@@ -141,6 +171,11 @@ TorchLean sets no architecture override, and the SDK's architecture controls lea
 architectures and arithmetic of its packaged GPU kernels unchanged. Repeat the SDK and toolkit
 settings on every later `build`, `exe` and `env` invocation.
 
+`-Klibtorch=true`, in place of `-Kcuda=true`, builds the same backend for the CPU alone, with the
+same SDK and no GPU: `--device libtorch` (`backend := libTorch` in Lean) then runs ATen and the
+generated kernels on the CPU, as it does in a CUDA or ROCm build. `--device cpu` stays TorchLean's
+own CPU runtime in every build.
+
 `-Krocm=true`, in place of `-Kcuda=true`, builds the same backend for a ROCm torch on AMD GPUs: the
 bridge's own device calls go to the HIP runtime and generated kernels compile with hipRTC
 (`csrc/libtorch/gpu.h`, `csrc/libtorch/compiler.h`), with the options of NVRTC's. A ROCm wheel's
@@ -156,10 +191,11 @@ The wrapper keeps separate `cpu`, `cuda-libtorch` and `rocm-libtorch` build dire
 checkout and toolchain under `${XDG_CACHE_HOME:-$HOME/.cache}/torchlean/build`, selects one through
 the `.lake/build` symlink, and holds a checkout lock and the build directory's lock
 (`<directory>.lock` beside it). It names a checkout by its physical path, so every spelling of the
-path through symlinks selects the same directory and locks. The guide (`home_page/blueprint`) and
-the Python bindings build the parent package in its `cpu` directory through the parent's
-`.lake/build-cpu` link and share its `.lake/packages`, so they hold the parent's checkout lock and
-that directory's lock too, and wait for the parent's builds. Run `lake update` while no other build
+path through symlinks selects the same directory and locks. The guide (`home_page/blueprint`),
+the Python extension (`languages/python`) and the Rust bridge (`languages/rust`) build the parent package in its `cpu`
+directory
+through the parent's `.lake/build-cpu` link and share its `.lake/packages`, so they hold the
+parent's checkout lock and that directory's lock too, and wait for the parent's builds. Run `lake update` while no other build
 runs. `TORCHLEAN_BUILD_ROOT` sets another location, and `TORCHLEAN_BUILD_PROFILE` supplies a custom
 profile name. Use distinct custom names for different backends. `--torchlean-build-dir` prints the
 selected path without building. The wrapper does not delete a real `.lake/build` directory: move it
@@ -264,6 +300,24 @@ The runtime section of the same page shows `home_page/assets/runtime-bench.json`
 of one `scripts/bench/bench.py` run. `python3 scripts/docs/runtime_bench.py --from SUMMARY.json`
 saves a run's results there, and the `timings` step renders the section from the saved file.
 
+The comparison with the other frameworks comes from `home_page/assets/data/bench.json`, one row per
+measurement. A row has its device, its date, and the commit it was measured at, except α,β-CROWN's
+times, which are not of this repository. The rows of the programs, and those of the training steps
+that `bench/steps.py` timed, have the command too. After a new `bench/apps.py run` or
+`bench/steps.py run`, `python3 scripts/figures.py --import-apps OUT COMMIT --import-steps OUT COMMIT`
+saves its times and draws every plot again. The certificates are rows of the same file, edited by
+hand. The counts of the op table and of the importers are rows too, with their commit alone. After a
+change to either, run:
+
+```bash
+scripts/lake.sh build TorchLeanTest.CUDA.Parity
+scripts/lake.sh env lean --run scripts/docs/op_coverage.lean > ops.json
+python3 scripts/docs/import_coverage.py aten > aten.json   # and jax, onnx, stablehlo
+python3 scripts/figures.py --import-ops ops.json COMMIT --import-coverage aten.json COMMIT
+```
+
+The sentences around the plots quote some of the numbers, so read them again too.
+
 | Page | Source to edit |
 | --- | --- |
 | Home, installation and getting started | `home_page/index.md`, `home_page/installation/index.md`, `home_page/start/index.md`, shared CSS/JS/assets |
@@ -308,6 +362,11 @@ represents model computations.
 
 `verification/abcrown/export_leaf_artifact.py` converts a raw leaf dump from an external
 alpha-beta-CROWN-style verifier into the JSON that `verify -- abcrown-leaf` checks.
+`verification/abcrown/record_leaves.py` runs alpha-beta-CROWN on one property and records the leaves
+of its branch and bound, and `verification/branch/prove.py` searches for the proof that
+`verify -- certificate` checks, from those leaves or from none
+(see [VERIFY.md](../docs/VERIFY.md#vnn-lib-properties-from-branch-and-bound-proofs)).
+`verification/branch/bounds.py` holds its batched bounds. All three need PyTorch.
 `verification/interval.py` holds the outward-rounded binary64 interval helpers that the PINN and
 IBP certificate producers import. The other producers live beside their examples under
 `TorchLeanExamples/Verification/`.

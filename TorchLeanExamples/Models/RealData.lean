@@ -10,7 +10,7 @@ public import TorchLeanExamples.Data.RealPaths
 public import TorchLeanExamples.Models.TrainCommand
 public import TorchLean.NN.Data.Dataset
 public import TorchLean.NN.Data.Image
-public import TorchLean.NN.Models.Generative
+public import TorchLeanExamples.Zoo.Generative
 public import TorchLean.NN.Trainer.Constructor
 public import TorchLean.NN.Trainer.Train
 
@@ -33,6 +33,7 @@ command with a preparation hint, so no example trains on synthetic tensors by ac
 
 namespace TorchLeanExamples.Models.RealData
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- Number of channels in the prepared CIFAR-10 image tensors. -/
 def cifarChannels : Nat := 3
@@ -236,6 +237,7 @@ end TorchLeanExamples.Models.Options.Forecast
 
 namespace TorchLeanExamples.Models.RealData
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 namespace ImageSet
 
@@ -295,7 +297,7 @@ def trainCIFARClassifier (cropHeight cropWidth : Nat)
     Trainer.create (model batchSize) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .crossEntropy 1 }
+          objective := crossEntropy 1 }
   let trained ← trainer.train
     (Data.fromSamples batches)
     (flags.training.toTrainOptions

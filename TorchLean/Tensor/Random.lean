@@ -27,8 +27,9 @@ Seeded draws keep the semantic core pure.
 
 - `splitmix64`, one SplitMix64 step on 64-bit words, the odd counter step `counterStep`, and the
   keys, seeds and per-item streams built on them (`keyOf`, `nextSeed`, `streamOf`)
-- `sampleNat`, scalar draws keyed by `(seed, counter, linearIndex)`, and `sampleUnit` and
-  `keepBit`, which turn a draw into a fraction of its range and into a keep bit
+- `sampleNat`, scalar draws keyed by `(seed, counter, linearIndex)`, `sampleUnit`, which turns a
+  draw into a fraction of its range, and `keepBit`, which compares a 32-bit draw with a keep
+  probability as exact numbers
 - `uniform`, `normal` and `bernoulli`, shape-indexed tensors of uniform draws, approximate standard
   normal draws (Box-Muller) and Bernoulli `{0,1}` draws
 
@@ -90,12 +91,92 @@ SplitMix64 steps its state by `0x9e3779b97f4a7c15`. -/
 def counterStep : UInt64 := 0xd1b54a32d192ed03
 
 /-- The key of draw `counter` under `seed`: `splitmix64` of `seed + counter * counterStep` in
-`UInt64`. As `counterStep` is odd, one seed gives `splitmix64` distinct inputs at counters that
-differ modulo `2 ^ 64`, and two distinct seeds at most `10 ^ 5` apart give it the same input only
-at counters at least `87435955166711` apart. Neither fact is a theorem here: the first holds as
-an odd number is a unit modulo `2 ^ 64`, the second is the computation of the module doc. -/
+`UInt64`. As `counterStep` is odd and `splitmix64` is a bijection, one seed gives distinct keys at
+counters that differ modulo `2 ^ 64` (`eq_of_keyOf_eq`), and two distinct seeds at most `10 ^ 5`
+apart give `splitmix64` the same input only at counters at least `87435955166711` apart, the
+computation of the module doc, which no theorem states. -/
 def keyOf (seed counter : Nat) : UInt64 :=
   splitmix64 (UInt64.ofNat seed + UInt64.ofNat counter * counterStep)
+
+/-- `z ↦ z ^^^ (z >>> s)` is injective on 64-bit vectors for every shift `s ≥ 1`: the difference
+`d = a ^^^ b` of two preimages satisfies `d = d >>> s`, so `d = d >>> 64 s = 0`. -/
+private theorem bitVec_xorshift_injective (s : Nat) (hs : 1 ≤ s) :
+    Function.Injective (fun z : BitVec 64 => z ^^^ (z >>> s)) := by
+  intro a b h
+  simp only at h
+  have hd : a ^^^ b = (a ^^^ b) >>> s := by
+    rw [BitVec.ushiftRight_xor_distrib]
+    calc a ^^^ b = (a ^^^ (a >>> s)) ^^^ (a >>> s) ^^^ b := by
+          rw [BitVec.xor_assoc a, BitVec.xor_self, BitVec.xor_zero]
+      _ = (b ^^^ (b >>> s)) ^^^ (a >>> s) ^^^ b := by rw [h]
+      _ = (b ^^^ b) ^^^ ((a >>> s) ^^^ (b >>> s)) := by ac_rfl
+      _ = (a >>> s) ^^^ (b >>> s) := by rw [BitVec.xor_self, BitVec.zero_xor]
+  have hk : ∀ k : Nat, a ^^^ b = (a ^^^ b) >>> (k * s) := by
+    intro k
+    induction k with
+    | zero => simp
+    | succ k ih =>
+      rw [Nat.succ_mul, BitVec.shiftRight_add, ← ih]
+      exact hd
+  have h0 : (a ^^^ b) >>> (64 * s) = 0#64 := BitVec.ushiftRight_eq_zero (by omega)
+  exact BitVec.xor_eq_zero_iff.mp ((hk 64).trans h0)
+
+/-- `z ↦ z ^^^ (z >>> s)` is injective on `UInt64` for a shift `1 ≤ s < 64`. -/
+private theorem xorshift_injective (s : UInt64) (hs1 : 1 ≤ s.toNat) (hs2 : s.toNat < 64) :
+    Function.Injective (fun z : UInt64 => z ^^^ (z >>> s)) := by
+  intro a b h
+  apply UInt64.toBitVec_inj.mp
+  have h' := congrArg UInt64.toBitVec h
+  simp only [UInt64.toBitVec_xor, UInt64.toBitVec_shiftRight, BitVec.ushiftRight_eq'] at h'
+  have hmod : (s.toBitVec % 64).toNat = s.toNat := by
+    rw [BitVec.toNat_umod]
+    have h64 : (64 : BitVec 64).toNat = 64 := by decide
+    rw [h64, UInt64.toNat_toBitVec]
+    exact Nat.mod_eq_of_lt hs2
+  rw [hmod] at h'
+  exact bitVec_xorshift_injective s.toNat hs1 h'
+
+/-- Multiplication by a unit of `UInt64` is injective. -/
+private theorem mul_injective_of_inv (m m' : UInt64) (hm : m * m' = 1) :
+    Function.Injective (fun z : UInt64 => z * m) := by
+  intro a b h
+  simp only at h
+  calc a = a * m * m' := by rw [UInt64.mul_assoc, hm, UInt64.mul_one]
+    _ = b * m * m' := by rw [h]
+    _ = b := by rw [UInt64.mul_assoc, hm, UInt64.mul_one]
+
+/-- SplitMix64 is a bijection of the 64-bit words: each of its six steps is injective, and its two
+multipliers are units modulo `2 ^ 64`, with the inverses checked by `decide`. -/
+theorem splitmix64_injective : Function.Injective splitmix64 := by
+  have h1 : (0xbf58476d1ce4e5b9 : UInt64) * 0x96de1b173f119089 = 1 := by decide
+  have h2 : (0x94d049bb133111eb : UInt64) * 0x319642b2d24d8ec3 = 1 := by decide
+  have hcomp : splitmix64 =
+      (fun z : UInt64 => z ^^^ (z >>> 31)) ∘ (fun z : UInt64 => z * 0x94d049bb133111eb) ∘
+        (fun z : UInt64 => z ^^^ (z >>> 27)) ∘ (fun z : UInt64 => z * 0xbf58476d1ce4e5b9) ∘
+        (fun z : UInt64 => z ^^^ (z >>> 30)) ∘ (fun z : UInt64 => z + 0x9e3779b97f4a7c15) := by
+    funext x
+    rfl
+  rw [hcomp]
+  refine (xorshift_injective 31 (by decide) (by decide)).comp
+    ((mul_injective_of_inv _ _ h2).comp ((xorshift_injective 27 (by decide) (by decide)).comp
+      ((mul_injective_of_inv _ _ h1).comp ((xorshift_injective 30 (by decide) (by decide)).comp
+        ?_))))
+  intro a b h
+  simpa using h
+
+/-- Under one seed, two counters below `2 ^ 64` with one key are equal: the counter enters as a
+multiple of the odd `counterStep`, a unit modulo `2 ^ 64`, and `splitmix64` is injective. So the
+random calls of one stream, keyed by their positions, get distinct keys. -/
+theorem eq_of_keyOf_eq (seed : Nat) {c c' : Nat} (hc : c < 2 ^ 64) (hc' : c' < 2 ^ 64)
+    (h : keyOf seed c = keyOf seed c') : c = c' := by
+  have hinv : counterStep * 0x6106ccfa448e5ab = 1 := by decide
+  have h1 := splitmix64_injective h
+  have h2 : UInt64.ofNat c * counterStep = UInt64.ofNat c' * counterStep := by
+    have := congrArg (· - UInt64.ofNat seed) h1
+    simpa only [UInt64.add_comm (UInt64.ofNat seed), UInt64.add_sub_cancel] using this
+  have h3 := mul_injective_of_inv _ _ hinv h2
+  have := congrArg UInt64.toNat h3
+  rwa [UInt64.toNat_ofNat_of_lt' hc, UInt64.toNat_ofNat_of_lt' hc'] at this
 
 /-- A fresh seed from `seed` and `counter`, as a natural number: the SplitMix64 output one step
 after `keyOf seed counter`. -/
@@ -152,7 +233,8 @@ def sampleUnit {α : Type} [Context α] (u denom : Nat) : α :=
   else Rat.cast ((u : Rat) / (denom : Rat))
 
 /-- `sampleUnit` through the scalar type's unit of a 32-bit draw (`Algebraic.unitDraw`) at the
-denominator `2^32`: binary64 divides the draw by `2^32` in binary64, with no rational formed. -/
+denominator `2^32`: binary64 and binary32 divide the draw by `2^32` in the format, with no rational
+formed. -/
 def sampleUnitFast {α : Type} [Context α] (u denom : Nat) : α :=
   if denom = Numeric.HostFloat.drawCount ∧ u < Numeric.HostFloat.drawCount then
     (Algebraic.unitDraw (α := α)).val u
@@ -176,27 +258,33 @@ fraction by its law. -/
     simp [Numeric.HostFloat.drawCount]
   · simp only [h, ↓reduceIte]
 
-/-- The keep bit of a draw `u ∈ [0, denom)`: `1` when the converted draw `sampleUnit u denom` is
-below `keepProb`, and `0` otherwise.
+/-- The keep bit of a 32-bit draw `u < 2^32`: `1` when its unit `u / 2^32` is below `keepProb`
+as exact numbers (`Algebraic.unitBelow`), and `0` otherwise. For `0 < keepProb < 1` it keeps
+exactly the draws `u < ⌈2^32 keepProb⌉` in every scalar type whose `unitBelow` is exact, all of
+TorchLean's: rounding the unit first would keep the draws that round below `keepProb`, in binary32
+at `keepProb = 1/2` the `2^31 - 64` draws below `2^31 - 64` and none of the 64 above, which round
+to `1/2`.
 
 The endpoints come first: a probability that is not positive drops every element and one of `1`
-or more keeps every element. Binary32 can round the largest 32-bit draw to `1`, so comparing that
-draw with a keep probability of `1` would drop it. -/
-def keepBit {α : Type} [Context α] (keepProb : α) (u denom : Nat) : α :=
+or more keeps every element. -/
+def keepBit {α : Type} [Context α] (keepProb : α) (u : Nat) : α :=
   if keepProb > 0 then
     if (1 : α) > keepProb then
-      if keepProb > sampleUnit (α := α) u denom then 1 else 0
+      if Algebraic.unitBelow u keepProb then 1 else 0
     else 1
   else 0
 
-/-- The first index `i` whose running sum of `weights` exceeds `threshold`: the inverse-CDF draw
-from the weights for a `threshold` uniform in `[0, Σ weights)`, as k-means++ seeding
-(`KMeans.plusPlus`) and categorical policies (`RL.PolicyGradient.sample`) draw. A zero weight
-leaves the running sum as it was, so its index is never the first to exceed `threshold`. When no
-running sum does, as for a `threshold` rounded up to the sum, the result is the last index of
-positive weight, and the last index when no weight is positive. -/
+/-- The first index `i` whose running sum of `weights`, divided by `total`, is above the unit `draw
+/ 2^32` of a 32-bit draw, compared as exact numbers (`Algebraic.unitBelow`): the inverse-CDF draw
+from the weights, as k-means++ seeding (`KMeans.plusPlus`) and categorical policies
+(`RL.PolicyGradient.sample`) draw. The draw is compared as it is, not rounded into the scalar, so
+the running sums alone set the probabilities: in binary32 at the weights `1/2` and `1/2` the 64
+draws from `2^31 - 64` on, whose fractions round to `1/2`, pick the first index, as every draw below
+`2^31` does. A zero weight leaves the running sum as it was, so its index is never the first to pass
+the draw. When no running sum does, as where the sums round below `total`, the result is the last
+index of positive weight, and the last index when no weight is positive. -/
 def sampleIndex {α : Type} [Context α] {n : Nat} (hn : 0 < n) (weights : Fin n → α)
-    (threshold : α) : Fin n :=
+    (draw : Nat) (total : α := 1) : Fin n :=
   let (chosen, lastPositive, _) := (List.finRange n).foldl
     (fun (chosen, lastPositive, running) i =>
       let lastPositive := if Context.isGreater (weights i) 0 then some i else lastPositive
@@ -204,7 +292,7 @@ def sampleIndex {α : Type} [Context α] {n : Nat} (hn : 0 < n) (weights : Fin n
       | some _ => (chosen, lastPositive, running)
       | none =>
           let next := running + weights i
-          (if Context.isGreater next threshold then some i else none, lastPositive, next))
+          (if Algebraic.unitBelow draw (next / total) then some i else none, lastPositive, next))
     ((none : Option (Fin n)), (none : Option (Fin n)), (0 : α))
   (chosen <|> lastPositive).getD ⟨n - 1, by omega⟩
 
@@ -238,24 +326,54 @@ def uniformFast {α : Type} [Storage α] [Context α] (key : UInt64) {s : Shape}
 
 /-! ### Bernoulli draws -/
 
-/-- Keyed keep bits with threshold `p`: the entry at a coordinate is `keepBit p u (2 ^ 32)` for the
-draw `u = sampleNat key i (2 ^ 32)` at its row-major index `i`, one when the rounded fraction
-`sampleUnit u (2 ^ 32)` is below `p` and zero otherwise (all ones from `p ≥ 1`, all zeros from a
-`p` that is not positive). A fixed key gives fixed bits. Over a key drawn uniformly from the 64-bit
-words, the entry at `i` is one with the probability `k / 2 ^ 32`, where `k` counts the residues
-`u < 2 ^ 32` at which `keepBit p u (2 ^ 32)` is one: all of them from `p ≥ 1`, none from a `p` that
-is not positive, and for `0 < p < 1` those whose rounded fraction is below `p`. That is a multiple
-of `2 ^ -32` and need not equal `p`: a binary64 `p = 2 ^ -40` keeps only `u = 0`, with the
-probability `2 ^ -32`, and in binary32 the largest residues round to the fraction `1`, which no
-`p < 1` keeps. The index enters as
-`UInt64.ofNat i`, so the indices `i` and `i + 2 ^ 64` give the same bit for every key. No theorem
-states a law or an independence of the entries; they are deterministic functions of the key. -/
+/-- Keyed keep bits with threshold `p`: the entry at a coordinate is `keepBit p u` for the 32-bit
+draw `u = sampleNat key i (2 ^ 32)` at its row-major index `i`, one when `u / 2 ^ 32` is below `p`
+as exact numbers and zero otherwise (all ones from `p ≥ 1`, all zeros from a `p` that is not
+positive). A fixed key gives fixed bits. Over a key drawn uniformly from the 64-bit words, the
+entry at `i` is one with the probability `k / 2 ^ 32`, where `k` counts the residues `u < 2 ^ 32` at
+which `keepBit p u` is one: all of them from `p ≥ 1`, none from a `p` that is not positive, and
+`⌈2 ^ 32 p⌉` for `0 < p < 1`. That is a multiple of `2 ^ -32`, and it is `p` exactly when `2 ^ 32 p`
+is an integer, as at `p = 1/2` in every format: a binary64 `p = 2 ^ -40` keeps only `u = 0`, with
+the probability `2 ^ -32`. The index enters as `UInt64.ofNat i`, so the indices `i` and `i + 2 ^ 64`
+give the same bit for every key. No theorem states a law or an independence of the entries; they
+are deterministic functions of the key. -/
 def bernoulli {α : Type} [Storage α] [Context α]
     (key : UInt64) (p : α) {s : Shape} : Tensor α s :=
   Tensor.ofCoordFn fun coordinate =>
-    let denom : Nat := (2:Nat) ^ 32
-    let u := sampleNat key (Coord.linearize coordinate).val denom
-    keepBit (α := α) p u denom
+    keepBit (α := α) p (sampleNat key (Coord.linearize coordinate).val)
+
+/-- `bernoulli` built by the native flat-index loop, as `uniformFast` is, with what depends on `p`
+alone decided once: `keepBit`'s endpoint tests, and its keep test as the cut of `p`
+(`Algebraic.unitCut`), so each entry draws and compares one number. The draw's denominator is
+`Numeric.HostFloat.drawCount`, built once. -/
+def bernoulliFast {α : Type} [Storage α] [Context α] (key : UInt64) (p : α) {s : Shape} :
+    Tensor α s :=
+  let keep (bit : Nat → Bool) : Tensor α s :=
+    Tensor.ofFlatNativeFn
+      (fun index _ => if bit (sampleNat key index.toNat Numeric.HostFloat.drawCount) then 1 else 0)
+      (fun index => if bit (sampleNat key index.val Numeric.HostFloat.drawCount) then 1 else 0)
+      (by intros; rfl)
+  if p > 0 then
+    if (1 : α) > p then keep ((Algebraic.unitCut (α := α)).val p).keeps else keep fun _ => true
+  else keep fun _ => false
+
+/-- Compiled code computes `bernoulli` as `bernoulliFast`, which has the same value: every draw is
+below `2^32`, where the cut of `p` keeps what `unitBelow` keeps. -/
+@[csimp] theorem bernoulli_eq_bernoulliFast : @bernoulli = @bernoulliFast := by
+  funext α storage context key p s
+  have hdraw (i : Nat) : sampleNat key i (2 ^ 32) < 2 ^ 32 := by
+    unfold sampleNat
+    exact Nat.mod_lt _ (by positivity)
+  simp only [bernoulli, bernoulliFast, Tensor.ofFlatNativeFn_eq_ofFlatFn, Tensor.ofCoordFn,
+    Shape.Coord.linearize_unlinearize, Numeric.HostFloat.drawCount, keepBit]
+  by_cases h0 : p > 0
+  · by_cases h1 : (1 : α) > p
+    · simp only [h0, h1, ↓reduceIte]
+      congr 1
+      funext i
+      simp only [(Algebraic.unitCut (α := α)).property p _ (hdraw _)]
+    · simp only [h0, h1, ↓reduceIte]
+  · simp only [h0, ↓reduceIte, Bool.false_eq_true]
 
 /-! ### Standard normal tensors -/
 

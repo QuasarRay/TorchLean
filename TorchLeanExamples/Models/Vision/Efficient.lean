@@ -10,8 +10,8 @@ Authors: TorchLean Team
 
 module
 
-public import TorchLean.NN.Models.DenseNet
-public import TorchLean.NN.Models.MobileNet
+public import TorchLeanExamples.Zoo.DenseNet
+public import TorchLeanExamples.Zoo.MobileNet
 public import TorchLeanExamples.Models.Classical.Fit
 
 /-!
@@ -30,6 +30,7 @@ cross-entropy.
 
 namespace TorchLeanExamples.Models.Vision.Efficient
 open TorchLean
+open autograd.Model.Loss (crossEntropy)
 
 /-- Images in the batch when `--batch-size` is not given. -/
 def defaultBatchSize : Nat := 8
@@ -69,7 +70,7 @@ def run (name : String) (model : Model) (args : List String) : IO Unit := do
   let (count, rest) ← CLI.orThrow name <|
     CLI.takePositiveNatFlag args name "batch-size" (default := defaultBatchSize)
   Models.Classical.Fit.main name runConfig 30
-    (fun runtime => Trainer.create (model count) { runtime with objective := .crossEntropy 1 })
+    (fun runtime => Trainer.create (model count) { runtime with objective := crossEntropy 1 })
     (batch count) rest (trainingLoss := true)
 
 /-- Train the narrow MobileNetV2 for 30 steps. -/

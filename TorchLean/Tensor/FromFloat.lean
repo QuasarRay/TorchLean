@@ -55,9 +55,9 @@ class FromFloat (α : Type) where
 Convert a Lean `Float` into the runtime element type `α`, rounding once in `mode`, nearest-even by
 default.
 
-Interval code rounds a lower bound toward negative infinity with `(mode := .down)` and an upper
-bound toward positive infinity with `(mode := .up)`, so that the converted interval encloses the
-original.
+Interval code rounds a lower bound toward negative infinity with `(mode := down)` and an upper
+bound toward positive infinity with `(mode := up)`, so that the converted
+interval encloses the original.
 -/
 def ofFloat {α : Type} [FromFloat α] (x : Float)
     (mode : Model.IEEERoundingMode := .nearest) : α :=

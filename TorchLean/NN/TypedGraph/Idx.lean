@@ -20,7 +20,7 @@ depend on tensor elements, and the runtime typed graphs, the tape proofs over `�
 ## Main declarations
 
 - `TorchLean.Idx` and `TorchLean.TensorPack.getIdx`: a typed position and the tensor of a pack at
-  it; compiled code reads it by `TensorPack.getIdxFast`, along the pack's cells.
+  it, read along the pack's cells (`Pack.get`).
 - `TorchLean.Idx.weaken`: the same position in a context extended by more intermediates.
 - `TorchLean.Idx.last`: the freshly appended entry of `Γ ++ ss ++ [τ]`.
 - `TorchLean.TensorPack.ext_getIdx`: two packs agree when every typed selection agrees.
@@ -50,29 +50,6 @@ never have to rewrite the ambient shape by hand.
 def TensorPack.getIdx {α : Type} [Storage α] {Γ : List Shape} {s : Shape}
     (xs : TensorPack α Γ) (idx : Idx Γ s) : Tensor α s :=
   Tensor.castShape (xs.get idx.pos) idx.get_eq
-
-/-- `getIdx` by recursion on the pack, whose cells hold the shapes, so compiled code reads no shape
-list beside the pack. -/
-def TensorPack.getIdxFast {α : Type} [Storage α] :
-    {Γ : List Shape} → {s : Shape} → TensorPack α Γ → Idx Γ s → Tensor α s
-  | _, _, .nil, idx => absurd idx.pos.isLt (Nat.not_lt_zero _)
-  | _, _, .cons x _, ⟨⟨0, _⟩, h⟩ => Tensor.castShape x h
-  | _, _, .cons _ rest, ⟨⟨i + 1, hi⟩, h⟩ =>
-      TensorPack.getIdxFast rest ⟨⟨i, Nat.lt_of_succ_lt_succ hi⟩, h⟩
-
-/-- `@[csimp]` lemma: compiled code reads a typed index of a pack by `getIdxFast`. -/
-@[csimp] theorem TensorPack.getIdx_eq_getIdxFast :
-    @TensorPack.getIdx = @TensorPack.getIdxFast := by
-  funext α storage Γ s xs idx
-  revert s
-  induction xs with
-  | nil => intro s idx; exact absurd idx.pos.isLt (Nat.not_lt_zero _)
-  | cons x rest ih =>
-      intro s idx
-      obtain ⟨⟨i, hi⟩, h⟩ := idx
-      cases i with
-      | zero => rfl
-      | succ i => exact ih _ ⟨⟨i, Nat.lt_of_succ_lt_succ hi⟩, h⟩
 
 namespace Idx
 

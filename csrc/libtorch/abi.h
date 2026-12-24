@@ -49,6 +49,13 @@ TORCHLEAN_ABI_IO(torchlean_libtorch_synchronize, void)
 TORCHLEAN_ABI_IO(torchlean_libtorch_empty_cache, void)
 TORCHLEAN_ABI_IO(torchlean_libtorch_reset_peak_memory, void)
 
+// The device cache of constants, masks and resident uploads. Without LibTorch it holds nothing and
+// its budget reads as zero.
+TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_cuda_device_cache_budget, void)
+TORCHLEAN_ABI_IO(torchlean_cuda_device_cache_set_budget, uint64_t bytes)
+TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_cuda_device_cache_entries, void)
+TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_cuda_device_cache_bytes, void)
+
 // Replays. Without LibTorch no replay has launched a graph, or missed a guard.
 TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_replay_launches, void)
 TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_replay_misses, void)
@@ -59,14 +66,15 @@ TORCHLEAN_ABI_IO(torchlean_replay_cancel, b_lean_obj_arg replay)
 TORCHLEAN_ABI_IO(torchlean_replay_stats, b_lean_obj_arg replay)
 TORCHLEAN_ABI_IO(torchlean_replay_set_check, uint8_t on)
 
-// The profiler's device marks, native-call records, scope and counters (`controls.cpp`). Without
-// LibTorch no mark is taken (id 0), every id reads no time, no call is recorded and every counter
-// reads zero.
+// The profiler's device marks, native-call records, scope and counters, and the switch of the
+// counter of ATen calls (`controls.cpp`). Without LibTorch no mark is taken (id 0), every id reads
+// no time, no call is recorded, every counter reads zero and counting reads as off.
 TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_profiler_mark, uint32_t selection)
 TORCHLEAN_ABI_OWN(lean_obj_res, torchlean_profiler_resolve, b_lean_obj_arg marks)
 TORCHLEAN_ABI_OWN(lean_obj_res, torchlean_profiler_calls, uint32_t owner)
 TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_profiler_scope, uint64_t id)
 TORCHLEAN_ABI_ZERO(lean_box_uint64, torchlean_profiler_counter, uint32_t which)
+TORCHLEAN_ABI_ZERO(lean_box, torchlean_dispatch_counting, uint8_t on)
 
 // Generated kernels and device tree arenas.
 TORCHLEAN_ABI_IO(torchlean_kernel_run_bytes,
@@ -103,8 +111,10 @@ TORCHLEAN_ABI_IO(torchlean_cuda_buffer_rand_uniform_io,
     uint32_t n, b_lean_obj_arg key, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_bernoulli_mask_io,
     uint32_t n, double keepProb, b_lean_obj_arg key, uint8_t dtype)
-TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_float_array_io, b_lean_obj_arg AObj, uint8_t dtype)
-TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_binary32_array_io, b_lean_obj_arg AObj, uint8_t dtype)
+TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_float_array_io,
+    b_lean_obj_arg AObj, uint8_t dtype, uint8_t resident)
+TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_binary32_array_io,
+    b_lean_obj_arg AObj, uint8_t dtype, uint8_t resident)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_constant_io, b_lean_obj_arg AObj, uint8_t dtype)
 TORCHLEAN_ABI_IO(torchlean_cuda_buffer_of_encoded_io,
     b_lean_obj_arg bytes, b_lean_obj_arg format, uint64_t width)
@@ -145,10 +155,10 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_maxpool_fwd,
     b_lean_obj_arg inputObj, b_lean_obj_arg inSpatialObj, b_lean_obj_arg kernelObj,
     b_lean_obj_arg strideObj,
     b_lean_obj_arg paddingObj, b_lean_obj_arg paddingHighObj, b_lean_obj_arg dilationObj,
-    uint32_t mode, uint32_t inC)
+    uint32_t mode, uint32_t inC, uint8_t keep)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_maxpool_bwd,
-    b_lean_obj_arg inputObj, b_lean_obj_arg gradObj, b_lean_obj_arg inSpatialObj,
-    b_lean_obj_arg kernelObj, b_lean_obj_arg strideObj,
+    b_lean_obj_arg inputObj, b_lean_obj_arg selectionObj, b_lean_obj_arg gradObj,
+    b_lean_obj_arg inSpatialObj, b_lean_obj_arg kernelObj, b_lean_obj_arg strideObj,
     b_lean_obj_arg paddingObj, b_lean_obj_arg paddingHighObj, b_lean_obj_arg dilationObj,
     uint32_t mode, uint32_t inC)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_avgpool_fwd,
@@ -180,12 +190,19 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_distill,
     uint8_t mean, uint8_t gradient)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_cross_entropy,
     b_lean_obj_arg logits, b_lean_obj_arg target, b_lean_obj_arg dimensions, uint32_t axis,
-    uint8_t mean)
+    uint8_t mean, uint8_t keep)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_cross_entropy_bwd,
-    b_lean_obj_arg logits, b_lean_obj_arg target, b_lean_obj_arg seed, b_lean_obj_arg dimensions,
-    uint32_t axis, uint8_t mean, uint32_t need)
+    b_lean_obj_arg logits, b_lean_obj_arg target, b_lean_obj_arg seed,
+    b_lean_obj_arg logProbabilities, b_lean_obj_arg normalizers, b_lean_obj_arg pivots,
+    b_lean_obj_arg dimensions, uint32_t axis, uint8_t mean, uint32_t need)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_top_k_mask_by_row,
     b_lean_obj_arg BObj, uint32_t rows, uint32_t cols, uint32_t k)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_sort_axis,
+    b_lean_obj_arg input, uint32_t outer, uint32_t n, uint32_t inner, uint32_t k,
+    uint8_t descending)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_sort_axis_bwd,
+    b_lean_obj_arg gradient, b_lean_obj_arg order, uint32_t outer, uint32_t k, uint32_t inner,
+    uint32_t n)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_extremum_axis,
     b_lean_obj_arg inputObj, uint32_t outer, uint32_t extent, uint32_t inner, uint8_t largest)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_extremum_axis_bwd,
@@ -200,9 +217,6 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_slice1d,
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_layer_norm_fwd,
     b_lean_obj_arg XObj, b_lean_obj_arg GammaObj, b_lean_obj_arg BetaObj, uint32_t rows,
     uint32_t cols, double epsilonArg)
-TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_layer_norm_bwd,
-    b_lean_obj_arg DOutObj, b_lean_obj_arg NormalizedObj, b_lean_obj_arg InvStdObj,
-    b_lean_obj_arg GammaObj, uint32_t rows, uint32_t cols, uint32_t need)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_batch_norm_rows,
     b_lean_obj_arg XObj, b_lean_obj_arg RootObj, uint32_t outer, uint32_t channels,
     uint32_t inner, double epsilonArg)
@@ -260,6 +274,9 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_selective_scan_diag_bwd,
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_broadcast_to,
     b_lean_obj_arg XObj, b_lean_obj_arg InDimsObj, b_lean_obj_arg OutDimsObj,
     b_lean_obj_arg AxisMapObj)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_generated,
+    b_lean_obj_arg generate, b_lean_obj_arg key, b_lean_obj_arg inputs, uint32_t planes,
+    uint8_t tables)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_reduce_from_broadcast,
     b_lean_obj_arg DOutObj, b_lean_obj_arg InDimsObj, b_lean_obj_arg OutDimsObj,
     b_lean_obj_arg AxisMapObj)
@@ -267,6 +284,19 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_swap_adjacent_at_depth,
     b_lean_obj_arg XObj, b_lean_obj_arg DimsObj, uint32_t depth)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_reduce_sum_axis,
     b_lean_obj_arg XObj, b_lean_obj_arg DimsObj, uint32_t axis)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_reduce_pairwise,
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_cumsum_axis,
+    b_lean_obj_arg input, uint32_t outer, uint32_t n, uint32_t inner, uint32_t width,
+    uint8_t reverse)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_reduce_tree,
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner, b_lean_obj_arg code,
+    uint32_t length, uint32_t depth)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_reduce_grid,
+    b_lean_obj_arg input, uint32_t outer, uint32_t extent, uint32_t inner, uint32_t levels,
+    uint64_t blocks)
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_concat_axis,
+    b_lean_obj_arg parts, b_lean_obj_arg extents, uint32_t outer, uint32_t inner)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_gather_outer,
     b_lean_obj_arg XObj, uint32_t count, b_lean_obj_arg BaseObj, b_lean_obj_arg RestObj)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_scatter_add_outer,
@@ -348,7 +378,7 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_batch_norm_rescaled,
     uint32_t inner, uint8_t negative)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_batch_norm_halved,
     b_lean_obj_arg xHatObj, b_lean_obj_arg xObj, b_lean_obj_arg meanObj,
-    b_lean_obj_arg denominatorObj)
+    b_lean_obj_arg denominatorObj, uint32_t inner)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_rescaled_moments,
     b_lean_obj_arg xObj, b_lean_obj_arg meanObj, b_lean_obj_arg varianceObj, uint64_t rows,
     uint64_t cols)
@@ -358,6 +388,9 @@ TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_min_bwd,
     b_lean_obj_arg AObj, b_lean_obj_arg BObj, b_lean_obj_arg GObj, uint32_t need)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_mean_updates,
     b_lean_obj_arg MeansObj, b_lean_obj_arg SamplesObj, double weight)
+// A pointwise formula of `pointwise_kernels.h` by its name, on buffers and constants.
+TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_pointwise,
+    b_lean_obj_arg NameObj, b_lean_obj_arg InputsObj, b_lean_obj_arg ConstantsObj)
 TORCHLEAN_ABI_PURE(lean_obj_res, torchlean_cuda_buffer_adam_step,
     b_lean_obj_arg ParametersObj, b_lean_obj_arg GradientObj, b_lean_obj_arg FirstMomentObj,
     b_lean_obj_arg SecondMomentObj, double beta1, double oneMinusBeta1, double beta2,

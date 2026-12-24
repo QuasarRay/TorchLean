@@ -20,15 +20,20 @@ records its own spans: the step, its phases (`forward`, `backward`, `update`, an
 `upload`, `gradient` and `readLoss`) and one span per operator. On CUDA the step and phase spans
 also measure device time, from timed marks on torch's stream (`Profiler.DeviceTiming.events`),
 and carry the counts of native work; the table shows them in its device columns and the trace on a
-track per device. Every saved capture prints its table; with `--out DIR` its trace and summary go
+track per device. With `--kernels` the device's tracer records the kernels, copies, waits and
+graph launches each span queued, and the allocator's deltas of every operator
+(`Profiler.Config.kernels`, `Profiler.Config.nodeMemory`). Every saved capture prints its table,
+and with `--kernels` what the device did; with `--out DIR` its trace, timeline and summary go
 into `DIR`.
 
 Run:
 
 - `scripts/lake.sh exe torchlean profile_train`
 - `scripts/lake.sh exe torchlean profile_train --steps 20 --out profile/mlp --device cuda`
+- `scripts/lake.sh -Kcuda=true exe torchlean profile_train --device cuda --kernels --out profile/k`
 
-Then open `profile/mlp/trace-0.json` in Perfetto, or compare two runs with
+Then open `profile/mlp/trace-0.json` in Perfetto or `profile/mlp/timeline-0.svg` in a browser, or
+compare two runs with
 `scripts/lake.sh exe torchlean profile compare base/summary-0.json profile/mlp/summary-0.json`.
 -/
 
@@ -36,6 +41,7 @@ Then open `profile/mlp/trace-0.json` in Perfetto, or compare two runs with
 
 namespace TorchLeanExamples.Profiler.Train
 open TorchLean
+open TorchLean.Options.Words
 
 /-- Command name used in diagnostics and by the top-level example runner. -/
 def exeName : String := "profile_train"
@@ -52,12 +58,15 @@ def usage : String :=
     [ "Profile a training loop of the quickstart MLP"
     , ""
     , "Usage:"
-    , "  scripts/lake.sh exe torchlean profile_train [--steps N] [--out DIR]"
-    , "    [--arithmetic native|ieee] [--device cpu|cuda] [--show-backend]"
+    , "  scripts/lake.sh exe torchlean profile_train [--steps N] [--out DIR] [--kernels]"
+    , "    [--arithmetic native|ieee] [--device cpu|cuda|libtorch] [--show-backend]"
+    , ""
+    , "--kernels records the device's kernels, copies and waits per span (CUDA builds)"
     ]
 
-/-- Entry point: parse `--steps` (default 10), `--out` and the runtime flags, train for that many
-batch steps under the profiler and print the table of every saved capture. -/
+/-- Entry point: parse `--steps` (default 10), `--out`, `--kernels` and the runtime flags, train
+for that many batch steps under the profiler and print the table of every saved capture, and with
+`--kernels` what the device did. -/
 def main (args : List String) : IO Unit := do
   let args := CLI.dropDashDash args
   if CLI.isHelpRequested args then
@@ -65,19 +74,22 @@ def main (args : List String) : IO Unit := do
     return
   let (steps, args) ← CLI.orThrow exeName <| CLI.takePositiveNatFlag args exeName "steps" 10
   let (out, args) ← CLI.orThrow exeName <| CLI.takeFlagValue? args "out"
+  let (kernels, args) ← CLI.orThrow exeName <| CLI.takeBoolFlag args "kernels"
   let runtime ← Trainer.RunConfig.parseCommandLine exeName args
   let trainer := Trainer.create Quickstart.MLP.model
-    { runtime with objective := .mse, optimizer := optim.adam { lr := 0.03 } }
+    { runtime with objective := mse, optimizer := optim.adam { lr := 0.03 } }
   let session ← trainer.open
   let config : Profiler.Config :=
     { schedule := some { wait := 1, warmup := 1, active := 3 }
-      output? := out.map System.FilePath.mk }
+      output? := out.map System.FilePath.mk, kernels, nodeMemory := kernels }
   let ((), reports) ← Profiler.run config do
     for _ in [0:steps] do
-      Profiler.scope { kind := .user, name := "iteration" } (session.step samples (batch := true))
+      Profiler.scope { kind := user, name := "iteration" }
+        (session.step samples (batch := true))
       Profiler.step
   for report in reports do
     IO.println (report.table (limit := 12))
+    if kernels then IO.println report.attribution
   let heldout : Tensor Float [2] := [0.25, -0.75]
   let loss ← session.loss { input := heldout, target := Quickstart.MLP.target heldout }
   IO.println s!"held-out loss after {steps} steps: {loss}"

@@ -39,6 +39,7 @@ CSV, pass `--csv PATH` with a header row and the same eight columns, seven featu
 
 namespace TorchLeanExamples.Models.Supervised.MLP
 open TorchLean
+open TorchLean.Options.Words
 open TorchLeanExamples.Models.TrainCommand
 
 /-- CLI subcommand name used in terminal banners and error messages. -/
@@ -80,7 +81,7 @@ def train (runtime : Session.Config) (flags : Options.Training Options.CSV) :
     Trainer.create (model batch) <|
       { runtime with
           optimizer := optim.adam { lr := flags.training.lr }
-          objective := .mse }
+          objective := mse }
   let trained ← trainer.train
     (RealData.autoMPG flags.data.path batch runtime.seed)
     (flags.training.toTrainOptions

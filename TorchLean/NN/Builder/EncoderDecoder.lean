@@ -260,7 +260,7 @@ Example:
 -- 6 + 5 rows, and the first 6 come out unchanged.
 def layer : nn.Builder (nn.Sequential [4, 6 + 5, 16] [4, 6 + 5, 16]) :=
   nn.transformerDecoderLayer
-    { headCount := 2, headWidth := 8, feedForwardWidth := 32, activation := .relu }
+    { headCount := 2, headWidth := 8, feedForwardWidth := 32, activation := Op.relu }
     (sourceLength := 6) (targetLength := 5) (modelWidth := 16) (batchShape := [4])
 ```
 -/
@@ -349,7 +349,7 @@ Example:
 ```lean
 -- Copy 6 tokens of a vocabulary of 10 (one-hot rows), with one encoder and one decoder layer.
 def config : nn.TransformerEncoderLayer.Config :=
-  { headCount := 2, headWidth := 8, feedForwardWidth := 32, activation := .relu }
+  { headCount := 2, headWidth := 8, feedForwardWidth := 32, activation := Op.relu }
 
 def model : nn.Builder (nn.Sequential [4, 6 + 6, 10] [4, 6, 10]) := do
   let sourceEmbedding ← nn.linear 10 16 (batchShape := [4, 6])

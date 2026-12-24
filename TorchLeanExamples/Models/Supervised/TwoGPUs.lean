@@ -31,12 +31,13 @@ With fewer than two devices the example says so and stops.
 
 namespace TorchLeanExamples.Models.Supervised.TwoGPUs
 open TorchLean
+open TorchLean.Options.Words
 
 open TorchLean.LibTorch
 
 /-- A two-layer network `2 -> 16 -> 1`. -/
 def mlp : nn.Builder (nn.Sequential [2] [1]) :=
-  nn.Sequential![nn.linear 2 16, nn.op .tanh, nn.linear 16 1]
+  nn.Sequential![nn.linear 2 16, nn.op Op.tanh, nn.linear 16 1]
 
 /-- Point `k < 529` of the `23 × 23` grid of `[-1, 1]²` with spacing `1 / 11`, row by row, with
 the target `sin x₀ · x₁`. Its coordinates sum to an even multiple of `1 / 11` exactly when `k` is
@@ -64,9 +65,11 @@ def main (_ : List String) : IO Unit := do
   let first ← currentDevice
   let second : UInt32 := if first == 0 then 1 else 0
   let network := nn.build 1 mlp
-  let options : Session.Config := { backend := .maintained .cuda }
-  let training ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
-  let evaluation ← Trainer.Runner.instantiate (indices := none) network .mse options (α := Float)
+  let options : Session.Config := { backend := cuda }
+  let training ← Trainer.Runner.instantiate (indices := none) network autograd.Model.Loss.mse
+    options (α := Float)
+  let evaluation ← Trainer.Runner.instantiate (indices := none) network autograd.Model.Loss.mse
+    options (α := Float)
   let parameters {α : Type} [TorchLean.Storage α] [Context α]
       (runner : Trainer.Runner α (indices := none) network) :=
     ScalarTrainer.state (Trainer.Runner.objectiveModule runner)
@@ -78,7 +81,7 @@ def main (_ : List String) : IO Unit := do
     let task ← IO.asTask (prio := .dedicated) <| withDevice second do
       let mut total := 0.0
       for sample in heldout do
-        total := total + (← evaluation.loss sample (mode := .eval))
+        total := total + (← evaluation.loss sample (mode := eval))
       pure (total / heldout.size.toFloat)
     -- Training goes on here while the snapshot is evaluated there.
     let mut loss := 0.0

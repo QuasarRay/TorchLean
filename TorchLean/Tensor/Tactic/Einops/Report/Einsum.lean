@@ -5,25 +5,14 @@ Authors: TorchLean Team
 -/
 module
 
-public meta import TorchLean.Tensor.Einops.Elab.Kernel.Analysis
-public meta import TorchLean.Tensor.Einops.Elab.Output.Planning
-public import TorchLean.Tensor.Einops.Elab.Output.Parallel
-public meta import TorchLean.Tensor.Einops.Elab.Einsum.Planning
 public meta import TorchLean.Tensor.Tactic.Einops.Report.Decode
-public import TorchLean.Tensor.Einops.Elab.Kernel.Analysis
-public import TorchLean.Tensor.Einops.Elab.Output.Planning
-public import TorchLean.Tensor.Einops.Elab.Einsum.Planning
 public import TorchLean.Tensor.Tactic.Einops.Report.Decode
 
 /-!
 # Einsum reports
 
-The `einops?` report for a concrete `einsum` certificate: checked axes, contraction work,
-generated loops and the correctness chain.
-
-The optimization descriptions are reconstructed from the current shapes, scalar instances and
-planning policies, without reading the supplied kernel body or recording which optimizations its
-elaborator selected.
+The `einops?` report for a concrete `einsum` certificate: the checked axes and lengths, the
+obligations the certificate discharges, and the stages of the einsum on the operator table.
 -/
 
 public meta section
@@ -33,11 +22,11 @@ namespace TorchLean.Einops.Report
 open Lean Lean.Elab Tactic Meta
 
 /--
-Decode a concrete einsum certificate into its axis analysis, semantic stages,
-generated loops, and correctness chain.
+Decode a concrete einsum certificate into its axis analysis, its obligations and the stages of its
+program on the operator table, whose correctness theorem is `correctnessTheorem`.
 -/
 def concreteEinsum
-    (checked scalarType : Expr) (correctnessTheorem : String) :
+    (checked scalarType : Expr) (correctnessTheorem denotation : String) :
     MetaM (Option String) := do
   let checked ← whnfAll checked
   let some checkedFields :=
@@ -61,21 +50,11 @@ def concreteEinsum
       decodeExprList inputAxesExpression fun axes =>
         decodeExprList axes decodeEinsumAxis
     | return none
-  let some inputAxisValues ←
-      decodeExprList inputAxesExpression fun axes =>
-        decodeExprList axes decodeEinsumAxisValue
-    | return none
   let some outputAxes ←
       decodeExprList outputAxesExpression decodeEinsumAxis
     | return none
-  let some outputAxisValues ←
-      decodeExprList outputAxesExpression decodeEinsumAxisValue
-    | return none
   let some globalAxes ←
       decodeExprList globalAxesExpression decodeEinsumAxis
-    | return none
-  let some globalAxisValues ←
-      decodeExprList globalAxesExpression decodeEinsumAxisValue
     | return none
   let some outputShape ← decodeNatList outputShapeExpression
     | return none
@@ -95,8 +74,6 @@ def concreteEinsum
   let some globalShape := axisShape? globalAxes lengths
     | return none
   let contractedAxes := axesNotIn globalAxes outputAxes
-  let contractedAxisValues :=
-    globalAxisValues.filter fun axis => !outputAxisValues.contains axis
   let some contractedShape := axisShape? contractedAxes lengths
     | return none
   let operandLines :=
@@ -158,209 +135,42 @@ def concreteEinsum
         supplied by an input operand.",
      s!"Output derivation: {formatAxes outputAxes} has exact physical shape \
         {outputShape}."]
-  let canonicalAxes := outputAxes ++ contractedAxes
-  let logicalStages :=
-    [s!"Tensor.pull: align every operand with global axes \
-        {formatAxes globalAxes} and shape {globalShape}.",
-     "Tensor.zipWith: multiply aligned operand values in source order.",
-     s!"Tensor.reindex: place output axes before contracted axes, changing \
-        {formatAxes globalAxes} to {formatAxes canonicalAxes}.",
-     s!"Tensor.push: sum each fiber over {formatAxes contractedAxes}, \
-        producing output shape {outputShape}."]
-  let contractionLoop :=
+  let repeatedOperands :=
+    inputAxes.zipIdx.filterMap fun (axes, index) =>
+      if (repeatedAxes axes).isEmpty then none else some index
+  let operandStage :=
+    if repeatedOperands.isEmpty then
+      "Read each operand at its own labels in the order of the global labels: Tensor.broadcast \
+        of its axes of extent one and Tensor.permute, each left out when it moves nothing."
+    else
+      s!"Read each operand at its own labels in the order of the global labels: Tensor.gather \
+        of the diagonal of operands {repeatedOperands}, and for the others Tensor.broadcast of \
+        their axes of extent one and Tensor.permute, each left out when it moves nothing."
+  let stages :=
     if contractedAxes.isEmpty then
-      "Use the single empty contraction coordinate; no reduction loop remains."
+      [operandStage,
+       "Tensor.broadcast and the elementwise product Op.mul: the operands multiplied in source \
+          order from one.",
+       s!"Tensor.permute: into the output order {formatAxes outputAxes}."]
     else
-      s!"Traverse contraction shape {contractedShape} on axes \
-        {formatAxes contractedAxes}; concrete portable bounds use native \
-        USize counters, while symbolic or oversized bounds retain Fin.foldl."
-  let outputEntries := outputShape.prod
-  let contractionEntries := contractedShape.prod
-  let contractionTerms := outputEntries * contractionEntries
-  let operandReads := contractionTerms * inputShapes.length
-  let multiplications :=
-    contractionTerms * (inputShapes.length - 1)
-  let additions := if contractedAxes.isEmpty then 0 else contractionTerms
-  let factorBounds? ←
-    Elab.einsumFactorBounds? scalarType inputAxisValues
-      (inputShapes.map fun shape => shape.map mkNatLit) outputAxisValues contractedAxisValues
-  let factored := factorBounds?.isSome
-  let (prefixCount, suffixCount) :=
-    match factorBounds? with
-    | some (middleStart, middleStop) => (middleStart, inputShapes.length - middleStop)
-    | none => (0, 0)
-  let addCommMonoidType ← mkAppM ``AddCommMonoid #[scalarType]
-  let hasAddCommMonoid ←
-    match ← trySynthInstance addCommMonoidType with
-    | .some _ => pure true
-    | _ => pure false
-  let plannedAxisValues :=
-    if hasAddCommMonoid then
-      Elab.contractionAxisOrder
-        inputAxisValues inputShapes contractedAxisValues
-    else
-      contractedAxisValues
-  let contractionPlanned :=
-    plannedAxisValues != contractedAxisValues
-  let some plannedAxes :=
-      plannedAxisValues.mapM fun axis => (globalAxisValues.zip globalAxes).lookup axis
-    | return none
-  let planningLoop :=
-    if contractionPlanned then
-      [s!"Traverse contracted axes in planned order \
-          {formatAxes plannedAxes} instead of source order \
-          {formatAxes contractedAxes}. A lawful AddCommMonoid \
-          certificate permits the coordinate-sum permutation."]
-    else if 2 ≤ contractedAxisValues.length && !hasAddCommMonoid then
-      [s!"Retain source contraction order \
-          {formatAxes contractedAxes}, since the scalar type supplies \
-          no lawful AddCommMonoid certificate for reassociation."]
-    else
-      []
-  let scalarReadsPerTerm :=
-    if factored then
-      inputShapes.length - prefixCount - suffixCount
-    else
-      inputShapes.length
-  let outputTileWidth? :=
-    match outputShape.getLast? with
-    | some outputLength =>
-        Elab.einsumOutputTileWidth?
-          outputLength (some contractionEntries) scalarReadsPerTerm
-    | none => none
-  let outputBlockingLoop :=
-    match outputShape.getLast?, outputTileWidth? with
-    | some outputLength, some tileWidth =>
-        let completeBlocks := outputLength / tileWidth
-        let tail := outputLength % tileWidth
-        [s!"Evaluate the final output axis as {completeBlocks} contiguous \
-            {tileWidth}-lane blocks plus a {tail}-entry tail. Lanes share \
-            contraction-coordinate work while each scalar fold keeps its \
-            original order."]
-    | _, _ => []
-  let outputTaskCount :=
-    Elab.einsumOutputTaskCount
-      outputShape contractionEntries
-  let parallelOutput := 1 < outputTaskCount
-  let resultBuffers :=
-    if parallelOutput then
-      s!"Result storage: {outputTaskCount} ordered chunk arrays; chunk 0 \
-        reserves final capacity."
-    else
-      "Result buffers: 1."
-  let factorizationLoop :=
-    if factored then
-      [s!"Use semiring distributivity to move {prefixCount} source-prefix and \
-          {suffixCount} source-suffix contraction-invariant operands outside \
-          each inner sum without permuting operand order."]
-    else
-      []
-  let outputLoop :=
-    if parallelOutput then
-      s!"Partition outer output axis of length {outputShape.headD 0} into \
-        {outputTaskCount} balanced ranges. Run chunk 0 on the calling thread \
-        and {outputTaskCount - 1} with Task.spawn, then append in row-major \
-        order."
-    else
-      s!"Traverse output shape {outputShape} on axes \
-        {formatAxes outputAxes} with nested row-major loops; concrete \
-        portable axes use native USize counters, while symbolic or oversized \
-        axes retain Fin.foldl. Each completed scalar is pushed into one \
-        preallocated output buffer."
-  let multiplicationEstimate :=
-    if factored then
-      let middleCount :=
-        inputShapes.length - prefixCount - suffixCount
-      let generatedMultiplications :=
-        outputEntries *
-          (contractionEntries * (middleCount - 1) +
-            prefixCount + suffixCount)
-      s!"Scalar multiplications after semiring factorization: \
-        {generatedMultiplications} (unfactored source products: \
-        {multiplications})."
-    else
-      s!"Ordered scalar multiplications: {multiplications} \
-        (operand count minus one per term; the identity seed is eliminated)."
-  let workEstimate :=
-    [s!"Output entries: {outputEntries}.",
-     s!"Contraction terms per output: {contractionEntries}.",
-     s!"Total contraction terms: {contractionTerms}.",
-     s!"Operand scalar reads before factorization: {operandReads}.",
-     multiplicationEstimate,
-     s!"Additive accumulator steps: {additions}.",
-     s!"Output writes: {outputEntries}.",
-     resultBuffers,
-     "Materialized aligned, broadcast, product, and contraction tensors: 0."]
-  let generatedLoops :=
-    [outputLoop] ++
-    outputBlockingLoop ++
-    planningLoop ++
-    [contractionLoop] ++
-    factorizationLoop ++
-    [
-     "Decode row-major output and contraction coordinates once, then reuse \
-        hoisted strides and index bases for each operand read.",
-     if contractedAxes.isEmpty then
-       "Multiply the operand scalars in source order and store the product \
-          directly as the output entry; nothing is added, and no broadcast, \
-          product, or contraction tensor is materialized."
-     else
-       "Multiply the operand scalars and accumulate directly into the current \
-          output entry; no broadcast, product, or contraction tensor is \
-          materialized."]
-  let parallelCorrectness :=
-    if parallelOutput then
-      ["The chunk assembly theorem proves equality with sequential Array.ofFn; \
-          scalar contraction order is unchanged."]
-    else
-      []
-  let planningCorrectness :=
-    if contractionPlanned then
-      ["Lowering.foldl_add_permute_of_eq proves that the planned \
-          coordinate traversal equals the checked source-order sum."]
-    else
-      []
-  let blockingCorrectness :=
-    if outputTileWidth?.isSome then
-      ["The arbitrary-width tile semantics and concrete lane refinement \
-          identify each output block with the same row-major scalar results; \
-          no scalar contraction is reordered."]
-    else
-      []
+      [operandStage,
+       "Tensor.broadcast and the elementwise product Op.mul: the operands before the last \
+          multiplied in source order from one.",
+       s!"Tensor.contract: that product with the last operand over {formatAxes contractedAxes} \
+          of shape {contractedShape}, in the left fold.",
+       s!"Tensor.permute: into the output order {formatAxes outputAxes}."]
   return some <| String.intercalate "\n" <|
     ["einsum"] ++
       typeCheckSection typeEntries ++
       operandLines ++
-    [s!"  Output: shape {outputShape}, axes \
-        {formatAxes outputAxes}",
-     s!"  Contracted axes: {formatAxes contractedAxes}, shape \
-        {contractedShape}",
-     s!"  Global logical axes: {formatAxes globalAxes}, shape \
-        {globalShape}",
-     s!"  Inferred lengths: \
-        {String.intercalate ", " lengthDescriptions}",
+    [s!"  Output: shape {outputShape}, axes {formatAxes outputAxes}",
+     s!"  Contracted axes: {formatAxes contractedAxes}, shape {contractedShape}",
+     s!"  Global logical axes: {formatAxes globalAxes}, shape {globalShape}",
+     s!"  Inferred lengths: {String.intercalate ", " lengthDescriptions}",
      s!"  Repeated-label diagonals: {diagonalSummary}",
      s!"  Singleton broadcasts: {broadcastSummary}"] ++
       formatSection "Discharged obligations" obligations ++
-      ["  Verified logical stages:"] ++
-      numberedStageLines 1 logicalStages ++
-      ["  Generated execution strategy:"] ++
-      numberedStageLines 1 generatedLoops ++
-      formatSection "Shape-derived work estimate" workEstimate ++
-      formatSection "Correctness"
-        [s!"{Report.relativeName ``Einsum} certifies ranks, axis sources, repeated \
-            dimensions, broadcasting, global lengths, and output shape.",
-         "Native loop theorems identify every USize traversal with \
-            Fin.foldl; the row-major output theorem identifies the completed \
-            buffer with Array.ofFn."] ++
-        planningCorrectness ++
-        blockingCorrectness ++
-        parallelCorrectness ++
-        [
-         s!"{correctnessTheorem} identifies the executable kernel with \
-            Semantics.denoteEinsum.",
-         "Proven result: the executable tensor equals the independent einsum \
-            denotation."] ++
-      performanceFooter
+      stageSection stages ++
+      correctnessSection correctnessTheorem denotation
 
 end TorchLean.Einops.Report

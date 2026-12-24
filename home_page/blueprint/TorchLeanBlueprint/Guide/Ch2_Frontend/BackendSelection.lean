@@ -13,7 +13,7 @@ import TorchLean.CUDA.LibTorch.Controls
 import TorchLean.NN.IR.CustomRule
 import TorchLean.NN.IR.Tangent
 import TorchLean.NN.IR.Program
-import TorchLean.Verify.RuntimeApprox.OnlineSoftmax
+import TorchLean.Verify.Roundoff.OnlineSoftmax.Configured
 import TorchLean.NN.Attention.CausalMask
 import TorchLeanBlueprint.Bib
 import TorchLeanBlueprint.Roles
@@ -24,7 +24,8 @@ import TorchLean.Tensor.Op.Pointwise.Real
 
 open Verso.Genre Manual
 open Verso.Genre.Manual.InlineLean
-open TorchLean Backend.Device
+open TorchLean
+open TorchLean.Options.Words
 open Backend Contract
 open Lean.Elab.Tactic.GuardMsgs.WhitespaceMode (lax)
 
@@ -77,7 +78,7 @@ Each device has a maintained profile:
 -- Inspect maintained policy defaults without probing a
 -- device or launching a kernel.
 #eval do
-  for d in [Device.cpu, .cuda] do
+  for d in [Device.cpu, cuda] do
     let profile := Profile.maintainedForDevice d
     IO.println s!"{d.cliName}: {profile.name}"
 ```
@@ -87,7 +88,7 @@ cuda: libtorch_cuda
 ```
 
 A run that needs other implementations or evidence supplies a complete profile instead
-(`backend := .supplied profile`) and runs on the device that profile's policy names.
+(`backend := profile`) and runs on the device that profile's policy names.
 
 The two lines name maintained profiles; they are not the results of hardware probes. The CPU
 default uses checked assurance. The GPU default admits the explicitly recorded LibTorch trust
@@ -202,19 +203,20 @@ descriptor disagree with its assigned obligation:
 -- mask.
 def bsAttend :=
   Op.attentionFromScores (batch := []) (rows := 3)
-    (keys := 3) (width := 2) .unmasked
+    (keys := 3) (width := 2) unmasked
 
 def bsPortable : KernelCapsule :=
-  (Reference.contract bsAttend).capsule .reference .cpu
+  (Reference.contract bsAttend).capsule
+    Backend.Provider.reference cpu
     bsAttend
 
 def bsMisfiled : KernelCapsule :=
   { bsPortable with
     name := "demo.misfiled"
     shapeContract :=
-      Descriptor.tested
-        (.valueRefinement bsPortable.op)
-        "value test filed as shape evidence" "demo suite" }
+      { claim := .valueRefinement bsPortable.op
+        summary := "value test filed as shape evidence"
+        evidence := .testSuite "demo suite" } }
 
 #eval (bsPortable.isContractAligned,
   bsMisfiled.isContractAligned)
@@ -261,7 +263,7 @@ the classification against the caller's policy and doesn't verify the kernel.
 `NumericalPolicy` has one field, `reduction : ReductionPolicy`, whose values are `fixed order` and
 `fixedOrExact order` for a `Tensor.ReduceOrder`, `implementationDefined`, and `notApplicable`.
 Among the portable capsules, the matrix product records its own order, by default the left fold of
-the tensor semantics (`fixed .leftFold`), and the scaled matrix product records
+the tensor semantics (`fixed leftFold`), and the scaled matrix product records
 `fixedOrExact order`: its own order unless its checked arithmetic selects exact replay. Every
 LibTorch GPU capsule of a reduction or accumulation records an implementation-defined reduction,
 so a fixed-left range trace can't be reused for an ATen schedule merely because both capsules
@@ -338,8 +340,8 @@ kernels plan on the CPU too:
 
 ```lean (name := bsGap)
 -- A scan along the first axis of [5, 2] and a real FFT of
--- length 8. Both have rules, so the reference table has a
--- capsule for each.
+-- length 8. The scan runs its rule from the reference
+-- table, and the FFT runs the host's fast transform.
 #eval do
   let ops : List (Σ ins outs, Op ins outs) :=
     [⟨_, _, Op.selectiveScan (s := [5, 2])
@@ -353,12 +355,14 @@ kernels plan on the CPU too:
 ```
 ```leanOutput bsGap
 #[reference.selectiveScan]
-#[reference.rfft]
+#[host.rfft]
 ```
 
-The LibTorch table offers native capsules for `selectiveScan` and `rfft`, and the reference table
-offers one for every operator with a rule in `Op.rule?` except `detach`, so the CPU profile plans
-both, and its tape runs each operator's rule.
+The LibTorch table offers native capsules for `selectiveScan` and `rfft`. On the CPU the reference
+table offers one for every operator with a rule in `Op.rule?` except `detach`, and the tape runs
+that rule. The profile prefers the host table's capsules for `rfft` and `irfft`, which compute the
+transform in `O(n log n)` operations and round each output once, where the rule multiplies by the
+dense matrix. Their results are not bit-equal to the rule's, and the rule stays the specification.
 
 The `reference.matmul` and `reference.relu` rows show how to read a successful plan: the name
 identifies the implementation family, the provider identifies its owner, and the value-evidence line
@@ -410,10 +414,10 @@ TorchLean's specification of FlashAttention is the online schedule of
     query.scaledDotProductAttention key value scale mask weights
 ```
 
-With `schedule := .online blocks`, `Tensor.scaledDotProductAttention` folds the blocks of each
-score row from a running maximum, keeping a normalizer and a weighted sum that are rescaled whenever
-a block raises the maximum, and divides them at the end. The theorem says that over the reals the
-result is two-pass attention for every block partition, mask and multiplier
+With `schedule := online blocks`, `Tensor.scaledDotProductAttention` folds the
+blocks of each score row from a running maximum, keeping a normalizer and a weighted sum that are
+rescaled whenever a block raises the maximum, and divides them at the end. The theorem says that
+over the reals the result is two-pass attention for every block partition, mask and multiplier
 {Informal.citep flashattention2022}[], so the tile sizes don't change the denotation. This is what
 justifies a semantic graph rewrite, and it is the statement a fused implementation can be asked to
 refine. `Softmax.Online.onlineAverage_error` bounds the rounding error of the one-query iterator,
@@ -431,7 +435,7 @@ and no memory-traffic model is defined. The axiom audit of the theorem gives:
 ```
 
 The audit lists the three standard Lean axioms and no `sorryAx`. The theorem is in
-{src "TorchLean/Verify/RuntimeApprox/OnlineSoftmax/Real.lean"}[`OnlineSoftmax/Real.lean`].
+{src "TorchLean/Verify/Roundoff/OnlineSoftmax/Real.lean"}[`OnlineSoftmax/Real.lean`].
 
 The theorem is about a Lean specification over the reals and doesn't compare CPU and GPU
 arithmetic. The LibTorch attention capsule records the runtime guards, regression tests and
@@ -647,7 +651,7 @@ diagnostic plan, not a new provider or an executable selection:
 ```lean (name := bsCheck)
 -- Change one evidence field, then hold the plan fixed.
 #eval do
-  let cuda := LibTorch.implementation
+  let cuda := LibTorch.implementation .cuda
   let some base := cuda.capsule? bsMatmul
     | IO.println "no CUDA capsule"
   let cap : KernelCapsule :=
@@ -730,19 +734,20 @@ and the device is an ordinary argument:
 -- Changing the device does not alter the builder's input
 -- and output shapes.
 def bsModel : nn.Builder (nn.Sequential [4] [1]) :=
-  nn.Sequential![nn.linear 4 8, nn.op .relu, nn.linear 8 1]
+  nn.Sequential![
+    nn.linear 4 8, nn.op Op.relu, nn.linear 8 1]
 
 def bsTrainer (device : Backend.Device) :=
   Trainer.create bsModel
-    { objective := .mse
+    { objective := mse
       optimizer := optim.adam { lr := 0.01 }
-      backend := .maintained device }
+      backend := device }
 
 #check bsTrainer cuda
 ```
 ```leanOutput bsRuntime (whitespace := lax)
-bsTrainer cuda : Trainer [4] [1]
-  { backend := Selection.maintained cuda,
+bsTrainer Device.cuda : Trainer [4] [1]
+  { backend := Selection.maintained Device.cuda,
     optimizer := optim.adam { lr := 1e-2 },
     objective := autograd.Model.Loss.mse }.target
 ```
@@ -756,7 +761,7 @@ it can't change which inputs the model accepts. The same holds for a bare runtim
 ```lean (name := bsConfig)
 -- Reading a configuration's device performs no runtime
 -- compatibility check.
-#eval ({ backend := .maintained cuda :
+#eval ({ backend := cuda :
     Session.Config }).device.cliName
 ```
 ```leanOutput bsConfig

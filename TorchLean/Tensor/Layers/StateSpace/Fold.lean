@@ -28,7 +28,7 @@ Each entry past the last step is zero. `TorchLean/NN/Op/Scan.lean` identifies th
 the recursion `StateSpace.stateAt` through the first, at every scalar, and the adjoint states
 through `scanAdjoints_getD_succ`, and the roundoff analysis expresses every entry of the scan
 through these folds
-(`TorchLean/Verify/RuntimeApprox/Roundoff/Rules/Scan.lean`).
+(`TorchLean/Verify/Roundoff/Analysis/Rules/Scan.lean`).
 -/
 
 public section

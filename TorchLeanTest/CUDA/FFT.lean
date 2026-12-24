@@ -6,17 +6,20 @@ Authors: TorchLean Team
 
 module
 
+public import TorchLean.NN.LibTorch.BatchStep
 public import TorchLean.NN.Functional.Spectral
 public import TorchLean.NN.Session.Optimizer
 public import TorchLean.NN.ScalarTrainer.EagerOps
+public import TorchLean.CUDA.LibTorch.Replay
 public import TorchLeanTest.Harness.CUDA
+public import TorchLeanTest.Harness.Runtime
 
 /-!
 # Real FFT buffers on CUDA
 
 Low-level coverage of the packed real FFT buffer primitives:
 
-- `Buffer.rfftPacked`: `(batch, n)` real float32 rows to `(batch, n/2+1, 2)`,
+- `Buffer.rfftPacked`: `(batch, n)` real binary32 rows to `(batch, n/2+1, 2)`,
 - `Buffer.irfftPacked`: packed half-spectrum back to normalized real rows, or with
   `normalized := false` to rows `n` times those,
 - `Buffer.rfftPackedBackward`: the adjoint of the real transform, at both ends of the binary32
@@ -26,6 +29,7 @@ The CUDA backend calls ATen's `aten::fft_rfft` and, for the inverse, `aten::_fft
 operator inside `fft_irfft`. The spectral convolution checks run the public Lean composition,
 compare its values and pullbacks with the dense reference on both devices, and check the pullbacks
 against finite differences on odd and even grids, with two channels and with no retained modes.
+Both transforms replay inside a region of `LibTorch.Replay` with the eager words (`runReplay`).
 -/
 
 @[expose] public section
@@ -58,8 +62,10 @@ def perturbArray (xs : Array Float) (i : Nat) (delta : Float) : Array Float :=
 the seed `dY` to the input and both weight parts when `backward` is set. On CUDA the tape must hold
 one `rfft` and one `irfft` node on the automatic path and none on another. -/
 def evaluateSpectralConv (grid width modes : Nat) (x wRe wIm dY : Array Float)
-    (device : Backend.Device := .cuda) (path : nn.functional.SpectralPath := .automatic)
-    (backward : Bool := true) : IO (FloatArray × FloatArray × FloatArray × FloatArray) := do
+    (device : IO Backend.Device := Harness.Runtime.device)
+    (path : nn.functional.SpectralPath := .automatic) (backward : Bool := true) :
+    IO (FloatArray × FloatArray × FloatArray × FloatArray) := do
+  let device ← device
   if valid : 0 < grid ∧ 0 < width ∧ modes ≤ grid / 2 + 1 then
     unless x.size == grid * width && dY.size == grid * width &&
         wRe.size == modes * width * width && wIm.size == modes * width * width do
@@ -77,7 +83,7 @@ def evaluateSpectralConv (grid width modes : Nat) (x wRe wIm dY : Array Float)
       let outputRef ← (nn.functional.spectralConv (α := Float) (m := SessionM Float)
         valid.1 valid.2.1 valid.2.2 xRef realRef imagRef path) session
       let output := FloatArray.mk ((← session.getValue outputRef).to (Array Float))
-      if device == .cuda then
+      if device != .cpu then
         let tape ← session.cudaTape
         let forwardCount := (tape.nodes.filter fun node => node.name == some "rfft").size
         let inverseCount := (tape.nodes.filter fun node => node.name == some "irfft").size
@@ -162,7 +168,7 @@ def runSpectralConvIdentity : IO Unit := do
   IO.println "== spectral convolution identity/full-spectrum check =="
 
   -- With every RFFT bin retained and identity channel weights, the spectral convolution is
-  -- `irfft(rfft(x))`, which returns the input up to float32 and cuFFT roundoff.
+  -- `irfft(rfft(x))`, which returns the input up to binary32 and cuFFT roundoff.
   let x := #[
     0.25, -0.50,
     1.00, 0.75,
@@ -223,9 +229,9 @@ def checkSpectralConvFiniteDiff (grid width modes : Nat)
     throw <| IO.userError "spectral composition retained tensor payloads after session reset"
   unless dX.size == x.size && dWRe.size == wRe.size && dWIm.size == wIm.size do
     throw <| IO.userError "spectral backward returned incorrect gradient sizes"
-  for device in [Backend.Device.cpu, Backend.Device.cuda] do
+  for device in [Backend.Device.cpu, (← Harness.Runtime.device)] do
     let (expected, refDX, refDWRe, refDWIm) ←
-      evaluateSpectralConv grid width modes x wRe wIm dY device .denseReference
+      evaluateSpectralConv grid width modes x wRe wIm dY (pure device) .denseReference
     assertFloatArrayApprox "spectral forward dense parity" actual expected (tol := 3e-4)
     assertFloatArrayApprox "spectral dX dense parity" dX refDX (tol := 3e-4)
     assertFloatArrayApprox "spectral dWRe dense parity" dWRe refDWRe (tol := 3e-4)
@@ -264,11 +270,45 @@ def runSpectralConvFiniteDiff : IO Unit := do
       (values (grid * 2) 1) (values (modes * 4) 3) (values (modes * 4) 5)
       (values (grid * 2) 9)
 
+/-- The binary64 words of a buffer. -/
+def words (b : Buffer) : IO (Array UInt64) := do
+  pure ((← Buffer.toFloatArrayIO b).data.map (·.toBits))
+
+/-- `Buffer.rfftPacked` and then `Buffer.irfftPacked`, normalized and not, of rows of lengths 8 and
+5, in a region of one `LibTorch.Replay` at each of five steps on new rows uploaded before it: the
+regions after the first replay, none diverges, and every result has the words of the same calls
+run eagerly. -/
+def runReplay : IO Unit := do
+  IO.println "== rfft1d/irfft1d packed replay =="
+  let replay ← Replay.new
+  for step in [0:5] do
+    let rows := FloatArray.mk <| (Array.range 26).map fun i =>
+      Float.ofNat ((i * 7 + step * 3) % 11) / 4.0 - 1.25
+    let even ← Buffer.ofFloatArrayIO (FloatArray.mk (rows.data.extract 0 16))
+    let odd ← Buffer.ofFloatArrayIO (FloatArray.mk (rows.data.extract 16 26))
+    let run : IO (Array Buffer) := do
+      let e ← force (Buffer.rfftPacked even 2 8)
+      let o ← force (Buffer.rfftPacked odd 2 5)
+      pure #[e, o, ← force (Buffer.irfftPacked e 2 8), ← force (Buffer.irfftPacked o 2 5),
+        ← force (Buffer.irfftPacked e 2 8 (normalized := false))]
+    let expected ← (← run).mapM words
+    replay.begin
+    let outs ← run
+    let stands ← replay.finish
+    unless stands && (← outs.mapM words) == expected do
+      throw <| IO.userError s!"rfft replay: step {step} does not give the eager words"
+  let stats ← replay.stats
+  unless (← Harness.CUDA.onCPU) || (stats.replays == 4 && stats.divergences == 0) do
+    throw <| IO.userError s!"rfft replay: {stats.replays} replays, {stats.divergences} \
+      divergences, {stats.reason}"
+  IO.println "  the transforms replay with the eager words: ok"
+
 /-- Run every real FFT check of this file. -/
 def run : IO Unit := do
   IO.println "=== CUDA kernel coverage: real FFT ==="
   runKnownSpectrum
   runRoundtripEvenOdd
+  runReplay
   runSpectralConvIdentity
   runAdjointRange
   runSpectralConvFiniteDiff

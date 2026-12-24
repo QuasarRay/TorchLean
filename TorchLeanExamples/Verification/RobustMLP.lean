@@ -70,8 +70,9 @@ def query : Certificate.CROWNQuery 1 2 where
 /-- Every input within `1/4` of zero keeps class zero ahead by a margin of at least `3/4`. -/
 theorem robust (x : Tensor ℝ [1]) (hx : |x.getScalar 0| ≤ 1 / 4) :
     (3 : ℝ) / 4 ≤
-    (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 0 -
-      (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 1 := by
+    (network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar 0 -
+      (network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar
+        1 := by
   -- Lean checks CROWN's rational computation, then applies its general soundness theorem.
   have h := query.check_sound (by decide +kernel) x ((encloses_iff_getScalar (x := x)).mpr (by
     intro i
@@ -79,8 +80,10 @@ theorem robust (x : Tensor ℝ [1]) (hx : |x.getScalar 0| ≤ 1 / 4) :
     simpa [query, neg_div] using (abs_le.mp hx))) ⟨0, by decide⟩
   -- Unpack the query's affine inequality into the two output scores.
   have hmargin :
-      -(network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 0 +
-      (network.layers.model.forwardState (m := Id) .eval network.layers.params x).getScalar 1 +
+      -(network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar
+        0 +
+      (network.layers.model.forwardState (m := Id) nn.Mode.eval network.layers.params x).getScalar 1
+        +
         (3 : ℝ) / 4 ≤ 0 := by
     erw [Tensor.add_def] at h
     simpa [query, Tensor.getScalar_contract_matvec_eq_sum,

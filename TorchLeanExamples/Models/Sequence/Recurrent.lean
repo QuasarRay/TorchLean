@@ -18,7 +18,7 @@ module
 
 public import TorchLeanExamples.Models.RealData
 public import TorchLean.NN.Data.CausalLM
-public import TorchLean.NN.Models.Recurrent
+public import TorchLeanExamples.Zoo.Recurrent
 public import TorchLeanExamples.Models.Training
 
 /-!
@@ -52,6 +52,8 @@ scripts/lake.sh -Kcuda=true exe torchlean lstm --device cuda --tiny-shakespeare 
 namespace TorchLeanExamples.Models.Sequence.Recurrent
 open TorchLean
 open TorchLeanExamples.Models.RealData
+open autograd.Model (Target)
+open autograd.Model.Loss (crossEntropy)
 
 /-- The recurrent cell that a text command trains. -/
 inductive Cell where
@@ -145,8 +147,8 @@ def train (cell : Cell) (runtime : Session.Config) (data : Corpus.Options)
     Trainer.create (model cell batch) <|
       { runtime with
           optimizer := optim.sgd { lr := flags.lr }
-          target := .labels (inputShape batch) [] vocabularySize
-          objective := .crossEntropy 2 }
+          target := Target.labels (inputShape batch) [] vocabularySize
+          objective := crossEntropy 2 }
   let trainData :=
     Data.batch batch (Data.fromIndexStream (samples corpus data.windows)) (shuffle := false)
   let trained ← trainer.train
